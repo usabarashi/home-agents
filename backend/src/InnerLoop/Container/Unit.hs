@@ -140,7 +140,7 @@ waitUnitExit unit = go (50 :: Int)
 stopUnit :: String -> IO (Either String ())
 stopUnit unit = withUnitClient $ \client -> stopWith client ["", ".service"]
   where
-    stopWith _ [] = pure (Left "unit stop failed")
+    stopWith _ [] = pure (Right ())
     stopWith client (suffix : rest) = do
       found <- unitPath client (unit <> suffix)
       case found of
@@ -154,10 +154,10 @@ stopUnit unit = withUnitClient $ \client -> stopWith client ["", ".service"]
           case reply of
             Left _ -> do
               stopped <- waitInactive client path (20 :: Int)
-              if stopped then pure (Right ()) else stopWith client rest
+              if stopped then pure (Right ()) else pure (Left "unit stop failed")
             Right _ -> do
               stopped <- waitInactive client path (20 :: Int)
-              if stopped then pure (Right ()) else stopWith client rest
+              if stopped then pure (Right ()) else pure (Left "unit stop failed")
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
 readUnitSnapshot = readUnitSnapshotFromBus
