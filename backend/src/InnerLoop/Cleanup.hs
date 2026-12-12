@@ -11,7 +11,6 @@ import Control.Exception (IOException, bracket, mask, onException, try)
 import Control.Monad (forM)
 import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
-import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, mapMaybe)
 import qualified Data.Set as Set
@@ -78,7 +77,7 @@ scanCleanupAt root ttlDays now
               case names of
                 Left _ -> pure (Left "cannot list workspace root")
                 Right entries -> do
-                  results <- forM (sort (filter taskEntry entries)) $ \entry ->
+                  results <- forM entries $ \entry ->
                     case mkTaskId (T.pack entry) of
                       Left _ -> pure Nothing
                       Right tid -> do
@@ -109,7 +108,7 @@ scanCleanupAt root ttlDays now
               filter taskEntry workspaceNames
                 ++ mapMaybe stateTaskId stateNames
                 ++ mapMaybe sessionTaskId sessionNames
-        pure (sort (nub discovered))
+        pure (Set.toAscList (Set.fromList (filter taskEntry discovered)))
     listRelative parent rootPath name = do
       result <- withDirAt parent name (\fd -> listDirectoryAt fd (rootPath </> name))
       pure $ case result of

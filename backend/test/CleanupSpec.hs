@@ -34,6 +34,11 @@ main = hspec $ do
       code `shouldBe` ExitFailure 2
       err `shouldContain` "dry-run only"
 
+    it "rejects an out-of-range ttl" $ do
+      (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--workspace-root", "/tmp", "--ttl-days", "18446744073709551617"] ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "between 1 and 36500"
+
     it "rejects a relative workspace root" $ do
       (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--workspace-root", "relative"] ""
       code `shouldBe` ExitFailure 2
@@ -79,6 +84,29 @@ main = hspec $ do
         setResume root task emptyResumeState
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "not_stopped"
+
+    it "deduplicates a task found in workspace, state, and sessions" $
+      withStoppedTask $ \root task -> do
+        report <- scanOrFail root testNow
+        length (filter ((== taskIdText task) . cleanupTaskId) (cleanupItems report)) `shouldBe` 1
+
+    it "discovers a resume-state-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-4"
+        createDirectoryIfMissing True (root </> "state")
+        BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
+
+    it "discovers a launch-marker-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-5"
+        createDirectoryIfMissing True (root </> "state")
+        writeFile (root </> "state" </> T.unpack (taskIdText task) <> ".resume-launch") ""
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
 
     it "reports a state-only orphan" $
       withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
@@ -180,6 +208,13 @@ main = hspec $ do
         afterModified <- getModificationTime path
         afterBytes `shouldBe` beforeBytes
         afterModified `shouldBe` beforeModified
+
+    it "does not treat reserved names as tasks" $
+      withStoppedTask $ \root _ -> do
+        createDirectoryIfMissing True (root </> "sessions" </> "sessions")
+        writeFile (root </> "state" </> "state.json") "{}"
+        report <- scanOrFail root testNow
+        cleanupItems report `shouldSatisfy` all ((\name -> name /= "state" && name /= "sessions") . cleanupTaskId)
 
     it "ignores invalid directory names" $
       withStoppedTask $ \root _ -> do

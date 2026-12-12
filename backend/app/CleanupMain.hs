@@ -48,8 +48,8 @@ parseOptions envRoot = go envRoot 30
     go _ _ ("--apply" : _) = Left "--apply is not supported; this command is dry-run only"
     go _root ttl ("--workspace-root" : value : rest) = go (Just value) ttl rest
     go root _ ("--ttl-days" : value : rest) =
-      case readMaybe value :: Maybe Int of
-        Just days | days > 0 && days <= 36500 -> go root days rest
+      case readMaybe value :: Maybe Integer of
+        Just days | days >= 1 && days <= 36500 -> go root (fromInteger days) rest
         _ -> Left "--ttl-days must be between 1 and 36500"
     go _ _ (value : _) = Left ("unknown option: " <> value)
 
