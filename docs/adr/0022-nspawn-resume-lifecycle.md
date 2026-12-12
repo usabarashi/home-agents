@@ -14,7 +14,10 @@
 > and helper resume is enabled after an end-to-end server startup test. A pending
 > resume whose fence wins is failed; a claimed or started pending resume is
 > retained for manual reconciliation, and an unconfirmed fence is retained
-> without retry. Retention TTL cleanup is not implemented.
+> without retry. An end-to-end NixOS test covers a completed task, a resume
+> into a replacement container, the retained session marker, and the
+> generation-specific unit `InvocationID`. Retention TTL cleanup is not
+> implemented.
 
 ## Context
 
