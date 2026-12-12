@@ -152,7 +152,9 @@ stopUnit unit = withUnitClient $ \client -> stopWith client ["", ".service"]
               , methodCallBody = [toVariant (unit <> suffix), toVariant ("replace" :: String)]
               }
           case reply of
-            Left _ -> stopWith client rest
+            Left _ -> do
+              stopped <- waitInactive client path (20 :: Int)
+              if stopped then pure (Right ()) else stopWith client rest
             Right _ -> do
               stopped <- waitInactive client path (20 :: Int)
               if stopped then pure (Right ()) else stopWith client rest
