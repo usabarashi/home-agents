@@ -70,12 +70,6 @@ pkgs.testers.nixosTest {
             "-H 'Content-Type: application/json' -H 'X-Inner-Loop-Client: nixos-test' "
             "--data " + shlex.quote(body))
 
-    def active_task_unit():
-        output = machine.succeed("systemctl list-units --all --plain --no-legend 'inner-loop-task-*' --no-pager || true")
-        units = [line.split()[0] for line in output.splitlines() if len(line.split()) > 2 and line.split()[2] == "active"]
-        assert units, output
-        return units[0]
-
     def task_state(task_id):
         return machine.succeed(
             "${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id
@@ -109,7 +103,7 @@ pkgs.testers.nixosTest {
     workspace = "/var/lib/inner-loop-helper/" + task_id
     session_file = "/var/lib/inner-loop-helper/sessions/" + task_id + "/session.jsonl"
     machine.wait_for_file(workspace + "/.first-ready")
-    first_unit = active_task_unit()
+    first_unit = "inner-loop-" + task_id + "-1.service"
     first_invocation = machine.succeed("systemctl show -p InvocationID --value " + shlex.quote(first_unit)).strip()
     assert first_invocation, first_unit
     machine.succeed("printf x > " + shlex.quote(workspace + "/.first-release"))
@@ -126,7 +120,7 @@ pkgs.testers.nixosTest {
     assert response["task_id"] == task_id, response
     assert response["state"] == "queued", response
     machine.wait_for_file(workspace + "/.resume-ready")
-    second_unit = active_task_unit()
+    second_unit = "inner-loop-" + task_id + "-2.service"
     second_invocation = machine.succeed("systemctl show -p InvocationID --value " + shlex.quote(second_unit)).strip()
     assert second_invocation, second_unit
     assert second_invocation != first_invocation, (first_invocation, second_invocation)
