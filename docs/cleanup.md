@@ -20,7 +20,7 @@ The report contains:
 ```text
 cleanup dry run: mode=dry-run deletion_authorized=false root=/var/lib/inner-loop-helper
 ttl_days=30 cutoff=... age_source=resume_stopped_at
-CANDIDATE task=task-... generation=1 state_mtime=...
+CANDIDATE task=task-... generation=1 stopped_at=...
 SKIP task=task-... reason=not_old_enough
 summary: candidates=1 skipped=1 errors=no
 ```
@@ -35,6 +35,10 @@ an old enough durable stop timestamp.
 
 The age uses `resumeStoppedAt`, recorded atomically when the stop is verified.
 It is not used by any deletion path.
+
+Legacy resume-state files without `resumeStoppedAt` are excluded as
+`missing_evidence` and count as inspection errors. The command never falls back
+to the state file modification time.
 
 The command reads only helper metadata. It does not read workspace contents,
 session contents, prompts, or logs. A symlink, special file, invalid JSON, future

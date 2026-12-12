@@ -60,7 +60,7 @@ renderReport report = do
   forM_ (cleanupItems report) $ \item ->
     case cleanupStatus item of
       CleanupCandidate ->
-        putStrLn ("CANDIDATE task=" <> taskText item <> " generation=" <> generationText item <> " state_mtime=" <> modifiedText item)
+        putStrLn ("CANDIDATE task=" <> taskText item <> " generation=" <> generationText item <> " stopped_at=" <> modifiedText item)
       CleanupExcluded reason ->
         putStrLn ("SKIP task=" <> taskText item <> " reason=" <> T.unpack reason)
   putStrLn ("summary: candidates=" <> show (length [() | item <- cleanupItems report, cleanupStatus item == CleanupCandidate]) <> " skipped=" <> show (length [() | item <- cleanupItems report, isExcluded item]) <> " errors=" <> yesNo (cleanupHadErrors report))

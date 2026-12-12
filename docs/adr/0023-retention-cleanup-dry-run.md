@@ -54,8 +54,8 @@ observed:
 - there are no resume claims and no fences;
 - no resume launch marker exists;
 - the session directory is a real directory;
-- `resumeStoppedAt` is present, not in the future, and older than the requested
-  TTL.
+- `resumeStoppedAt` is present, not in the future, and at least as old as the
+  requested TTL.
 
 Task discovery combines workspace entries with task IDs found in the state and
 session directories, so an orphan whose workspace is gone remains visible as

@@ -72,7 +72,9 @@ main = hspec $ do
           , resumeClaims = Map.singleton "resume-1" claim
           }
         report <- scanOrFail root testNow
-        itemFor task report `shouldSatisfy` excludedBy "claim_present"
+        let item = itemFor task report
+        item `shouldSatisfy` excludedBy "claim_present"
+        cleanupStateModified item `shouldBe` Nothing
 
     it "excludes a fence" $
       withStoppedTask $ \root task -> do
@@ -193,6 +195,14 @@ main = hspec $ do
         case result of
           Just (Right report) -> itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
           _ -> expectationFailure ("scan did not finish safely: " <> show result)
+
+    it "treats legacy state without a stopped-at key as missing evidence" $
+      withStoppedTask $ \root task -> do
+        writeFile (resumePath root (taskIdText task)) "{\"resumeCurrentGeneration\":1,\"resumeStoppedGeneration\":1,\"resumeClaims\":{},\"resumeFences\":[]}"
+        setModificationTime (resumePath root (taskIdText task)) (addUTCTime (-31 * 86400) testNow)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "missing_evidence"
+        cleanupHadErrors report `shouldBe` True
 
     it "does not fall back to mtime when the stop timestamp is missing" $
       withStoppedTask $ \root task -> do

@@ -173,15 +173,14 @@ inspectResume rootFd stateFd now ttlDays tid record launchBytes launchModified =
 inspectTaskEvidence :: Fd -> Fd -> UTCTime -> Int -> TaskId -> LaunchRecord -> ResumeState -> BS.ByteString -> UTCTime -> BS.ByteString -> UTCTime -> IO (CleanupItem, Bool)
 inspectTaskEvidence rootFd stateFd now ttlDays tid record resumeState launchBytes launchModified resumeBytes resumeModified = do
   let generation = launchGeneration record
-      resumeModifiedValue = maybe resumeModified id (resumeStoppedAt resumeState)
   if resumeStopPending resumeState /= Nothing
-    then pure (excluded tid (Just generation) (Just resumeModifiedValue) "stop_pending" False)
+    then pure (excluded tid (Just generation) (resumeStoppedAt resumeState) "stop_pending" False)
     else if not (Map.null (resumeClaims resumeState))
-      then pure (excluded tid (Just generation) (Just resumeModifiedValue) "claim_present" False)
+      then pure (excluded tid (Just generation) (resumeStoppedAt resumeState) "claim_present" False)
       else if not (Set.null (resumeFences resumeState))
-        then pure (excluded tid (Just generation) (Just resumeModifiedValue) "fence_present" False)
+        then pure (excluded tid (Just generation) (resumeStoppedAt resumeState) "fence_present" False)
         else if resumeStoppedGeneration resumeState /= Just generation || resumeCurrentGeneration resumeState /= Just generation
-          then pure (excluded tid (Just generation) (Just resumeModifiedValue) "not_stopped" False)
+          then pure (excluded tid (Just generation) (resumeStoppedAt resumeState) "not_stopped" False)
           else case resumeStoppedAt resumeState of
             Nothing -> pure (excluded tid (Just generation) Nothing "missing_evidence" True)
             Just stoppedAt -> do
