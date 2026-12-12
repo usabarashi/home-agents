@@ -68,10 +68,13 @@ main = hspec $ do
         setResume root task (stoppedState task 1)
           { resumeCurrentGeneration = Just 2
           , resumeStoppedGeneration = Nothing
+          , resumeStoppedAt = Nothing
           , resumeClaims = Map.singleton "resume-1" claim
           }
         report <- scanOrFail root testNow
-        itemFor task report `shouldSatisfy` excludedBy "claim_present"
+        let item = itemFor task report
+        item `shouldSatisfy` excludedBy "claim_present"
+        cleanupStateModified item `shouldBe` Nothing
 
     it "excludes a fence" $
       withStoppedTask $ \root task -> do
@@ -193,6 +196,28 @@ main = hspec $ do
           Just (Right report) -> itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
           _ -> expectationFailure ("scan did not finish safely: " <> show result)
 
+    it "treats legacy state without a stopped-at key as missing evidence" $
+      withStoppedTask $ \root task -> do
+        writeFile (resumePath root (taskIdText task)) "{\"resumeCurrentGeneration\":1,\"resumeStoppedGeneration\":1,\"resumeClaims\":{},\"resumeFences\":[]}"
+        setModificationTime (resumePath root (taskIdText task)) (addUTCTime (-31 * 86400) testNow)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "missing_evidence"
+        cleanupHadErrors report `shouldBe` True
+
+    it "does not fall back to mtime when the stop timestamp is missing" $
+      withStoppedTask $ \root task -> do
+        setResume root task emptyResumeState {resumeCurrentGeneration = Just 1, resumeStoppedGeneration = Just 1}
+        setModificationTime (resumePath root (taskIdText task)) (addUTCTime (-31 * 86400) testNow)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "missing_evidence"
+        cleanupHadErrors report `shouldBe` True
+
+    it "uses the stop timestamp rather than file mtime" $
+      withStoppedTaskAt testNow $ \root task -> do
+        setModificationTime (resumePath root (taskIdText task)) (addUTCTime (-31 * 86400) testNow)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "not_old_enough"
+
     it "rejects a future timestamp" $
       withStoppedTaskAt (addUTCTime 86400 testNow) $ \root task -> do
         report <- scanOrFail root testNow
@@ -238,8 +263,7 @@ withStoppedTaskAt modified action =
     writeFile (root </> "sessions" </> T.unpack (taskIdText task) </> "session.jsonl") sessionHeader
     createDirectoryIfMissing True (root </> "state")
     State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 1)
-    BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
-    setModificationTime (resumePath root (taskIdText task)) modified
+    BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedStateAt modified task 1))
     action root task
 
 launchRecord :: TaskId -> Integer -> LaunchRecord
@@ -251,10 +275,15 @@ launchRecordWith phase task generation =
   LaunchRecord (taskIdText task) (taskIdText task) generation phase "inner-loop-task-1-1" Nothing Nothing
 
 stoppedState :: TaskId -> Integer -> ResumeState
-stoppedState _ generation =
+stoppedState task generation =
+  stoppedStateAt (addUTCTime (-31 * 86400) testNow) task generation
+
+stoppedStateAt :: UTCTime -> TaskId -> Integer -> ResumeState
+stoppedStateAt stoppedAt _ generation =
   emptyResumeState
     { resumeCurrentGeneration = Just generation
     , resumeStoppedGeneration = Just generation
+    , resumeStoppedAt = Just stoppedAt
     }
 
 writePaddedState :: FilePath -> TaskId -> Int -> IO ()

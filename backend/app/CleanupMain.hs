@@ -56,11 +56,11 @@ parseOptions envRoot = go envRoot 30
 renderReport :: CleanupReport -> IO ()
 renderReport report = do
   putStrLn ("cleanup dry run: mode=dry-run deletion_authorized=false root=" <> cleanupRoot report)
-  putStrLn ("ttl_days=" <> show (cleanupTtlDays report) <> " cutoff=" <> show (cleanupCutoff report) <> " age_source=resume_state_mtime")
+  putStrLn ("ttl_days=" <> show (cleanupTtlDays report) <> " cutoff=" <> show (cleanupCutoff report) <> " age_source=resume_stopped_at")
   forM_ (cleanupItems report) $ \item ->
     case cleanupStatus item of
       CleanupCandidate ->
-        putStrLn ("CANDIDATE task=" <> taskText item <> " generation=" <> generationText item <> " state_mtime=" <> modifiedText item)
+        putStrLn ("CANDIDATE task=" <> taskText item <> " generation=" <> generationText item <> " stopped_at=" <> modifiedText item)
       CleanupExcluded reason ->
         putStrLn ("SKIP task=" <> taskText item <> " reason=" <> T.unpack reason)
   putStrLn ("summary: candidates=" <> show (length [() | item <- cleanupItems report, cleanupStatus item == CleanupCandidate]) <> " skipped=" <> show (length [() | item <- cleanupItems report, isExcluded item]) <> " errors=" <> yesNo (cleanupHadErrors report))
