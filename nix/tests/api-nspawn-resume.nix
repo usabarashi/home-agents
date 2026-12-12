@@ -78,6 +78,19 @@ pkgs.testers.nixosTest {
             "${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id
             + " | ${pkgs.jq}/bin/jq -r .state").strip()
 
+    def diagnose(task_id):
+        task_root = "/var/lib/inner-loop-helper/" + task_id
+        print("task detail: " + machine.succeed("${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id))
+        print("task logs: " + machine.succeed("${pkgs.curl}/bin/curl -fsS 'http://127.0.0.1:8080/v1/tasks/" + task_id + "/logs?limit=100'"))
+        print("api journal: " + machine.succeed("journalctl -u inner-loop --no-pager -n 100"))
+        print("helper journal: " + machine.succeed("journalctl -u inner-loop-container-helper --no-pager -n 100"))
+        print("task journal: " + machine.succeed("journalctl -u 'inner-loop-task-*' --no-pager -n 200 || true"))
+        print("task units: " + machine.succeed("systemctl list-units 'inner-loop-task-*' --all --no-pager || true"))
+        print("task tree: " + machine.succeed("find " + shlex.quote("/var/lib/inner-loop-helper") + " -maxdepth 3 -path *" + task_id + "* -printf '%M %u:%g %p\\n'"))
+        stderr_path = task_root + "/pi-stderr"
+        if machine.execute("test -f " + shlex.quote(stderr_path))[0] == 0:
+            print("pi stderr: " + machine.succeed("cat " + shlex.quote(stderr_path)))
+
     def wait_for_terminal(task_id):
         state = ""
         for _ in range(600):
@@ -85,21 +98,14 @@ pkgs.testers.nixosTest {
             if state in ("succeeded", "failed", "cancelled"):
                 return state
             time.sleep(0.1)
+        diagnose(task_id)
         raise AssertionError("task did not reach a terminal state: " + state)
 
     response = json.loads(post("/v1/tasks", '{"prompt":"first"}'))
     task_id = response["task_id"]
     state = wait_for_terminal(task_id)
     if state != "succeeded":
-        print("task detail: " + machine.succeed("${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id))
-        print("task logs: " + machine.succeed("${pkgs.curl}/bin/curl -fsS 'http://127.0.0.1:8080/v1/tasks/" + task_id + "/logs?limit=100'"))
-        print("api journal: " + machine.succeed("journalctl -u inner-loop --no-pager -n 100"))
-        print("helper journal: " + machine.succeed("journalctl -u inner-loop-container-helper --no-pager -n 100"))
-        task_root = "/var/lib/inner-loop-helper/" + task_id
-        print("task tree: " + machine.succeed("find " + shlex.quote("/var/lib/inner-loop-helper") + " -maxdepth 3 -path *" + task_id + "* -printf '%M %u:%g %p\\n'"))
-        stderr_path = task_root + "/pi-stderr"
-        if machine.execute("test -f " + shlex.quote(stderr_path))[0] == 0:
-            print("pi stderr: " + machine.succeed("cat " + shlex.quote(stderr_path)))
+        diagnose(task_id)
     assert state == "succeeded", state
 
     workspace = "/var/lib/inner-loop-helper/" + task_id
