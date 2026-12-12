@@ -117,7 +117,10 @@ pkgs.testers.nixosTest {
     response = json.loads(post("/v1/tasks/" + task_id + "/resume", "{}"))
     assert response["task_id"] == task_id, response
     assert response["state"] == "queued", response
-    assert wait_for_terminal(task_id) == "succeeded", task_state(task_id)
+    resumed = wait_for_terminal(task_id)
+    if resumed != "succeeded":
+        diagnose(task_id)
+    assert resumed == "succeeded", resumed
     machine.succeed("test -f " + shlex.quote(workspace + "/.resume-marker-seen"))
   '';
 }
