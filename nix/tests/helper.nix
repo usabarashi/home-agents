@@ -92,7 +92,10 @@ pkgs.testers.nixosTest {
         machine.wait_for_unit("inner-loop-container-helper.service")
 
     def request(op, task):
-        payload = json.dumps({"op": op, "task_id": task})
+        body = {"op": op, "task_id": task}
+        if op == "start":
+            body["prompt"] = "helper test prompt"
+        payload = json.dumps(body)
         command = "${pkgs.python3}/bin/python3 ${helperClient} " + shlex.quote(payload)
         output = machine.succeed(
             "su -s ${pkgs.bash}/bin/bash inner-loop -c " + shlex.quote(command)

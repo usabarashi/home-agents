@@ -12,7 +12,9 @@ module InnerLoop.Container.Unit
   , buildSnapshot
   , parseUnitShow
   , readUnitSnapshot
+  , UnitStopResult (..)
   , stopUnit
+  , stopUnitDetailed
   , waitUnitExit
   ) where
 
@@ -32,6 +34,8 @@ import System.Directory (findExecutable)
 import InnerLoop.Container.State (UnitSnapshot (..))
 
 data UnitPresence = UnitPresent | UnitAbsent | UnitUnknown deriving (Eq, Show)
+
+data UnitStopResult = UnitStopped | UnitStopAbsent | UnitStopError String deriving (Eq, Show)
 
 data Probe = ProbeFound | ProbeMissing | ProbeError deriving (Eq, Show)
 
@@ -123,39 +127,72 @@ execCommand :: [String] -> (String, [String], Bool)
 execCommand [] = ("", [], False)
 execCommand (path : args) = (path, path : args, False)
 
-waitUnitExit :: String -> IO ExitCode
+waitUnitExit :: String -> IO (Maybe ExitCode)
 waitUnitExit unit = go (50 :: Int)
   where
-    go 0 = pure (ExitFailure 124)
+    go 0 = pure Nothing
     go remaining = do
       snapshot <- readUnitSnapshot unit
       case snapshot of
-        Right value | not (unitActive value) -> do
+        Right value | not (unitActive value) ->
           pure $ case unitExitStatus value of
-            Just 0 -> ExitSuccess
-            Just code -> ExitFailure code
-            Nothing -> ExitFailure 125
+            Just 0 -> Just ExitSuccess
+            Just code -> Just (ExitFailure code)
+            Nothing -> Nothing
         _ -> threadDelay 100000 >> go (remaining - 1)
 
 stopUnit :: String -> IO (Either String ())
-stopUnit unit = withUnitClient $ \client -> stopWith client ["", ".service"]
+stopUnit unit = do
+  result <- stopUnitDetailed unit
+  pure $ case result of
+    UnitStopped -> Right ()
+    UnitStopAbsent -> Left "unit stop failed"
+    UnitStopError err -> Left err
+
+stopUnitDetailed :: String -> IO UnitStopResult
+stopUnitDetailed unit = do
+  result <- withUnitClient $ \client -> stopWith client ["", ".service"]
+  pure $ case result of
+    Right () -> UnitStopped
+    Left "unit_absent" -> UnitStopAbsent
+    Left err -> UnitStopError err
   where
-    stopWith _ [] = pure (Left "unit stop failed")
+    stopWith _ [] = pure (Left "unit_absent")
     stopWith client (suffix : rest) = do
-      found <- unitPath client (unit <> suffix)
+      found <- unitPathDetailed client (unit <> suffix)
       case found of
-        Nothing -> stopWith client rest
-        Just path -> do
+        Left err -> pure (Left err)
+        Right Nothing -> stopWith client rest
+        Right (Just path) -> do
           reply <- call client $
             (methodCall "/org/freedesktop/systemd1" "org.freedesktop.systemd1.Manager" "StopUnit")
               { methodCallDestination = Just "org.freedesktop.systemd1"
               , methodCallBody = [toVariant (unit <> suffix), toVariant ("replace" :: String)]
               }
           case reply of
-            Left _ -> stopWith client rest
+            Left err
+              | methodErrorName err == "org.freedesktop.systemd1.NoSuchUnit" -> pure (Left "unit_absent")
+              | otherwise -> do
+                  stopped <- waitInactive client path (20 :: Int)
+                  if stopped then pure (Right ()) else pure (Left "unit stop failed")
             Right _ -> do
               stopped <- waitInactive client path (20 :: Int)
-              if stopped then pure (Right ()) else stopWith client rest
+              if stopped then pure (Right ()) else pure (Left "unit stop failed")
+
+unitPathDetailed :: Client -> String -> IO (Either String (Maybe ObjectPath))
+unitPathDetailed client name = do
+  reply <- call client $
+    (methodCall "/org/freedesktop/systemd1" "org.freedesktop.systemd1.Manager" "GetUnit")
+      { methodCallDestination = Just "org.freedesktop.systemd1"
+      , methodCallBody = [toVariant name]
+      }
+  pure $ case reply of
+    Right value -> case methodReturnBody value of
+      (item : _) -> maybe (Left "invalid unit path") (Right . Just) (fromVariant item)
+      [] -> Left "empty unit response"
+    Left err
+      | methodErrorName err == "org.freedesktop.systemd1.NoSuchUnit" -> Right Nothing
+      | otherwise -> Left (show err)
 
 readUnitSnapshot :: String -> IO (Either String UnitSnapshot)
 readUnitSnapshot = readUnitSnapshotFromBus
