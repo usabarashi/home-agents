@@ -1,10 +1,6 @@
 # inner-loop
 
-A self-hosted inner loop for coding agents. Personal AI agents send work over MCP; the inner loop runs Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
-
-- `inner-loop` is a provisional repository name.
-- Plan: [`docs/implementation-plan.md`](./docs/implementation-plan.md)
-- Decision records: [`docs/adr/`](./docs/adr/)
+A self-hosted inner loop for coding agents. Personal AI agents send work over MCP; the nspawn runner executes Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
 
 ## Architecture (planned)
 
@@ -18,7 +14,7 @@ HTTP API ──> per-task environment (nspawn) ──> Pi Coding Agent
 - There is one canonical HTTP API. MCP and the web UI are clients; task operations are not implemented twice.
 - Starting a task returns immediately. Completion is observed by polling `get_status`.
 - Containers are disposable. Conversations, logs, and artifacts are persisted outside.
-- Secrets never enter the container. The egress proxy injects credentials per destination (phase d).
+- Planned: an infrastructure-managed egress proxy will inject credentials per destination. Egress control is not yet implemented.
 
 ## Getting started
 
@@ -29,6 +25,8 @@ Choose the path that matches what you are running.
 - MCP adapter: [`docs/mcp-adapter.md`](./docs/mcp-adapter.md)
 - NixOS deployment: [`docs/deploy.md`](./docs/deploy.md)
 - Development, tests, and CI: [`docs/development.md`](./docs/development.md)
+
+The local runner is intended for trusted repositories only. It uses host authentication and does not provide filesystem isolation.
 
 ## Status
 

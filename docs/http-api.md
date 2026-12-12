@@ -2,6 +2,8 @@
 
 The canonical task API. MCP and the web UI are clients of this API.
 
+The local runner uses host authentication and is not a filesystem sandbox. Use it only for trusted repositories.
+
 Start the phase (a) API on loopback:
 
 ```sh

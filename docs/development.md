@@ -1,6 +1,6 @@
 # Development and testing
 
-Contributor-facing setup, test, and CI details. User-facing setup lives in the top-level [README](../README.md); deployment is in [deploy.md](./deploy.md).
+Contributor-facing setup, test, and CI details. The top-level [README](../README.md) links to user-facing setup guides; deployment is in [deploy.md](./deploy.md).
 
 ## Development stages
 
