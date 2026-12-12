@@ -21,6 +21,7 @@ module InnerLoop.Container.Resume
   , retainsGeneration
   , blocksDestroy
   , withResumeTaskLock
+  , tryWithResumeTaskReadLock
   , resumePath
   , launchMarkerPath
   , hasLaunchMarker
@@ -31,8 +32,8 @@ module InnerLoop.Container.Resume
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
-import Control.Exception (IOException, bracket, catch, onException, try)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, putMVar, tryTakeMVar, withMVar)
+import Control.Exception (IOException, bracket, catch, finally, mask, onException, try)
 import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -49,12 +50,13 @@ import System.FilePath ((</>))
 import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush)
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.Files (FileStatus, getFdStatus, isRegularFile)
 import System.Posix.Types (Fd)
 import System.Posix.Unistd (fileSynchronise)
-import GHC.IO.Exception (IOErrorType (PermissionDenied, ResourceExhausted))
+import GHC.IO.Exception (IOErrorType (InvalidArgument, PermissionDenied, ResourceExhausted))
 import System.Posix.IO
-  ( LockRequest (WriteLock)
-  , OpenFileFlags (creat, directory, trunc)
+  ( LockRequest (ReadLock, WriteLock)
+  , OpenFileFlags (cloexec, creat, directory, nofollow, nonBlock, trunc)
   , OpenMode (ReadOnly, ReadWrite, WriteOnly)
   , closeFd
   , defaultFileFlags
@@ -287,6 +289,39 @@ removeLaunchMarker root taskId = do
 resumeLocks :: MVar (Map FilePath (MVar ()))
 resumeLocks = unsafePerformIO (newMVar Map.empty)
 
+tryWithResumeTaskReadLock :: FilePath -> Text -> IO a -> IO (Either String a)
+tryWithResumeTaskReadLock root taskId action = mask $ \restore -> do
+  gate <- modifyMVar resumeLocks $ \locks ->
+    case Map.lookup path locks of
+      Just value -> pure (locks, value)
+      Nothing -> do
+        value <- newMVar ()
+        pure (Map.insert path value locks, value)
+  taken <- tryTakeMVar gate
+  case taken of
+    Nothing -> pure (Left "lock_busy")
+    Just () -> restore readLock `finally` putMVar gate ()
+  where
+    path = resumePath root taskId <> ".lock"
+    readLock = mask $ \restore -> do
+      opened <- try (openFd path ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+      case opened of
+        Left err
+          | isDoesNotExistError err -> pure (Left "lock_missing")
+          | ioeGetErrorType err == InvalidArgument -> pure (Left "lock_unsafe")
+          | otherwise -> pure (Left "lock_error")
+        Right fd -> do
+          statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+          case statusResult of
+            Left _ -> closeFd fd >> pure (Left "lock_error")
+            Right status
+              | not (isRegularFile status) -> closeFd fd >> pure (Left "lock_unsafe")
+            Right _ -> do
+              locked <- try (setLock fd (ReadLock, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+              case locked of
+                Left err -> closeFd fd >> pure (Left (if isLockConflict err then "lock_busy" else "lock_error"))
+                Right () -> restore (Right <$> action) `finally` closeFd fd
+
 withResumeTaskLock :: FilePath -> Text -> IO a -> IO a
 withResumeTaskLock root taskId = withResumeTaskLockWith root taskId (pure ())
 
@@ -308,6 +343,18 @@ withResumeTaskLockWith root taskId onContention action = do
       acquireLockWith fd onContention `onException` closeFd fd
       pure fd
     release = closeFd
+
+    readLock = do
+      opened <- try (openFd path ReadOnly defaultFileFlags {nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+      case opened of
+        Left err
+          | isDoesNotExistError err -> pure (Left "lock_missing")
+          | otherwise -> pure (Left "lock_busy")
+        Right fd -> do
+          locked <- try (setLock fd (ReadLock, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+          case locked of
+            Left _ -> closeFd fd >> pure (Left "lock_busy")
+            Right () -> (Right <$> action) `finally` closeFd fd
 
 acquireLockWith :: Fd -> IO () -> IO ()
 acquireLockWith fd onContention =

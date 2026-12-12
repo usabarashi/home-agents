@@ -19,6 +19,7 @@ import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import InnerLoop.Container.Resume (ResumeState (..), validateResumeState)
+import qualified InnerLoop.Container.Resume as Resume
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Info (os)
@@ -81,7 +82,7 @@ scanCleanupAt root ttlDays now
                     case mkTaskId (T.pack entry) of
                       Left _ -> pure Nothing
                       Right tid -> do
-                        attempted <- try (inspectTask root fd now ttlDays tid) :: IO (Either IOException (CleanupItem, Bool))
+                        attempted <- try (inspectTaskWithRevalidation root fd now ttlDays tid) :: IO (Either IOException (CleanupItem, Bool))
                         pure $ case attempted of
                           Left _ -> Just (excluded tid Nothing Nothing "inspection_error" True)
                           Right value -> Just value
@@ -121,6 +122,20 @@ scanCleanupAt root ttlDays now
         value : _ -> Just (T.unpack value)
         [] -> Nothing
     sessionTaskId name = Just name
+
+inspectTaskWithRevalidation :: FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
+inspectTaskWithRevalidation root rootFd now ttlDays tid = do
+  first <- inspectTask root rootFd now ttlDays tid
+  case cleanupStatus (fst first) of
+    CleanupCandidate -> do
+      locked <- Resume.tryWithResumeTaskReadLock root (taskIdText tid) (inspectTask root rootFd now ttlDays tid)
+      pure $ case locked of
+        Left reason -> excluded tid (cleanupGeneration (fst first)) (cleanupStateModified (fst first)) (T.pack reason) True
+        Right second@(item, _) ->
+          if cleanupStatus item == CleanupCandidate && cleanupStateModified item == cleanupStateModified (fst first)
+            then second
+            else excluded tid (cleanupGeneration item) (cleanupStateModified item) "state_changed" True
+    _ -> pure first
 
 inspectTask :: FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
 inspectTask _root rootFd now ttlDays tid = do

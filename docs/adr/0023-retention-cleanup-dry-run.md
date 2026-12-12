@@ -59,8 +59,15 @@ observed:
 
 Task discovery combines workspace entries with task IDs found in the state and
 session directories, so an orphan whose workspace is gone remains visible as
-`workspace_missing`. A task is excluded, with a stable reason, for every
-missing, invalid, unsafe, or ambiguous piece of evidence. An unknown state is never assumed safe.
+`workspace_missing`. Before reporting a candidate, the command acquires a
+shared read lock on the existing task lock file and re-reads the state. It does
+not create a lock file: a missing lock is `lock_missing`, contention is
+`lock_busy`, and unsafe or unreadable lock files are `lock_unsafe` /
+`lock_error`. The timestamp and eligibility conditions must still match after
+the lock is acquired.
+
+A task is excluded, with a stable reason, for every missing, invalid, unsafe,
+or ambiguous piece of evidence. An unknown state is never assumed safe.
 
 The command uses the durable `resumeStoppedAt` value recorded atomically with
 the stop transition. The timestamp is taken after the stop is verified, so it

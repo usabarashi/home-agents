@@ -40,7 +40,10 @@ Legacy resume-state files without `resumeStoppedAt` are excluded as
 `missing_evidence` and count as inspection errors. The command never falls back
 to the state file modification time.
 
-The command reads only helper metadata. It does not read workspace contents,
+Before reporting a candidate, the command takes a shared read lock on the
+existing task lock file and revalidates the state. It never creates a lock file;
+missing, unsafe, unreadable, or contended locks are reported as exclusions. The command reads only
+helper metadata. It does not read workspace contents,
 session contents, prompts, or logs. A symlink, special file, invalid JSON, future
 timestamp, inconsistent state, or inspection error is excluded and reported.
 
