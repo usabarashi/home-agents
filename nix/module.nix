@@ -142,7 +142,7 @@ in
         "nspawn"
       ];
       default = "local";
-      description = "Execution backend. nspawn is not implemented yet.";
+      description = "Execution backend. The nspawn backend requires services.inner-loop.containerHelper.";
     };
 
     user = lib.mkOption {

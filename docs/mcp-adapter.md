@@ -1,0 +1,28 @@
+# MCP adapter
+
+A thin Node.js 22 + TypeScript adapter in front of the HTTP API.
+
+The MCP adapter is a thin Node.js 22 + TypeScript layer under `mcp-adapter/`. It exposes `start_task`, `get_status`, `resume_task`, `list_sessions`, and `get_session` over Streamable HTTP.
+
+```sh
+cd mcp-adapter
+npm ci
+npm test
+npm run build
+INNER_LOOP_API_URL=http://127.0.0.1:8080 npm start
+```
+
+The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configure it with:
+
+- `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`)
+- `INNER_LOOP_MCP_HOST` / `INNER_LOOP_MCP_PORT`
+- `INNER_LOOP_CLIENT_LABEL` (sent as `X-Inner-Loop-Client`)
+- `INNER_LOOP_API_TIMEOUT_MS`
+- `INNER_LOOP_START_TIMEOUT_MS` (default `180000`; `start_task` may wait for checkout)
+- `INNER_LOOP_MCP_SESSION_TTL_MS` (default `300000`)
+- `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)
+- `INNER_LOOP_MCP_ALLOWED_HOSTS` (required for non-loopback binds; comma-separated Host header values, ports are ignored)
+
+Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. The adapter holds no task state or secrets. The end-to-end manual procedure is in [`local-smoke.md`](./local-smoke.md). Binding `INNER_LOOP_MCP_HOST` to a non-loopback address exposes unauthenticated task submission; put authentication or network restrictions in front of it.
+
+The flake packages the adapter as `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.inner-loop.mcp.enable = true` and `services.inner-loop.mcp.package`; `services.inner-loop.mcp.address` and `.port` select the MCP bind. For the interim LAN check before public ingress, including generated systemd units and a remote client test, see [`deploy-lan.md`](./deploy-lan.md). The LAN path exposes an unauthenticated MCP endpoint and must remain on a trusted network.

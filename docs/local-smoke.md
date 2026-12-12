@@ -1,4 +1,4 @@
-# Phase (a) smoke test
+# Local smoke test
 
 This procedure verifies the real Pi path: MCP Inspector → MCP adapter → HTTP API → Pi. It runs against a trusted local repository on the host and does not use a container.
 
@@ -7,7 +7,7 @@ This procedure verifies the real Pi path: MCP Inspector → MCP adapter → HTTP
 - Pi is installed and authenticated for the current OS user.
 - The 1Password CLI is signed in, and `op read "$AGENT_GH_OP_REF" >/dev/null` succeeds for the configured item.
 - `AGENT_GH_OP_REF` is exported before starting the API. It is an `op://` reference, not a token.
-- The target repository is trusted. Phase (a) runs Pi with the host authentication and configuration.
+- The target repository is trusted. The local runner uses host authentication and configuration.
 - The API and adapter bind to loopback.
 
 ## Start the API

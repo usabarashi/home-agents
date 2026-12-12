@@ -2,7 +2,7 @@
 
 - Status: **Proposed (not adopted)**
 - Date: 2026-12-11
-- Source: Implementation plan M5 (phase e); ADR-0021
+- Source: Implementation plan; ADR-0021
 - Deciders: User (on acceptance)
 
 > This ADR proposes a lifecycle and retention design. The helper claim and
@@ -14,7 +14,10 @@
 > and helper resume is enabled after an end-to-end server startup test. A pending
 > resume whose fence wins is failed; a claimed or started pending resume is
 > retained for manual reconciliation, and an unconfirmed fence is retained
-> without retry. Retention TTL cleanup is not implemented.
+> without retry. An end-to-end NixOS test covers a completed task, a resume
+> into a replacement container, the retained session marker, and the
+> generation-specific unit `InvocationID`. Retention TTL cleanup is not
+> implemented.
 
 ## Context
 
@@ -375,7 +378,7 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
 
 ## References
 
-- `docs/implementation-plan.md`, M5
+- `docs/implementation-plan.md`
 - ADR-0013, startup restart policy
 - ADR-0018, web task resume
 - ADR-0021, nspawn resume spike
