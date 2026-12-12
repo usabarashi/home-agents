@@ -25,9 +25,10 @@ Choose the path that matches what you are running.
 - MCP adapter: [`docs/mcp-adapter.md`](./docs/mcp-adapter.md)
 - NixOS deployment: [`docs/deploy.md`](./docs/deploy.md)
 - Development, tests, and CI: [`docs/development.md`](./docs/development.md)
+- Retention cleanup dry run: [`docs/cleanup.md`](./docs/cleanup.md)
 
 The local runner is intended for trusted repositories only. It uses host authentication and does not provide filesystem isolation.
 
 ## Status
 
-This is an implementation in progress. The HTTP API, MCP adapter, local and nspawn runners, session persistence, explicit resume, and a development-only web UI exist. Public ingress, egress control, retention cleanup, and production web hosting are not complete. See the [implementation plan](./docs/implementation-plan.md) and [decision records](./docs/adr/) for the current boundaries and open decisions.
+This is an implementation in progress. The HTTP API, MCP adapter, local and nspawn runners, session persistence, explicit resume, and a development-only web UI exist. Public ingress, egress control, retention deletion, and production web hosting are not complete. See the [implementation plan](./docs/implementation-plan.md) and [decision records](./docs/adr/) for the current boundaries and open decisions.

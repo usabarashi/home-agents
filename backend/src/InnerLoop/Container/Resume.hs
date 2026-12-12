@@ -27,6 +27,7 @@ module InnerLoop.Container.Resume
   , writeLaunchMarker
   , removeLaunchMarker
   , readResumeState
+  , validateResumeState
   ) where
 
 import Control.Concurrent (threadDelay)

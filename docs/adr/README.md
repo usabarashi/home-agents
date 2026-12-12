@@ -41,6 +41,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0020](./0020-elm-client-generation-evaluation.md) | Elm client generation evaluation | Proposed | (f) |
 | [0021](./0021-nspawn-resume-spike.md) | nspawn resume spike | Proposed | (e) |
 | [0022](./0022-nspawn-resume-lifecycle.md) | nspawn resume lifecycle and retention | Proposed | (e) |
+| [0023](./0023-retention-cleanup-dry-run.md) | Retention cleanup dry run | Proposed | (e) |
 
 Add later ADRs when a phase needs them.
 
