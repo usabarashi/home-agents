@@ -54,18 +54,17 @@ observed:
 - there are no resume claims and no fences;
 - no resume launch marker exists;
 - the session directory is a real directory;
-- the resume state file's modification time is not in the future and is older
-  than the requested TTL.
+- `resumeStoppedAt` is present, not in the future, and older than the requested
+  TTL.
 
 Task discovery combines workspace entries with task IDs found in the state and
 session directories, so an orphan whose workspace is gone remains visible as
 `workspace_missing`. A task is excluded, with a stable reason, for every
 missing, invalid, unsafe, or ambiguous piece of evidence. An unknown state is never assumed safe.
 
-The command currently uses the resume-state file modification time as an
-observed age. This is dry-run evidence only. It is not a durable record of when
-the task stopped. Deletion must not be enabled until the stop time is persisted
-separately and protected from later changes.
+The command uses the durable `resumeStoppedAt` value recorded atomically with
+the stop transition. It is still only dry-run evidence: it does not authorize
+deletion, and a later deletion path must revalidate it under the same lock.
 
 ### Read boundary
 
@@ -95,7 +94,7 @@ A per-task inspection error is reported and makes the command exit with status
 
 Enabling deletion requires a separate decision and at least:
 
-- a durable, protected stop timestamp;
+- a protected stop timestamp (now recorded, but deletion must revalidate it);
 - a durable `Deleting` / `Deleted` record that survives a crash;
 - a lock shared with resume and destroy;
 - rejection of delayed or retried resume requests after deletion starts;
@@ -133,7 +132,7 @@ design.
 
 ## Open questions
 
-- What is the final default TTL after a durable stop timestamp exists?
+- What is the final default TTL?
 - Should deletion be exposed only as a CLI, or as a privileged helper operation?
 - How should a fenced attempt be reconciled before its artifacts can be
   reclaimed?

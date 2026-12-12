@@ -4202,6 +4202,21 @@ runTests = hspec $ do
           Right entries -> length entries `shouldSatisfy` (>= 300)
 
   describe "nspawn resume admission" $ do
+    it "records and clears the stop timestamp" $ do
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
+      resumeStoppedAt stopped `shouldBe` Just t0
+      stoppedAgain <- expectRight (stopVerifiedAt t1 1 stopped)
+      resumeStoppedAt stoppedAgain `shouldBe` Just t0
+      pending <- expectRight (beginStop 1 stopped)
+      resumeStoppedAt pending `shouldBe` Just t0
+      stoppedWhilePending <- expectRight (stopVerifiedAt t1 1 pending)
+      resumeStoppedAt stoppedWhilePending `shouldBe` Just t0
+      claimed <- expectRight (claimResume "attempt-a" 1 stopped)
+      resumeStoppedAt claimed `shouldBe` Nothing
+      started <- expectRight (markStarted "attempt-a" 2 claimed)
+      stoppedNext <- expectRight (stopVerifiedAt t1 2 started)
+      resumeStoppedAt stoppedNext `shouldBe` Just t1
+
     it "claims one successor for a stopped generation" $ do
       stopped <- expectRight (stopVerified 1 emptyResumeState)
       claimed <- expectRight (claimResume "attempt-a" 1 stopped)

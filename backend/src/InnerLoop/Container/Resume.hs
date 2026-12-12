@@ -10,6 +10,7 @@ module InnerLoop.Container.Resume
   , FenceDecision (..)
   , beginStop
   , stopVerified
+  , stopVerifiedAt
   , claimResume
   , markStarted
   , fenceResume
@@ -41,6 +42,7 @@ import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text, unpack)
+import Data.Time.Clock (UTCTime)
 import GHC.Generics (Generic)
 import InnerLoop.Container.State (ensureStateDirectory)
 import System.Directory (doesFileExist, removeFile, renameFile)
@@ -83,6 +85,7 @@ data ResumeState = ResumeState
   { resumeCurrentGeneration :: Maybe Integer
   , resumeStoppedGeneration :: Maybe Integer
   , resumeStopPending :: Maybe Integer
+  , resumeStoppedAt :: Maybe UTCTime
   , resumeClaims :: Map Text ResumeClaim
   , resumeFences :: Set Text
   }
@@ -92,7 +95,7 @@ instance ToJSON ResumeState
 instance FromJSON ResumeState
 
 emptyResumeState :: ResumeState
-emptyResumeState = ResumeState Nothing Nothing Nothing Map.empty Set.empty
+emptyResumeState = ResumeState Nothing Nothing Nothing Nothing Map.empty Set.empty
 
 data ResumeError
   = ResumeNotStopped
@@ -120,10 +123,19 @@ beginStop generation state
   | any ((== Claimed) . claimPhase) (Map.elems (resumeClaims state)) = Left ResumeClaimActive
   | Just current <- resumeCurrentGeneration state
   , generation /= current = Left ResumeStaleGeneration
-  | otherwise = Right state {resumeStopPending = Just generation}
+  | otherwise = Right state
+      { resumeStopPending = Just generation
+      , resumeStoppedAt = if resumeStoppedGeneration state == Just generation then resumeStoppedAt state else Nothing
+      }
 
 stopVerified :: Integer -> ResumeState -> Either ResumeError ResumeState
-stopVerified generation state
+stopVerified = stopVerifiedWith Nothing
+
+stopVerifiedAt :: UTCTime -> Integer -> ResumeState -> Either ResumeError ResumeState
+stopVerifiedAt now = stopVerifiedWith (Just now)
+
+stopVerifiedWith :: Maybe UTCTime -> Integer -> ResumeState -> Either ResumeError ResumeState
+stopVerifiedWith stoppedAt generation state
   | generation < 1 = Left ResumeGenerationMismatch
   | Just pending <- resumeStopPending state
   , pending /= generation = Left ResumeStopPending
@@ -136,6 +148,10 @@ stopVerified generation state
           { resumeCurrentGeneration = Just generation
           , resumeStoppedGeneration = Just generation
           , resumeStopPending = Nothing
+          , resumeStoppedAt = case resumeStoppedAt state of
+              Just existing
+                | resumeStoppedGeneration state == Just generation -> Just existing
+              _ -> stoppedAt
           }
 
 claimResume :: Text -> Integer -> ResumeState -> Either ResumeError ResumeState
@@ -162,6 +178,7 @@ claimResume attempt expected state
                     state
                       { resumeCurrentGeneration = Just (stopped + 1)
                       , resumeStoppedGeneration = Nothing
+                      , resumeStoppedAt = Nothing
                       , resumeClaims = Map.insert attempt claim (resumeClaims state)
                       }
 
@@ -324,6 +341,7 @@ validateResumeState :: ResumeState -> Either String ResumeState
 validateResumeState state
   | maybe False (< 1) current = Left "invalid current generation"
   | not stoppedValid = Left "invalid stopped generation"
+  | not stoppedAtValid = Left "invalid stopped timestamp"
   | not currentSuccessor = Left "current generation has no claim"
   | not pendingValid = Left "invalid pending stop"
   | not claimsValid = Left "invalid resume claim"
@@ -339,6 +357,7 @@ validateResumeState state
     stoppedValid = case stopped of
       Nothing -> True
       Just generation -> generation >= 1 && current == Just generation
+    stoppedAtValid = maybe True (const (stopped /= Nothing)) (resumeStoppedAt state)
     currentSuccessor = case current of
       Nothing -> Map.null (resumeClaims state)
       Just generation ->

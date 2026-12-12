@@ -19,7 +19,7 @@ The report contains:
 
 ```text
 cleanup dry run: mode=dry-run deletion_authorized=false root=/var/lib/inner-loop-helper
-ttl_days=30 cutoff=... age_source=resume_state_mtime
+ttl_days=30 cutoff=... age_source=resume_stopped_at
 CANDIDATE task=task-... generation=1 state_mtime=...
 SKIP task=task-... reason=not_old_enough
 summary: candidates=1 skipped=1 errors=no
@@ -31,10 +31,10 @@ A candidate is not permission to delete. Task discovery includes workspace,
 state, and session entries, so an orphan with a missing workspace is reported.
 The command reports a task as a candidate only when the helper state shows a stopped generation, no pending stop,
 claim, fence, or launch marker, a valid launch record and session directory, and
-an old enough observed state-file timestamp.
+an old enough durable stop timestamp.
 
-The observed age uses the resume-state file modification time. That timestamp is
-not a durable stop record and is not used by any deletion path.
+The age uses `resumeStoppedAt`, recorded atomically when the stop is verified.
+It is not used by any deletion path.
 
 The command reads only helper metadata. It does not read workspace contents,
 session contents, prompts, or logs. A symlink, special file, invalid JSON, future

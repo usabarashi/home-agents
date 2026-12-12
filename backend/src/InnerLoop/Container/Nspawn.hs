@@ -23,6 +23,7 @@ import Control.Exception (Exception, IOException, SomeAsyncException, SomeExcept
 import Data.Bits ((.&.))
 import Data.List (isPrefixOf)
 import Data.Maybe (isJust, isNothing)
+import Data.Time.Clock (getCurrentTime)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -219,9 +220,10 @@ fenceResumeContainer config tid aid
      in pure (Right (phase, next))
 
 recordStopped :: NspawnConfig -> String -> Integer -> IO (Either String ())
-recordStopped config containerId generation =
+recordStopped config containerId generation = do
+  now <- getCurrentTime
   Resume.transitionResumeStateIO (nspawnWorkspaceRoot config) (T.pack containerId) $ \state ->
-    pure $ case Resume.stopVerified generation state of
+    pure $ case Resume.stopVerifiedAt now generation state of
       Left err -> Left (resumeErrorCode err)
       Right next -> Right ((), next)
 
