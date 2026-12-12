@@ -1116,6 +1116,54 @@ runTests = hspec $ do
         helperDestroy actions "task-3" `shouldReturn` Right ()
         helperWait actions "task-3" `shouldReturn` Left "not_found"
 
+  describe "nspawn waiter cleanup" $ do
+    it "terminates the waiter after a successful state update" $ do
+      exitVar <- newEmptyMVar
+      worker <- forkIO (readMVar exitVar)
+      waitForBlocked worker
+      _ <- cleanupWaiterOnSuccess worker (pure (Right ()))
+      waitForDead worker
+
+    it "keeps the waiter after a failed state update" $ do
+      exitVar <- newEmptyMVar
+      worker <- forkIO (readMVar exitVar)
+      waitForBlocked worker
+      cleanupWaiterOnSuccess worker (pure (Left "failed")) `shouldReturn` Left "failed"
+      threadStatus worker `shouldReturn` ThreadBlocked BlockedOnMVar
+      killThread worker
+
+  describe "nspawn stop completion" $ do
+    it "waits for the exit notification when the unit is absent" $ do
+      exitVar <- newEmptyMVar
+      result <- newEmptyMVar
+      worker <- forkIO (completeStop UnitStopAbsent exitVar >>= putMVar result)
+      waitForBlocked worker
+      putMVar exitVar (ExitObserved ExitSuccess)
+      takeMVar result `shouldReturn` True
+
+    it "fails when the exit observation never arrives" $ do
+      exitVar <- newEmptyMVar
+      completeStopWith 100000 UnitStopAbsent exitVar `shouldReturn` False
+
+    it "accepts an observed abnormal exit for an absent unit" $ do
+      exitVar <- newEmptyMVar
+      putMVar exitVar (ExitObserved (ExitFailure 7))
+      completeStop UnitStopAbsent exitVar `shouldReturn` True
+
+    it "does not accept a failed exit observation" $ do
+      exitVar <- newEmptyMVar
+      putMVar exitVar ExitObservationFailed
+      completeStop UnitStopAbsent exitVar `shouldReturn` False
+
+    it "does not accept a stop error even if the exit notification exists" $ do
+      exitVar <- newEmptyMVar
+      putMVar exitVar (ExitObserved ExitSuccess)
+      completeStop (UnitStopError "dbus failed") exitVar `shouldReturn` False
+
+    it "accepts a confirmed unit stop" $ do
+      exitVar <- newEmptyMVar
+      completeStop UnitStopped exitVar `shouldReturn` True
+
   describe "nspawn resume state" $ do
     it "records a stopped generation, admits one claim, and removes state on destroy" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
@@ -4632,3 +4680,24 @@ rightOrFail = either (error . show) id
 
 expectRight :: Show e => Either e a -> IO a
 expectRight = either (\err -> expectationFailure (show err) >> error "unexpected Left") pure
+
+waitForBlocked :: ThreadId -> IO ()
+waitForBlocked tid = go (1000 :: Int)
+  where
+    go 0 = expectationFailure "worker did not block on the exit notification"
+    go remaining = do
+      status <- threadStatus tid
+      case status of
+        ThreadBlocked BlockedOnMVar -> pure ()
+        _ -> threadDelay 1000 >> go (remaining - 1)
+
+waitForDead :: ThreadId -> IO ()
+waitForDead tid = go (1000 :: Int)
+  where
+    go 0 = expectationFailure "waiter did not terminate"
+    go remaining = do
+      status <- threadStatus tid
+      case status of
+        ThreadFinished -> pure ()
+        ThreadDied -> pure ()
+        _ -> threadDelay 1000 >> go (remaining - 1)
