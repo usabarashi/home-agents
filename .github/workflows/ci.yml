@@ -95,4 +95,4 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v5.1.0
-      - run: nix build .#packages.x86_64-linux.container-rootfs .#packages.x86_64-linux.container-system .#packages.x86_64-linux.container-test .#packages.x86_64-linux.container-bind-isolation-test .#packages.x86_64-linux.api-nspawn-test .#packages.x86_64-linux.api-nspawn-failure-test .#packages.x86_64-linux.api-nspawn-resume-test .#packages.x86_64-linux.helper-test .#packages.x86_64-linux.nixos-test .#checks.x86_64-linux.module-eval --print-build-logs
+      - run: nix build --max-jobs 1 .#packages.x86_64-linux.container-rootfs .#packages.x86_64-linux.container-system .#packages.x86_64-linux.container-test .#packages.x86_64-linux.container-bind-isolation-test .#packages.x86_64-linux.api-nspawn-test .#packages.x86_64-linux.api-nspawn-failure-test .#packages.x86_64-linux.api-nspawn-resume-test .#packages.x86_64-linux.helper-test .#packages.x86_64-linux.nixos-test .#checks.x86_64-linux.module-eval --print-build-logs
