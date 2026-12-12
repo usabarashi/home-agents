@@ -848,15 +848,21 @@ stopContainer config containers containerId = do
             Right () -> do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
               finishStop config containerId generation
-    Just (Active generation (LiveContainer _ _ (Just unit) _ _)) -> do
+    Just (Active generation (LiveContainer process _ (Just unit) _ _)) -> do
       prepared <- prepareStop config containerId generation
       case prepared of
         Left _ -> pure (Left "stop_preflight_failed")
         Right () -> do
           result <- stopUnit unit
           case result of
-            Left _ -> pure (Left "stop_failed")
-            Right () -> do
+            Left _ -> do
+              exited <- maybe (pure Nothing) getProcessExitCode process
+              case exited of
+                Just _ -> do
+                  maybe (pure ()) id (hookAfterStop (nspawnHooks config))
+                  finishStop config containerId generation
+                Nothing -> pure (Left "stop_failed")
+            Right _ -> do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
               finishStop config containerId generation
     Just (Active _ (LiveContainer Nothing _ Nothing _ _)) -> pure (Left "not_ready")
