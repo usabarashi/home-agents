@@ -21,17 +21,22 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
 session_file="$session_dir/session.jsonl"
+namespace_file="$session_dir/pid-namespace"
 if [[ "$prompt" == *"Continue the previous task"* ]]; then
   [ -f "$session_file" ] || exit 6
-  [ ! -e /var/tmp/inner-loop-container-marker ] || exit 5
+  [ -f "$namespace_file" ] || exit 8
+  current_namespace=$(readlink /proc/self/ns/pid) || exit 9
+  [ "$current_namespace" != "$(<"$namespace_file")" ] || exit 5
   content=$(<"$session_file")
   [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]] || exit 3
+  printf '%s\n' "$current_namespace" > "$namespace_file"
   : > .resume-marker-seen
 else
   [ ! -e "$session_file" ] || exit 7
+  current_namespace=$(readlink /proc/self/ns/pid) || exit 9
   printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
   printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
-  : > /var/tmp/inner-loop-container-marker
+  printf '%s\n' "$current_namespace" > "$namespace_file"
 fi
 /bin/sleep 1
 exit 0
