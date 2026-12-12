@@ -7,7 +7,7 @@ module InnerLoop.Cleanup
   , scanCleanupAt
   ) where
 
-import Control.Exception (IOException, bracket, try)
+import Control.Exception (IOException, bracket, mask, onException, try)
 import Control.Monad (forM)
 import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
@@ -22,11 +22,12 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import InnerLoop.Container.Resume (ResumeState (..), validateResumeState)
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
-import System.Directory (listDirectory)
-import System.FilePath (isAbsolute, splitDirectories, (</>))
+import System.Info (os)
+import qualified System.Posix.Directory as PosixDirectory
+import System.FilePath (isAbsolute, splitDirectories)
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
-import System.Posix.Files (FileStatus, fileSize, getFdStatus, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
+import System.Posix.Files (FileStatus, fileSize, getFdStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
 import System.Posix.IO (OpenFileFlags (cloexec, directory, nofollow, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
 import System.Posix.Types (Fd)
 
@@ -64,16 +65,16 @@ maxStateBytes = 65536
 scanCleanupAt :: FilePath -> Int -> UTCTime -> IO (Either String CleanupReport)
 scanCleanupAt root ttlDays now
   | ttlDays <= 0 = pure (Left "ttl must be positive")
-  | otherwise = do
+  | otherwise = mask $ \restore -> do
       opened <- openRootFd root
       case opened of
         Left _ -> pure (Left "workspace root is not a safe directory")
-        Right rootFd -> bracket (pure rootFd) closeFd $ \fd -> do
+        Right rootFd -> bracket (pure rootFd) closeFd $ \fd -> restore $ do
           status <- getFdStatus fd
           if not (isDirectory status)
             then pure (Left "workspace root is not a directory")
             else do
-              names <- try (listDirectory root) :: IO (Either IOException [FilePath])
+              names <- listDirectoryAt fd root
               case names of
                 Left _ -> pure (Left "cannot list workspace root")
                 Right entries -> do
@@ -98,40 +99,35 @@ scanCleanupAt root ttlDays now
     taskEntry name = name /= "state" && name /= "sessions"
 
 inspectTask :: FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
-inspectTask root rootFd now ttlDays tid = do
+inspectTask _root rootFd now ttlDays tid = do
   let raw = T.unpack (taskIdText tid)
-  workspaceLink <- try (getSymbolicLinkStatus (root </> raw)) :: IO (Either IOException FileStatus)
-  case workspaceLink of
-    Left _ -> pure (excluded tid Nothing Nothing "workspace_missing" False)
-    Right status
-      | isSymbolicLink status -> pure (excluded tid Nothing Nothing "workspace_symlink" True)
-      | not (isDirectory status) -> pure (excluded tid Nothing Nothing "workspace_not_directory" True)
-      | otherwise -> do
-          taskFd <- openDirAt rootFd raw
-          case taskFd of
-            Left reason -> pure (excluded tid Nothing Nothing reason True)
-            Right fd -> bracket (pure fd) closeFd $ \_ -> inspectTaskState rootFd now ttlDays tid
+  result <- withDirAt rootFd raw (const (inspectTaskState rootFd now ttlDays tid))
+  pure $ case result of
+    Left "missing" -> excluded tid Nothing Nothing "workspace_missing" False
+    Left reason -> excluded tid Nothing Nothing reason True
+    Right value -> value
 
 inspectTaskState :: Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
 inspectTaskState rootFd now ttlDays tid = do
   let raw = T.unpack (taskIdText tid)
-  stateDir <- openDirAt rootFd "state"
-  case stateDir of
-    Left reason -> pure (excluded tid Nothing Nothing reason True)
-    Right stateFd -> bracket (pure stateFd) closeFd $ \fd -> do
-      launch <- readRegularFileAt fd (raw <> ".json")
-      case launch of
-        FileMissing -> pure (excluded tid Nothing Nothing "launch_record_missing" False)
-        FileUnsafe reason -> pure (excluded tid Nothing Nothing reason True)
-        FileContent launchBytes launchModified ->
-          case eitherDecodeStrict' launchBytes :: Either String LaunchRecord of
-            Left _ -> pure (excluded tid Nothing Nothing "invalid_state" True)
-            Right record
-              | launchTaskId record /= taskIdText tid ->
-                  pure (excluded tid Nothing Nothing "inconsistent_state" True)
-              | launchPhase record == Creating ->
-                  pure (excluded tid Nothing Nothing "inconsistent_state" True)
-              | otherwise -> inspectResume rootFd stateFd now ttlDays tid record launchBytes launchModified
+      inspectState fd = do
+        launch <- readRegularFileAt fd (raw <> ".json")
+        case launch of
+          FileMissing -> pure (excluded tid Nothing Nothing "launch_record_missing" False)
+          FileUnsafe reason -> pure (excluded tid Nothing Nothing reason True)
+          FileContent launchBytes launchModified ->
+            case eitherDecodeStrict' launchBytes :: Either String LaunchRecord of
+              Left _ -> pure (excluded tid Nothing Nothing "invalid_state" True)
+              Right record
+                | launchTaskId record /= taskIdText tid ->
+                    pure (excluded tid Nothing Nothing "inconsistent_state" True)
+                | launchPhase record == Creating ->
+                    pure (excluded tid Nothing Nothing "inconsistent_state" True)
+                | otherwise -> inspectResume rootFd fd now ttlDays tid record launchBytes launchModified
+  result <- withDirAt rootFd "state" inspectState
+  pure $ case result of
+    Left reason -> excluded tid Nothing Nothing reason True
+    Right value -> value
 
 inspectResume :: Fd -> Fd -> UTCTime -> Int -> TaskId -> LaunchRecord -> BS.ByteString -> UTCTime -> IO (CleanupItem, Bool)
 inspectResume rootFd stateFd now ttlDays tid record launchBytes launchModified = do
@@ -173,16 +169,15 @@ inspectTaskEvidence rootFd stateFd now ttlDays tid record resumeState launchByte
                   else pure (excluded tid (Just generation) (Just resumeModified) "state_changed" True)
   where
     inspectSessionDirectory parent task = do
-      sessions <- openDirAt parent "sessions"
-      case sessions of
-        Left "missing" -> pure (Left "session_missing")
-        Left reason -> pure (Left reason)
-        Right sessionsFd -> bracket (pure sessionsFd) closeFd $ \fd -> do
-          session <- openDirAt fd (T.unpack (taskIdText task))
-          case session of
-            Left "missing" -> pure (Left "session_missing")
-            Left reason -> pure (Left reason)
-            Right sessionFd -> closeFd sessionFd >> pure (Right ())
+      result <- withDirAt parent "sessions" $ \sessionsFd ->
+        withDirAt sessionsFd (T.unpack (taskIdText task)) (const (pure ()))
+      pure $ case result of
+        Left "missing" -> Left "session_missing"
+        Left reason -> Left reason
+        Right inner -> case inner of
+          Left "missing" -> Left "session_missing"
+          Left reason -> Left reason
+          Right () -> Right ()
 
 sameFile :: BS.ByteString -> UTCTime -> FileRead -> Bool
 sameFile expectedBytes expectedModified current =
@@ -204,19 +199,43 @@ excluded :: TaskId -> Maybe Integer -> Maybe UTCTime -> Text -> Bool -> (Cleanup
 excluded tid generation modified reason err =
   (CleanupItem (taskIdText tid) generation modified (CleanupExcluded reason), err)
 
+listDirectoryAt :: Fd -> FilePath -> IO (Either String [FilePath])
+listDirectoryAt fd root
+  -- macOS fdesc does not support directory streams; the helper is Linux-only.
+  | os == "darwin" = listPath root
+  | otherwise = listPath ("/proc/self/fd/" <> show fd)
+  where
+    listPath path = do
+      result <- mask $ \restore -> try (bracket (PosixDirectory.openDirStream path) PosixDirectory.closeDirStream (\stream -> restore (go stream []))) :: IO (Either IOException [FilePath])
+      pure $ case result of
+        Left _ -> Left "cannot list workspace root"
+        Right names -> Right names
+    go stream names = do
+      entry <- PosixDirectory.readDirStreamMaybe stream
+      case entry of
+        Nothing -> pure (reverse names)
+        Just name
+          | name == "." || name == ".." -> go stream names
+          | otherwise -> go stream (name : names)
+
 openRootFd :: FilePath -> IO (Either Text Fd)
-openRootFd path
-  | not (isAbsolute path) = pure (Left "workspace root is not absolute")
-  | any (\part -> part == "." || part == "..") (splitDirectories path) = pure (Left "workspace root contains a relative component")
-  | otherwise = do
+openRootFd path = mask $ \_ ->
+  if not (isAbsolute path)
+    then pure (Left "workspace root is not absolute")
+    else if any (\part -> part == "." || part == "..") (splitDirectories path)
+    then pure (Left "workspace root contains a relative component")
+    else do
       opened <- try (openFd "/" ReadOnly rootFlags) :: IO (Either IOException Fd)
       case opened of
         Left _ -> pure (Left "workspace root is not a safe directory")
         Right rootFd -> walk rootFd (filter (/= "/") (splitDirectories path))
   where
     walk fd [] = do
-      status <- getFdStatus fd
-      if isDirectory status then pure (Right fd) else closeFd fd >> pure (Left "workspace root is not a directory")
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> closeFd fd >> pure (Left "inspection_error")
+        Right status ->
+          if isDirectory status then pure (Right fd) else closeFd fd >> pure (Left "workspace root is not a directory")
     walk fd (part : rest) = do
       next <- openDirAt fd part
       case next of
@@ -231,47 +250,63 @@ rootFlags = defaultFileFlags { directory = True, nofollow = True, cloexec = True
 fileFlags :: OpenFileFlags
 fileFlags = defaultFileFlags { nofollow = True, cloexec = True, nonBlock = True }
 
+withDirAt :: Fd -> FilePath -> (Fd -> IO a) -> IO (Either Text a)
+withDirAt parent name action = mask $ \restore -> do
+  opened <- openDirAt parent name
+  case opened of
+    Left reason -> pure (Left reason)
+    Right fd -> bracket (pure fd) closeFd (\_ -> Right <$> restore (action fd))
+
 openDirAt :: Fd -> FilePath -> IO (Either Text Fd)
-openDirAt parent name = do
+openDirAt parent name = mask $ \_ -> do
   opened <- try (openFdAt (Just parent) name ReadOnly rootFlags) :: IO (Either IOException Fd)
   case opened of
     Left err
       | isDoesNotExistError err -> pure (Left "missing")
       | otherwise -> pure (Left "inspection_error")
     Right fd -> do
-      status <- getFdStatus fd
-      if isDirectory status && not (isSymbolicLink status)
-        then pure (Right fd)
-        else closeFd fd >> pure (Left "unsafe_file_type")
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> closeFd fd >> pure (Left "inspection_error")
+        Right status ->
+          if isDirectory status && not (isSymbolicLink status)
+            then pure (Right fd)
+            else closeFd fd >> pure (Left "unsafe_file_type")
 
 readRegularFileAt :: Fd -> FilePath -> IO FileRead
-readRegularFileAt parent name = do
+readRegularFileAt parent name = mask $ \restore -> do
   opened <- try (openFdAt (Just parent) name ReadOnly fileFlags) :: IO (Either IOException Fd)
   case opened of
     Left err
       | isDoesNotExistError err -> pure FileMissing
       | otherwise -> pure (FileUnsafe "inspection_error")
     Right fd -> do
-      status <- getFdStatus fd
-      if not (isRegularFile status)
-        then closeFd fd >> pure (FileUnsafe "unsafe_file_type")
-        else if fileSize status > fromIntegral maxStateBytes
-          then closeFd fd >> pure (FileUnsafe "state_too_large")
-          else do
-            handle <- fdToHandle fd
-            bytes <- bracket (pure handle) hClose (\h -> BS.hGet h (maxStateBytes + 1))
-            if BS.length bytes > maxStateBytes
-              then pure (FileUnsafe "state_too_large")
-              else pure (FileContent bytes (posixSecondsToUTCTime (modificationTimeHiRes status)))
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> closeFd fd >> pure (FileUnsafe "inspection_error")
+        Right status ->
+          if not (isRegularFile status)
+            then closeFd fd >> pure (FileUnsafe "unsafe_file_type")
+            else if fileSize status > fromIntegral maxStateBytes
+              then closeFd fd >> pure (FileUnsafe "state_too_large")
+              else do
+                handle <- fdToHandle fd `onException` closeFd fd
+                bytes <- bracket (pure handle) hClose (\h -> restore (BS.hGet h (maxStateBytes + 1)))
+                if BS.length bytes > maxStateBytes
+                  then pure (FileUnsafe "state_too_large")
+                  else pure (FileContent bytes (posixSecondsToUTCTime (modificationTimeHiRes status)))
 
 probeFileAt :: Fd -> FilePath -> IO (Either Text Bool)
-probeFileAt parent name = do
+probeFileAt parent name = mask $ \_ -> do
   opened <- try (openFdAt (Just parent) name ReadOnly fileFlags) :: IO (Either IOException Fd)
   case opened of
     Left err
       | isDoesNotExistError err -> pure (Right False)
       | otherwise -> pure (Left "inspection_error")
     Right fd -> do
-      status <- getFdStatus fd
-      closeFd fd
-      pure $ if isRegularFile status then Right True else Left "unsafe_file_type"
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> closeFd fd >> pure (Left "inspection_error")
+        Right status -> do
+          closeFd fd
+          pure $ if isRegularFile status then Right True else Left "unsafe_file_type"

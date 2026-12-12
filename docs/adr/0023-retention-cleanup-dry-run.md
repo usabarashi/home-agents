@@ -82,6 +82,10 @@ The helper root and its task state are security-sensitive. The report:
 - emits only names, generation numbers, timestamps, and fixed reason codes; it
   does not emit prompts, logs, session contents, credentials, or raw exceptions.
 
+On Linux, directory enumeration uses `/proc/self/fd/<fd>` for the already-open
+root. The macOS development fallback enumerates the root path because fdesc
+does not provide directory streams; the helper itself is Linux-only.
+
 A per-task inspection error is reported and makes the command exit with status
 1. Ordinary exclusions exit with status 0.
 

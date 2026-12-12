@@ -96,7 +96,7 @@ main = hspec $ do
         State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 1)
         BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
         report <- scanOrFail root testNow
-        itemFor task report `shouldSatisfy` excludedBy "workspace_symlink"
+        itemFor task report `shouldSatisfy` excludedBy "inspection_error"
 
     it "rejects an invalid resume state" $
       withStoppedTask $ \root task -> do
@@ -118,15 +118,15 @@ main = hspec $ do
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "inconsistent_state"
 
-    it "accepts a state file exactly at the size limit" $
+    it "accepts a valid state file exactly at the size limit" $
       withStoppedTask $ \root task -> do
-        BS.writeFile (resumePath root (taskIdText task)) (BS.replicate 65536 0)
+        writePaddedState root task 65536
         report <- scanOrFail root testNow
-        itemFor task report `shouldSatisfy` excludedBy "invalid_state"
+        itemFor task report `shouldSatisfy` isCandidate
 
     it "rejects an oversized state file" $
       withStoppedTask $ \root task -> do
-        BS.writeFile (resumePath root (taskIdText task)) (BS.replicate 65537 0)
+        writePaddedState root task 65537
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "state_too_large"
         cleanupHadErrors report `shouldBe` True
@@ -203,6 +203,12 @@ stoppedState _ generation =
     { resumeCurrentGeneration = Just generation
     , resumeStoppedGeneration = Just generation
     }
+
+writePaddedState :: FilePath -> TaskId -> Int -> IO ()
+writePaddedState root task size = do
+  let encoded = BL.toStrict (encode (stoppedState task 1))
+  BS.writeFile (resumePath root (taskIdText task)) (encoded <> BS.replicate (size - BS.length encoded) 32)
+  setModificationTime (resumePath root (taskIdText task)) (addUTCTime (-31 * 86400) testNow)
 
 setResume :: FilePath -> TaskId -> ResumeState -> IO ()
 setResume root task state = do
