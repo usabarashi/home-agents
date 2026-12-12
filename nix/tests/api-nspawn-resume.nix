@@ -23,7 +23,7 @@ done
 session_file="$session_dir/session.jsonl"
 if [[ "$prompt" == *"Continue the previous task"* ]]; then
   [ -f "$session_file" ] || exit 6
-  [ ! -e /tmp/inner-loop-container-marker ] || exit 5
+  [ ! -e /var/tmp/inner-loop-container-marker ] || exit 5
   content=$(<"$session_file")
   [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]] || exit 3
   : > .resume-marker-seen
@@ -31,7 +31,7 @@ else
   [ ! -e "$session_file" ] || exit 7
   printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
   printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
-  : > /tmp/inner-loop-container-marker
+  : > /var/tmp/inner-loop-container-marker
 fi
 /bin/sleep 1
 exit 0
