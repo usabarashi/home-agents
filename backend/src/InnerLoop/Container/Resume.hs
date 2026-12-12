@@ -21,7 +21,7 @@ module InnerLoop.Container.Resume
   , retainsGeneration
   , blocksDestroy
   , withResumeTaskLock
-  , tryWithResumeTaskReadLock
+  , tryWithResumeTaskReadLockAt
   , resumePath
   , launchMarkerPath
   , hasLaunchMarker
@@ -46,7 +46,7 @@ import Data.Time.Clock (UTCTime)
 import GHC.Generics (Generic)
 import InnerLoop.Container.State (ensureStateDirectory)
 import System.Directory (doesFileExist, removeFile, renameFile)
-import System.FilePath ((</>))
+import System.FilePath (takeFileName, (</>))
 import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush)
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
 import System.IO.Unsafe (unsafePerformIO)
@@ -62,6 +62,7 @@ import System.Posix.IO
   , defaultFileFlags
   , fdToHandle
   , openFd
+  , openFdAt
   , setLock
   )
 
@@ -289,22 +290,21 @@ removeLaunchMarker root taskId = do
 resumeLocks :: MVar (Map FilePath (MVar ()))
 resumeLocks = unsafePerformIO (newMVar Map.empty)
 
-tryWithResumeTaskReadLock :: FilePath -> Text -> IO a -> IO (Either String a)
-tryWithResumeTaskReadLock root taskId action = mask $ \restore -> do
+tryWithResumeTaskReadLockAt :: Fd -> FilePath -> Text -> IO a -> IO (Either String a)
+tryWithResumeTaskReadLockAt stateFd key taskId action = mask $ \restore -> do
   gate <- modifyMVar resumeLocks $ \locks ->
-    case Map.lookup path locks of
+    case Map.lookup key locks of
       Just value -> pure (locks, value)
       Nothing -> do
         value <- newMVar ()
-        pure (Map.insert path value locks, value)
+        pure (Map.insert key value locks, value)
   taken <- tryTakeMVar gate
   case taken of
     Nothing -> pure (Left "lock_busy")
     Just () -> restore readLock `finally` putMVar gate ()
   where
-    path = resumePath root taskId <> ".lock"
     readLock = mask $ \restore -> do
-      opened <- try (openFd path ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+      opened <- try (openFdAt (Just stateFd) (takeFileName key) ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
       case opened of
         Left err
           | isDoesNotExistError err -> pure (Left "lock_missing")
@@ -343,18 +343,6 @@ withResumeTaskLockWith root taskId onContention action = do
       acquireLockWith fd onContention `onException` closeFd fd
       pure fd
     release = closeFd
-
-    readLock = do
-      opened <- try (openFd path ReadOnly defaultFileFlags {nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
-      case opened of
-        Left err
-          | isDoesNotExistError err -> pure (Left "lock_missing")
-          | otherwise -> pure (Left "lock_busy")
-        Right fd -> do
-          locked <- try (setLock fd (ReadLock, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
-          case locked of
-            Left _ -> closeFd fd >> pure (Left "lock_busy")
-            Right () -> (Right <$> action) `finally` closeFd fd
 
 acquireLockWith :: Fd -> IO () -> IO ()
 acquireLockWith fd onContention =

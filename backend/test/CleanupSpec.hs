@@ -22,7 +22,7 @@ import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeStat
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getModificationTime, removeDirectoryRecursive, removeFile, setModificationTime)
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getModificationTime, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
@@ -58,6 +58,38 @@ runSpec = hspec $ do
       err `shouldContain` "absolute"
 
   describe "cleanup dry-run scan" $ do
+    it "requires the same generation and stop timestamp for revalidation" $ do
+      let first = CleanupItem "task-1" (Just 1) (Just testNow) CleanupCandidate
+      cleanupCandidateMatches first first `shouldBe` True
+      cleanupCandidateMatches first first {cleanupGeneration = Just 2} `shouldBe` False
+      cleanupCandidateMatches first first {cleanupStateModified = Just (addUTCTime 1 testNow)} `shouldBe` False
+
+    it "detects a state-directory replacement under the lock" $
+      withStoppedTask $ \root task -> do
+        let hook = do
+              let oldState = root </> "state-old"
+                  newState = root </> "state"
+              renameDirectory (root </> "state") oldState
+              createDirectory newState
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".json") (newState </> T.unpack (taskIdText task) <> ".json")
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".resume.json") (newState </> T.unpack (taskIdText task) <> ".resume.json")
+        result <- scanCleanupAtWithHook hook root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "state_changed"
+            cleanupHadErrors report `shouldBe` True
+
+    it "does not report a candidate that changes during revalidation" $
+      withStoppedTask $ \root task -> do
+        let hook = BL.writeFile (resumePath root (taskIdText task)) (encode emptyResumeState)
+        result <- scanCleanupAtWithHook hook root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "state_changed"
+            cleanupHadErrors report `shouldBe` True
+
     it "reports an old stopped task as a candidate" $
       withStoppedTask $ \root task -> do
         now <- pure testNow
