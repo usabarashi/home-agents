@@ -893,7 +893,7 @@ stopContainer config containers containerId = do
           if completed
             then do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
-              cleanupWaiterOnSuccess waiter (finishStop config containerId generation)
+              finishStop config containerId generation
             else pure (Left "stop_failed")
     Just (Active _ (LiveContainer Nothing _ Nothing _ _ _)) -> pure (Left "not_ready")
     Just (Active generation FinishedContainer) -> do
@@ -912,7 +912,7 @@ stopContainer config containers containerId = do
           if reaped
             then do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
-              cleanupWaiterOnSuccess waiter (finishStop config containerId generation)
+              finishStop config containerId generation
             else ioError (userError "stop_failed")
 
 destroyContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> String -> IO (Either String ())
