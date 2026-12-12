@@ -27,8 +27,9 @@ summary: candidates=1 skipped=1 errors=no
 
 ## Safety boundary
 
-A candidate is not permission to delete. The command reports a task as a
-candidate only when the helper state shows a stopped generation, no pending stop,
+A candidate is not permission to delete. Task discovery includes workspace,
+state, and session entries, so an orphan with a missing workspace is reported.
+The command reports a task as a candidate only when the helper state shows a stopped generation, no pending stop,
 claim, fence, or launch marker, a valid launch record and session directory, and
 an old enough observed state-file timestamp.
 

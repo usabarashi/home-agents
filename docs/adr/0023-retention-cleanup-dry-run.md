@@ -57,8 +57,10 @@ observed:
 - the resume state file's modification time is not in the future and is older
   than the requested TTL.
 
-A task is excluded, with a stable reason, for every missing, invalid, unsafe,
-or ambiguous piece of evidence. An unknown state is never assumed safe.
+Task discovery combines workspace entries with task IDs found in the state and
+session directories, so an orphan whose workspace is gone remains visible as
+`workspace_missing`. A task is excluded, with a stable reason, for every
+missing, invalid, unsafe, or ambiguous piece of evidence. An unknown state is never assumed safe.
 
 The command currently uses the resume-state file modification time as an
 observed age. This is dry-run evidence only. It is not a durable record of when

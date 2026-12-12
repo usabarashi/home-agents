@@ -80,6 +80,24 @@ main = hspec $ do
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "not_stopped"
 
+    it "reports a state-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-2"
+        createDirectoryIfMissing True (root </> "state")
+        State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 1)
+        BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
+
+    it "reports a session-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-3"
+        createDirectoryIfMissing True (root </> "sessions" </> T.unpack (taskIdText task))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
+
     it "excludes a missing session directory" $
       withStoppedTask $ \root task -> do
         removeDirectoryIfPresent (root </> "sessions" </> T.unpack (taskIdText task))

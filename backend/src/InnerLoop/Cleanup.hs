@@ -11,9 +11,9 @@ import Control.Exception (IOException, bracket, mask, onException, try)
 import Control.Monad (forM)
 import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
-import Data.List (sort)
+import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -24,7 +24,7 @@ import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Info (os)
 import qualified System.Posix.Directory as PosixDirectory
-import System.FilePath (isAbsolute, splitDirectories)
+import System.FilePath (isAbsolute, splitDirectories, (</>))
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.Files (FileStatus, fileSize, getFdStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
@@ -74,7 +74,7 @@ scanCleanupAt root ttlDays now
           if not (isDirectory status)
             then pure (Left "workspace root is not a directory")
             else do
-              names <- listDirectoryAt fd root
+              names <- taskEntries fd root
               case names of
                 Left _ -> pure (Left "cannot list workspace root")
                 Right entries -> do
@@ -97,6 +97,31 @@ scanCleanupAt root ttlDays now
                     }
   where
     taskEntry name = name /= "state" && name /= "sessions"
+    taskEntries parent rootPath = do
+      workspace <- listDirectoryAt parent rootPath
+      state <- listRelative parent rootPath "state"
+      sessions <- listRelative parent rootPath "sessions"
+      pure $ do
+        workspaceNames <- workspace
+        stateNames <- state
+        sessionNames <- sessions
+        let discovered =
+              filter taskEntry workspaceNames
+                ++ mapMaybe stateTaskId stateNames
+                ++ mapMaybe sessionTaskId sessionNames
+        pure (sort (nub discovered))
+    listRelative parent rootPath name = do
+      result <- withDirAt parent name (\fd -> listDirectoryAt fd (rootPath </> name))
+      pure $ case result of
+        Left "missing" -> Right []
+        Left reason -> Left (T.unpack reason)
+        Right (Left reason) -> Left reason
+        Right (Right names) -> Right names
+    stateTaskId name =
+      case [value | suffix <- [".resume.json", ".json", ".resume-launch"], Just value <- [T.stripSuffix suffix (T.pack name)]] of
+        value : _ -> Just (T.unpack value)
+        [] -> Nothing
+    sessionTaskId name = Just name
 
 inspectTask :: FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
 inspectTask _root rootFd now ttlDays tid = do
