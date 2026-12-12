@@ -9,7 +9,6 @@ module InnerLoop.Container.Resume
   , ResumeError (..)
   , FenceDecision (..)
   , beginStop
-  , stopVerified
   , stopVerifiedAt
   , claimResume
   , markStarted
@@ -127,9 +126,6 @@ beginStop generation state
       { resumeStopPending = Just generation
       , resumeStoppedAt = if resumeStoppedGeneration state == Just generation then resumeStoppedAt state else Nothing
       }
-
-stopVerified :: Integer -> ResumeState -> Either ResumeError ResumeState
-stopVerified = stopVerifiedWith Nothing
 
 stopVerifiedAt :: UTCTime -> Integer -> ResumeState -> Either ResumeError ResumeState
 stopVerifiedAt now = stopVerifiedWith (Just now)

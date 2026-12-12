@@ -63,7 +63,9 @@ session directories, so an orphan whose workspace is gone remains visible as
 missing, invalid, unsafe, or ambiguous piece of evidence. An unknown state is never assumed safe.
 
 The command uses the durable `resumeStoppedAt` value recorded atomically with
-the stop transition. It is still only dry-run evidence: it does not authorize
+the stop transition. The timestamp is taken after the stop is verified, so it
+is slightly later than the physical stop; this makes retention slightly
+conservative. It is still only dry-run evidence: it does not authorize
 deletion, and a later deletion path must revalidate it under the same lock.
 
 ### Read boundary

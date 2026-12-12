@@ -1277,7 +1277,7 @@ runTests = hspec $ do
         writePiSession workspace "task-2"
         State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
         seeded `shouldBe` Right ()
         writeFile script "#!/bin/sh\ntouch .ready\nexit 0\n"
@@ -1363,7 +1363,7 @@ runTests = hspec $ do
             taskDirectory = workspace </> "task-2"
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True taskDirectory
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
         seeded `shouldBe` Right ()
         actions <- nspawnActions NspawnConfig
@@ -1398,7 +1398,7 @@ runTests = hspec $ do
               let taskId = rightOrFail (mkTaskId (T.pack task))
                   taskDirectory = workspace </> task
               createDirectoryIfMissing True taskDirectory
-              stopped <- expectRight (stopVerified 1 emptyResumeState)
+              stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
               seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), stopped))
               seeded `shouldBe` Right ()
               pure taskId
@@ -1432,7 +1432,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True (target </> "task-2")
         writeFile (target </> "task-2" </> "session.jsonl") "{\"type\":\"session\",\"id\":\"task-2\",\"cwd\":\"/workspace\"}\n"
         createDirectoryLink target (workspace </> "sessions")
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
         seeded `shouldBe` Right ()
         actions <- nspawnActions NspawnConfig
@@ -1467,7 +1467,7 @@ runTests = hspec $ do
           let taskId = rightOrFail (mkTaskId (T.pack task))
               taskDirectory = workspace </> task
           createDirectoryIfMissing True taskDirectory
-          stopped <- expectRight (stopVerified 1 emptyResumeState)
+          stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
           claimed <- expectRight (claimResume (attemptIdText attempt) 1 stopped)
           let state = if phase == Started then rightOrFail (markStarted (attemptIdText attempt) 2 claimed) else claimed
           seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), state))
@@ -1500,7 +1500,7 @@ runTests = hspec $ do
               taskId = rightOrFail (mkTaskId (T.pack task))
               taskDirectory = workspace </> task
           createDirectoryIfMissing True taskDirectory
-          stopped <- expectRight (stopVerified 1 emptyResumeState)
+          stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
           seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), stopped))
           seeded `shouldBe` Right ()
           writePiSession workspace task
@@ -1536,7 +1536,7 @@ runTests = hspec $ do
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True taskDirectory
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace (taskIdText taskId) (const ((), stopped))
         seeded `shouldBe` Right ()
         actions <- nspawnActions config
@@ -1816,7 +1816,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True taskDirectory
         State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
         seeded `shouldBe` Right ()
         actions <- nspawnActions config
@@ -1846,7 +1846,7 @@ runTests = hspec $ do
         writePiSession workspace "task-2"
         State.writeLaunchRecord recordPath (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord accepted
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
         seeded `shouldBe` Right ()
         actions <- nspawnActions config
@@ -2206,7 +2206,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True sessionTaskDirectory
         setFileMode sessionRoot 0o700
         setFileMode sessionTaskDirectory 0o700
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
         seeded `shouldBe` Right ()
         writeFile script "#!/bin/sh\nexit 0\n"
@@ -2234,7 +2234,7 @@ runTests = hspec $ do
         writeFile (target </> "task-2" </> "keep") "keep"
         setFileMode target 0o755
         createDirectoryLink target sessionRoot
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
         seeded `shouldBe` Right ()
         writeFile script "#!/bin/sh\nexit 0\n"
@@ -4218,30 +4218,30 @@ runTests = hspec $ do
       resumeStoppedAt stoppedNext `shouldBe` Just t1
 
     it "claims one successor for a stopped generation" $ do
-      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
       claimed <- expectRight (claimResume "attempt-a" 1 stopped)
       claimResume "attempt-b" 1 claimed `shouldBe` Left ResumeAlreadyClaimed
       claimResume "attempt-a" 1 claimed `shouldBe` Left ResumeAlreadyClaimed
 
     it "rejects a stale generation after a successor runs" $ do
-      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
       claimed <- expectRight (claimResume "attempt-a" 1 stopped)
       started <- expectRight (markStarted "attempt-a" 2 claimed)
       claimResume "attempt-b" 1 started `shouldBe` Left ResumeNotStopped
-      stopVerified 1 started `shouldBe` Left ResumeStaleGeneration
+      stopVerifiedAt t0 1 started `shouldBe` Left ResumeStaleGeneration
       claimResume "attempt-a" 2 started `shouldBe` Left ResumeAlreadyStarted
-      stoppedAgain <- expectRight (stopVerified 2 started)
+      stoppedAgain <- expectRight (stopVerifiedAt t0 2 started)
       claimResume "attempt-b" 2 stoppedAgain `shouldSatisfy` isRight
 
     it "fences an attempt before a delayed claim arrives" $ do
-      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
       let (decision, fenced) = fenceResume "attempt-a" stopped
       decision `shouldBe` FenceInstalled
       claimResume "attempt-a" 1 fenced `shouldBe` Left ResumeFenced
       claimResume "attempt-b" 1 fenced `shouldSatisfy` isRight
 
     it "reports the recorded phase when a claim wins before the fence" $ do
-      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
       claimed <- expectRight (claimResume "attempt-a" 1 stopped)
       fenceResume "attempt-a" claimed `shouldBe` (FenceObserved Claimed, claimed)
       started <- expectRight (markStarted "attempt-a" 2 claimed)
@@ -4254,8 +4254,8 @@ runTests = hspec $ do
       retainsGeneration 1 pendingState `shouldBe` True
       blocksDestroy pendingState `shouldBe` True
       beginStop 2 pendingState `shouldBe` Left ResumeStopPending
-      stopVerified 2 pendingState `shouldBe` Left ResumeStopPending
-      stopped <- expectRight (stopVerified 1 pendingState)
+      stopVerifiedAt t0 2 pendingState `shouldBe` Left ResumeStopPending
+      stopped <- expectRight (stopVerifiedAt t0 1 pendingState)
       resumeStopPending stopped `shouldBe` Nothing
       claimResume "attempt-a" 1 stopped `shouldSatisfy` isRight
 
@@ -4266,10 +4266,10 @@ runTests = hspec $ do
         seeded `shouldBe` Right ()
         reloaded <- expectRight =<< readResumeState directory "task-1"
         beginStop 2 reloaded `shouldBe` Left ResumeStopPending
-        stopVerified 2 reloaded `shouldBe` Left ResumeStopPending
+        stopVerifiedAt t0 2 reloaded `shouldBe` Left ResumeStopPending
         afterRejected <- expectRight =<< readResumeState directory "task-1"
         resumeStopPending afterRejected `shouldBe` Just 1
-        stopVerified 1 reloaded `shouldSatisfy` isRight
+        stopVerifiedAt t0 1 reloaded `shouldSatisfy` isRight
 
     it "reads legacy resume state without a pending stop" $
       withSystemTempDirectory "inner-loop-resume-legacy" $ \directory -> do
@@ -4279,7 +4279,7 @@ runTests = hspec $ do
         resumeStopPending (rightOrFail state) `shouldBe` Nothing
 
     it "retains stopped, claimed, and fenced generations" $ do
-      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
       retainsGeneration 1 stopped `shouldBe` True
       retainsGeneration 2 stopped `shouldBe` False
       blocksDestroy stopped `shouldBe` False
@@ -4291,23 +4291,23 @@ runTests = hspec $ do
       blocksDestroy claimed `shouldBe` True
 
     it "rejects a claim for the wrong stopped generation" $ do
-      stopped <- expectRight (stopVerified 2 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 2 emptyResumeState)
       claimResume "attempt-a" 1 stopped `shouldBe` Left ResumeGenerationMismatch
 
     it "requires a claim before recording a started generation" $ do
       markStarted "attempt-a" 2 emptyResumeState `shouldBe` Left ResumeStartBeforeClaim
-      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
       claimed <- expectRight (claimResume "attempt-a" 1 stopped)
       markStarted "attempt-a" 3 claimed `shouldBe` Left ResumeStartGenerationMismatch
 
     it "refuses to stop a generation while a claim is active" $ do
-      stopped <- expectRight (stopVerified 1 emptyResumeState)
+      stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
       claimed <- expectRight (claimResume "attempt-a" 1 stopped)
-      stopVerified 1 claimed `shouldBe` Left ResumeClaimActive
+      stopVerifiedAt t0 1 claimed `shouldBe` Left ResumeClaimActive
 
     it "persists a fence across a reload" $
       withSystemTempDirectory "inner-loop-resume-state" $ \directory -> do
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         let (_, fenced) = fenceResume "attempt-a" stopped
         seeded <- transitionResumeState directory "task-1" (const ((), fenced))
         seeded `shouldBe` Right ()
@@ -4323,7 +4323,7 @@ runTests = hspec $ do
 
     it "removes persisted resume state" $
       withSystemTempDirectory "inner-loop-resume-remove" $ \directory -> do
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState directory "task-1" (const ((), stopped))
         seeded `shouldBe` Right ()
         removeResumeState directory "task-1"
@@ -4381,7 +4381,7 @@ runTests = hspec $ do
 
     it "serializes a claim and a fence against one task file" $
       withSystemTempDirectory "inner-loop-resume-race" $ \directory -> do
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState directory "task-1" (const ((), stopped))
         seeded `shouldBe` Right ()
         start <- newEmptyMVar
@@ -4406,7 +4406,7 @@ runTests = hspec $ do
 
     it "observes cross-process lock contention and state visibility" $
       withSystemTempDirectory "inner-loop-resume-process-race" $ \directory -> do
-        stopped <- expectRight (stopVerified 1 emptyResumeState)
+        stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState directory "task-1" (const ((), stopped))
         seeded `shouldBe` Right ()
         exe <- getExecutablePath
