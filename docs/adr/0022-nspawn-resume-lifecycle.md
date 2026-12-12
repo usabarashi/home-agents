@@ -2,7 +2,7 @@
 
 - Status: **Proposed (not adopted)**
 - Date: 2026-12-11
-- Source: Implementation plan M5 (phase e); ADR-0021
+- Source: Implementation plan; ADR-0021
 - Deciders: User (on acceptance)
 
 > This ADR proposes a lifecycle and retention design. The helper claim and
@@ -378,7 +378,7 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
 
 ## References
 
-- `docs/implementation-plan.md`, M5
+- `docs/implementation-plan.md`
 - ADR-0013, startup restart policy
 - ADR-0018, web task resume
 - ADR-0021, nspawn resume spike

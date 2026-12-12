@@ -2,11 +2,11 @@
 
 Contributor-facing setup, test, and CI details. The top-level [README](../README.md) links to user-facing setup guides; deployment is in [deploy.md](./deploy.md).
 
-## Development stages
+## Development environments
 
-1. **Mac only (phase a)** — run the Haskell HTTP API and the TypeScript MCP adapter as ordinary processes. The isolation layer is replaceable; initially Pi runs directly in a local directory.
-2. **NixOS on the Mac (phase b)** — use `linux-builder` or an aarch64 NixOS VM. Verify the NixOS module and nspawn container create/destroy cycle with `nixosTest`.
-3. **Deploy to a server (phase c)** — put an authenticated ingress in front of MCP through infrastructure, and connect a public personal AI agent.
+- **Mac only** — run the Haskell HTTP API and the TypeScript MCP adapter as ordinary processes. The isolation layer is replaceable; initially Pi runs directly in a local directory.
+- **NixOS VM** — use `linux-builder` or an aarch64 NixOS VM. Verify the NixOS module and nspawn container create/destroy cycle with `nixosTest`.
+- **Server** — put an authenticated ingress in front of MCP through infrastructure, and connect a public personal AI agent.
 
 ## Architecture differences (aarch64 / x86_64)
 
@@ -41,11 +41,11 @@ Do not edit the lockfile by hand.
 
 ## Local runner
 
-`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. Phase (a) uses the host Pi authentication and is limited to trusted local repositories. A repository allowlist selects a checkout; it is not a filesystem sandbox. JSONL logs and per-task Pi session data are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
+`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. The local runner uses host Pi authentication and is limited to trusted local repositories. A repository allowlist selects a checkout; it is not a filesystem sandbox. JSONL logs and per-task Pi session data are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
 
 ## NixOS module and VM tests
 
-`nix/module.nix` provides the phase (b) service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `writeRepositories`, and the runner backend. The nspawn runner is available when `services.inner-loop.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. The backend remains opt-in. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
+`nix/module.nix` provides the NixOS service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `writeRepositories`, and the runner backend. The nspawn runner is available when `services.inner-loop.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. The backend remains opt-in. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
 
 The managed container system closure is built from the flake with the fake Pi used by the VM test:
 
