@@ -21,22 +21,19 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
 session_file="$session_dir/session.jsonl"
-namespace_file="$session_dir/container-instance"
 if [[ "$prompt" == *"Continue the previous task"* ]]; then
   [ -f "$session_file" ] || exit 6
-  [ -f "$namespace_file" ] || exit 8
-  current_namespace=$(</proc/self/cgroup) || exit 9
-  [ "$current_namespace" != "$(<"$namespace_file")" ] || exit 5
   content=$(<"$session_file")
   [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]] || exit 3
-  printf '%s\n' "$current_namespace" > "$namespace_file"
   : > .resume-marker-seen
+  : > .resume-ready
+  while [ ! -f .resume-release ]; do /bin/sleep 0.1; done
 else
   [ ! -e "$session_file" ] || exit 7
-  current_namespace=$(</proc/self/cgroup) || exit 9
   printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
   printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
-  printf '%s\n' "$current_namespace" > "$namespace_file"
+  : > .first-ready
+  while [ ! -f .first-release ]; do /bin/sleep 0.1; done
 fi
 /bin/sleep 1
 exit 0
@@ -103,13 +100,18 @@ pkgs.testers.nixosTest {
 
     response = json.loads(post("/v1/tasks", '{"prompt":"first"}'))
     task_id = response["task_id"]
+    workspace = "/var/lib/inner-loop-helper/" + task_id
+    session_file = "/var/lib/inner-loop-helper/sessions/" + task_id + "/session.jsonl"
+    machine.wait_for_file(workspace + "/.first-ready")
+    first_unit = "inner-loop-task-" + task_id + "-1.service"
+    first_invocation = machine.succeed("systemctl show -p InvocationID --value " + shlex.quote(first_unit)).strip()
+    assert first_invocation, first_unit
+    machine.succeed("printf x > " + shlex.quote(workspace + "/.first-release"))
     state = wait_for_terminal(task_id)
     if state != "succeeded":
         diagnose(task_id)
     assert state == "succeeded", state
 
-    workspace = "/var/lib/inner-loop-helper/" + task_id
-    session_file = "/var/lib/inner-loop-helper/sessions/" + task_id + "/session.jsonl"
     machine.succeed("test -f " + shlex.quote(session_file))
     machine.succeed("grep -q conversation-marker " + shlex.quote(session_file))
     machine.succeed("test ! -e " + shlex.quote(workspace + "/.resume-marker-seen"))
@@ -117,6 +119,12 @@ pkgs.testers.nixosTest {
     response = json.loads(post("/v1/tasks/" + task_id + "/resume", "{}"))
     assert response["task_id"] == task_id, response
     assert response["state"] == "queued", response
+    machine.wait_for_file(workspace + "/.resume-ready")
+    second_unit = "inner-loop-task-" + task_id + "-2.service"
+    second_invocation = machine.succeed("systemctl show -p InvocationID --value " + shlex.quote(second_unit)).strip()
+    assert second_invocation, second_unit
+    assert second_invocation != first_invocation, (first_invocation, second_invocation)
+    machine.succeed("printf x > " + shlex.quote(workspace + "/.resume-release"))
     resumed = wait_for_terminal(task_id)
     if resumed != "succeeded":
         diagnose(task_id)
