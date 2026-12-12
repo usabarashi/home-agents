@@ -1,0 +1,302 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Data.Aeson (encode)
+import Data.Either (isLeft)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as T
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..), addUTCTime)
+import InnerLoop.Cleanup
+import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath)
+import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
+import qualified InnerLoop.Container.State as State
+import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, getModificationTime, removeDirectoryRecursive, removeFile, setModificationTime)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Exit (ExitCode (..))
+import System.Posix.Files (createNamedPipe)
+import System.Process (readProcessWithExitCode)
+import System.Timeout (timeout)
+import Test.Hspec
+
+main :: IO ()
+main = hspec $ do
+  describe "cleanup command" $ do
+    it "rejects --apply" $ do
+      (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--apply"] ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "dry-run only"
+
+    it "rejects an out-of-range ttl" $ do
+      (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--workspace-root", "/tmp", "--ttl-days", "18446744073709551617"] ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "between 1 and 36500"
+
+    it "rejects a relative workspace root" $ do
+      (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--workspace-root", "relative"] ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "absolute"
+
+  describe "cleanup dry-run scan" $ do
+    it "reports an old stopped task as a candidate" $
+      withStoppedTask $ \root task -> do
+        now <- pure testNow
+        report <- scanOrFail root now
+        itemFor task report `shouldSatisfy` isCandidate
+
+    it "excludes a stopped task before the TTL" $
+      withStoppedTaskAt (addUTCTime (-29 * 86400) testNow) $ \root task -> do
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "not_old_enough"
+
+    it "excludes a pending stop" $
+      withStoppedTask $ \root task -> do
+        setResume root task (stoppedState task 1) {resumeStopPending = Just 1}
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "stop_pending"
+
+    it "excludes a resume claim" $
+      withStoppedTask $ \root task -> do
+        let claim = ResumeClaim "resume-1" Claimed 1 2
+        setResume root task (stoppedState task 1)
+          { resumeCurrentGeneration = Just 2
+          , resumeStoppedGeneration = Nothing
+          , resumeClaims = Map.singleton "resume-1" claim
+          }
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "claim_present"
+
+    it "excludes a fence" $
+      withStoppedTask $ \root task -> do
+        setResume root task (stoppedState task 1) {resumeFences = Set.singleton "resume-1"}
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "fence_present"
+
+    it "excludes a task without a stopped generation" $
+      withStoppedTask $ \root task -> do
+        setResume root task emptyResumeState
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "not_stopped"
+
+    it "deduplicates a task found in workspace, state, and sessions" $
+      withStoppedTask $ \root task -> do
+        report <- scanOrFail root testNow
+        length (filter ((== taskIdText task) . cleanupTaskId) (cleanupItems report)) `shouldBe` 1
+
+    it "discovers a resume-state-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-4"
+        createDirectoryIfMissing True (root </> "state")
+        BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
+
+    it "discovers a launch-marker-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-5"
+        createDirectoryIfMissing True (root </> "state")
+        writeFile (root </> "state" </> T.unpack (taskIdText task) <> ".resume-launch") ""
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
+
+    it "reports a state-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-2"
+        createDirectoryIfMissing True (root </> "state")
+        State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 1)
+        BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
+
+    it "reports a session-only orphan" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-3"
+        createDirectoryIfMissing True (root </> "sessions" </> T.unpack (taskIdText task))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
+
+    it "excludes a missing session directory" $
+      withStoppedTask $ \root task -> do
+        removeDirectoryIfPresent (root </> "sessions" </> T.unpack (taskIdText task))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "session_missing"
+
+    it "excludes a symlinked workspace" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        task <- taskId "task-1"
+        createDirectoryIfMissing True (root </> "outside")
+        createDirectoryLink (root </> "outside") (root </> T.unpack (taskIdText task))
+        createDirectoryIfMissing True (root </> "state")
+        State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 1)
+        BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "inspection_error"
+
+    it "rejects an invalid resume state" $
+      withStoppedTask $ \root task -> do
+        writeFile (resumePath root (taskIdText task)) "{"
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "invalid_state"
+        cleanupHadErrors report `shouldBe` True
+
+    it "rejects a root with a symlink component" $
+      withSystemTempDirectory "inner-loop-cleanup" $ \base -> do
+        createDirectoryIfMissing True (base </> "real")
+        createDirectoryLink (base </> "real") (base </> "link")
+        result <- scanCleanupAt (base </> "link") 30 testNow
+        result `shouldSatisfy` isLeft
+
+    it "excludes a Creating launch record" $
+      withStoppedTask $ \root task -> do
+        State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecordWith Creating task 1)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "inconsistent_state"
+
+    it "accepts a valid state file exactly at the size limit" $
+      withStoppedTask $ \root task -> do
+        writePaddedState root task 65536
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` isCandidate
+
+    it "rejects an oversized state file" $
+      withStoppedTask $ \root task -> do
+        writePaddedState root task 65537
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "state_too_large"
+        cleanupHadErrors report `shouldBe` True
+
+    it "excludes a launch generation mismatch" $
+      withStoppedTask $ \root task -> do
+        setResume root task (stoppedState task 2)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "not_stopped"
+
+    it "rejects a FIFO instead of blocking" $
+      withStoppedTask $ \root task -> do
+        removeFile (resumePath root (taskIdText task))
+        createNamedPipe (resumePath root (taskIdText task)) 0o600
+        result <- timeout 2000000 (scanCleanupAt root 30 testNow)
+        result `shouldSatisfy` maybe False (either (const False) (const True))
+        case result of
+          Just (Right report) -> itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
+          _ -> expectationFailure ("scan did not finish safely: " <> show result)
+
+    it "rejects a future timestamp" $
+      withStoppedTaskAt (addUTCTime 86400 testNow) $ \root task -> do
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "invalid_timestamp"
+
+    it "does not modify task files" $
+      withStoppedTask $ \root task -> do
+        let path = resumePath root (taskIdText task)
+        beforeBytes <- BS.readFile path
+        beforeModified <- getModificationTime path
+        _ <- scanOrFail root testNow
+        afterBytes <- BS.readFile path
+        afterModified <- getModificationTime path
+        afterBytes `shouldBe` beforeBytes
+        afterModified `shouldBe` beforeModified
+
+    it "does not treat reserved names as tasks" $
+      withStoppedTask $ \root _ -> do
+        createDirectoryIfMissing True (root </> "sessions" </> "sessions")
+        writeFile (root </> "state" </> "state.json") "{}"
+        report <- scanOrFail root testNow
+        cleanupItems report `shouldSatisfy` all ((\name -> name /= "state" && name /= "sessions") . cleanupTaskId)
+
+    it "ignores invalid directory names" $
+      withStoppedTask $ \root _ -> do
+        createDirectoryIfMissing True (root </> "bad name")
+        report <- scanOrFail root testNow
+        cleanupItems report `shouldSatisfy` all ((/= T.pack "bad name") . cleanupTaskId)
+
+testNow :: UTCTime
+testNow = UTCTime (fromGregorian 2026 12 13) 0
+
+withStoppedTask :: (FilePath -> TaskId -> IO a) -> IO a
+withStoppedTask = withStoppedTaskAt (addUTCTime (-31 * 86400) testNow)
+
+withStoppedTaskAt :: UTCTime -> (FilePath -> TaskId -> IO a) -> IO a
+withStoppedTaskAt modified action =
+  withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+    root <- canonicalizePath rawRoot
+    task <- taskId "task-1"
+    createDirectoryIfMissing True (root </> T.unpack (taskIdText task))
+    createDirectoryIfMissing True (root </> "sessions" </> T.unpack (taskIdText task))
+    writeFile (root </> "sessions" </> T.unpack (taskIdText task) </> "session.jsonl") sessionHeader
+    createDirectoryIfMissing True (root </> "state")
+    State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 1)
+    BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedState task 1))
+    setModificationTime (resumePath root (taskIdText task)) modified
+    action root task
+
+launchRecord :: TaskId -> Integer -> LaunchRecord
+launchRecord task generation =
+  launchRecordWith Running task generation
+
+launchRecordWith :: LaunchPhase -> TaskId -> Integer -> LaunchRecord
+launchRecordWith phase task generation =
+  LaunchRecord (taskIdText task) (taskIdText task) generation phase "inner-loop-task-1-1" Nothing Nothing
+
+stoppedState :: TaskId -> Integer -> ResumeState
+stoppedState _ generation =
+  emptyResumeState
+    { resumeCurrentGeneration = Just generation
+    , resumeStoppedGeneration = Just generation
+    }
+
+writePaddedState :: FilePath -> TaskId -> Int -> IO ()
+writePaddedState root task size = do
+  let encoded = BL.toStrict (encode (stoppedState task 1))
+  BS.writeFile (resumePath root (taskIdText task)) (encoded <> BS.replicate (size - BS.length encoded) 32)
+  setModificationTime (resumePath root (taskIdText task)) (addUTCTime (-31 * 86400) testNow)
+
+setResume :: FilePath -> TaskId -> ResumeState -> IO ()
+setResume root task state = do
+  BL.writeFile (resumePath root (taskIdText task)) (encode state)
+  setModificationTime (resumePath root (taskIdText task)) (addUTCTime (-31 * 86400) testNow)
+
+scanOrFail :: FilePath -> UTCTime -> IO CleanupReport
+scanOrFail root now = do
+  result <- scanCleanupAt root 30 now
+  case result of
+    Left err -> expectationFailure err >> error "unreachable"
+    Right report -> pure report
+
+itemFor :: TaskId -> CleanupReport -> CleanupItem
+itemFor task report =
+  case filter ((== taskIdText task) . cleanupTaskId) (cleanupItems report) of
+    [item] -> item
+    _ -> error ("missing cleanup item for " <> T.unpack (taskIdText task))
+
+isCandidate :: CleanupItem -> Bool
+isCandidate item = cleanupStatus item == CleanupCandidate
+
+excludedBy :: Text -> CleanupItem -> Bool
+excludedBy reason item = cleanupStatus item == CleanupExcluded reason
+
+taskId :: Text -> IO TaskId
+taskId value =
+  case mkTaskId value of
+    Left err -> expectationFailure (show err) >> error "unreachable"
+    Right tid -> pure tid
+
+sessionHeader :: String
+sessionHeader = "{\"type\":\"session\",\"id\":\"task-1\",\"cwd\":\"/workspace\"}\n"
+
+removeDirectoryIfPresent :: FilePath -> IO ()
+removeDirectoryIfPresent path = do
+  exists <- doesDirectoryExist path
+  if exists then removeDirectoryRecursive path else pure ()

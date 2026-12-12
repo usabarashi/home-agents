@@ -43,6 +43,10 @@ Do not edit the lockfile by hand.
 
 `InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. The local runner uses host Pi authentication and is limited to trusted local repositories. A repository allowlist selects a checkout; it is not a filesystem sandbox. JSONL logs and per-task Pi session data are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
 
+## Cleanup dry run
+
+Retained artifacts can be inspected with the operator-only command documented in [cleanup.md](./cleanup.md). It is read-only and does not delete anything.
+
 ## NixOS module and VM tests
 
 `nix/module.nix` provides the NixOS service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `writeRepositories`, and the runner backend. The nspawn runner is available when `services.inner-loop.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. The backend remains opt-in. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
