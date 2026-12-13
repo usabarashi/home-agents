@@ -198,8 +198,10 @@ rewriteAuditFile directory handle fileFd original kept = do
       backed <- try (writeBytes backupHandle original >> fileSynchronise backupHandle >> fileSynchronise directory) :: IO (Either IOException ())
       case backed of
         Left _ -> do
-          void (removeBackup directory)
-          pure (Left "state_unwritable")
+          cleanup <- removeBackup directory
+          pure $ case cleanup of
+            Left reason -> Left reason
+            Right () -> Left "state_unwritable"
         Right () -> do
           rewritten <- try (do
             hSeek handle AbsoluteSeek 0
@@ -218,10 +220,13 @@ rewriteAuditFile directory handle fileFd original kept = do
                 fileSynchronise fileFd
                 fileSynchronise directory) :: IO (Either IOException ())
               case restored of
-                Right () -> void (removeBackup directory)
-                Left _ -> pure ()
-              pure (Left "state_unwritable")
-            Right () -> removeBackup directory >> pure (Right ())
+                Right () -> do
+                  cleanup <- removeBackup directory
+                  pure $ case cleanup of
+                    Left reason -> Left reason
+                    Right () -> Left "state_unwritable"
+                Left _ -> pure (Left "state_unwritable")
+            Right () -> removeBackup directory
 
 backupName :: FilePath
 backupName = "audit.jsonl.pruned-backup"

@@ -177,12 +177,15 @@ inner-loop-cleanup audit-prune \
 The command takes the exclusive audit lock, appends a start event, rewrites the
 log in place, and appends a completed or failed event. Events at or after the
 cutoff are kept without re-encoding. The original bytes are copied to
-`state/audit/audit.jsonl.pruned-backup` with mode `0600` before the rewrite and
-removed after a successful sync. If the rewrite fails, the command attempts to
-restore the original bytes; if that also fails, the backup remains and all audit
-appends, including deletion and recovery start records, fail with
-`backup_exists`. Stop all writers, verify the backup, and restore it over
-`audit.jsonl` before retrying. A cutoff in the future is rejected. A missing
+`state/audit/audit.jsonl.pruned-backup` with mode `0600` before the rewrite.
+After a successful rewrite or restoration, the backup is unlinked and the
+directory is synchronized. If the rewrite fails, the command attempts to
+restore the original bytes. If restoration or unlinking fails, the backup
+remains and subsequent audit appends, including deletion and recovery start
+records, fail with `backup_exists`. If directory synchronization fails after
+unlinking, the command reports an error because removal durability cannot be
+guaranteed. If the backup remains, stop all writers, verify it, and restore it
+over `audit.jsonl` before retrying. A cutoff in the future is rejected. A missing
 audit directory or log is reported as zero events and is not created.
 
 ## Safety boundary

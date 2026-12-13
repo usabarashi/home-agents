@@ -143,10 +143,12 @@ and a failed result remains as an investigation marker.
 
 The rewrite is in place under the exclusive audit lock, so the append path and
 the prune path cannot overlap. The original bytes are written to a recovery
-backup first. A failed rewrite attempts to restore the original bytes; the
-backup is removed only after a successful restore and a directory sync. If
-restore or removal fails, the backup remains and all audit appends fail closed
-so no event after the recovery point can be lost. A retained backup can also
+backup first. A failed rewrite attempts to restore the original bytes. After a successful rewrite or restoration, the backup is unlinked and the
+directory is synchronized. If restoration or unlinking fails, the backup
+remains and subsequent audit appends fail with `backup_exists`. If directory
+synchronization fails after unlinking, the command reports an error because
+removal durability cannot be guaranteed. A retained backup prevents any event
+after the recovery point from being lost. A retained backup can also
 prevent the failed-result event from being appended; the start event and the
 backup are then the visible investigation markers. Future cutoffs are rejected.
 The local file is still not a tamper-proof audit trail.
