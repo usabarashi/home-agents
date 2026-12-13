@@ -71,7 +71,9 @@ or unreadable record blocks resume with `resume_state_unreadable`.
 
 This ADR does not add a writer command, `--apply`, automatic TTL deletion, or
 deletion of workspace or session content. An internal atomic writer primitive
-is implemented and tested, but no command or deletion path calls it. ADR-0023's
+and a non-destructive deletion preflight are implemented and tested, but no
+command or deletion path calls them. The preflight releases the task lock before
+returning, so its plan is not a deletion authorization. ADR-0023's
 remaining requirements still apply to that separate change.
 
 A future deletion slice should, at minimum:
