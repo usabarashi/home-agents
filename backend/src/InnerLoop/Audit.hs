@@ -6,12 +6,14 @@ module InnerLoop.Audit
   , AuditResult (..)
   , appendAuditEvent
   , auditLogPath
+  , readAuditEvents
   ) where
 
 import Control.Exception (IOException, bracket, mask, try)
 import Control.Monad (void)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value (String), encode, withText)
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (String), eitherDecodeStrict', encode, withText)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Bits ((.&.))
 import Data.Text (Text, unpack)
@@ -21,10 +23,10 @@ import Foreign.C.Error (Errno (..), eACCES, eAGAIN, throwErrnoIfMinus1_)
 import GHC.IO.Exception (ioe_errno)
 import GHC.Generics (Generic)
 import System.FilePath ((</>))
-import System.IO (SeekMode (AbsoluteSeek))
+import System.IO (Handle, SeekMode (AbsoluteSeek), hClose)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount)
-import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (append, cloexec, creat, directory, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdRead, fdSeek, openFd, openFdAt, setLock)
+import System.Posix.IO (LockRequest (ReadLock, WriteLock), OpenFileFlags (append, cloexec, creat, directory, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdRead, fdSeek, fdToHandle, openFd, openFdAt, setLock)
 import System.Posix.IO.ByteString (fdWrite)
 import System.Posix.Types (ByteCount, CMode (..), Fd (..), FileOffset)
 import System.Posix.User (getEffectiveUserID)
@@ -64,6 +66,59 @@ data AuditEvent = AuditEvent
 
 instance ToJSON AuditEvent
 instance FromJSON AuditEvent
+
+readAuditEvents :: FilePath -> IO (Either String [AuditEvent])
+readAuditEvents root = mask $ \restore -> do
+  opened <- try (openFd root ReadOnly rootFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure (Left "state_unreadable")
+    Right rootFd -> bracket (pure rootFd) closeFd $ \rootHandle -> do
+      stateOpened <- try (openFdAt (Just rootHandle) "state" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+      case stateOpened of
+        Left _ -> pure (Left "state_unreadable")
+        Right stateFd -> bracket (pure stateFd) closeFd $ \stateHandle -> do
+          auditOpened <- try (openFdAt (Just stateHandle) "audit" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          case auditOpened of
+            Left err
+              | isDoesNotExistError err -> pure (Right [])
+              | otherwise -> pure (Left "state_unreadable")
+            Right auditFd -> bracket (pure auditFd) closeFd $ \auditHandle -> do
+              fileOpened <- try (openFdAt (Just auditHandle) "audit.jsonl" ReadOnly readFlags) :: IO (Either IOException Fd)
+              case fileOpened of
+                Left err
+                  | isDoesNotExistError err -> pure (Right [])
+                  | otherwise -> pure (Left "state_unreadable")
+                Right fd -> do
+                  valid <- validateFile fd
+                  case valid of
+                    Left reason -> closeFd fd >> pure (Left reason)
+                    Right () -> do
+                      locked <- try (setLock fd (ReadLock, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+                      case locked of
+                        Left _ -> closeFd fd >> pure (Left "audit_busy")
+                        Right () -> do
+                          status <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+                          case status of
+                            Left _ -> closeFd fd >> pure (Left "state_unreadable")
+                            Right info
+                              | fileSize info > fromIntegral maxAuditReadBytes -> closeFd fd >> pure (Left "state_too_large")
+                              | otherwise -> do
+                                  handleResult <- try (fdToHandle fd) :: IO (Either IOException Handle)
+                                  case handleResult of
+                                    Left _ -> closeFd fd >> pure (Left "state_unreadable")
+                                    Right handle -> do
+                                      bytesResult <- try (bracket (pure handle) hClose (\h -> restore (BS.hGet h (fromIntegral (fileSize info) + 1)))) :: IO (Either IOException BS.ByteString)
+                                      pure $ case bytesResult of
+                                        Left _ -> Left "state_unreadable"
+                                        Right bytes
+                                          | BS.length bytes > maxAuditReadBytes -> Left "state_too_large"
+                                          | otherwise -> traverse eitherDecodeStrict' (BS8.lines bytes)
+
+maxAuditReadBytes :: Int
+maxAuditReadBytes = 64 * 1024 * 1024
+
+readFlags :: OpenFileFlags
+readFlags = defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}
 
 auditLogPath :: FilePath -> FilePath
 auditLogPath root = root </> "state" </> "audit" </> "audit.jsonl"

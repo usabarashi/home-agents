@@ -9,6 +9,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import InnerLoop.Audit (AuditEvent (..), AuditResult (..), appendAuditEvent)
+import qualified InnerLoop.Audit as Audit
 import InnerLoop.Cleanup
 import qualified InnerLoop.Retention as Retention
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
@@ -20,7 +21,7 @@ import System.FilePath (isAbsolute)
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 
-data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions | Recover RecoverOptions
+data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions | Recover RecoverOptions | Audit AuditOptions
 
 data Options = Options
   { optionsWorkspaceRoot :: FilePath
@@ -39,6 +40,11 @@ data DeleteOptions = DeleteOptions
   , deleteGeneration :: Integer
   , deleteOperator :: Maybe Text
   , deleteApply :: Bool
+  }
+
+data AuditOptions = AuditOptions
+  { auditWorkspaceRoot :: FilePath
+  , auditLimit :: Maybe Int
   }
 
 data RecoverOptions = RecoverOptions
@@ -60,11 +66,13 @@ main = do
     Right (Delete options) -> runDelete options
     Right (Retention options) -> runRetention options
     Right (Recover options) -> runRecover options
+    Right (Audit options) -> runAudit options
 
 parseCommand :: Maybe FilePath -> [String] -> Either String Command
 parseCommand envRoot ("delete" : rest) = Delete <$> parseDelete envRoot rest
 parseCommand envRoot ("retention" : rest) = Retention <$> parseRetention envRoot rest
 parseCommand envRoot ("recover" : rest) = Recover <$> parseRecover envRoot rest
+parseCommand envRoot ("audit" : rest) = Audit <$> parseAudit envRoot rest
 parseCommand envRoot args = DryRun <$> parseOptions envRoot args
 
 parseOptions :: Maybe FilePath -> [String] -> Either String Options
@@ -213,6 +221,25 @@ parseRecover envRoot = go envRoot False Nothing Nothing Nothing Nothing False
       | apply = Left "--apply specified more than once"
       | otherwise = go root rootSet task generation operator confirm True rest
     go _ _ _ _ _ _ _ (value : _) = Left ("unknown option: " <> value)
+
+parseAudit :: Maybe FilePath -> [String] -> Either String AuditOptions
+parseAudit envRoot = go envRoot Nothing False
+  where
+    go root limit _ [] =
+      case root of
+        Nothing -> Left auditUsage
+        Just value
+          | not (isAbsolute value) -> Left "--workspace-root must be an absolute path"
+          | otherwise -> Right (AuditOptions value limit)
+    go _ limit rootSet ("--workspace-root" : value : rest)
+      | rootSet = Left "--workspace-root specified more than once"
+      | otherwise = go (Just value) limit True rest
+    go root limit rootSet ("--limit" : value : rest)
+      | Just _ <- limit = Left "--limit specified more than once"
+      | otherwise = case readMaybe value :: Maybe Int of
+          Just count | count >= 1 -> go root (Just count) rootSet rest
+          _ -> Left "--limit must be a positive integer"
+    go _ _ _ (value : _) = Left ("unknown option: " <> value)
 
 compareConfirmation :: TaskId -> Text -> Maybe String
 compareConfirmation task confirm
@@ -458,6 +485,47 @@ applyRecovery options = do
           renderRecord "recovery failed" record
           exitWith (ExitFailure 1)
 
+runAudit :: AuditOptions -> IO ()
+runAudit options = do
+  result <- Audit.readAuditEvents (auditWorkspaceRoot options)
+  case result of
+    Left message -> failWith ("audit read failed: " <> message)
+    Right events -> do
+      let shown = case auditLimit options of
+            Nothing -> events
+            Just count -> drop (max 0 (length events - count)) events
+      forM_ shown renderAuditEvent
+      putStrLn ("audit events=" <> show (length events) <> " shown=" <> show (length shown))
+
+renderAuditEvent :: Audit.AuditEvent -> IO ()
+renderAuditEvent event =
+  putStrLn
+    ( "audit event="
+        <> T.unpack (Audit.auditEventId event)
+        <> " at="
+        <> show (Audit.auditTimestamp event)
+        <> " operation="
+        <> T.unpack (Audit.auditOperation event)
+        <> " result="
+        <> auditResultLabel (Audit.auditResult event)
+        <> " task="
+        <> T.unpack (Audit.auditTaskId event)
+        <> " generation="
+        <> show (Audit.auditGeneration event)
+        <> " operator="
+        <> show (Audit.auditOperator event)
+        <> " uid="
+        <> maybe "unknown" show (Audit.auditOperatorUid event)
+        <> " reason="
+        <> maybe "-" T.unpack (Audit.auditReason event)
+    )
+
+auditResultLabel :: Audit.AuditResult -> String
+auditResultLabel result = case result of
+  Audit.AuditStarted -> "started"
+  Audit.AuditCompleted -> "completed"
+  Audit.AuditFailed -> "failed"
+
 retentionFailureAt :: Retention.RetentionRecord -> Maybe UTCTime
 retentionFailureAt = fmap Retention.retentionFailureFinishedAt . Retention.retentionOriginalFailure
 
@@ -551,6 +619,9 @@ dryRunUsage = "usage: inner-loop-cleanup --workspace-root PATH [--ttl-days DAYS]
 
 retentionUsage :: String
 retentionUsage = "usage: inner-loop-cleanup retention --workspace-root PATH --task ID"
+
+auditUsage :: String
+auditUsage = "usage: inner-loop-cleanup audit --workspace-root PATH [--limit N]"
 
 deleteUsage :: String
 deleteUsage =
