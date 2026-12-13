@@ -109,8 +109,9 @@ runSpec = hspec $ do
         case stored of
           Right (Just record) -> do
             Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
+            uid <- fromIntegral <$> getEffectiveUserID
             Retention.retentionOperator record `shouldBe` "test-operator"
-            Retention.retentionOperatorUid record `shouldSatisfy` maybe False (>= 0)
+            Retention.retentionOperatorUid record `shouldBe` Just uid
             Retention.retentionFinishedAt record `shouldSatisfy` maybe False (>= testNow)
           _ -> expectationFailure ("unexpected stored record: " <> show stored)
 
@@ -559,6 +560,23 @@ runSpec = hspec $ do
         stored <- Retention.readRetentionRecord root task
         stored `shouldBe` Right (Just record)
 
+    it "reads a legacy record without an operator uid" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            json =
+              "{\"retentionTaskId\":\"" <> rawTask <> "\",\"retentionGeneration\":1,"
+                <> "\"retentionStoppedAt\":\"2026-12-13T00:00:00Z\",\"retentionPhase\":\"RetentionDeleting\","
+                <> "\"retentionStartedAt\":\"2026-12-13T00:00:00Z\",\"retentionFinishedAt\":null,"
+                <> "\"retentionOperator\":\"test\",\"retentionError\":null}"
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        writeFile (Retention.retentionPath root task) json
+        result <- Retention.readRetentionRecord root task
+        case result of
+          Right (Just record) -> do
+            Retention.retentionOperator record `shouldBe` "test"
+            Retention.retentionOperatorUid record `shouldBe` Nothing
+          _ -> expectationFailure ("unexpected legacy record: " <> show result)
+
     it "writes and replaces a retention record atomically" $
       withStoppedTask $ \root task -> do
         let deleting = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
@@ -824,6 +842,7 @@ runSpec = hspec $ do
           Left err -> expectationFailure err
           Right (DeletionFailed record) -> expectationFailure ("unexpected deletion failure: " <> show record)
           Right (DeletionCompleted record) -> do
+            uid <- fromIntegral <$> getEffectiveUserID
             Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
             Retention.retentionTaskId record `shouldBe` taskIdText task
             Retention.retentionGeneration record `shouldBe` 1
@@ -831,6 +850,7 @@ runSpec = hspec $ do
             Retention.retentionStartedAt record `shouldBe` testNow
             Retention.retentionFinishedAt record `shouldSatisfy` maybe False (>= testNow)
             Retention.retentionOperator record `shouldBe` "test-operator"
+            Retention.retentionOperatorUid record `shouldBe` Just uid
             Retention.retentionError record `shouldBe` Nothing
             Retention.readRetentionRecord root task `shouldReturn` Right (Just record)
         doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` False
@@ -851,11 +871,13 @@ runSpec = hspec $ do
               Right (DeletionCompleted record) -> expectationFailure ("unexpected deletion success: " <> show record)
               Right (DeletionFailed record) -> do
                 Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+                Retention.retentionOperatorUid record `shouldBe` Just (fromIntegral uid)
                 Retention.retentionError record `shouldBe` Just "delete_failed"
             stored <- Retention.readRetentionRecord root task
             case stored of
               Right (Just found) -> do
                 Retention.retentionPhase found `shouldBe` Retention.RetentionFailed
+                Retention.retentionOperatorUid found `shouldBe` Just (fromIntegral uid)
                 Retention.retentionError found `shouldBe` Just "delete_failed"
               _ -> expectationFailure ("unexpected stored record: " <> show stored)
             doesDirectoryExist workspace `shouldReturn` False
@@ -877,11 +899,13 @@ runSpec = hspec $ do
               Right (DeletionCompleted record) -> expectationFailure ("unexpected deletion success: " <> show record)
               Right (DeletionFailed record) -> do
                 Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+                Retention.retentionOperatorUid record `shouldBe` Just (fromIntegral uid)
                 Retention.retentionError record `shouldBe` Just "delete_failed"
             stored <- Retention.readRetentionRecord root task
             case stored of
               Right (Just found) -> do
                 Retention.retentionPhase found `shouldBe` Retention.RetentionFailed
+                Retention.retentionOperatorUid found `shouldBe` Just (fromIntegral uid)
                 Retention.retentionError found `shouldBe` Just "delete_failed"
               _ -> expectationFailure ("unexpected stored record: " <> show stored)
             doesDirectoryExist workspace `shouldReturn` True
