@@ -44,6 +44,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0023](./0023-retention-cleanup-dry-run.md) | Retention cleanup dry run | Proposed | (e) |
 | [0024](./0024-retention-deletion-records.md) | Retention deletion records and resume blocking | Proposed | M5 retention |
 | [0025](./0025-operator-retention-deletion.md) | Operator retention deletion command | Proposed | M5 retention |
+| [0026](./0026-failed-retention-recovery.md) | Failed retention recovery | Proposed | M5 retention |
 
 Add later ADRs when a phase needs them.
 

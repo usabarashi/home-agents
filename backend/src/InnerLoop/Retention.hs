@@ -3,6 +3,7 @@
 
 module InnerLoop.Retention
   ( RetentionPhase (..)
+  , RetentionFailure (..)
   , RetentionRecord (..)
   , retentionPath
   , readRetentionRecord
@@ -12,6 +13,7 @@ module InnerLoop.Retention
   , retentionRecordFitsWithHeadroom
   , blocksResume
   , exclusionReason
+  , recoverableRetentionRecord
   ) where
 
 import Control.Exception (IOException, bracket, mask, onException, try)
@@ -49,6 +51,17 @@ data RetentionPhase
 instance ToJSON RetentionPhase
 instance FromJSON RetentionPhase
 
+data RetentionFailure = RetentionFailure
+  { retentionFailureFinishedAt :: UTCTime
+  , retentionFailureOperator :: Text
+  , retentionFailureOperatorUid :: Maybe Integer
+  , retentionFailureError :: Maybe Text
+  }
+  deriving (Eq, Show, Generic)
+
+instance ToJSON RetentionFailure
+instance FromJSON RetentionFailure
+
 data RetentionRecord = RetentionRecord
   { retentionTaskId :: Text
   , retentionGeneration :: Integer
@@ -59,6 +72,7 @@ data RetentionRecord = RetentionRecord
   , retentionOperator :: Text
   , retentionError :: Maybe Text
   , retentionOperatorUid :: Maybe Integer
+  , retentionOriginalFailure :: Maybe RetentionFailure
   }
   deriving (Eq, Show, Generic)
 
@@ -310,10 +324,23 @@ validateRetentionRecord record
   | retentionGeneration record < 1 = Left "invalid retention generation"
   | maybe False (< 0) (retentionOperatorUid record) = Left "invalid retention operator uid"
   | not (validPhase record) = Left "invalid retention phase"
+  | maybe False invalidFailure (retentionOriginalFailure record) = Left "invalid original failure"
   | otherwise = Right record
 
 validRetentionError :: Text -> Bool
 validRetentionError code = code `elem` ["delete_failed"]
+
+invalidFailure :: RetentionFailure -> Bool
+invalidFailure failure =
+  maybe False (< 0) (retentionFailureOperatorUid failure)
+    || maybe True (not . validRetentionError) (retentionFailureError failure)
+
+recoverableRetentionRecord :: RetentionRecord -> Bool
+recoverableRetentionRecord record =
+  case retentionPhase record of
+    RetentionFailed -> True
+    RetentionDeleting -> maybe False (const True) (retentionOriginalFailure record)
+    RetentionDeleted -> False
 
 validPhase :: RetentionRecord -> Bool
 validPhase record =

@@ -56,14 +56,23 @@ the phase, generation, timestamps, operator label, effective UID, and error code
 works after the workspace is removed, and does not recover or delete anything.
 It exists so an operator can inspect a `Failed` record before manual follow-up.
 
+## Addendum: Failed recovery
+
+ADR-0026 (Proposed) adds a separate `recover` command for a `Failed` record.
+The delete command still refuses every existing record, including `Failed`.
+Recovery keeps the record in place, preserves an immutable snapshot of the first
+failure, and blocks resume throughout. It is explicit, single-task, and not
+part of automatic or bulk cleanup.
+
 ## Relationship to ADR-0024
 
 ADR-0024 required the executor to stay internal until authorization,
 confirmation, fresh-start, and `Failed` recovery were defined. This ADR narrows
 that gate rather than satisfying every item: OS permissions are the
 authorization boundary, exact task ID confirmation is the confirmation check,
-the current API has no operator-supplied task ID, and `Failed` recovery remains
-manual. None of these choices authorizes bulk, automatic, or forced deletion.
+the current API has no operator-supplied task ID, and `Failed` recovery is
+proposed separately in ADR-0026. None of these choices authorizes bulk,
+automatic, or forced deletion.
 
 ## Alternatives
 
@@ -90,6 +99,7 @@ manual. None of these choices authorizes bulk, automatic, or forced deletion.
 ## Open questions
 
 - Should `Failed` recovery become a dedicated command with its own checks?
+  ADR-0026 proposes such a command; the choice remains proposed.
 - How should a future creation path accepting explicit task IDs enforce the
   retention-record exclusion?
 - What audit sink and retention period should apply to deletion actions?

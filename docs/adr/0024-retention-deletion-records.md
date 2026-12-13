@@ -155,3 +155,9 @@ A future deletion slice should, at minimum:
 
 - ADR-0023, retention cleanup dry run
 - `docs/cleanup.md`
+
+## Addendum
+
+ADR-0025 (Proposed) exposes the operator deletion command. ADR-0026 (Proposed)
+defines the explicit `Failed` recovery procedure left open here; it preserves
+the first failure in the record and never removes the record during recovery.

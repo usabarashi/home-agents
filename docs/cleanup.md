@@ -1,9 +1,9 @@
 # Retention cleanup
 
-`inner-loop-cleanup` reports retained task artifacts and can delete one
-explicitly confirmed stopped task. Reporting is read-only. Deletion is a
-separate subcommand and requires an explicit task, generation, confirmation,
-and `--apply`.
+`inner-loop-cleanup` reports retained task artifacts and can delete or recover
+one explicitly confirmed task. Reporting is read-only. Deletion and recovery
+are separate subcommands and require an explicit task, generation,
+confirmation, and `--apply`.
 
 ## Dry-run report
 
@@ -54,9 +54,10 @@ the helper root, so only trusted administrators should have that access. The
 generation is checked again under the exclusive task lock; a changed generation
 refuses the deletion.
 
-An existing retention record, including `Failed`, is refused. Automatic TTL
-deletion, bulk deletion, forced deletion, and `Failed` recovery are not
-implemented.
+An existing retention record, including `Failed`, is refused by the delete
+subcommand. Recovery is a separate command and never removes the record.
+Automatic TTL deletion, bulk deletion, forced deletion, and manual record
+clearing are not implemented.
 
 ## Record inspection
 
@@ -67,8 +68,8 @@ inner-loop-cleanup retention \
 ```
 
 This reads one retention record and prints its phase, generation, stopped and
-recorded timestamps, operator label, effective UID, and error code. It is
-read-only, does not require the workspace to remain, and neither recovers nor
+recorded timestamps, operator label, effective UID, error code, and any
+original-failure snapshot. It is read-only, does not require the workspace to remain, and neither recovers nor
 deletes anything. A missing record exits `1` with `state=none`; a malformed,
 unsafe, or symlinked record exits `1` with an inspection error. `--apply` is not
 accepted.
@@ -76,8 +77,51 @@ accepted.
 Output example:
 
 ```text
-retention record: task=task-... generation=1 phase=Deleted stopped_at=... started_at=... finished_at=... operator="alice" operator_uid=1000 error=-
+retention record: task=task-... generation=1 phase=Deleted stopped_at=... started_at=... finished_at=... operator="alice" operator_uid=1000 error=- original_failure=-
 ```
+
+A record recovered from a failure also prints the immutable first-failure
+snapshot:
+
+```text
+original_failure_at=... original_failure_operator="bob" original_failure_uid=1000 original_failure_error=delete_failed
+```
+
+## Recovery command
+
+```sh
+inner-loop-cleanup recover \
+  --workspace-root /var/lib/inner-loop-helper \
+  --task task-... \
+  --generation 1
+```
+
+Without `--apply` this prints whether the record can be recovered. Recovery is
+limited to a `Failed` record, or to a `Deleting` record that already carries an
+original-failure snapshot after an interrupted recovery. Other phases are
+refused.
+
+```sh
+inner-loop-cleanup recover \
+  --workspace-root /var/lib/inner-loop-helper \
+  --task task-... \
+  --generation 1 \
+  --operator alice \
+  --apply \
+  --confirm task-...
+```
+
+The executor takes the exclusive task lock, re-reads the record, checks the
+generation, writes `Deleting`, removes the remaining workspace and session, and
+writes `Deleted`. A workspace or session that is already absent is not an
+error. The first failure's operator, UID, time, and error are preserved in
+`retentionOriginalFailure`; later retries do not overwrite them. A failed
+recovery writes `Failed` again and remains blocking.
+
+Recovery never removes the retention record, so resume stays blocked during and
+after a failed attempt. It does not perform a fresh eligibility check; the
+record and its generation are the authorization. It is not automatic, bulk, or
+forced.
 
 ## Safety boundary
 
@@ -129,13 +173,18 @@ per-directory name buffer are workspace-scale limits, not enforced bounds.
 ## Deletion executor
 
 `deleteRetainedTaskAt` acquires the exclusive task lock, repeats the preflight
-revalidation, checks the operator-supplied generation, verifies that both the
-`Deleting` and final `Deleted` records fit the retention size cap, writes `Deleting`,
-removes the workspace and session with the FD-relative primitive, fsyncs their
-parent directories, and then writes `Deleted`. A partial deletion writes
-`Failed` with the fixed `delete_failed` code and returns it as `DeletionFailed`,
-distinct from `DeletionCompleted`. A `Failed` record is not retried
-automatically.
+revalidation, checks the operator-supplied generation, verifies that the
+`Deleting`, final `Deleted`, and `Failed` records fit the retention size cap,
+writes `Deleting`, removes the workspace and session with the FD-relative
+primitive, fsyncs their parent directories, and then writes `Deleted`. A partial
+deletion writes `Failed` with the fixed `delete_failed` code and returns it as
+`DeletionFailed`, distinct from `DeletionCompleted`. A `Failed` record is not
+retried automatically; `recoverRetainedTaskAt` retries it only after an
+explicit operator command.
+
+Recovery reuses the same FD-relative deletion and failure path. It writes
+`Deleting` with the preserved failure snapshot, and a failure writes `Failed`
+with the recovery operator and finish time without replacing the snapshot.
 
 `retentionFinishedAt` is observed after the destructive work completes, or after
 the failure is detected. It is not the eligibility timestamp.
@@ -147,6 +196,6 @@ task from candidates as `deletion_in_progress`, `deletion_recorded`, or
 resume even when its phase is not terminal. The writer is atomic, and the delete
 command writes records before and after the destructive work.
 
-Exit status is `0` for a completed report, successful deletion, or a found
-retention record; `1` for inspection or deletion errors and a missing record;
-and `2` for usage errors. A blocked delete preflight exits `1`.
+Exit status is `0` for a completed report, successful deletion or recovery, or
+a found retention record; `1` for inspection, deletion, or recovery errors, a
+missing record, and a blocked preflight; and `2` for usage errors.
