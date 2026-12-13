@@ -6,6 +6,7 @@ module InnerLoop.Container.Nspawn
   ( NspawnConfig (..)
   , NspawnHooks (..)
   , defaultNspawnHooks
+  , minimalEnvironment
   , nspawnActions
   , recoveryDecision
   , UnitPresence (..)

@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, bracket_, catch, finally, fromException, throwIO, throwTo, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, bracket_, catch, finally, fromException, mask, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -17,7 +17,7 @@ import Data.Int (Int32)
 import Data.Map.Strict qualified as Map
 import Data.Word (Word8)
 import DBus (toVariant)
-import Data.List (intercalate, isInfixOf)
+import Data.List (intercalate, isInfixOf, isPrefixOf)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
@@ -1071,6 +1071,68 @@ runTests = hspec $ do
         `shouldReturn` ContainerFenced
 
   describe "nspawn actions" $ do
+    it "uses a fixed minimal environment" $
+      minimalEnvironment `shouldReturn` [("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")]
+
+    it "passes only PATH into systemd-nspawn and no host secrets" $
+      withSystemTempDirectory "inner-loop-nspawn-env" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+            envFile = directory </> "env"
+        createDirectoryIfMissing True workspace
+        writeFile script $ unlines
+          [ "#!/bin/sh"
+          , "env > " <> shellQuote envFile
+          , "trap '' TERM"
+          , "touch .ready"
+          , "while :; do sleep 1; done"
+          ]
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        previousToken <- lookupEnv "GITHUB_TOKEN"
+        previousHome <- lookupEnv "HOME"
+        previousRef <- lookupEnv "AGENT_GH_OP_REF"
+        let restoreEnv = do
+              maybe (Posix.unsetEnv "GITHUB_TOKEN") (\value -> Posix.setEnv "GITHUB_TOKEN" value True) previousToken
+              maybe (Posix.unsetEnv "HOME") (\value -> Posix.setEnv "HOME" value True) previousHome
+              maybe (Posix.unsetEnv "AGENT_GH_OP_REF") (\value -> Posix.setEnv "AGENT_GH_OP_REF" value True) previousRef
+            shellAdded line = any (\prefix -> prefix `isPrefixOf` line) ["PWD=", "OLDPWD=", "SHLVL=", "_="]
+            isRightUnit (Right (Right ())) = True
+            isRightUnit _ = False
+            cleanup containerId = do
+              stopped <- try (helperStop actions containerId) :: IO (Either SomeException (Either String ()))
+              destroyed <- try (helperDestroy actions containerId) :: IO (Either SomeException (Either String ()))
+              stopped `shouldSatisfy` isRightUnit
+              destroyed `shouldSatisfy` isRightUnit
+        (do
+            Posix.setEnv "GITHUB_TOKEN" "host-token" True
+            Posix.setEnv "HOME" "/host-home" True
+            Posix.setEnv "AGENT_GH_OP_REF" "op://host/credential" True
+            mask $ \restore -> do
+              started <- helperStart actions runnerTaskId "test-prompt"
+              case started of
+                Left err -> expectationFailure ("unexpected start failure: " <> err)
+                Right containerId ->
+                  (do
+                      containerId `shouldBe` "task-2"
+                      restore $ do
+                        waitForFile (workspace </> "task-2" </> ".ready")
+                        envLines <- lines <$> readFile envFile
+                        filter (not . shellAdded) envLines
+                          `shouldBe` ["PATH=/run/current-system/sw/bin:/usr/bin:/bin"]
+                    )
+                    `finally` cleanup containerId
+          )
+          `finally` restoreEnv
+
     it "starts, waits, stops, and destroys with fixed arguments" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
