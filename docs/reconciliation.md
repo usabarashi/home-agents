@@ -15,30 +15,22 @@ ID.
 Use the startup warning, or read the task status while the API is still running:
 
 ```sh
-curl -fsS http://127.0.0.1:8080/v1/tasks/<task-id>
+TASK='example-task-id'
+curl -fsS "http://127.0.0.1:8080/v1/tasks/$TASK"
 ```
 
 The task is in scope only when it is `queued`, its `step` is `resume_launch`, and
 the attempt ID matches the retained attempt. Record the task ID, attempt ID,
-generation, and the time of the observation. Do not rely on a task ID alone.
-
-## 2. Freeze the task
-
-Stop the API before inspecting or changing the task. Do not restart it while the
-old writer may still be alive.
-
-```sh
-systemctl stop inner-loop-api
-```
-
-The helper and any old unit are separate from the API process. Do not stop a
-unit until it is identified as belonging to this task.
+generation, and the time of the observation. The generation comes from the
+helper launch and resume records, not from the task status response. Also record
+that record's claim state, fence, and stopped generation. Do not rely on a task
+ID alone.
 
 Inspect the helper artifacts under the configured helper root:
 
 ```sh
+: "${TASK:?Set TASK to the verified task ID}"
 HELPER_ROOT=/var/lib/inner-loop-helper
-TASK=<task-id>
 
 ls -l "$HELPER_ROOT/state/$TASK.json" \
       "$HELPER_ROOT/state/$TASK.resume.json" \
@@ -47,7 +39,8 @@ ls -l "$HELPER_ROOT/state/$TASK.json" \
 
 Use `state/<task>.json` for the launch record and
 `state/<task>.resume.json` for the current/stopped generation, claims, and
-fences. A retention record is checked with the read-only command:
+fences. Record those values before stopping the API. A retention record is
+checked with the read-only command:
 
 ```sh
 inner-loop-cleanup retention \
@@ -59,12 +52,42 @@ A retention record or a workspace/session artifact means the task is still
 within the retention lifecycle. It does not authorize deletion or resume by
 itself.
 
+## 2. Freeze the task
+
+Stop the API before making any changes. Do not restart it while the old writer
+may still be alive.
+
+```sh
+systemctl stop inner-loop-api
+```
+
+After the API has stopped, re-read the helper launch and resume records and the
+persisted attempt metadata. Confirm that the latest persisted attempt is still
+`queued` at `resume_launch`. If the task ID, attempt ID, generation, stopped
+generation, claim state, or fence no longer matches the observation from step 1,
+or any required state cannot be confirmed, do not stop any unit or change
+anything else. Keep the task quarantined and restart the investigation.
+
+A read-only SQLite check can confirm the persisted attempt. Adjust the database
+path and schema if your deployment differs:
+
+```sh
+DATABASE=/var/lib/inner-loop/inner-loop.db
+sqlite3 -readonly "$DATABASE" \
+  "select attempt_id, state, step from attempts where task_id = '$TASK' order by ordinal desc limit 1;"
+```
+
+The helper and any old unit are separate from the API process. Do not stop a
+unit until it is identified as belonging to this task.
+
 ## 3. Stop or confirm the old writer
 
 The nspawn unit name is `inner-loop-<task-id>-<generation>`:
 
 ```sh
-UNIT=inner-loop-$TASK-<generation>
+: "${TASK:?Set TASK to the verified task ID}"
+: "${GENERATION:?Set GENERATION to the verified generation}"
+UNIT="inner-loop-$TASK-$GENERATION"
 systemctl status "$UNIT"
 ```
 
