@@ -38,9 +38,20 @@ time.
 
 The record lives in a dedicated `state/retention` directory. It is outside the
 workspace and session directories that a future deletion would remove, and its
-filenames cannot collide with launch records for valid task IDs. A future
-writer must be atomic:
-sync a temporary file, rename it, then sync the state and root directories.
+filenames cannot collide with launch records for valid task IDs. The internal
+writer is atomic: it syncs a temporary file, renames it, then syncs the
+retention, state, and root directories.
+
+The writer opens the root path itself and does not walk each component as the
+cleanup scanner does. Callers must pass a trusted helper root; after that open,
+the pinned root FD and the FD-relative state open prevent a later root
+replacement from redirecting the write.
+
+The writer validates the same structural invariants as the reader, but it does
+not enforce phase transitions; callers own that policy. It replaces a symlink
+entry without following it, while the reader continues to reject symlinks. A
+failure after the rename may leave the new record visible. Callers must re-read
+under the task lock and must not assume that the old record survived.
 
 The cleanup report excludes any task with a valid record:
 
@@ -59,8 +70,9 @@ or unreadable record blocks resume with `resume_state_unreadable`.
 ## Deliberately not enabled
 
 This ADR does not add a writer command, `--apply`, automatic TTL deletion, or
-deletion of workspace or session content. ADR-0023's remaining requirements
-still apply to that separate change.
+deletion of workspace or session content. An internal atomic writer primitive
+is implemented and tested, but no command or deletion path calls it. ADR-0023's
+remaining requirements still apply to that separate change.
 
 A future deletion slice should, at minimum:
 

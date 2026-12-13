@@ -7,24 +7,37 @@ module InnerLoop.Retention
   , retentionPath
   , readRetentionRecord
   , readRetentionRecordAt
+  , writeRetentionRecord
+  , writeRetentionRecordAt
   , blocksResume
   , exclusionReason
   ) where
 
 import Control.Exception (IOException, bracket, mask, onException, try)
-import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict')
+import Control.Monad (void)
+import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Text (Text, unpack)
 import Data.Time.Clock (UTCTime)
+import Foreign.C (CInt (..), CString, withCString)
+import Foreign.C.Error (throwErrnoIfMinus1_)
 import GHC.Generics (Generic)
 import InnerLoop.Types (TaskId, taskIdText)
 import System.FilePath ((</>))
-import Control.Monad (void)
-import System.IO (Handle, hClose)
-import System.IO.Error (isDoesNotExistError)
-import System.Posix.Files (FileStatus, fileSize, getFdStatus, isRegularFile)
-import System.Posix.IO (OpenFileFlags (cloexec, directory, nofollow, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
-import System.Posix.Types (Fd)
+import System.IO (Handle, hClose, hFlush)
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.Files (FileStatus, fileSize, getFdStatus, isDirectory, isRegularFile)
+import System.Posix.IO (OpenFileFlags (cloexec, creat, directory, exclusive, nofollow, nonBlock, trunc), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
+import System.Posix.Process (getProcessID)
+import System.Posix.Types (CMode (..), Fd (..))
+import System.Posix.Unistd (fileSynchronise)
+
+foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
+foreign import ccall unsafe "renameat" c_renameat :: CInt -> CString -> CInt -> CString -> IO CInt
+foreign import ccall unsafe "unlinkat" c_unlinkat :: CInt -> CString -> CInt -> IO CInt
 
 data RetentionPhase
   = RetentionDeleting
@@ -112,6 +125,167 @@ readRecordIn retentionFd taskId = mask $ \_ -> do
                             | otherwise -> Right (Just record)
   where
     name = unpack (taskIdText taskId) <> ".json"
+
+-- | A 'Left' after the rename may still leave the new record visible; callers
+-- must re-read under the task lock before retrying.
+writeRetentionRecord :: FilePath -> TaskId -> RetentionRecord -> IO (Either String ())
+writeRetentionRecord root taskId record = mask $ \restore -> do
+  opened <- try (openFd root ReadOnly directoryFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure (Left "state_unreadable")
+    Right rootFd -> do
+      result <- try
+        (bracket (pure rootFd) closeFd $ \rootHandle -> do
+          stateOpened <- try (openFdAt (Just rootHandle) "state" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          case stateOpened of
+            Left _ -> pure (Left "state_unreadable")
+            Right stateFd -> do
+              written <- try
+                (bracket (pure stateFd) closeFd $ \stateHandle -> do
+                  result <- try (restore (writeRetentionRecordAt stateHandle taskId record)) :: IO (Either IOException (Either String ()))
+                  case result of
+                    Left _ -> pure (Left "state_unreadable")
+                    Right (Left err) -> pure (Left err)
+                    Right (Right ()) -> do
+                      synced <- try (restore (fileSynchronise rootHandle)) :: IO (Either IOException ())
+                      pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
+                ) :: IO (Either IOException (Either String ()))
+              pure $ either (const (Left "state_unwritable")) id written
+        ) :: IO (Either IOException (Either String ()))
+      pure $ either (const (Left "state_unwritable")) id result
+
+-- | The caller keeps ownership of the state directory and must sync the root
+-- directory.
+writeRetentionRecordAt :: Fd -> TaskId -> RetentionRecord -> IO (Either String ())
+writeRetentionRecordAt stateFd taskId record = mask $ \restore -> do
+  stateStatus <- try (getFdStatus stateFd) :: IO (Either IOException FileStatus)
+  case stateStatus of
+    Left _ -> pure (Left "state_unreadable")
+    Right status
+      | not (isDirectory status) -> pure (Left "unsafe_file_type")
+      | retentionTaskId record /= taskIdText taskId -> pure (Left "inconsistent_state")
+      | Left _ <- validateRetentionRecord record -> pure (Left "invalid_state")
+      | otherwise -> do
+          opened <- openRetentionDirectory stateFd
+          case opened of
+            Left err -> pure (Left err)
+            Right retentionFd -> do
+              written <- try
+                (bracket (pure retentionFd) closeFd $ \fd -> do
+                  result <- try (restore (writeRecordIn stateFd fd taskId record)) :: IO (Either IOException (Either String ()))
+                  pure $ either (const (Left "state_unwritable")) id result
+                ) :: IO (Either IOException (Either String ()))
+              pure $ either (const (Left "state_unwritable")) id written
+
+openRetentionDirectory :: Fd -> IO (Either String Fd)
+openRetentionDirectory stateFd = do
+  opened <- tryOpen
+  case opened of
+    Right fd -> checkDirectory fd
+    Left err
+      | isDoesNotExistError err -> createAndOpen
+      | otherwise -> pure (Left "state_unreadable")
+  where
+    tryOpen = try (openFdAt (Just stateFd) "retention" ReadOnly retentionDirectoryFlags) :: IO (Either IOException Fd)
+    createAndOpen = do
+      created <- try (withCString "retention" (\name -> throwErrnoIfMinus1_ "mkdirat" (c_mkdirat (fdNumber stateFd) name 0o700))) :: IO (Either IOException ())
+      case created of
+        Left err
+          | isAlreadyExistsError err -> retryOpen
+          | otherwise -> pure (Left "state_unwritable")
+        Right () -> retryOpen
+    retryOpen = do
+      opened <- tryOpen
+      case opened of
+        Right fd -> checkDirectory fd
+        Left _ -> pure (Left "state_unreadable")
+    checkDirectory fd = do
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> closeQuietly fd >> pure (Left "state_unreadable")
+        Right status
+          | isDirectory status -> pure (Right fd)
+          | otherwise -> closeQuietly fd >> pure (Left "unsafe_file_type")
+
+writeRecordIn :: Fd -> Fd -> TaskId -> RetentionRecord -> IO (Either String ())
+writeRecordIn stateFd retentionFd taskId record = mask $ \restore -> do
+  let bytes = BL.toStrict (encode record)
+      finalName = unpack (taskIdText taskId) <> ".json"
+  if BS.length bytes > maxRetentionBytes
+    then pure (Left "state_too_large")
+    else do
+      created <- createTemporary retentionFd
+      case created of
+        Left err -> pure (Left err)
+        Right (tempName, fd) -> do
+          let discard = removeTemporary retentionFd tempName
+          written <- try (writeBytes fd bytes) `onException` discard :: IO (Either IOException ())
+          case written of
+            Left _ -> do
+              discard
+              pure (Left "state_unwritable")
+            Right () -> do
+              renamed <- try (restore (renameAt retentionFd tempName finalName)) `onException` discard :: IO (Either IOException ())
+              case renamed of
+                Left _ -> do
+                  discard
+                  pure (Left "state_unwritable")
+                Right () -> do
+                  synced <- try (restore (fileSynchronise retentionFd >> fileSynchronise stateFd)) :: IO (Either IOException ())
+                  pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
+
+createTemporary :: Fd -> IO (Either String (FilePath, Fd))
+createTemporary retentionFd = go (0 :: Int)
+  where
+    go attempts
+      | attempts >= 16 = pure (Left "state_unwritable")
+      | otherwise = do
+          name <- nextTemporaryName
+          opened <- try (openFdAt (Just retentionFd) name WriteOnly temporaryFlags) :: IO (Either IOException Fd)
+          case opened of
+            Right fd -> pure (Right (name, fd))
+            Left err
+              | isAlreadyExistsError err -> go (attempts + 1)
+              | otherwise -> pure (Left "state_unwritable")
+
+nextTemporaryName :: IO FilePath
+nextTemporaryName = do
+  pid <- getProcessID
+  counter <- atomicModifyIORef' temporaryCounter (\value -> (value + 1, value + 1))
+  pure (".tmp-" <> show pid <> "-" <> show counter)
+
+{-# NOINLINE temporaryCounter #-}
+temporaryCounter :: IORef Int
+temporaryCounter = unsafePerformIO (newIORef 0)
+
+-- writeBytes takes ownership of fd and closes it on every path.
+writeBytes :: Fd -> BS.ByteString -> IO ()
+writeBytes fd bytes = bracket (fdToHandle fd `onException` closeFd fd) hClose $ \handle -> do
+  BS.hPut handle bytes
+  hFlush handle
+  fileSynchronise fd
+
+renameAt :: Fd -> FilePath -> FilePath -> IO ()
+renameAt directory oldName newName =
+  withCString oldName $ \oldPath ->
+    withCString newName $ \newPath ->
+      throwErrnoIfMinus1_ "renameat" (c_renameat (fdNumber directory) oldPath (fdNumber directory) newPath)
+
+removeTemporary :: Fd -> FilePath -> IO ()
+removeTemporary directory name =
+  void (try (withCString name (\path -> throwErrnoIfMinus1_ "unlinkat" (c_unlinkat (fdNumber directory) path 0))) :: IO (Either IOException ()))
+
+fdNumber :: Fd -> CInt
+fdNumber (Fd fd) = fd
+
+directoryFlags :: OpenFileFlags
+directoryFlags = defaultFileFlags {directory = True, nofollow = True, cloexec = True}
+
+retentionDirectoryFlags :: OpenFileFlags
+retentionDirectoryFlags = defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}
+
+temporaryFlags :: OpenFileFlags
+temporaryFlags = defaultFileFlags {creat = Just 0o600, exclusive = True, trunc = False, nofollow = True, cloexec = True}
 
 blocksResume :: RetentionRecord -> Bool
 blocksResume _ = True
