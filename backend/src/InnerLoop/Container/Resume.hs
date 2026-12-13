@@ -23,6 +23,7 @@ module InnerLoop.Container.Resume
   , blocksDestroy
   , withResumeTaskLock
   , tryWithResumeTaskReadLockAt
+  , tryWithResumeTaskWriteLockAt
   , resumePath
   , launchMarkerPath
   , hasLaunchMarker
@@ -308,7 +309,13 @@ resumeLocks :: MVar (Map ResumeLockKey (MVar ()))
 resumeLocks = unsafePerformIO (newMVar Map.empty)
 
 tryWithResumeTaskReadLockAt :: Fd -> FilePath -> Text -> IO a -> IO (Either String a)
-tryWithResumeTaskReadLockAt stateFd key taskId action = mask $ \restore -> do
+tryWithResumeTaskReadLockAt = tryWithResumeTaskLockAt ReadOnly ReadLock
+
+tryWithResumeTaskWriteLockAt :: Fd -> FilePath -> Text -> IO a -> IO (Either String a)
+tryWithResumeTaskWriteLockAt = tryWithResumeTaskLockAt ReadWrite WriteLock
+
+tryWithResumeTaskLockAt :: OpenMode -> LockRequest -> Fd -> FilePath -> Text -> IO a -> IO (Either String a)
+tryWithResumeTaskLockAt mode request stateFd key taskId action = mask $ \restore -> do
   identityResult <- try (getFdStatus stateFd) :: IO (Either IOException FileStatus)
   case identityResult of
     Left _ -> pure (Left "lock_error")
@@ -323,10 +330,10 @@ tryWithResumeTaskReadLockAt stateFd key taskId action = mask $ \restore -> do
       taken <- tryTakeMVar gate
       case taken of
         Nothing -> pure (Left "lock_busy")
-        Just () -> restore readLock `finally` putMVar gate ()
+        Just () -> restore lockFile `finally` putMVar gate ()
   where
-    readLock = mask $ \restore -> do
-      opened <- try (openFdAt (Just stateFd) (takeFileName key) ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+    lockFile = mask $ \restore -> do
+      opened <- try (openFdAt (Just stateFd) (takeFileName key) mode defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
       case opened of
         Left err
           | isDoesNotExistError err -> pure (Left "lock_missing")
@@ -339,7 +346,7 @@ tryWithResumeTaskReadLockAt stateFd key taskId action = mask $ \restore -> do
             Right status
               | not (isRegularFile status) -> closeFd fd >> pure (Left "lock_unsafe")
             Right _ -> do
-              locked <- try (setLock fd (ReadLock, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+              locked <- try (setLock fd (request, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
               case locked of
                 Left err -> closeFd fd >> pure (Left (if isLockConflict err then "lock_busy" else "lock_error"))
                 Right () -> restore (Right <$> action) `finally` closeFd fd

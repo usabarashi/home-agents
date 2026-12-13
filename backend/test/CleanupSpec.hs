@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent (forkFinally, killThread, threadDelay)
-import Control.Exception (IOException, SomeException, bracket, onException, throwIO, try)
+import Control.Exception (IOException, SomeException, bracket, finally, onException, throwIO, try)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Monad (unless, void, when)
 import Data.Aeson (encode)
@@ -31,9 +31,10 @@ import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
 import System.Exit (ExitCode (..))
-import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus)
+import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
 import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Types (Fd)
+import System.Posix.User (getEffectiveUserID)
 import System.Process (ProcessHandle, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Test.Hspec
@@ -604,6 +605,99 @@ runSpec = hspec $ do
         createDirectoryIfMissing True (root </> "bad name")
         report <- scanOrFail root testNow
         cleanupItems report `shouldSatisfy` all ((/= T.pack "bad name") . cleanupTaskId)
+
+  describe "retention deletion execution" $ do
+    it "records Deleted after removing the workspace and session" $
+      withStoppedTask $ \root task -> do
+        result <- deleteRetainedTaskAt root 30 testNow task "test-operator"
+        case result of
+          Left err -> expectationFailure err
+          Right record -> do
+            Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
+            Retention.retentionTaskId record `shouldBe` taskIdText task
+            Retention.retentionGeneration record `shouldBe` 1
+            Retention.retentionStoppedAt record `shouldBe` addUTCTime (-31 * 86400) testNow
+            Retention.retentionStartedAt record `shouldBe` testNow
+            Retention.retentionFinishedAt record `shouldBe` Just testNow
+            Retention.retentionOperator record `shouldBe` "test-operator"
+            Retention.retentionError record `shouldBe` Nothing
+            Retention.readRetentionRecord root task `shouldReturn` Right (Just record)
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` False
+        doesDirectoryExist (root </> "sessions" </> T.unpack (taskIdText task)) `shouldReturn` False
+
+    it "records Failed and leaves the session when the session cannot be removed" $
+      withStoppedTask $ \root task -> do
+        uid <- getEffectiveUserID
+        if uid == 0
+          then pendingWith "requires a non-root test user"
+          else do
+            let workspace = root </> T.unpack (taskIdText task)
+                session = root </> "sessions" </> T.unpack (taskIdText task)
+            setFileMode session 0o500
+            result <- deleteRetainedTaskAt root 30 testNow task "test-operator" `finally` setFileMode session 0o700
+            case result of
+              Left err -> expectationFailure err
+              Right record -> do
+                Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+                Retention.retentionError record `shouldBe` Just "delete_failed"
+            stored <- Retention.readRetentionRecord root task
+            case stored of
+              Right (Just found) -> do
+                Retention.retentionPhase found `shouldBe` Retention.RetentionFailed
+                Retention.retentionError found `shouldBe` Just "delete_failed"
+              _ -> expectationFailure ("unexpected stored record: " <> show stored)
+            doesDirectoryExist workspace `shouldReturn` False
+            doesDirectoryExist session `shouldReturn` True
+
+    it "records Failed and leaves both trees when the workspace cannot be removed" $
+      withStoppedTask $ \root task -> do
+        uid <- getEffectiveUserID
+        if uid == 0
+          then pendingWith "requires a non-root test user"
+          else do
+            let workspace = root </> T.unpack (taskIdText task)
+                session = root </> "sessions" </> T.unpack (taskIdText task)
+            writeFile (workspace </> "keep") "keep"
+            setFileMode workspace 0o500
+            result <- deleteRetainedTaskAt root 30 testNow task "test-operator" `finally` setFileMode workspace 0o700
+            case result of
+              Left err -> expectationFailure err
+              Right record -> do
+                Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+                Retention.retentionError record `shouldBe` Just "delete_failed"
+            stored <- Retention.readRetentionRecord root task
+            case stored of
+              Right (Just found) -> do
+                Retention.retentionPhase found `shouldBe` Retention.RetentionFailed
+                Retention.retentionError found `shouldBe` Just "delete_failed"
+              _ -> expectationFailure ("unexpected stored record: " <> show stored)
+            doesDirectoryExist workspace `shouldReturn` True
+            doesDirectoryExist session `shouldReturn` True
+
+    it "does not delete while the task lock is held" $
+      withStoppedTask $ \root task -> do
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        done <- newEmptyMVar
+        _ <- forkFinally
+          (withResumeTaskLock root (taskIdText task) (putMVar entered () >> takeMVar release))
+          (\_ -> putMVar done ())
+        let stop = do
+              void (tryPutMVar release ())
+              void (timeout 2000000 (takeMVar done))
+        (do
+            started <- timeout 2000000 (takeMVar entered)
+            started `shouldBe` Just ()
+            deleteRetainedTaskAt root 30 testNow task "test-operator" `shouldReturn` Left "lock_busy"
+            doesFileExist (Retention.retentionPath root task) `shouldReturn` False
+          ) `finally` stop
+
+    it "does not delete when a retention record already exists" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+        deleteRetainedTaskAt root 30 testNow task "test-operator" `shouldReturn` Left "deletion_recorded"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
 
   describe "safe deletion" $ do
     it "removes a directory tree without following symlinks" $

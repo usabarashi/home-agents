@@ -59,7 +59,7 @@ must revalidate under the exclusive task lock, persist `Deleting` there, and
 delete FD-relative from a pinned root rather than trusting the returned paths as
 capabilities. An internal FD-relative recursive deletion primitive exists for
 that future caller; it refuses symlinked targets, escapes, and device
-boundaries, and no command invokes it yet. It preserves raw directory-entry bytes,
+boundaries. It preserves raw directory-entry bytes,
 so non-UTF-8 names are not re-encoded. Device-ID checks do not detect
 same-device bind mounts; the future caller must handle that case. FD-relative
 operations do not eliminate a concurrent rename of the final entry, so the
@@ -69,6 +69,21 @@ The caller must ensure deletion is durable before recording `Deleted`. The
 primitive does not fsync removed directories or their parents; the durability
 mechanism remains a caller design decision. Recursion depth and the
 per-directory name buffer are workspace-scale limits, not enforced bounds.
+
+## Internal deletion executor
+
+`deleteRetainedTaskAt` is not exposed by a command. It takes the operator label
+from its caller, acquires the exclusive task lock, repeats the same revalidation
+as the preflight, writes `Deleting`, removes the workspace and session with the
+FD-relative primitive, fsyncs their parent directories, and then writes
+`Deleted`. A partial deletion writes `Failed` with the fixed `delete_failed`
+code. A `Failed` record is not retried automatically.
+
+The executor does not define operator authorization, confirmation, fresh-start
+policy for a retained task ID, or `Failed` recovery. Those remain caller and
+policy decisions before a CLI can expose it. It also inherits the primitive's
+same-device bind-mount gap, so it must stay internal until that policy is
+implemented.
 
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the
