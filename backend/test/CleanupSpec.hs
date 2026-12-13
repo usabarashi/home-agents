@@ -397,6 +397,25 @@ runSpec = hspec $ do
           Nothing -> expectationFailure "cleanup scan blocked on a FIFO"
           Just report -> itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
 
+    it "fails closed for a symlinked retention namespace" $
+      withStoppedTask $ \root _ -> do
+        createDirectoryLink (root </> "missing") (root </> "state" </> "retention")
+        result <- scanCleanupAt root 30 testNow
+        result `shouldSatisfy` isLeft
+
+    it "fails closed when the retention namespace links to an existing directory" $
+      withStoppedTask $ \root _ -> do
+        createDirectory (root </> "state" </> "retention-target")
+        createDirectoryLink (root </> "state" </> "retention-target") (root </> "state" </> "retention")
+        result <- scanCleanupAt root 30 testNow
+        result `shouldSatisfy` isLeft
+
+    it "fails closed for a regular-file retention namespace" $
+      withStoppedTask $ \root _ -> do
+        writeFile (root </> "state" </> "retention") ""
+        result <- scanCleanupAt root 30 testNow
+        result `shouldSatisfy` isLeft
+
     it "rejects an oversized retention record" $
       withStoppedTask $ \root task -> do
         createDirectoryIfMissing True (root </> "state" </> "retention")

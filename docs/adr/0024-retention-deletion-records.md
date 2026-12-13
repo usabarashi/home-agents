@@ -95,6 +95,9 @@ A future deletion slice should, at minimum:
 - A fresh start is not blocked by a record. Task IDs are assumed unique, so a
   retained ID is not expected to be started again; the writer slice must make
   that assumption explicit.
+- The path changed from the pre-release `state/<task-id>.retention.json` layout.
+  No old records exist because no writer has shipped. A fallback to the old path
+  would reintroduce the launch-record collision, so none is provided.
 
 ## Open questions
 
