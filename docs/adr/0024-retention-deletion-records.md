@@ -69,12 +69,14 @@ or unreadable record blocks resume with `resume_state_unreadable`.
 
 ## Deliberately not enabled
 
-This ADR does not add a writer command, `--apply`, automatic TTL deletion, or
-deletion of workspace or session content. An internal atomic writer primitive
-a non-destructive deletion preflight, and an internal FD-relative recursive
-deletion primitive are implemented and tested, but no command or deletion path
-calls them. The preflight releases the task lock before
-returning, so its plan is not a deletion authorization. The deletion primitive
+This ADR does not add a writer command, `--apply`, automatic TTL deletion, or an
+operator-facing deletion command. It implements an internal atomic writer, a
+non-destructive preflight, an FD-relative recursive deletion primitive, and an
+internal executor that composes them under the exclusive task lock. No command
+calls the executor, so deletion is not enabled for operators. The executor must
+remain internal until same-device bind mounts are handled. The preflight
+releases the task lock before returning, so its plan is not a deletion
+authorization. The deletion primitive
 compares device IDs; it does not detect same-device bind mounts, so the future
 caller must enforce that mount-boundary policy. FD-relative deletion does not
 prevent a concurrent rename of the final entry; the exclusive task lock and
@@ -137,6 +139,8 @@ A future deletion slice should, at minimum:
 - Which identity should the operator label carry, and for how long should
   records be retained?
 - What exact checks make it safe to remove or replace a `Failed` record?
+- Should the operator-facing command record a distinct completion timestamp for
+  `retentionFinishedAt`, rather than the caller-supplied eligibility time?
 - Should a fresh start with a retained task ID be rejected explicitly?
 - Should API metadata gain a deleted marker so session history can show why its
   artifacts are gone?
