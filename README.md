@@ -26,6 +26,7 @@ Choose the path that matches what you are running.
 - NixOS deployment: [`docs/deploy.md`](./docs/deploy.md)
 - Development, tests, and CI: [`docs/development.md`](./docs/development.md)
 - Retention cleanup and explicit deletion: [`docs/cleanup.md`](./docs/cleanup.md)
+- Manual reconciliation for retained resume attempts: [`docs/reconciliation.md`](./docs/reconciliation.md)
 
 The local runner is intended for trusted repositories only. It uses host authentication and does not provide filesystem isolation.
 
