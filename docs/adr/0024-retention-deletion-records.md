@@ -71,9 +71,14 @@ or unreadable record blocks resume with `resume_state_unreadable`.
 
 This ADR does not add a writer command, `--apply`, automatic TTL deletion, or
 deletion of workspace or session content. An internal atomic writer primitive
-and a non-destructive deletion preflight are implemented and tested, but no
-command or deletion path calls them. The preflight releases the task lock before
-returning, so its plan is not a deletion authorization. ADR-0023's
+a non-destructive deletion preflight, and an internal FD-relative recursive
+deletion primitive are implemented and tested, but no command or deletion path
+calls them. The preflight releases the task lock before
+returning, so its plan is not a deletion authorization. The deletion primitive
+compares device IDs; it does not detect same-device bind mounts, so the future
+caller must enforce that mount-boundary policy. FD-relative deletion does not
+prevent a concurrent rename of the final entry; the exclusive task lock and
+caller-owned coordination remain required. ADR-0023's
 remaining requirements still apply to that separate change.
 
 A future deletion slice should, at minimum:
@@ -91,6 +96,12 @@ A future deletion slice should, at minimum:
   the returned paths to a path-based recursive delete;
 - record `Deleting` before any destructive filesystem change and `Failed` on a
   partial result;
+- ensure deletion is durable before recording `Deleted`. The primitive does not
+  fsync removed directories or their parents; the durability mechanism remains
+  a caller design decision;
+- account for recursion depth and per-directory entry buffering when deleting
+  very large trees; both are acceptable workspace-scale limits but are not
+  enforced by the primitive;
 - never retry a `Failed` record without operator action;
 - define whether a fresh start with a retained task ID is rejected, since this
   slice does not block it (task IDs are assumed unique);

@@ -11,6 +11,7 @@ import Data.Bits ((.&.))
 import Data.Either (isLeft)
 import Data.Maybe (isNothing)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -22,6 +23,7 @@ import InnerLoop.Cleanup
 import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath, withResumeTaskLock)
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import qualified InnerLoop.Retention as Retention
+import qualified InnerLoop.SafeDelete as SafeDelete
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
@@ -30,6 +32,8 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
 import System.Exit (ExitCode (..))
 import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus)
+import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd)
 import System.Process (ProcessHandle, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Test.Hspec
@@ -601,6 +605,66 @@ runSpec = hspec $ do
         report <- scanOrFail root testNow
         cleanupItems report `shouldSatisfy` all ((/= T.pack "bad name") . cleanupTaskId)
 
+  describe "safe deletion" $ do
+    it "removes a directory tree without following symlinks" $
+      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        createDirectoryIfMissing True (root </> "task" </> "nested")
+        writeFile (root </> "task" </> "file") "data"
+        writeFile (root </> "task" </> "nested" </> "file") "data"
+        createDirectory (root </> "outside")
+        writeFile (root </> "outside" </> "keep") "keep"
+        createSymbolicLink (root </> "outside") (root </> "task" </> "link")
+        withRootFd root $ \fd ->
+          SafeDelete.deleteTreeAt fd "task" `shouldReturn` Right ()
+        doesDirectoryExist (root </> "task") `shouldReturn` False
+        readFile (root </> "outside" </> "keep") `shouldReturn` "keep"
+
+    it "refuses a symlinked target" $
+      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        createDirectory (root </> "outside")
+        writeFile (root </> "outside" </> "keep") "keep"
+        createSymbolicLink (root </> "outside") (root </> "link")
+        withRootFd root $ \fd ->
+          SafeDelete.deleteTreeAt fd "link" `shouldReturn` Left "delete_failed"
+        readFile (root </> "outside" </> "keep") `shouldReturn` "keep"
+
+    it "deletes a FIFO inside the tree without blocking" $
+      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        createDirectory (root </> "task")
+        createNamedPipe (root </> "task" </> "fifo") 0o600
+        result <- withRootFd root $ \fd -> timeout 2000000 (SafeDelete.deleteTreeAt fd "task")
+        result `shouldBe` Just (Right ())
+        doesDirectoryExist (root </> "task") `shouldReturn` False
+
+    it "refuses a non-directory target" $
+      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        writeFile (root </> "file") "keep"
+        withRootFd root $ \fd ->
+          SafeDelete.deleteTreeAt fd "file" `shouldReturn` Left "unsafe_file_type"
+        readFile (root </> "file") `shouldReturn` "keep"
+
+    it "rejects a name that is not a single directory entry" $
+      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        let sandbox = root </> "sandbox"
+        createDirectory sandbox
+        withRootFd sandbox $ \fd -> do
+          SafeDelete.deleteTreeAt fd ".." `shouldReturn` Left "unsafe_path"
+          SafeDelete.deleteTreeAt fd "a/b" `shouldReturn` Left "unsafe_path"
+          SafeDelete.deleteTreeAt fd "a\0b" `shouldReturn` Left "unsafe_path"
+          SafeDelete.deleteTreeAt fd (BS8.pack "\x12e") `shouldReturn` Left "unsafe_path"
+          SafeDelete.deleteTreeAt fd (BS8.pack "\x12f") `shouldReturn` Left "unsafe_path"
+
+    it "treats a missing target as already deleted" $
+      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+        root <- canonicalizePath rawRoot
+        withRootFd root $ \fd ->
+          SafeDelete.deleteTreeAt fd "missing" `shouldReturn` Right ()
+
   describe "cleanup deletion preflight" $ do
     it "returns a non-destructive plan for a candidate" $
       withStoppedTask $ \root task -> do
@@ -685,6 +749,13 @@ runSpec = hspec $ do
             cleanupStatus item `shouldBe` CleanupExcluded "workspace_missing"
             hadError `shouldBe` False
           _ -> expectationFailure ("unexpected result: " <> show result)
+
+withRootFd :: FilePath -> (Fd -> IO a) -> IO a
+withRootFd path action =
+  bracket
+    (openFd path ReadOnly defaultFileFlags)
+    closeFd
+    action
 
 holdLock :: FilePath -> FilePath -> IO ()
 holdLock root task = withResumeTaskLock root (T.pack task) $ do
