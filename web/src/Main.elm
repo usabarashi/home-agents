@@ -77,6 +77,7 @@ type alias Model =
     , createPrompt : String
     , createRepository : String
     , createModel : String
+    , createTimeout : String
     , createStatus : CreateStatus
     , createRequest : Int
     , refreshRequest : Int
@@ -90,6 +91,7 @@ type Msg
     | CreatePromptChanged String
     | CreateRepositoryChanged String
     | CreateModelChanged String
+    | CreateTimeoutChanged String
     | ReviewCreate
     | EditCreate
     | ConfirmCreate
@@ -137,6 +139,7 @@ init _ =
       , createPrompt = ""
       , createRepository = ""
       , createModel = ""
+      , createTimeout = ""
       , createStatus = CreateIdle
       , createRequest = 0
       , refreshRequest = 0
@@ -162,12 +165,15 @@ update msg model =
         CreateModelChanged value ->
             updateCreateField { model | createModel = value }
 
+        CreateTimeoutChanged value ->
+            updateCreateField { model | createTimeout = value }
+
         ReviewCreate ->
-            if String.trim model.createPrompt == "" || String.length (String.trim model.createPrompt) > 131072 then
-                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Cmd.none )
+            if createRequestValid model then
+                ( { model | createStatus = CreateReview }, Cmd.none )
 
             else
-                ( { model | createStatus = CreateReview }, Cmd.none )
+                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Cmd.none )
 
         EditCreate ->
             case model.createStatus of
@@ -205,6 +211,7 @@ update msg model =
                                 , createPrompt = ""
                                 , createRepository = ""
                                 , createModel = ""
+                                , createTimeout = ""
                             }
                             accepted.taskId
 
@@ -1039,7 +1046,7 @@ confirmCreate model =
                 prompt =
                     String.trim model.createPrompt
             in
-            if prompt == "" || String.length prompt > 131072 then
+            if not (createRequestValid model) then
                 ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Nothing )
 
             else
@@ -1055,6 +1062,7 @@ confirmCreate model =
                     { prompt = prompt
                     , repository = optionalText model.createRepository
                     , model = optionalText model.createModel
+                    , resources = createResources model
                     }
                 )
 
@@ -1093,6 +1101,62 @@ ambiguousCreateError error =
 
         _ ->
             False
+
+
+createRequestValid : Model -> Bool
+createRequestValid model =
+    let
+        prompt =
+            String.trim model.createPrompt
+    in
+    prompt
+        /= ""
+        && String.length prompt
+        <= 131072
+        && resourceIsValid model.createTimeout
+
+
+resourceIsValid : String -> Bool
+resourceIsValid value =
+    case String.trim value of
+        "" ->
+            True
+
+        text ->
+            case String.toInt text of
+                Just intValue ->
+                    intValue > 0 && intValue <= maxResourceValue
+
+                Nothing ->
+                    False
+
+
+maxResourceValue : Int
+maxResourceValue =
+    86400
+
+
+createResources : Model -> Maybe Api.Resources
+createResources model =
+    let
+        timeout =
+            optionalInt model.createTimeout
+    in
+    if timeout == Nothing then
+        Nothing
+
+    else
+        Just
+            { cpu = Nothing
+            , memoryMiB = Nothing
+            , timeoutSeconds = timeout
+            }
+
+
+optionalInt : String -> Maybe Int
+optionalInt value =
+    String.trim value
+        |> String.toInt
 
 
 optionalText : String -> Maybe String
@@ -1173,7 +1237,18 @@ viewCreateForm model =
             , placeholder "server default"
             ]
             []
-        , p [ class "hint" ] [ text "Resources: server defaults." ]
+        , label [ for "create-timeout" ] [ text "Timeout (seconds; optional)" ]
+        , input
+            [ id "create-timeout"
+            , type_ "text"
+            , attribute "inputmode" "numeric"
+            , value model.createTimeout
+            , onInput CreateTimeoutChanged
+            , placeholder "server default"
+            ]
+            []
+        , p [ class "hint" ] [ text ("Enter 1-" ++ String.fromInt maxResourceValue ++ " seconds, or leave blank for the server default.") ]
+        , p [ class "hint" ] [ text "CPU and memory overrides are not applied by the runner." ]
         , case model.createStatus of
             CreateFailed error ->
                 div [ class "error", attributeRole "alert" ]
@@ -1202,7 +1277,7 @@ viewCreateReview model =
             [ definitionPreformatted "Prompt" (String.trim model.createPrompt)
             , definition "Repository" (Maybe.withDefault "server default" (optionalText model.createRepository))
             , definition "Model" (Maybe.withDefault "server default" (optionalText model.createModel))
-            , definition "Resources" "server default"
+            , definition "Timeout (seconds)" (Maybe.withDefault "server default" (Maybe.map String.fromInt (optionalInt model.createTimeout)))
             ]
         , div [ class "actions" ]
             [ button [ onClick ConfirmCreate ] [ text "Create task" ]

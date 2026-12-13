@@ -173,6 +173,10 @@ spec = describe "HTTP API" $ do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
     simpleStatus response `shouldBe` badRequest400
 
+  it "accepts a timeout above the UI guardrail" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (86401 :: Int)]])
+    simpleStatus response `shouldBe` accepted202
+
   it "starts a task and returns terminal status" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
     simpleStatus response `shouldBe` accepted202

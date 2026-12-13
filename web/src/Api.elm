@@ -6,6 +6,7 @@ module Api exposing
     , Error(..)
     , LogEntry
     , LogsPage
+    , Resources
     , ResumeTask
     , SessionDetail
     , TaskRequest
@@ -125,10 +126,18 @@ type alias ResumeTask =
     }
 
 
+type alias Resources =
+    { cpu : Maybe Int
+    , memoryMiB : Maybe Int
+    , timeoutSeconds : Maybe Int
+    }
+
+
 type alias TaskRequest =
     { prompt : String
     , repository : Maybe String
     , model : Maybe String
+    , resources : Maybe Resources
     }
 
 
@@ -248,7 +257,35 @@ encodeTaskRequest request =
         ([ ( "prompt", Encode.string request.prompt ) ]
             ++ optionalField "repository" request.repository
             ++ optionalField "model" request.model
+            ++ optionalResources request.resources
         )
+
+
+optionalResources : Maybe Resources -> List ( String, Encode.Value )
+optionalResources maybeResources =
+    case maybeResources of
+        Nothing ->
+            []
+
+        Just resources ->
+            [ ( "resources",
+                Encode.object
+                    (optionalInt "cpu" resources.cpu
+                        ++ optionalInt "memory_mib" resources.memoryMiB
+                        ++ optionalInt "timeout_seconds" resources.timeoutSeconds
+                    )
+              )
+            ]
+
+
+optionalInt : String -> Maybe Int -> List ( String, Encode.Value )
+optionalInt name value =
+    case value of
+        Just intValue ->
+            [ ( name, Encode.int intValue ) ]
+
+        Nothing ->
+            []
 
 
 optionalField : String -> Maybe String -> List ( String, Encode.Value )
@@ -521,7 +558,7 @@ errorMessage error =
             "The current runner does not support resume."
 
         InvalidTaskRequest ->
-            "The task request was rejected. Check the prompt, repository, and model."
+            "The task request was rejected. Check the prompt, repository, model, and resources."
 
         BackendError status ->
             "The API returned HTTP " ++ String.fromInt status ++ "."
