@@ -31,9 +31,12 @@ setting.
 
 ### 2. Task identity
 
-Always allocate a new task ID. Do not reuse a task ID after deletion, retention
-recovery, or a failed task. A future explicit-ID creation path must reject an ID
-with a retention record or any retained artifact.
+Never intentionally reuse a task ID after deletion, retention recovery, or a
+failed task. The current generator derives IDs from a process-local counter and
+timestamp and checks only the live task store; it does not check retained
+artifacts or retention records. A future explicit-ID creation path must reject
+an ID with a retention record or any retained artifact. Until that check exists,
+non-reuse is a policy, not an enforced invariant.
 
 ### 3. Automatic retention deletion
 
@@ -116,8 +119,10 @@ current environment.
 
 - Implemented behavior and the documented contract now agree for the accepted
   ADRs.
-- The system explicitly refuses ID reuse, automatic deletion, runtime instruction
-  injection, background writes, and external stores.
+- The policy prohibits intentional ID reuse, automatic deletion, runtime
+  instruction injection, background writes, and external stores. Current
+  enforcement covers live task-store collisions, not collisions with retained
+  artifacts or retention records.
 - The public-release gate depends on an external GitHub runner-group setting;
   this repository cannot complete it.
 - The local audit stream and its fail-closed start record still need

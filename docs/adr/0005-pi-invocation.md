@@ -72,4 +72,4 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 
 ## Acceptance scope (ADR-0027)
 
-Accepted as the current Pi invocation contract.
+Accepted for the current Pi invocation behavior. The final-assistant-message success rule remains a policy that the runner does not yet enforce: an exit-zero task can still be marked `succeeded` without a final assistant message.
