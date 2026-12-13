@@ -145,6 +145,21 @@ runSpec = hspec $ do
         code `shouldBe` ExitSuccess
         out `shouldContain` "operator=\"bad\\nlabel\""
 
+    it "refuses a record for another task" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            json =
+              "{\"retentionTaskId\":\"task-other\",\"retentionGeneration\":1,"
+                <> "\"retentionStoppedAt\":\"2026-12-13T00:00:00Z\",\"retentionPhase\":\"RetentionDeleted\","
+                <> "\"retentionStartedAt\":\"2026-12-13T00:00:00Z\",\"retentionFinishedAt\":\"2026-12-13T00:00:00Z\","
+                <> "\"retentionOperator\":\"test\",\"retentionError\":null}"
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        writeFile (Retention.retentionPath root task) json
+        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "retention record failed"
+        out `shouldNotContain` "task-other"
+
     it "reports an invalid retention record" $
       withStoppedTask $ \root task -> do
         createDirectoryIfMissing True (root </> "state" </> "retention")
