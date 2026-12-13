@@ -33,10 +33,12 @@ setting.
 
 Never intentionally reuse a task ID after deletion, retention recovery, or a
 failed task. The current generator derives IDs from a process-local counter and
-timestamp and checks only the live task store; it does not check retained
-artifacts or retention records. A future explicit-ID creation path must reject
-an ID with a retention record or any retained artifact. Until that check exists,
-non-reuse is a policy, not an enforced invariant.
+timestamp and checks only the live task store. The nspawn helper now rejects a
+fresh start when a retention record exists for the task ID. The local runner
+has no retention namespace, and a future explicit-ID creation path must still
+reject an ID with a retention record or any retained artifact. Until every
+creation path enforces that check, non-reuse remains a policy as well as a
+partial invariant.
 
 ### 3. Automatic retention deletion
 
@@ -122,8 +124,8 @@ current environment.
   ADRs.
 - The policy prohibits intentional ID reuse, automatic deletion, runtime
   instruction injection, background writes, and external stores. Current
-  enforcement covers live task-store collisions, not collisions with retained
-  artifacts or retention records.
+  enforcement covers live task-store collisions and nspawn fresh starts with a
+  retention record; local creation does not check retained artifacts.
 - The public-release gate depends on an external GitHub runner-group setting;
   this repository cannot complete it.
 - The local audit start/result path is implemented for CLI deletion and

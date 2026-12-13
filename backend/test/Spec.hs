@@ -1304,6 +1304,33 @@ runTests = hspec $ do
         doesFileExist (resumePath workspace "task-3" <> ".lock") `shouldReturn` True
         helperClaimResume actions (rightOrFail (mkTaskId "task-3")) attempt 1 `shouldReturn` Left "workspace_missing"
 
+    it "refuses a fresh start for a retained task id" $
+      withSystemTempDirectory "inner-loop-nspawn-retained-start" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+            task = rightOrFail (mkTaskId "task-2")
+            now = UTCTime (fromGregorian 2026 12 13) 0
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions config
+        createDirectoryIfMissing True (workspace </> "state" </> "retention")
+        BS.writeFile (Retention.retentionPath workspace task)
+          (BL.toStrict (encode (mkRetentionRecord "task-2" 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing)))
+        helperStart actions task "test-prompt" `shouldReturn` Left "task_id_retained"
+        doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
+        removeFile (Retention.retentionPath workspace task)
+        helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
+
     it "keeps a resume start retryable after a retention rejection" $
       withSystemTempDirectory "inner-loop-nspawn-retention-start" $ \directory -> do
         let workspace = directory </> "workspace"

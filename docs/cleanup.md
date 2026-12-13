@@ -206,8 +206,7 @@ failure is reported as an error even when the destructive action completed.
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the
 task from candidates as `deletion_in_progress`, `deletion_recorded`, or
-`deletion_failed`; a malformed record is an inspection error. A record blocks
-resume even when its phase is not terminal. The writer is atomic, and the delete
+`deletion_failed`; a malformed record is an inspection error. A record blocks resume even when its phase is not terminal, and the nspawn helper rejects a fresh start for a task ID with a record. The writer is atomic, and the delete
 command writes records before and after the destructive work.
 
 Exit status is `0` for a completed report, successful deletion or recovery, or
