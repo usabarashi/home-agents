@@ -240,6 +240,8 @@ renderRecord label record =
         <> maybe "-" show (Retention.retentionFinishedAt record)
         <> " error="
         <> maybe "-" T.unpack (Retention.retentionError record)
+        <> " operator_uid="
+        <> maybe "-" show (Retention.retentionOperatorUid record)
     )
 
 phaseText :: Retention.RetentionPhase -> String

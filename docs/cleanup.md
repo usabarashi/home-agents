@@ -49,7 +49,7 @@ inner-loop-cleanup delete \
 ```
 
 `--confirm` must equal `--task`. `--operator` is audit metadata, not
-authentication. Authorization is the operating system's permission to modify
+authentication; the executor also records its effective UID. Authorization is the operating system's permission to modify
 the helper root, so only trusted administrators should have that access. The
 generation is checked again under the exclusive task lock; a changed generation
 refuses the deletion.
