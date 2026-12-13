@@ -66,9 +66,10 @@ authorization headers, full prompts, full model output, or file contents.
 A local file is not a tamper-proof audit trail. It is an implementation boundary
 that can be replaced by an off-host sink later.
 
-Acceptance of this audit policy is a design decision, not authorization for
-production use. Production deletion and recovery remain prohibited until the
-required audit sink and fail-closed audit start are implemented and verified.
+The CLI now writes a local audit start record and refuses destructive work when
+it cannot be persisted. Acceptance remains a design decision, not authorization
+for production use: deployment verification of the audit path and retention is
+still required.
 
 ### 6. Web and instruction surface
 
@@ -125,8 +126,8 @@ current environment.
   artifacts or retention records.
 - The public-release gate depends on an external GitHub runner-group setting;
   this repository cannot complete it.
-- The local audit stream and its fail-closed start record still need
-  implementation.
+- The local audit start/result path is implemented for CLI deletion and
+  recovery; deployment verification and retention pruning remain.
 - Infrastructure-owned ingress authentication and egress isolation remain the
   only open decisions in this set.
 

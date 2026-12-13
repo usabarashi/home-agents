@@ -164,4 +164,4 @@ the first failure in the record and never removes the record during recovery.
 
 ## Acceptance scope (ADR-0027)
 
-Accepted for retention records and resume blocking. The audit sink and fail-closed audit start are separate requirements and are not yet implemented. Production use remains prohibited until that audit path is implemented and verified.
+Accepted for retention records and resume blocking. The CLI audit start/result path is implemented; deployment verification and audit retention remain. Production use remains prohibited until that audit path is verified in the deployment.

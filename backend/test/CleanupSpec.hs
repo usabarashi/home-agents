@@ -6,7 +6,7 @@ import Control.Concurrent (forkFinally, killThread, threadDelay)
 import Control.Exception (IOException, SomeException, bracket, finally, onException, throwIO, try)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Monad (unless, void, when)
-import Data.Aeson (encode)
+import Data.Aeson (eitherDecodeStrict', encode)
 import Data.Bits ((.&.))
 import Data.Char (toLower)
 import Data.Either (isLeft)
@@ -21,6 +21,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), addUTCTime)
+import qualified InnerLoop.Audit as Audit
 import InnerLoop.Cleanup
 import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath, withResumeTaskLock)
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
@@ -35,9 +36,10 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
 import System.Info (os)
 import System.IO.Error (isDoesNotExistError)
+import System.IO (SeekMode (AbsoluteSeek))
 import System.Exit (ExitCode (..))
-import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
-import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
+import System.Posix.IO (LockRequest (Unlock, WriteLock), OpenFileFlags (cloexec, nofollow), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
 import System.Process (ProcessHandle, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
@@ -947,6 +949,165 @@ runSpec = hspec $ do
         report <- scanOrFail root testNow
         cleanupItems report `shouldSatisfy` all ((/= T.pack "bad name") . cleanupTaskId)
 
+  describe "audit events" $ do
+    it "records deletion start and result without task content" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
+            ""
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        events <- readAuditEvents root
+        map Audit.auditResult events `shouldBe` [Audit.AuditStarted, Audit.AuditCompleted]
+        map Audit.auditOperation events `shouldBe` ["delete", "delete"]
+        map Audit.auditTaskId events `shouldBe` [taskIdText task, taskIdText task]
+        map Audit.auditGeneration events `shouldBe` [1, 1]
+        map Audit.auditOperator events `shouldBe` ["audit-operator", "audit-operator"]
+        map Audit.auditReason events `shouldBe` [Nothing, Nothing]
+        bytes <- BS.readFile (Audit.auditLogPath root)
+        BS8.isInfixOf "prompt" bytes `shouldBe` False
+        BS8.isInfixOf "sessionHeader" bytes `shouldBe` False
+        mode <- fileMode <$> getFileStatus (Audit.auditLogPath root)
+        mode .&. 0o777 `shouldBe` 0o600
+
+    it "refuses deletion when the audit path is unsafe" $
+      withStoppedTask $ \root task -> do
+        let target = root </> "outside-audit"
+            marker = target </> "keep"
+            sessions = root </> "sessions"
+        createDirectory target
+        writeFile marker "keep"
+        createDirectoryLink target (root </> "state" </> "audit")
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1", "--apply", "--confirm", T.unpack (taskIdText task), "--operator", "audit-operator"]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit unavailable"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+        readFile marker `shouldReturn` "keep"
+        doesDirectoryExist sessions `shouldReturn` True
+
+    it "refuses an audit file with unsafe permissions" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            auditDir = root </> "state" </> "audit"
+            auditFile = Audit.auditLogPath root
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        writeFile auditFile "\n"
+        setFileMode auditFile 0o644
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit unavailable"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+
+    it "refuses a symlinked audit file" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            target = root </> "audit-target"
+            auditFile = Audit.auditLogPath root
+        createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
+        writeFile target "\n"
+        setFileMode target 0o600
+        createSymbolicLink target auditFile
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit unavailable"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+        readFile target `shouldReturn` "\n"
+
+    it "refuses a hard-linked audit file" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            target = root </> "audit-target"
+            auditFile = Audit.auditLogPath root
+        createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
+        writeFile target "\n"
+        setFileMode target 0o600
+        createLink target auditFile
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit unavailable"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
+    it "refuses deletion while the audit lock is held" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            auditFile = Audit.auditLogPath root
+        createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
+        writeFile auditFile "\n"
+        setFileMode auditFile 0o600
+        fd <- openFd auditFile ReadWrite defaultFileFlags {nofollow = True, cloexec = True}
+        setLock fd (WriteLock, AbsoluteSeek, 0, 0)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
+            ""
+        setLock fd (Unlock, AbsoluteSeek, 0, 0)
+        closeFd fd
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit_busy"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+
+    it "refuses an incomplete audit tail" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            auditFile = Audit.auditLogPath root
+        createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
+        writeFile auditFile "{\"event\":1}"
+        setFileMode auditFile 0o600
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit_corrupt"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+
+    it "records recovery audit events" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        writeRetention root task
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["recover", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "recovery-operator"]
+            ""
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        events <- readAuditEvents root
+        map Audit.auditOperation events `shouldBe` ["recover", "recover"]
+        map Audit.auditResult events `shouldBe` [Audit.AuditStarted, Audit.AuditCompleted]
+        map Audit.auditOperator events `shouldBe` ["recovery-operator", "recovery-operator"]
+
   describe "retention deletion execution" $ do
     it "records Deleted after removing the workspace and session" $
       withStoppedTask $ \root task -> do
@@ -1607,6 +1768,13 @@ waitForFile path = do
 mkRetentionRecord :: Text -> Integer -> UTCTime -> Retention.RetentionPhase -> UTCTime -> Maybe UTCTime -> Text -> Maybe Text -> Maybe Integer -> Retention.RetentionRecord
 mkRetentionRecord task generation stopped phase started finished operatorName err uid =
   Retention.RetentionRecord task generation stopped phase started finished operatorName err uid Nothing
+
+readAuditEvents :: FilePath -> IO [Audit.AuditEvent]
+readAuditEvents root = do
+  bytes <- BS.readFile (Audit.auditLogPath root)
+  case traverse eitherDecodeStrict' (BS8.lines bytes) of
+    Left err -> expectationFailure err >> error "unreachable"
+    Right events -> pure events
 
 testNow :: UTCTime
 testNow = UTCTime (fromGregorian 2026 12 13) 0

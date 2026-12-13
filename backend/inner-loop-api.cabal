@@ -8,6 +8,7 @@ library
   hs-source-dirs: src
   exposed-modules:
       InnerLoop.Types
+      InnerLoop.Audit
       InnerLoop.Config
       InnerLoop.PiSession
       InnerLoop.Container

@@ -28,9 +28,9 @@ summary: candidates=1 skipped=1 errors=no
 
 ## Deletion command
 
-> Production deletion is prohibited until the audit sink and fail-closed
-> audit start required by ADR-0027 are implemented and verified. The current
-> command does not enforce that gate.
+> Production deletion remains prohibited until the local audit path is verified
+> in the deployment. The command writes an audit start record before destructive
+> work and refuses if it cannot persist; a result-record failure exits non-zero.
 
 ```sh
 inner-loop-cleanup delete \
@@ -93,9 +93,9 @@ original_failure_at=... original_failure_operator="bob" original_failure_uid=100
 
 ## Recovery command
 
-> Production recovery is prohibited until the audit sink and fail-closed
-> audit start required by ADR-0027 are implemented and verified. The current
-> command does not enforce that gate.
+> Production recovery remains prohibited until the local audit path is verified
+> in the deployment. The command writes an audit start record before destructive
+> work and refuses if it cannot persist; a result-record failure exits non-zero.
 
 
 ```sh
@@ -197,6 +197,10 @@ with the recovery operator and finish time without replacing the snapshot.
 
 `retentionFinishedAt` is observed after the destructive work completes, or after
 the failure is detected. It is not the eligibility timestamp.
+
+Audit events are appended to `state/audit/audit.jsonl` with mode `0600`. The
+start event must be durable before deletion or recovery begins. A result event
+failure is reported as an error even when the destructive action completed.
 
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the
