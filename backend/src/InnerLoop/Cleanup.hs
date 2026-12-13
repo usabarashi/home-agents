@@ -7,6 +7,7 @@ module InnerLoop.Cleanup
   , DeletionPlan (..)
   , DeletionPreflight (..)
   , preflightDeletionAt
+  , DeletionOutcome (..)
   , deleteRetainedTaskAt
   , scanCleanupAt
   , scanCleanupAtWithHooks
@@ -75,6 +76,11 @@ data DeletionPlan = DeletionPlan
 data DeletionPreflight
   = DeletionReady DeletionPlan
   | DeletionBlocked CleanupItem Bool
+  deriving (Eq, Show)
+
+data DeletionOutcome
+  = DeletionCompleted RetentionRecord
+  | DeletionFailed RetentionRecord
   deriving (Eq, Show)
 
 data FileRead
@@ -210,7 +216,7 @@ preflightDeletionAt root ttlDays now tid
     raw = T.unpack (taskIdText tid)
     blocked (item, hadError) = DeletionBlocked item hadError
 
-deleteRetainedTaskAt :: FilePath -> Int -> UTCTime -> TaskId -> Text -> IO (Either String RetentionRecord)
+deleteRetainedTaskAt :: FilePath -> Int -> UTCTime -> TaskId -> Text -> IO (Either String DeletionOutcome)
 deleteRetainedTaskAt root ttlDays now tid operator
   | T.toLower (taskIdText tid) `elem` ["state", "sessions"] = pure (Left "reserved task id")
   | ttlDays <= 0 = pure (Left "ttl must be positive")
@@ -225,22 +231,22 @@ deleteRetainedTaskAt root ttlDays now tid operator
             Right status
               | not (isDirectory status) -> pure (Left "workspace root is not a directory")
               | otherwise -> do
-                  stateOpened <- try (openFdAt (Just fd) "state" ReadOnly rootFlags) :: IO (Either IOException Fd)
-                  case stateOpened of
-                    Left _ -> pure (Left "state_unreadable")
-                    Right stateFd -> bracket (pure stateFd) closeFd $ \stateHandle -> do
-                      first <- inspectTaskInitial fd now ttlDays tid
-                      case first of
-                        (item, _, Just identity) | cleanupStatus item == CleanupCandidate -> do
-                          locked <- Resume.tryWithResumeTaskWriteLockAt stateHandle (Resume.resumePath root (taskIdText tid) <> ".lock") (taskIdText tid) $ do
-                            second <- inspectTaskWithState fd stateHandle now ttlDays tid
-                            sameIdentity <- sameStateIdentity identity stateHandle
-                            sameState <- sameStateDirectory fd stateHandle
-                            if cleanupCandidateMatches item (fst second) && sameIdentity && sameState
-                              then executeDeletion fd stateHandle tid operator now (fst second)
-                              else pure (Left (reasonOf second))
-                          pure (either Left id locked)
-                        (item, _, _) -> pure (Left (reasonOf (item, False)))
+                  stateResult <- withDirAt fd "state" $ \stateHandle -> do
+                    first <- inspectTaskInitial fd now ttlDays tid
+                    case first of
+                      (item, _, Just identity) | cleanupStatus item == CleanupCandidate -> do
+                        locked <- Resume.tryWithResumeTaskWriteLockAt stateHandle (Resume.resumePath root (taskIdText tid) <> ".lock") (taskIdText tid) $ do
+                          second <- inspectTaskWithState fd stateHandle now ttlDays tid
+                          sameIdentity <- sameStateIdentity identity stateHandle
+                          sameState <- sameStateDirectory fd stateHandle
+                          if cleanupCandidateMatches item (fst second) && sameIdentity && sameState
+                            then executeDeletion fd stateHandle tid operator now (fst second)
+                            else pure (Left (reasonOf second))
+                        pure (either Left id locked)
+                      (item, _, _) -> pure (Left (reasonOf (item, False)))
+                  pure $ case stateResult of
+                    Left reason -> Left (T.unpack reason)
+                    Right value -> value
   where
     raw = T.unpack (taskIdText tid)
     reasonOf (item, _) = case cleanupStatus item of
@@ -275,14 +281,14 @@ deleteRetainedTaskAt root ttlDays now tid operator
                         Right () -> do
                           let deleted = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just startedAt}
                           result <- writeRetentionRecordAt stateFd task deleted
-                          pure $ either Left (const (Right deleted)) result
+                          pure $ either Left (const (Right (DeletionCompleted deleted))) result
         _ -> pure (Left "state_changed")
 
-failDeletion :: Fd -> TaskId -> RetentionRecord -> UTCTime -> IO (Either String RetentionRecord)
+failDeletion :: Fd -> TaskId -> RetentionRecord -> UTCTime -> IO (Either String DeletionOutcome)
 failDeletion stateFd task deleting startedAt = do
   let failed = deleting {retentionPhase = RetentionFailed, retentionFinishedAt = Just startedAt, retentionError = Just "delete_failed"}
   result <- writeRetentionRecordAt stateFd task failed
-  pure $ either Left (const (Right failed)) result
+  pure $ either Left (const (Right (DeletionFailed failed))) result
 
 retentionExclusion :: Text -> Bool
 retentionExclusion reason =

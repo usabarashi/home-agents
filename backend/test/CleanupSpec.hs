@@ -612,7 +612,8 @@ runSpec = hspec $ do
         result <- deleteRetainedTaskAt root 30 testNow task "test-operator"
         case result of
           Left err -> expectationFailure err
-          Right record -> do
+          Right (DeletionFailed record) -> expectationFailure ("unexpected deletion failure: " <> show record)
+          Right (DeletionCompleted record) -> do
             Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
             Retention.retentionTaskId record `shouldBe` taskIdText task
             Retention.retentionGeneration record `shouldBe` 1
@@ -637,7 +638,8 @@ runSpec = hspec $ do
             result <- deleteRetainedTaskAt root 30 testNow task "test-operator" `finally` setFileMode session 0o700
             case result of
               Left err -> expectationFailure err
-              Right record -> do
+              Right (DeletionCompleted record) -> expectationFailure ("unexpected deletion success: " <> show record)
+              Right (DeletionFailed record) -> do
                 Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
                 Retention.retentionError record `shouldBe` Just "delete_failed"
             stored <- Retention.readRetentionRecord root task
@@ -662,7 +664,8 @@ runSpec = hspec $ do
             result <- deleteRetainedTaskAt root 30 testNow task "test-operator" `finally` setFileMode workspace 0o700
             case result of
               Left err -> expectationFailure err
-              Right record -> do
+              Right (DeletionCompleted record) -> expectationFailure ("unexpected deletion success: " <> show record)
+              Right (DeletionFailed record) -> do
                 Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
                 Retention.retentionError record `shouldBe` Just "delete_failed"
             stored <- Retention.readRetentionRecord root task
