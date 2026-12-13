@@ -29,7 +29,7 @@ import qualified InnerLoop.Retention as Retention
 import qualified InnerLoop.SafeDelete as SafeDelete
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
-import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
@@ -1191,13 +1191,13 @@ runSpec = hspec $ do
     it "fails closed when the sessions directory is a symlink" $
       withStoppedTask $ \root task -> do
         let sessions = root </> "sessions"
-            target = root </> "outside-sessions"
-            marker = target </> "keep"
+            targetTask = root </> "outside-sessions" </> T.unpack (taskIdText task)
+            marker = targetTask </> "keep"
             failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
-        createDirectory target
+        createDirectoryIfMissing True targetTask
         writeFile marker "keep"
         removeDirectoryRecursive sessions
-        createDirectoryLink target sessions
+        createDirectoryLink (root </> "outside-sessions") sessions
         writeRetention root task failed
         result <- recoverRetainedTaskAt root 1 task "second"
         case result of
@@ -1206,8 +1206,9 @@ runSpec = hspec $ do
           Right (DeletionFailed record) -> do
             Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
             Retention.retentionOriginalFailure record `shouldBe` Just (Retention.RetentionFailure testNow "first" Nothing (Just "delete_failed"))
-        doesDirectoryExist target `shouldReturn` True
+        doesDirectoryExist targetTask `shouldReturn` True
         readFile marker `shouldReturn` "keep"
+        pathIsSymbolicLink sessions `shouldReturn` True
         stored <- Retention.readRetentionRecord root task
         case stored of
           Right (Just record) -> do
