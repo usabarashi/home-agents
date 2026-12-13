@@ -77,7 +77,10 @@ from its caller, acquires the exclusive task lock, repeats the same revalidation
 as the preflight, writes `Deleting`, removes the workspace and session with the
 FD-relative primitive, fsyncs their parent directories, and then writes
 `Deleted`. A partial deletion writes `Failed` with the fixed `delete_failed`
-code and returns it as `DeletionFailed`, distinct from `DeletionCompleted`. A `Failed` record is not retried automatically.
+code and returns it as `DeletionFailed`, distinct from `DeletionCompleted`.
+`retentionFinishedAt` is the caller-supplied `now` used for eligibility, not a
+separately observed completion time. A future operator CLI should capture a
+distinct finish time if the audit record needs one. A `Failed` record is not retried automatically.
 
 The executor does not define operator authorization, confirmation, fresh-start
 policy for a retained task ID, or `Failed` recovery. Those remain caller and

@@ -139,6 +139,8 @@ A future deletion slice should, at minimum:
 - Which identity should the operator label carry, and for how long should
   records be retained?
 - What exact checks make it safe to remove or replace a `Failed` record?
+- Should the operator-facing command record a distinct completion timestamp for
+  `retentionFinishedAt`, rather than the caller-supplied eligibility time?
 - Should a fresh start with a retained task ID be rejected explicitly?
 - Should API metadata gain a deleted marker so session history can show why its
   artifacts are gone?
