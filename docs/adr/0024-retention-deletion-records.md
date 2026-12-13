@@ -74,13 +74,14 @@ operator-facing deletion command. It implements an internal atomic writer, a
 non-destructive preflight, an FD-relative recursive deletion primitive, and an
 internal executor that composes them under the exclusive task lock. No command
 calls the executor, so deletion is not enabled for operators. The executor must
-remain internal until same-device bind mounts are handled. The preflight
-releases the task lock before returning, so its plan is not a deletion
-authorization. The deletion primitive
-compares device IDs; it does not detect same-device bind mounts, so the future
-caller must enforce that mount-boundary policy. FD-relative deletion does not
-prevent a concurrent rename of the final entry; the exclusive task lock and
-caller-owned coordination remain required. ADR-0023's
+remain internal until authorization, confirmation, fresh-start, and `Failed`
+recovery are defined. The preflight releases the task lock before returning, so
+its plan is not a deletion authorization. The deletion primitive compares device
+IDs and, on Linux, mount IDs from `/proc/self/fdinfo`; a same-device bind mount
+is rejected as `mount_boundary`. An unreadable or malformed mount ID fails closed,
+and Linux never treats a missing mount ID as equal. FD-relative
+deletion does not prevent a concurrent rename of the final entry; the exclusive
+task lock and caller-owned coordination remain required. ADR-0023's
 remaining requirements still apply to that separate change.
 
 A future deletion slice should, at minimum:
