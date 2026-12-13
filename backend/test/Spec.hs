@@ -582,6 +582,14 @@ runTests = hspec $ do
           actions
             { helperStart = \_ _ -> pure (Left "failed")
             }
+        retainedStart =
+          actions
+            { helperStart = \_ _ -> pure (Left "task_id_retained")
+            }
+        unreadableStart =
+          actions
+            { helperStart = \_ _ -> pure (Left "resume_state_unreadable")
+            }
     it "tracks start and destroy by task ID" $ do
       containers <- newMVar Map.empty
       handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
@@ -599,6 +607,10 @@ runTests = hspec $ do
         `shouldReturn` ContainerFailed "already_started"
       handleContainerRequest containers failedStart (StartContainer (rightOrFail (mkTaskId "task-3")) "test-prompt")
         `shouldReturn` ContainerFailed "start_failed"
+      handleContainerRequest containers retainedStart (StartContainer (rightOrFail (mkTaskId "task-4")) "test-prompt")
+        `shouldReturn` ContainerFailed "task_id_retained"
+      handleContainerRequest containers unreadableStart (StartContainer (rightOrFail (mkTaskId "task-5")) "test-prompt")
+        `shouldReturn` ContainerFailed "resume_state_unreadable"
     it "returns wait and stop action results" $ do
       containers <- newMVar Map.empty
       _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
@@ -1303,6 +1315,60 @@ runTests = hspec $ do
         afterDestroy `shouldBe` Right emptyResumeState
         doesFileExist (resumePath workspace "task-3" <> ".lock") `shouldReturn` True
         helperClaimResume actions (rightOrFail (mkTaskId "task-3")) attempt 1 `shouldReturn` Left "workspace_missing"
+
+    it "refuses a fresh start for a retained task id" $
+      withSystemTempDirectory "inner-loop-nspawn-retained-start" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+            task = rightOrFail (mkTaskId "task-2")
+            now = UTCTime (fromGregorian 2026 12 13) 0
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions config
+        createDirectoryIfMissing True (workspace </> "state" </> "retention")
+        BS.writeFile (Retention.retentionPath workspace task)
+          (BL.toStrict (encode (mkRetentionRecord "task-2" 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing)))
+        helperStart actions task "test-prompt" `shouldReturn` Left "task_id_retained"
+        doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
+        removeFile (Retention.retentionPath workspace task)
+        helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
+
+    it "fails closed on an unreadable retention record during a fresh start" $
+      withSystemTempDirectory "inner-loop-nspawn-unreadable-retention" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+            task = rightOrFail (mkTaskId "task-2")
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+            record = Retention.retentionPath workspace task
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions config
+        createDirectoryIfMissing True (workspace </> "state" </> "retention")
+        writeFile record "not json"
+        helperStart actions task "test-prompt" `shouldReturn` Left "resume_state_unreadable"
+        doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
+        readFile record `shouldReturn` "not json"
+        removeFile record
+        helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
 
     it "keeps a resume start retryable after a retention rejection" $
       withSystemTempDirectory "inner-loop-nspawn-retention-start" $ \directory -> do

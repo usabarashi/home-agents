@@ -160,12 +160,16 @@ nspawnActions config = do
   recoverContainers config containers generations
   pure
     HelperActions
-      { helperStart = \tid prompt ->
-          ( (startContainer config containers generations tid prompt `catch` \WorkspaceExists -> pure (Left "workspace_exists"))
-              `catch` \WorkspaceCreateFailed -> pure (Left "workspace_create_failed")
-          )
-            `catch` \WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed")
-            `catch` \InvalidTaskId -> pure (Left "invalid_task_id")
+      { helperStart = \tid prompt -> do
+          blocked <- freshStartBlocked config tid
+          case blocked of
+            Left code -> pure (Left code)
+            Right () ->
+              ( (startContainer config containers generations tid prompt `catch` \WorkspaceExists -> pure (Left "workspace_exists"))
+                  `catch` \WorkspaceCreateFailed -> pure (Left "workspace_create_failed")
+              )
+                `catch` \WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed")
+                `catch` \InvalidTaskId -> pure (Left "invalid_task_id")
       , helperWait = waitContainer containers
       , helperStop = stopContainer config containers
       , helperDestroy = destroyContainer config containers
@@ -176,6 +180,18 @@ nspawnActions config = do
       , helperClaimGate = claimGate
       , helperClaimStatus = claimStatusContainer config
       }
+
+freshStartBlocked :: NspawnConfig -> TaskId -> IO (Either String ())
+freshStartBlocked config tid = do
+  rootIsDirectory <- doesDirectoryExist (nspawnWorkspaceRoot config)
+  if not rootIsDirectory
+    then pure (Right ())
+    else do
+      result <- Retention.readRetentionRecord (nspawnWorkspaceRoot config) tid
+      pure $ case result of
+        Left _ -> Left "resume_state_unreadable"
+        Right Nothing -> Right ()
+        Right (Just _) -> Left "task_id_retained"
 
 reservedContainerId :: String -> Bool
 reservedContainerId value = value == "state" || value == "sessions"
