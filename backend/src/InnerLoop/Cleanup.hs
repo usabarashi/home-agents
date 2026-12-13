@@ -106,14 +106,17 @@ scanCleanupAtWithHooks beforeLock underLock root ttlDays now
     taskEntries parent rootPath = do
       workspace <- listDirectoryAt parent rootPath
       state <- listRelative parent rootPath "state"
+      retention <- listRetention parent rootPath
       sessions <- listRelative parent rootPath "sessions"
       pure $ do
         workspaceNames <- workspace
         stateNames <- state
+        retentionNames <- retention
         sessionNames <- sessions
         let discovered =
               filter taskEntry workspaceNames
                 ++ mapMaybe stateTaskId stateNames
+                ++ mapMaybe retentionTaskId retentionNames
                 ++ mapMaybe sessionTaskId sessionNames
         pure (Set.toAscList (Set.fromList (filter taskEntry discovered)))
     listRelative parent rootPath name = do
@@ -123,10 +126,27 @@ scanCleanupAtWithHooks beforeLock underLock root ttlDays now
         Left reason -> Left (T.unpack reason)
         Right (Left reason) -> Left reason
         Right (Right names) -> Right names
+    listRetention parent rootPath = do
+      result <- withDirAt parent "state" $ \stateFd -> do
+        inner <- withDirAt stateFd "retention" $ \retentionFd ->
+          listDirectoryAt retentionFd (rootPath </> "state" </> "retention")
+        pure $ case inner of
+          Left "missing" -> Right []
+          Left reason -> Left (T.unpack reason)
+          Right (Left reason) -> Left reason
+          Right (Right names) -> Right names
+      pure $ case result of
+        Left "missing" -> Right []
+        Left reason -> Left (T.unpack reason)
+        Right value -> value
     stateTaskId name =
-      case [value | suffix <- [".retention.json", ".resume.json", ".json", ".resume-launch"], Just value <- [T.stripSuffix suffix (T.pack name)]] of
+      case [value | suffix <- [".resume.json", ".json", ".resume-launch"], Just value <- [T.stripSuffix suffix (T.pack name)]] of
         value : _ -> Just (T.unpack value)
         [] -> Nothing
+    retentionTaskId name =
+      case T.stripSuffix ".json" (T.pack name) of
+        Just value -> Just (T.unpack value)
+        Nothing -> Nothing
     sessionTaskId name = Just name
 
 retentionExclusion :: Text -> Bool
@@ -204,8 +224,11 @@ inspectTaskInitialWithoutRetention rootFd now ttlDays tid = do
     Right (value, identity) -> (fst value, snd value, identity)
 
 inspectTaskWithState :: Fd -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
-inspectTaskWithState rootFd stateFd now ttlDays tid =
-  inspectWorkspace rootFd tid (inspectTaskStateFrom rootFd stateFd now ttlDays tid)
+inspectTaskWithState rootFd stateFd now ttlDays tid = do
+  retention <- inspectRetentionAt stateFd tid
+  case retention of
+    Just item -> pure item
+    Nothing -> inspectWorkspace rootFd tid (inspectTaskStateFrom rootFd stateFd now ttlDays tid)
 
 inspectWorkspace :: Fd -> TaskId -> IO (CleanupItem, Bool) -> IO (CleanupItem, Bool)
 inspectWorkspace rootFd tid action = do

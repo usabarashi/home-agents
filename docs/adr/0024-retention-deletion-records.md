@@ -23,7 +23,7 @@ invite a second deletion.
 ## Proposal
 
 Store one record per task at
-`<workspace-root>/state/<task-id>.retention.json`. The record contains the task
+`<workspace-root>/state/retention/<task-id>.json`. The record contains the task
 ID, stopped generation, stopped timestamp, phase, start and finish timestamps,
 operator label, and an optional fixed error code. It never contains prompts,
 session content, logs, or credentials.
@@ -36,8 +36,10 @@ time.
 - `Failed` records the fixed `delete_failed` code and requires manual follow-up.
   The reader rejects unknown codes.
 
-The record lives in the protected state area, outside the workspace and session
-directories that a future deletion would remove. A future writer must be atomic:
+The record lives in a dedicated `state/retention` directory. It is outside the
+workspace and session directories that a future deletion would remove, and its
+filenames cannot collide with launch records for valid task IDs. A future
+writer must be atomic:
 sync a temporary file, rename it, then sync the state and root directories.
 
 The cleanup report excludes any task with a valid record:

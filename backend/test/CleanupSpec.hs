@@ -383,12 +383,14 @@ runSpec = hspec $ do
 
     it "rejects a symlinked retention record" $
       withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
         createSymbolicLink (root </> "missing") (Retention.retentionPath root task)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "state_unreadable"
 
     it "rejects a FIFO retention record without blocking" $
       withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
         createNamedPipe (Retention.retentionPath root task) 0o600
         result <- timeout 5000000 (scanOrFail root testNow)
         case result of
@@ -397,6 +399,7 @@ runSpec = hspec $ do
 
     it "rejects an oversized retention record" $
       withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
         BS.writeFile (Retention.retentionPath root task) (BS.replicate 20000 32)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "state_too_large"
@@ -414,7 +417,9 @@ runSpec = hspec $ do
 
     it "becomes state_changed when a malformed retention record appears before locking" $
       withStoppedTask $ \root task -> do
-        let hook = BS.writeFile (Retention.retentionPath root task) "{"
+        let hook = do
+              createDirectoryIfMissing True (root </> "state" </> "retention")
+              BS.writeFile (Retention.retentionPath root task) "{"
         result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
         case result of
           Left err -> expectationFailure err
@@ -422,8 +427,22 @@ runSpec = hspec $ do
             itemFor task report `shouldSatisfy` excludedBy "state_changed"
             cleanupHadErrors report `shouldBe` True
 
+    it "reports deletion_recorded when a deleted record and workspace removal appear before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = do
+              writeRetention root task
+                (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+              removeDirectoryRecursive (root </> T.unpack (taskIdText task))
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "deletion_recorded"
+            cleanupHadErrors report `shouldBe` False
+
     it "rejects a malformed retention record" $
       withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
         BS.writeFile (Retention.retentionPath root task) "{"
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "invalid_state"
@@ -543,7 +562,8 @@ withHeldTaskLock root task action =
           error "unreachable"
 
 writeRetention :: FilePath -> TaskId -> Retention.RetentionRecord -> IO ()
-writeRetention root task record =
+writeRetention root task record = do
+  createDirectoryIfMissing True (root </> "state" </> "retention")
   BS.writeFile (Retention.retentionPath root task) (BL.toStrict (encode record))
 
 waitForFile :: FilePath -> IO ()

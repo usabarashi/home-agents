@@ -1181,7 +1181,8 @@ runTests = hspec $ do
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
-        let writeRecord phase finished err =
+        let writeRecord phase finished err = do
+              createDirectoryIfMissing True (workspace </> "state" </> "retention")
               BS.writeFile (Retention.retentionPath workspace (rightOrFail (mkTaskId "task-2")))
                 (BL.toStrict (encode (Retention.RetentionRecord "task-2" 1 now phase now finished "test" err)))
             blocks = do
@@ -1199,6 +1200,33 @@ runTests = hspec $ do
         helperResumeStatus actions runnerTaskId `shouldReturn` Left "resume_state_unreadable"
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "resume_state_unreadable"
         helperFenceResume actions runnerTaskId attempt `shouldReturn` Left "resume_state_unreadable"
+
+    it "keeps retention records outside the launch-record namespace" $
+      withSystemTempDirectory "inner-loop-nspawn-retention-name" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+            task = rightOrFail (mkTaskId "task-2")
+            other = "task-2.retention" :: T.Text
+            now = UTCTime (fromGregorian 2026 12 13) 0
+            record = Retention.RetentionRecord (taskIdText task) 1 now Retention.RetentionDeleting now Nothing "test" Nothing
+        createDirectoryIfMissing True (workspace </> "state" </> "retention")
+        writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
+        callProcess "chmod" ["755", script]
+        BS.writeFile (Retention.retentionPath workspace task) (BL.toStrict (encode record))
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions (rightOrFail (mkTaskId other)) "test-prompt" `shouldReturn` Right (T.unpack other)
+        waitForFile (workspace </> T.unpack other </> ".ready")
+        helperStop actions (T.unpack other) `shouldReturn` Right ()
+        helperDestroy actions (T.unpack other) `shouldReturn` Right ()
+        doesFileExist (Retention.retentionPath workspace task) `shouldReturn` True
 
     it "does not transition resume state when the retention guard blocks" $
       withSystemTempDirectory "inner-loop-nspawn-retention-guard" $ \directory -> do

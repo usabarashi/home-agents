@@ -54,7 +54,7 @@ maxRetentionBytes :: Int
 maxRetentionBytes = 16384
 
 retentionPath :: FilePath -> TaskId -> FilePath
-retentionPath root taskId = root </> "state" </> unpack (taskIdText taskId) <> ".retention.json"
+retentionPath root taskId = root </> "state" </> "retention" </> unpack (taskIdText taskId) <> ".json"
 
 fileFlags :: OpenFileFlags
 fileFlags = defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}
@@ -71,8 +71,19 @@ readRetentionRecord root taskId = mask $ \restore -> do
       pure $ either (const (Left "state_unreadable")) id result
 
 readRetentionRecordAt :: Fd -> TaskId -> IO (Either String (Maybe RetentionRecord))
-readRetentionRecordAt stateFd taskId = mask $ \_ -> do
-  opened <- try (openFdAt (Just stateFd) name ReadOnly fileFlags) :: IO (Either IOException Fd)
+readRetentionRecordAt stateFd taskId = mask $ \restore -> do
+  opened <- try (openFdAt (Just stateFd) "retention" ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+  case opened of
+    Left err
+      | isDoesNotExistError err -> pure (Right Nothing)
+      | otherwise -> pure (Left "state_unreadable")
+    Right retentionFd -> do
+      result <- try (bracket (pure retentionFd) closeFd (\fd -> restore (readRecordIn fd taskId))) :: IO (Either IOException (Either String (Maybe RetentionRecord)))
+      pure $ either (const (Left "state_unreadable")) id result
+
+readRecordIn :: Fd -> TaskId -> IO (Either String (Maybe RetentionRecord))
+readRecordIn retentionFd taskId = mask $ \_ -> do
+  opened <- try (openFdAt (Just retentionFd) name ReadOnly fileFlags) :: IO (Either IOException Fd)
   case opened of
     Left err
       | isDoesNotExistError err -> pure (Right Nothing)
@@ -100,7 +111,7 @@ readRetentionRecordAt stateFd taskId = mask $ \_ -> do
                             | retentionTaskId record /= taskIdText taskId -> Left "inconsistent_state"
                             | otherwise -> Right (Just record)
   where
-    name = unpack (taskIdText taskId) <> ".retention.json"
+    name = unpack (taskIdText taskId) <> ".json"
 
 blocksResume :: RetentionRecord -> Bool
 blocksResume _ = True
