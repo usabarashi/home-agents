@@ -125,6 +125,32 @@ runSpec = hspec $ do
         err `shouldContain` "--confirm is required"
         doesDirectoryExist (root </> rawTask) `shouldReturn` True
 
+    it "does not consume --apply as the operator value" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--operator", "--apply", "--apply", "--confirm", rawTask]
+            ""
+        code `shouldBe` ExitFailure 2
+        err `shouldContain` "--operator requires a value"
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
+    it "does not consume --apply as the confirm value" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--operator", "test-operator", "--confirm", "--apply"]
+            ""
+        code `shouldBe` ExitFailure 2
+        err `shouldContain` "--confirm requires a value"
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
     it "rejects an empty operator label" $
       withStoppedTask $ \root task -> do
         let rawTask = T.unpack (taskIdText task)
@@ -876,6 +902,28 @@ runSpec = hspec $ do
         deleteRetainedTaskAt root 30 (Just 2) testNow task "test-operator" `shouldReturn` Left "generation_mismatch"
         Retention.readRetentionRecord root task `shouldReturn` Right Nothing
         doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        BS.readFile session `shouldReturn` beforeBytes
+
+    it "rejects a generation change between inspections" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            session = root </> "sessions" </> rawTask </> "session.jsonl"
+        beforeBytes <- BS.readFile session
+        result <-
+          deleteRetainedTaskAtWithHook
+            ( do
+                BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedStateAt (addUTCTime (-31 * 86400) testNow) task 2))
+                State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 2)
+            )
+            root
+            30
+            (Just 1)
+            testNow
+            task
+            "test-operator"
+        result `shouldBe` Left "generation_mismatch"
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
         BS.readFile session `shouldReturn` beforeBytes
 
   describe "mount id parsing" $ do

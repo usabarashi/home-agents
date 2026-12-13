@@ -9,6 +9,7 @@ module InnerLoop.Cleanup
   , preflightDeletionAt
   , DeletionOutcome (..)
   , deleteRetainedTaskAt
+  , deleteRetainedTaskAtWithHook
   , scanCleanupAt
   , scanCleanupAtWithHooks
   , cleanupCandidateMatches
@@ -217,7 +218,10 @@ preflightDeletionAt root ttlDays now tid
     blocked (item, hadError) = DeletionBlocked item hadError
 
 deleteRetainedTaskAt :: FilePath -> Int -> Maybe Integer -> UTCTime -> TaskId -> Text -> IO (Either String DeletionOutcome)
-deleteRetainedTaskAt root ttlDays expectedGeneration now tid operator
+deleteRetainedTaskAt = deleteRetainedTaskAtWithHook (pure ())
+
+deleteRetainedTaskAtWithHook :: IO () -> FilePath -> Int -> Maybe Integer -> UTCTime -> TaskId -> Text -> IO (Either String DeletionOutcome)
+deleteRetainedTaskAtWithHook beforeLock root ttlDays expectedGeneration now tid operator
   | T.toLower (taskIdText tid) `elem` ["state", "sessions"] = pure (Left "reserved task id")
   | ttlDays <= 0 = pure (Left "ttl must be positive")
   | maybe False (< 1) expectedGeneration = pure (Left "generation must be positive")
@@ -234,13 +238,14 @@ deleteRetainedTaskAt root ttlDays expectedGeneration now tid operator
               | otherwise -> do
                   stateResult <- withDirAt fd "state" $ \stateHandle -> do
                     first <- inspectTaskInitial fd now ttlDays tid
+                    beforeLock
                     case first of
                       (item, _, Just identity) | cleanupStatus item == CleanupCandidate -> do
                         locked <- Resume.tryWithResumeTaskWriteLockAt stateHandle (Resume.resumePath root (taskIdText tid) <> ".lock") (taskIdText tid) $ do
                           second <- inspectTaskWithState fd stateHandle now ttlDays tid
                           sameIdentity <- sameStateIdentity identity stateHandle
                           sameState <- sameStateDirectory fd stateHandle
-                          let generationMatches = maybe True (\expected -> cleanupGeneration item == Just expected) expectedGeneration
+                          let generationMatches = maybe True (\expected -> cleanupGeneration (fst second) == Just expected) expectedGeneration
                           if cleanupCandidateMatches item (fst second) && sameIdentity && sameState && generationMatches
                             then executeDeletion fd stateHandle tid operator now (fst second)
                             else pure (Left (if generationMatches then reasonOf second else "generation_mismatch"))

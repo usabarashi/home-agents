@@ -69,8 +69,8 @@ manual. None of these choices authorizes bulk, automatic, or forced deletion.
 
 - An operator can delete one explicitly named, old, stopped task after a
   preflight review.
-- A race between the preflight and deletion surfaces as a refusal, not as a
-  deletion of changed evidence.
+- A generation change between preflight and deletion causes refusal.
+  Eligibility is re-evaluated under the exclusive task lock.
 - A `Failed` record continues to block resume and requires manual follow-up.
 - The audit record contains a caller-supplied operator label and a measured
   finish time, but not the executing UID.
@@ -82,8 +82,8 @@ manual. None of these choices authorizes bulk, automatic, or forced deletion.
 - Should the audit record capture the executing UID in addition to the operator
   label?
 - Should `Failed` recovery become a dedicated command with its own checks?
-- Should a future create path that accepts an explicit task ID be rejected
-  before it can collide with a retention record?
+- How should a future creation path accepting explicit task IDs enforce the
+  retention-record exclusion?
 - What audit sink and retention period should apply to deletion actions?
 
 ## References

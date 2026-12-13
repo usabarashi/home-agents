@@ -3,6 +3,7 @@
 module Main (main) where
 
 import Control.Monad (forM_)
+import Data.List (isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
@@ -108,9 +109,11 @@ parseDelete envRoot = go envRoot 30 False False Nothing Nothing Nothing Nothing 
           _ -> Left "--generation must be a positive integer"
     go root ttl rootSet ttlSet task generation operator confirm apply ("--operator" : value : rest)
       | Just _ <- operator = Left "--operator specified more than once"
+      | "--" `isPrefixOf` value = Left "--operator requires a value"
       | otherwise = go root ttl rootSet ttlSet task generation (Just (T.pack value)) confirm apply rest
     go root ttl rootSet ttlSet task generation operator confirm apply ("--confirm" : value : rest)
       | Just _ <- confirm = Left "--confirm specified more than once"
+      | "--" `isPrefixOf` value = Left "--confirm requires a value"
       | otherwise = go root ttl rootSet ttlSet task generation operator (Just (T.pack value)) apply rest
     go root ttl rootSet ttlSet task generation operator confirm apply ("--apply" : rest)
       | apply = Left "--apply specified more than once"
