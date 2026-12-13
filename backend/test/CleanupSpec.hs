@@ -7,6 +7,7 @@ import Control.Exception (IOException, SomeException, bracket, onException, thro
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Monad (unless, void, when)
 import Data.Aeson (encode)
+import Data.Bits ((.&.))
 import Data.Either (isLeft)
 import Data.Maybe (isNothing)
 import qualified Data.ByteString as BS
@@ -23,12 +24,12 @@ import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import qualified InnerLoop.Retention as Retention
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
-import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
 import System.Exit (ExitCode (..))
-import System.Posix.Files (createNamedPipe, createSymbolicLink)
+import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus)
 import System.Process (ProcessHandle, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Test.Hspec
@@ -344,6 +345,75 @@ runSpec = hspec $ do
         writeRetention root task record
         stored <- Retention.readRetentionRecord root task
         stored `shouldBe` Right (Just record)
+
+    it "writes and replaces a retention record atomically" $
+      withStoppedTask $ \root task -> do
+        let deleting = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+            deleted = deleting
+              { Retention.retentionPhase = Retention.RetentionDeleted
+              , Retention.retentionFinishedAt = Just testNow
+              }
+        Retention.writeRetentionRecord root task deleting `shouldReturn` Right ()
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just deleting)
+        Retention.writeRetentionRecord root task deleted `shouldReturn` Right ()
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just deleted)
+        listDirectory (root </> "state" </> "retention")
+          `shouldReturn` [T.unpack (taskIdText task) <> ".json"]
+        mode <- fileMode <$> getFileStatus (Retention.retentionPath root task)
+        mode .&. 0o777 `shouldBe` 0o600
+
+    it "rejects a mismatched or invalid retention record without replacing the stored record" $
+      withStoppedTask $ \root task -> do
+        let stored = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+            mismatched = stored {Retention.retentionTaskId = "task-other"}
+            invalid = stored {Retention.retentionPhase = Retention.RetentionDeleted}
+        Retention.writeRetentionRecord root task stored `shouldReturn` Right ()
+        Retention.writeRetentionRecord root task mismatched `shouldReturn` Left "inconsistent_state"
+        Retention.writeRetentionRecord root task invalid `shouldReturn` Left "invalid_state"
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just stored)
+
+    it "removes the temporary file when the final rename fails" $
+      withStoppedTask $ \root task -> do
+        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+            target = Retention.retentionPath root task
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        createDirectory target
+        Retention.writeRetentionRecord root task record `shouldReturn` Left "state_unwritable"
+        listDirectory (root </> "state" </> "retention")
+          `shouldReturn` [T.unpack (taskIdText task) <> ".json"]
+
+    it "rejects an oversized retention record before writing" $
+      withStoppedTask $ \root task -> do
+        let oversized = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing (T.replicate 20000 "a") Nothing
+        Retention.writeRetentionRecord root task oversized `shouldReturn` Left "state_too_large"
+        doesFileExist (Retention.retentionPath root task) `shouldReturn` False
+
+    it "refuses to write through a symlinked retention namespace" $
+      withStoppedTask $ \root task -> do
+        let target = root </> "state" </> "retention-target"
+            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+        createDirectory target
+        createDirectoryLink target (root </> "state" </> "retention")
+        Retention.writeRetentionRecord root task record `shouldReturn` Left "state_unreadable"
+        doesFileExist (target </> T.unpack (taskIdText task) <> ".json") `shouldReturn` False
+
+    it "refuses a regular-file retention namespace" $
+      withStoppedTask $ \root task -> do
+        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+        writeFile (root </> "state" </> "retention") "keep"
+        Retention.writeRetentionRecord root task record `shouldReturn` Left "unsafe_file_type"
+        readFile (root </> "state" </> "retention") `shouldReturn` "keep"
+
+    it "replaces a symlinked retention record without following it" $
+      withStoppedTask $ \root task -> do
+        let target = root </> "retention-target"
+            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        writeFile target "keep"
+        createSymbolicLink target (Retention.retentionPath root task)
+        Retention.writeRetentionRecord root task record `shouldReturn` Right ()
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just record)
+        readFile target `shouldReturn` "keep"
 
     it "excludes a task with a deleting retention record" $
       withStoppedTask $ \root task -> do

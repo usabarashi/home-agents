@@ -51,8 +51,8 @@ The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the
 task from candidates as `deletion_in_progress`, `deletion_recorded`, or
 `deletion_failed`; a malformed record is an inspection error. A record blocks
-resume even when its phase is not terminal. Writing records and deleting
-artifacts are not enabled in this slice (ADR-0024).
+resume even when its phase is not terminal. An internal atomic writer exists for tests and future use; no command
+writes records and deleting artifacts is not enabled in this slice (ADR-0024).
 
 Exit status is `0` for a completed report, `1` for inspection errors, and `2` for
 usage errors.
