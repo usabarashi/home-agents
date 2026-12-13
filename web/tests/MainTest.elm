@@ -428,6 +428,7 @@ suite =
                         [ \_ -> page |> Query.has [ Selector.id "create-timeout" ]
                         , \_ -> page |> Query.hasNot [ Selector.id "create-cpu" ]
                         , \_ -> page |> Query.hasNot [ Selector.id "create-memory" ]
+                        , \_ -> page |> Query.has [ Selector.text "Enter 1-86400 seconds, or leave blank for the server default." ]
                         , \_ -> page |> Query.has [ Selector.text "CPU and memory overrides are not applied by the runner." ]
                         ]
                         ()
@@ -462,6 +463,45 @@ suite =
                         , \_ -> Expect.equal False (rejected "   ")
                         ]
                         ()
+            , test "accepts boundary timeout values into review" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        reviewed value =
+                            Main.update Main.ReviewCreate { base | createTimeout = value }
+                                |> Tuple.first
+                                |> .createStatus
+                                |> (==) Main.CreateReview
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True (reviewed "1")
+                        , \_ -> Expect.equal True (reviewed "86400")
+                        , \_ -> Expect.equal True (reviewed "   ")
+                        ]
+                        ()
+            , test "clearing the timeout after review removes resources" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate { base | createTimeout = "600" }
+
+                        ( editing, _ ) =
+                            Main.update (Main.CreateTimeoutChanged "") reviewing
+
+                        ( rereviewing, _ ) =
+                            Main.update Main.ReviewCreate editing
+
+                        ( _, request ) =
+                            Main.confirmCreate rereviewing
+                    in
+                    Expect.equal
+                        (Just { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing })
+                        request
             , test "reviews resource overrides" <|
                 \_ ->
                     let
@@ -640,8 +680,11 @@ suite =
                         base =
                             modelForCreate "do work"
 
+                        baseWithTimeout =
+                            { base | createTimeout = "600" }
+
                         ( reviewing, _ ) =
-                            Main.update Main.ReviewCreate base
+                            Main.update Main.ReviewCreate baseWithTimeout
 
                         ( pending, _ ) =
                             Main.update Main.ConfirmCreate reviewing
@@ -651,6 +694,7 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal (Main.CreateAccepted "task-new") accepted.createStatus
+                        , \_ -> Expect.equal "" accepted.createTimeout
                         , \_ ->
                             case accepted.status of
                                 Main.Loading "task-new" _ ->

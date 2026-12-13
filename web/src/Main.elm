@@ -211,6 +211,7 @@ update msg model =
                                 , createPrompt = ""
                                 , createRepository = ""
                                 , createModel = ""
+                                , createTimeout = ""
                             }
                             accepted.taskId
 
@@ -1246,6 +1247,7 @@ viewCreateForm model =
             , placeholder "server default"
             ]
             []
+        , p [ class "hint" ] [ text ("Enter 1-" ++ String.fromInt maxResourceValue ++ " seconds, or leave blank for the server default.") ]
         , p [ class "hint" ] [ text "CPU and memory overrides are not applied by the runner." ]
         , case model.createStatus of
             CreateFailed error ->
