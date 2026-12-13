@@ -128,9 +128,10 @@ error. The first failure's operator, UID, time, and error are preserved in
 recovery writes `Failed` again and remains blocking.
 
 Recovery never removes the retention record, so resume stays blocked during and
-after a failed attempt. It does not perform a fresh eligibility check; the
-record and its generation are the authorization. It is not automatic, bulk, or
-forced.
+after a failed attempt. It revalidates the current launch and resume state
+against the record's task, generation, and stopped timestamp; missing state,
+a different generation, a pending stop, or an active claim refuses recovery.
+It does not perform a full TTL re-check. It is not automatic, bulk, or forced.
 
 ## Safety boundary
 
