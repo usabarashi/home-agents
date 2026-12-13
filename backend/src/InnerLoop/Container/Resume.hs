@@ -46,7 +46,7 @@ import Data.Time.Clock (UTCTime)
 import GHC.Generics (Generic)
 import InnerLoop.Container.State (ensureStateDirectory)
 import System.Directory (doesFileExist, removeFile, renameFile)
-import System.FilePath (takeFileName, (</>))
+import System.FilePath (normalise, takeFileName, (</>))
 import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush)
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
 import System.IO.Unsafe (unsafePerformIO)
@@ -292,12 +292,13 @@ resumeLocks = unsafePerformIO (newMVar Map.empty)
 
 tryWithResumeTaskReadLockAt :: Fd -> FilePath -> Text -> IO a -> IO (Either String a)
 tryWithResumeTaskReadLockAt stateFd key taskId action = mask $ \restore -> do
+  let normalizedKey = normalise key
   gate <- modifyMVar resumeLocks $ \locks ->
-    case Map.lookup key locks of
+    case Map.lookup normalizedKey locks of
       Just value -> pure (locks, value)
       Nothing -> do
         value <- newMVar ()
-        pure (Map.insert key value locks, value)
+        pure (Map.insert normalizedKey value locks, value)
   taken <- tryTakeMVar gate
   case taken of
     Nothing -> pure (Left "lock_busy")
@@ -336,7 +337,7 @@ withResumeTaskLockWith root taskId onContention action = do
   withMVar gate $ \_ ->
     bracket acquire release (const action)
   where
-    path = resumePath root taskId <> ".lock"
+    path = normalise (resumePath root taskId <> ".lock")
     acquire = do
       ensureStateDirectory root
       fd <- openFd path ReadWrite defaultFileFlags {creat = Just 0o600}

@@ -268,6 +268,16 @@ runSpec = hspec $ do
         cleanupHadErrors report `shouldBe` True
         putMVar release ()
 
+    it "shares the in-process gate across root spellings" $
+      withStoppedTask $ \root task -> do
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        _ <- forkIO $ withResumeTaskLock root (taskIdText task) (putMVar entered () >> takeMVar release)
+        takeMVar entered
+        report <- scanOrFail (root <> "/") testNow
+        itemFor task report `shouldSatisfy` excludedBy "lock_busy"
+        putMVar release ()
+
     it "observes cross-process lock contention" $
       withStoppedTask $ \root task -> do
         exe <- getExecutablePath
