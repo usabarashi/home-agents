@@ -2,8 +2,13 @@
 
 module Main (main) where
 
+import Control.Concurrent (forkFinally, killThread, threadDelay)
+import Control.Exception (IOException, SomeException, bracket, onException, throwIO, try)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import Control.Monad (unless, void, when)
 import Data.Aeson (encode)
 import Data.Either (isLeft)
+import Data.Maybe (isNothing)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
@@ -13,21 +18,29 @@ import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), addUTCTime)
 import InnerLoop.Cleanup
-import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath)
+import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath, withResumeTaskLock)
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, getModificationTime, removeDirectoryRecursive, removeFile, setModificationTime)
-import System.FilePath ((</>))
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
+import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import System.Environment (getArgs, getExecutablePath)
 import System.Exit (ExitCode (..))
-import System.Posix.Files (createNamedPipe)
-import System.Process (readProcessWithExitCode)
+import System.Posix.Files (createNamedPipe, createSymbolicLink)
+import System.Process (ProcessHandle, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Test.Hspec
 
 main :: IO ()
-main = hspec $ do
+main = do
+  args <- getArgs
+  case args of
+    ["--hold-lock", root, task] -> holdLock root task
+    _ -> runSpec
+
+runSpec :: IO ()
+runSpec = hspec $ do
   describe "cleanup command" $ do
     it "rejects --apply" $ do
       (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--apply"] ""
@@ -45,6 +58,54 @@ main = hspec $ do
       err `shouldContain` "absolute"
 
   describe "cleanup dry-run scan" $ do
+    it "requires the same generation and stop timestamp for revalidation" $ do
+      let first = CleanupItem "task-1" (Just 1) (Just testNow) CleanupCandidate
+      cleanupCandidateMatches first first `shouldBe` True
+      cleanupCandidateMatches first first {cleanupGeneration = Just 2} `shouldBe` False
+      cleanupCandidateMatches first first {cleanupStateModified = Just (addUTCTime 1 testNow)} `shouldBe` False
+
+    it "detects a state-directory replacement before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = do
+              let oldState = root </> "state-old"
+                  newState = root </> "state"
+              renameDirectory (root </> "state") oldState
+              createDirectory newState
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".json") (newState </> T.unpack (taskIdText task) <> ".json")
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".resume.json") (newState </> T.unpack (taskIdText task) <> ".resume.json")
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "state_changed"
+            cleanupHadErrors report `shouldBe` True
+
+    it "detects a state-directory replacement under the lock" $
+      withStoppedTask $ \root task -> do
+        let hook = do
+              let oldState = root </> "state-old"
+                  newState = root </> "state"
+              renameDirectory (root </> "state") oldState
+              createDirectory newState
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".json") (newState </> T.unpack (taskIdText task) <> ".json")
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".resume.json") (newState </> T.unpack (taskIdText task) <> ".resume.json")
+        result <- scanCleanupAtWithHooks (pure ()) hook root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "state_changed"
+            cleanupHadErrors report `shouldBe` True
+
+    it "does not report a candidate that changes during revalidation" $
+      withStoppedTask $ \root task -> do
+        let hook = BL.writeFile (resumePath root (taskIdText task)) (encode emptyResumeState)
+        result <- scanCleanupAtWithHooks (pure ()) hook root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "state_changed"
+            cleanupHadErrors report `shouldBe` True
+
     it "reports an old stopped task as a candidate" $
       withStoppedTask $ \root task -> do
         now <- pure testNow
@@ -196,6 +257,77 @@ main = hspec $ do
           Just (Right report) -> itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
           _ -> expectationFailure ("scan did not finish safely: " <> show result)
 
+    it "excludes a candidate while the task lock is held" $
+      withStoppedTask $ \root task -> do
+        withHeldTaskLock root task $ do
+          report <- scanOrFail root testNow
+          itemFor task report `shouldSatisfy` excludedBy "lock_busy"
+          cleanupHadErrors report `shouldBe` True
+
+    it "shares the in-process gate across symlinked and real roots" $
+      withStoppedTask $ \root task -> do
+        cwd <- getCurrentDirectory
+        let linkRoot = cwd </> ("inner-loop-cleanup-link-" <> takeFileName root)
+        bracket
+          (createDirectoryLink root linkRoot >> pure linkRoot)
+          removeFile
+          (\linkedRoot -> withHeldTaskLock linkedRoot task $ do
+             report <- scanOrFail root testNow
+             itemFor task report `shouldSatisfy` excludedBy "lock_busy")
+
+    it "observes cross-process lock contention" $
+      withStoppedTask $ \root task -> do
+        exe <- getExecutablePath
+        bracket
+          (createProcess (proc exe ["--hold-lock", root, T.unpack (taskIdText task)]))
+          cleanupChild
+          (\(_, _, _, child) -> do
+             ready <- timeout 5000000 (waitForFile (root </> "lock-ready"))
+             ready `shouldBe` Just ()
+             scanned <- timeout 5000000 (scanOrFail root testNow)
+             case scanned of
+               Nothing -> expectationFailure "cleanup scan blocked on the lock"
+               Just report -> itemFor task report `shouldSatisfy` excludedBy "lock_busy"
+             writeFile (root </> "lock-release") ""
+             exitCode <- timeout 5000000 (waitForProcess child)
+             exitCode `shouldBe` Just ExitSuccess)
+
+    it "rejects a symlink lock as unsafe" $
+      withStoppedTask $ \root task -> do
+        let lockPath = resumePath root (taskIdText task) <> ".lock"
+            target = resumePath root (taskIdText task)
+        removeFile lockPath
+        createSymbolicLink target lockPath
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "lock_unsafe"
+        cleanupHadErrors report `shouldBe` True
+
+    it "refuses a FIFO write lock" $
+      withStoppedTask $ \root task -> do
+        removeFile (resumePath root (taskIdText task) <> ".lock")
+        createNamedPipe (resumePath root (taskIdText task) <> ".lock") 0o600
+        result <- try (withResumeTaskLock root (taskIdText task) (pure ())) :: IO (Either IOException ())
+        result `shouldSatisfy` isLeft
+
+    it "rejects a FIFO lock without blocking" $
+      withStoppedTask $ \root task -> do
+        removeFile (resumePath root (taskIdText task) <> ".lock")
+        createNamedPipe (resumePath root (taskIdText task) <> ".lock") 0o600
+        result <- timeout 2000000 (scanCleanupAt root 30 testNow)
+        case result of
+          Just (Right report) -> do
+            itemFor task report `shouldSatisfy` excludedBy "lock_unsafe"
+            cleanupHadErrors report `shouldBe` True
+          _ -> expectationFailure ("lock scan did not finish safely: " <> show result)
+
+    it "excludes a candidate when the task lock is missing" $
+      withStoppedTask $ \root task -> do
+        removeFile (resumePath root (taskIdText task) <> ".lock")
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "lock_missing"
+        cleanupHadErrors report `shouldBe` True
+        doesFileExist (resumePath root (taskIdText task) <> ".lock") `shouldReturn` False
+
     it "treats legacy state without a stopped-at key as missing evidence" $
       withStoppedTask $ \root task -> do
         writeFile (resumePath root (taskIdText task)) "{\"resumeCurrentGeneration\":1,\"resumeStoppedGeneration\":1,\"resumeClaims\":{},\"resumeFences\":[]}"
@@ -247,6 +379,60 @@ main = hspec $ do
         report <- scanOrFail root testNow
         cleanupItems report `shouldSatisfy` all ((/= T.pack "bad name") . cleanupTaskId)
 
+holdLock :: FilePath -> FilePath -> IO ()
+holdLock root task = withResumeTaskLock root (T.pack task) $ do
+  writeFile (root </> "lock-ready") ""
+  waitForFile (root </> "lock-release")
+
+cleanupChild :: (a, b, c, ProcessHandle) -> IO ()
+cleanupChild (_, _, _, child) = do
+  code <- getProcessExitCode child
+  when (isNothing code) (terminateProcess child >> void (waitForProcess child))
+
+withHeldTaskLock :: FilePath -> TaskId -> IO a -> IO a
+withHeldTaskLock root task action =
+  bracket acquire release (const action)
+  where
+    acquire = do
+      entered <- newEmptyMVar :: IO (MVar (Either SomeException ()))
+      releaseVar <- newEmptyMVar
+      done <- newEmptyMVar :: IO (MVar (Either SomeException ()))
+      worker <- forkFinally
+        (withResumeTaskLock root (taskIdText task) (putMVar entered (Right ()) >> takeMVar releaseVar))
+        (\result -> do
+           putMVar done result
+           case result of
+             Left err -> void (tryPutMVar entered (Left err))
+             Right () -> pure ())
+      let cleanupWorker = do
+            killThread worker
+            putMVar releaseVar ()
+            void (timeout 5000000 (readMVar done))
+      ready <- timeout 5000000 (takeMVar entered) `onException` cleanupWorker
+      case ready of
+        Nothing -> do
+          cleanupWorker
+          expectationFailure "lock holder did not start"
+          error "unreachable"
+        Just (Left err) -> cleanupWorker >> throwIO err
+        Just (Right ()) -> pure (releaseVar, done, worker)
+    release (releaseVar, done, worker) = do
+      putMVar releaseVar ()
+      finished <- timeout 5000000 (readMVar done)
+      case finished of
+        Just (Right ()) -> pure ()
+        Just (Left err) -> throwIO err
+        Nothing -> do
+          killThread worker
+          _ <- timeout 5000000 (readMVar done)
+          expectationFailure "lock holder did not finish"
+          error "unreachable"
+
+waitForFile :: FilePath -> IO ()
+waitForFile path = do
+  exists <- doesFileExist path
+  unless exists (threadDelay 10000 >> waitForFile path)
+
 testNow :: UTCTime
 testNow = UTCTime (fromGregorian 2026 12 13) 0
 
@@ -264,6 +450,7 @@ withStoppedTaskAt modified action =
     createDirectoryIfMissing True (root </> "state")
     State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 1)
     BL.writeFile (resumePath root (taskIdText task)) (encode (stoppedStateAt modified task 1))
+    writeFile (resumePath root (taskIdText task) <> ".lock") ""
     action root task
 
 launchRecord :: TaskId -> Integer -> LaunchRecord
