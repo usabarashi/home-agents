@@ -582,6 +582,14 @@ runTests = hspec $ do
           actions
             { helperStart = \_ _ -> pure (Left "failed")
             }
+        retainedStart =
+          actions
+            { helperStart = \_ _ -> pure (Left "task_id_retained")
+            }
+        unreadableStart =
+          actions
+            { helperStart = \_ _ -> pure (Left "resume_state_unreadable")
+            }
     it "tracks start and destroy by task ID" $ do
       containers <- newMVar Map.empty
       handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
@@ -599,6 +607,10 @@ runTests = hspec $ do
         `shouldReturn` ContainerFailed "already_started"
       handleContainerRequest containers failedStart (StartContainer (rightOrFail (mkTaskId "task-3")) "test-prompt")
         `shouldReturn` ContainerFailed "start_failed"
+      handleContainerRequest containers retainedStart (StartContainer (rightOrFail (mkTaskId "task-4")) "test-prompt")
+        `shouldReturn` ContainerFailed "task_id_retained"
+      handleContainerRequest containers unreadableStart (StartContainer (rightOrFail (mkTaskId "task-5")) "test-prompt")
+        `shouldReturn` ContainerFailed "resume_state_unreadable"
     it "returns wait and stop action results" $ do
       containers <- newMVar Map.empty
       _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")

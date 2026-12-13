@@ -139,7 +139,7 @@ handleContainerRequest containers actions request =
           result <- restore (helperStart actions tid prompt)
           case result of
             Left code
-              | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id", "not_ready"] ->
+              | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id", "not_ready", "task_id_retained", "resume_state_unreadable"] ->
                   finishStart tid (ContainerFailed code)
             Left _ -> finishStart tid (ContainerFailed "start_failed")
             Right containerId ->
