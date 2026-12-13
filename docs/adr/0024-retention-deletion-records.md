@@ -6,7 +6,8 @@
 - Deciders: User (on acceptance)
 
 > This ADR prepares a deletion path. It does not enable deletion and does not
-> authorize `--apply`.
+> authorize `--apply`. ADR-0025 adds the operator-facing single-task command
+> on top of this foundation.
 
 ## Context
 
@@ -69,13 +70,17 @@ or unreadable record blocks resume with `resume_state_unreadable`.
 
 ## Deliberately not enabled
 
+This section records what the ADR-0024 slice did not enable. ADR-0025 adds the
+operator-facing single-task command; automatic TTL deletion, bulk deletion,
+forced deletion, and `Failed` recovery remain disabled.
+
 This ADR does not add a writer command, `--apply`, automatic TTL deletion, or an
 operator-facing deletion command. It implements an internal atomic writer, a
 non-destructive preflight, an FD-relative recursive deletion primitive, and an
-internal executor that composes them under the exclusive task lock. No command
-calls the executor, so deletion is not enabled for operators. The executor must
-remain internal until authorization, confirmation, fresh-start, and `Failed`
-recovery are defined. The preflight releases the task lock before returning, so
+internal executor that composes them under the exclusive task lock. No command in
+that ADR called the executor, so deletion was not enabled by it. ADR-0025 defines
+authorization and confirmation and exposes the executor as a single-task
+command. The preflight releases the task lock before returning, so
 its plan is not a deletion authorization. The deletion primitive compares device
 IDs and, on Linux, mount IDs from `/proc/self/fdinfo`; a same-device bind mount
 is rejected as `mount_boundary`. An unreadable or malformed mount ID fails closed,

@@ -3,55 +3,204 @@
 module Main (main) where
 
 import Control.Monad (forM_)
+import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Time.Clock (getCurrentTime)
-import System.FilePath (isAbsolute)
+import Data.Time.Clock (UTCTime, getCurrentTime)
 import InnerLoop.Cleanup
+import qualified InnerLoop.Retention as Retention
+import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (ExitCode (ExitFailure), exitSuccess, exitWith)
+import System.FilePath (isAbsolute)
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
+
+data Command = DryRun Options | Delete DeleteOptions
 
 data Options = Options
   { optionsWorkspaceRoot :: FilePath
   , optionsTtlDays :: Int
   }
 
+data DeleteOptions = DeleteOptions
+  { deleteWorkspaceRoot :: FilePath
+  , deleteTtlDays :: Int
+  , deleteTask :: TaskId
+  , deleteGeneration :: Integer
+  , deleteOperator :: Maybe Text
+  , deleteApply :: Bool
+  }
+
 main :: IO ()
 main = do
   args <- getArgs
   envRoot <- lookupEnv "INNER_LOOP_HELPER_WORKSPACE_ROOT"
-  case parseOptions envRoot args of
-    Left message -> do
-      hPutStrLn stderr message
-      exitWith (ExitFailure 2)
-    Right options -> do
-      now <- getCurrentTime
-      result <- scanCleanupAt (optionsWorkspaceRoot options) (optionsTtlDays options) now
-      case result of
-        Left message -> do
-          hPutStrLn stderr ("cleanup scan failed: " <> message)
-          exitWith (ExitFailure 1)
-        Right report -> do
-          renderReport report
-          if cleanupHadErrors report then exitWith (ExitFailure 1) else exitSuccess
+  case parseCommand envRoot args of
+    Left message -> usageError message
+    Right (DryRun options) -> runDryRun options
+    Right (Delete options) -> runDelete options
+
+parseCommand :: Maybe FilePath -> [String] -> Either String Command
+parseCommand envRoot ("delete" : rest) = Delete <$> parseDelete envRoot rest
+parseCommand envRoot args = DryRun <$> parseOptions envRoot args
 
 parseOptions :: Maybe FilePath -> [String] -> Either String Options
-parseOptions envRoot = go envRoot 30
+parseOptions envRoot = go envRoot 30 False False
   where
-    go root ttl [] =
+    go root ttl _ _ [] =
       case root of
-        Nothing -> Left "usage: inner-loop-cleanup --workspace-root PATH [--ttl-days DAYS]"
+        Nothing -> Left dryRunUsage
         Just value
           | isAbsolute value -> Right (Options value ttl)
           | otherwise -> Left "--workspace-root must be an absolute path"
-    go _ _ ("--apply" : _) = Left "--apply is not supported; this command is dry-run only"
-    go _root ttl ("--workspace-root" : value : rest) = go (Just value) ttl rest
-    go root _ ("--ttl-days" : value : rest) =
-      case readMaybe value :: Maybe Integer of
-        Just days | days >= 1 && days <= 36500 -> go root (fromInteger days) rest
-        _ -> Left "--ttl-days must be between 1 and 36500"
-    go _ _ (value : _) = Left ("unknown option: " <> value)
+    go _ _ _ _ ("--apply" : _) = Left "--apply requires the delete subcommand"
+    go _ ttl rootSet ttlSet ("--workspace-root" : value : rest)
+      | rootSet = Left "--workspace-root specified more than once"
+      | otherwise = go (Just value) ttl True ttlSet rest
+    go root _ rootSet ttlSet ("--ttl-days" : value : rest)
+      | ttlSet = Left "--ttl-days specified more than once"
+      | otherwise = case parseTtlDays value of
+          Just days -> go root days rootSet True rest
+          Nothing -> Left "--ttl-days must be between 1 and 36500"
+    go _ _ _ _ (value : _) = Left ("unknown option: " <> value)
+
+parseDelete :: Maybe FilePath -> [String] -> Either String DeleteOptions
+parseDelete envRoot = go envRoot 30 False False Nothing Nothing Nothing Nothing False
+  where
+    go root ttl _ _ task generation operator confirm apply [] =
+      case root of
+        Nothing -> Left deleteUsage
+        Just value
+          | not (isAbsolute value) -> Left "--workspace-root must be an absolute path"
+          | otherwise ->
+              case (task, generation) of
+                (Nothing, _) -> Left "--task is required"
+                (_, Nothing) -> Left "--generation is required"
+                (Just taskId, Just generationValue) ->
+                  if not apply
+                    then Right (DeleteOptions value ttl taskId generationValue operator apply)
+                    else case operator of
+                      Nothing -> Left "--operator is required with --apply"
+                      Just label
+                        | T.null (T.strip label) -> Left "--operator must not be empty"
+                        | otherwise -> case confirm of
+                            Nothing -> Left "--confirm is required with --apply"
+                            Just value' -> case compareConfirmation taskId value' of
+                              Just message -> Left message
+                              Nothing -> Right (DeleteOptions value ttl taskId generationValue operator apply)
+    go _ ttl rootSet ttlSet task generation operator confirm apply ("--workspace-root" : value : rest)
+      | rootSet = Left "--workspace-root specified more than once"
+      | otherwise = go (Just value) ttl True ttlSet task generation operator confirm apply rest
+    go root _ rootSet ttlSet task generation operator confirm apply ("--ttl-days" : value : rest)
+      | ttlSet = Left "--ttl-days specified more than once"
+      | otherwise = case parseTtlDays value of
+          Just days -> go root days rootSet True task generation operator confirm apply rest
+          Nothing -> Left "--ttl-days must be between 1 and 36500"
+    go root ttl rootSet ttlSet task generation operator confirm apply ("--task" : value : rest)
+      | Just _ <- task = Left "--task specified more than once"
+      | otherwise = case mkTaskId (T.pack value) of
+          Left err -> Left ("invalid task id: " <> show err)
+          Right taskId -> go root ttl rootSet ttlSet (Just taskId) generation operator confirm apply rest
+    go root ttl rootSet ttlSet task generation operator confirm apply ("--generation" : value : rest)
+      | Just _ <- generation = Left "--generation specified more than once"
+      | otherwise = case readMaybe value :: Maybe Integer of
+          Just generationValue | generationValue >= 1 -> go root ttl rootSet ttlSet task (Just generationValue) operator confirm apply rest
+          _ -> Left "--generation must be a positive integer"
+    go root ttl rootSet ttlSet task generation operator confirm apply ("--operator" : value : rest)
+      | Just _ <- operator = Left "--operator specified more than once"
+      | otherwise = go root ttl rootSet ttlSet task generation (Just (T.pack value)) confirm apply rest
+    go root ttl rootSet ttlSet task generation operator confirm apply ("--confirm" : value : rest)
+      | Just _ <- confirm = Left "--confirm specified more than once"
+      | otherwise = go root ttl rootSet ttlSet task generation operator (Just (T.pack value)) apply rest
+    go root ttl rootSet ttlSet task generation operator confirm apply ("--apply" : rest)
+      | apply = Left "--apply specified more than once"
+      | otherwise = go root ttl rootSet ttlSet task generation operator confirm True rest
+    go _ _ _ _ _ _ _ _ _ (value : _) = Left ("unknown option: " <> value)
+
+compareConfirmation :: TaskId -> Text -> Maybe String
+compareConfirmation task confirm
+  | confirm == taskIdText task = Nothing
+  | otherwise = Just "--confirm must match --task"
+
+parseTtlDays :: String -> Maybe Int
+parseTtlDays value =
+  case readMaybe value :: Maybe Integer of
+    Just days | days >= 1 && days <= 36500 -> Just (fromInteger days)
+    _ -> Nothing
+
+runDryRun :: Options -> IO ()
+runDryRun options = do
+  now <- getCurrentTime
+  result <- scanCleanupAt (optionsWorkspaceRoot options) (optionsTtlDays options) now
+  case result of
+    Left message -> failWith ("cleanup scan failed: " <> message)
+    Right report -> do
+      renderReport report
+      if cleanupHadErrors report then exitWith (ExitFailure 1) else exitSuccess
+
+runDelete :: DeleteOptions -> IO ()
+runDelete options = do
+  now <- getCurrentTime
+  if deleteApply options
+    then applyDeletion options now
+    else planDeletion options now
+
+planDeletion :: DeleteOptions -> UTCTime -> IO ()
+planDeletion options now = do
+  result <- preflightDeletionAt (deleteWorkspaceRoot options) (deleteTtlDays options) now (deleteTask options)
+  case result of
+    Left message -> failWith ("deletion preflight failed: " <> message)
+    Right (DeletionReady plan)
+      | deletionGeneration plan /= deleteGeneration options -> do
+          putStrLn
+            ( "deletion preflight: state=blocked task="
+                <> T.unpack (deletionTaskId plan)
+                <> " reason=generation_mismatch errors=no"
+            )
+          exitWith (ExitFailure 1)
+      | otherwise -> do
+          putStrLn
+            ( "deletion preflight: state=ready task="
+                <> T.unpack (deletionTaskId plan)
+                <> " generation="
+                <> show (deletionGeneration plan)
+                <> " stopped_at="
+                <> show (deletionStoppedAt plan)
+                <> " workspace="
+                <> deletionWorkspace plan
+                <> " session="
+                <> deletionSession plan
+            )
+          exitSuccess
+    Right (DeletionBlocked item hadError) -> do
+      putStrLn
+        ( "deletion preflight: state=blocked task="
+            <> T.unpack (cleanupTaskId item)
+            <> " reason="
+            <> reasonOf item
+            <> " errors="
+            <> yesNo hadError
+        )
+      exitWith (ExitFailure 1)
+
+applyDeletion :: DeleteOptions -> UTCTime -> IO ()
+applyDeletion options now = do
+  result <-
+    deleteRetainedTaskAt
+      (deleteWorkspaceRoot options)
+      (deleteTtlDays options)
+      (Just (deleteGeneration options))
+      now
+      (deleteTask options)
+      (maybe "" id (deleteOperator options))
+  case result of
+    Left message -> failWith ("deletion refused: " <> message)
+    Right (DeletionCompleted record) -> do
+      renderRecord "deletion completed" record
+      exitSuccess
+    Right (DeletionFailed record) -> do
+      renderRecord "deletion failed" record
+      exitWith (ExitFailure 1)
 
 renderReport :: CleanupReport -> IO ()
 renderReport report = do
@@ -71,5 +220,54 @@ renderReport report = do
     isExcluded item = case cleanupStatus item of
       CleanupExcluded _ -> True
       CleanupCandidate -> False
-    yesNo True = "yes"
-    yesNo False = "no"
+
+renderRecord :: String -> Retention.RetentionRecord -> IO ()
+renderRecord label record =
+  putStrLn
+    ( label
+        <> ": task="
+        <> T.unpack (Retention.retentionTaskId record)
+        <> " generation="
+        <> show (Retention.retentionGeneration record)
+        <> " phase="
+        <> phaseText (Retention.retentionPhase record)
+        <> " started_at="
+        <> show (Retention.retentionStartedAt record)
+        <> " finished_at="
+        <> maybe "-" show (Retention.retentionFinishedAt record)
+        <> " error="
+        <> maybe "-" T.unpack (Retention.retentionError record)
+    )
+
+phaseText :: Retention.RetentionPhase -> String
+phaseText phase = case phase of
+  Retention.RetentionDeleting -> "Deleting"
+  Retention.RetentionDeleted -> "Deleted"
+  Retention.RetentionFailed -> "Failed"
+
+reasonOf :: CleanupItem -> String
+reasonOf item = case cleanupStatus item of
+  CleanupExcluded reason -> T.unpack reason
+  CleanupCandidate -> "missing_evidence"
+
+yesNo :: Bool -> String
+yesNo True = "yes"
+yesNo False = "no"
+
+failWith :: String -> IO a
+failWith message = do
+  hPutStrLn stderr message
+  exitWith (ExitFailure 1)
+
+usageError :: String -> IO a
+usageError message = do
+  hPutStrLn stderr message
+  exitWith (ExitFailure 2)
+
+dryRunUsage :: String
+dryRunUsage = "usage: inner-loop-cleanup --workspace-root PATH [--ttl-days DAYS]"
+
+deleteUsage :: String
+deleteUsage =
+  "usage: inner-loop-cleanup delete --workspace-root PATH --task ID --generation N "
+    <> "[--ttl-days DAYS] [--apply --confirm ID --operator LABEL]"

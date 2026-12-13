@@ -24,7 +24,7 @@ import Data.Maybe (catMaybes, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime)
+import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import InnerLoop.Container.Resume (ResumeState (..), validateResumeState)
 import qualified InnerLoop.Container.Resume as Resume
@@ -216,10 +216,11 @@ preflightDeletionAt root ttlDays now tid
     raw = T.unpack (taskIdText tid)
     blocked (item, hadError) = DeletionBlocked item hadError
 
-deleteRetainedTaskAt :: FilePath -> Int -> UTCTime -> TaskId -> Text -> IO (Either String DeletionOutcome)
-deleteRetainedTaskAt root ttlDays now tid operator
+deleteRetainedTaskAt :: FilePath -> Int -> Maybe Integer -> UTCTime -> TaskId -> Text -> IO (Either String DeletionOutcome)
+deleteRetainedTaskAt root ttlDays expectedGeneration now tid operator
   | T.toLower (taskIdText tid) `elem` ["state", "sessions"] = pure (Left "reserved task id")
   | ttlDays <= 0 = pure (Left "ttl must be positive")
+  | maybe False (< 1) expectedGeneration = pure (Left "generation must be positive")
   | otherwise = mask $ \restore -> do
       opened <- openRootFd root
       case opened of
@@ -239,9 +240,10 @@ deleteRetainedTaskAt root ttlDays now tid operator
                           second <- inspectTaskWithState fd stateHandle now ttlDays tid
                           sameIdentity <- sameStateIdentity identity stateHandle
                           sameState <- sameStateDirectory fd stateHandle
-                          if cleanupCandidateMatches item (fst second) && sameIdentity && sameState
+                          let generationMatches = maybe True (\expected -> cleanupGeneration item == Just expected) expectedGeneration
+                          if cleanupCandidateMatches item (fst second) && sameIdentity && sameState && generationMatches
                             then executeDeletion fd stateHandle tid operator now (fst second)
-                            else pure (Left (reasonOf second))
+                            else pure (Left (if generationMatches then reasonOf second else "generation_mismatch"))
                         pure (either Left id locked)
                       (item, _, _) -> pure (Left (reasonOf (item, False)))
                   pure $ case stateResult of
@@ -262,7 +264,7 @@ deleteRetainedTaskAt root ttlDays now tid operator
             Right () -> do
               workspace <- SafeDelete.deleteTreeAt rootFd (BS8.pack raw)
               case workspace of
-                Left _ -> failDeletion stateFd task deleting startedAt
+                Left _ -> failDeletion stateFd task deleting
                 Right () -> do
                   session <- withDirAt rootFd "sessions" $ \sessionsFd -> do
                     deleted <- SafeDelete.deleteTreeAt sessionsFd (BS8.pack raw)
@@ -272,21 +274,23 @@ deleteRetainedTaskAt root ttlDays now tid operator
                         synced <- try (fileSynchronise sessionsFd) :: IO (Either IOException ())
                         pure $ either (const (Left "delete_failed")) (const (Right ())) synced
                   case session of
-                    Left _ -> failDeletion stateFd task deleting startedAt
-                    Right (Left _) -> failDeletion stateFd task deleting startedAt
+                    Left _ -> failDeletion stateFd task deleting
+                    Right (Left _) -> failDeletion stateFd task deleting
                     Right (Right ()) -> do
                       synced <- try (fileSynchronise rootFd) :: IO (Either IOException ())
                       case synced of
-                        Left _ -> failDeletion stateFd task deleting startedAt
+                        Left _ -> failDeletion stateFd task deleting
                         Right () -> do
-                          let deleted = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just startedAt}
+                          finishedAt <- getCurrentTime
+                          let deleted = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just finishedAt}
                           result <- writeRetentionRecordAt stateFd task deleted
                           pure $ either Left (const (Right (DeletionCompleted deleted))) result
         _ -> pure (Left "state_changed")
 
-failDeletion :: Fd -> TaskId -> RetentionRecord -> UTCTime -> IO (Either String DeletionOutcome)
-failDeletion stateFd task deleting startedAt = do
-  let failed = deleting {retentionPhase = RetentionFailed, retentionFinishedAt = Just startedAt, retentionError = Just "delete_failed"}
+failDeletion :: Fd -> TaskId -> RetentionRecord -> IO (Either String DeletionOutcome)
+failDeletion stateFd task deleting = do
+  finishedAt <- getCurrentTime
+  let failed = deleting {retentionPhase = RetentionFailed, retentionFinishedAt = Just finishedAt, retentionError = Just "delete_failed"}
   result <- writeRetentionRecordAt stateFd task failed
   pure $ either Left (const (Right (DeletionFailed failed))) result
 

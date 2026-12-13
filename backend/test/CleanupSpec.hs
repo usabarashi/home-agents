@@ -65,10 +65,161 @@ unmountTarget target = do
 runSpec :: IO ()
 runSpec = hspec $ do
   describe "cleanup command" $ do
-    it "rejects --apply" $ do
+    it "rejects --apply without the delete subcommand" $ do
       (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--apply"] ""
       code `shouldBe` ExitFailure 2
-      err `shouldContain` "dry-run only"
+      err `shouldContain` "requires the delete subcommand"
+
+    it "prints a ready preflight without deleting" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, out, _) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1"]
+            ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "state=ready"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
+    it "rejects a preflight generation mismatch" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, out, _) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "2"]
+            ""
+        code `shouldBe` ExitFailure 1
+        out `shouldContain` "reason=generation_mismatch"
+
+    it "deletes a task only after explicit confirmation" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, out, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
+            ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "deletion completed"
+        err `shouldBe` ""
+        doesDirectoryExist (root </> rawTask) `shouldReturn` False
+        stored <- Retention.readRetentionRecord root task
+        case stored of
+          Right (Just record) -> do
+            Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
+            Retention.retentionOperator record `shouldBe` "test-operator"
+            Retention.retentionFinishedAt record `shouldSatisfy` maybe False (>= testNow)
+          _ -> expectationFailure ("unexpected stored record: " <> show stored)
+
+    it "rejects --apply without a confirmation" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--operator", "test-operator"]
+            ""
+        code `shouldBe` ExitFailure 2
+        err `shouldContain` "--confirm is required"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
+    it "rejects an empty operator label" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "   "]
+            ""
+        code `shouldBe` ExitFailure 2
+        err `shouldContain` "--operator must not be empty"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
+    it "rejects duplicate workspace roots" $ do
+      (code, _, err) <-
+        readProcessWithExitCode
+          "inner-loop-cleanup"
+          ["delete", "--workspace-root", "/tmp", "--workspace-root", "/var", "--task", "task-a", "--generation", "1"]
+          ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "--workspace-root specified more than once"
+
+    it "rejects duplicate ttl options" $ do
+      (code, _, err) <-
+        readProcessWithExitCode
+          "inner-loop-cleanup"
+          ["delete", "--workspace-root", "/tmp", "--ttl-days", "30", "--ttl-days", "60", "--task", "task-a", "--generation", "1"]
+          ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "--ttl-days specified more than once"
+
+    it "rejects duplicate workspace roots in dry-run" $ do
+      (code, _, err) <-
+        readProcessWithExitCode
+          "inner-loop-cleanup"
+          ["--workspace-root", "/tmp", "--workspace-root", "/var"]
+          ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "--workspace-root specified more than once"
+
+    it "rejects duplicate ttl options in dry-run" $ do
+      (code, _, err) <-
+        readProcessWithExitCode
+          "inner-loop-cleanup"
+          ["--workspace-root", "/tmp", "--ttl-days", "30", "--ttl-days", "60"]
+          ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "--ttl-days specified more than once"
+
+    it "rejects duplicate task options" $ do
+      (code, _, err) <-
+        readProcessWithExitCode
+          "inner-loop-cleanup"
+          ["delete", "--workspace-root", "/tmp", "--task", "task-a", "--task", "task-b", "--generation", "1"]
+          ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "specified more than once"
+
+    it "refuses apply when the generation does not match" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            session = root </> "sessions" </> rawTask </> "session.jsonl"
+        beforeBytes <- BS.readFile session
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "2", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "generation_mismatch"
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+        BS.readFile session `shouldReturn` beforeBytes
+
+    it "refuses a task with a Failed retention record" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed"))
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "deletion_failed"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
+    it "rejects a confirmation that differs from the task" $ do
+      (code, _, err) <-
+        readProcessWithExitCode
+          "inner-loop-cleanup"
+          ["delete", "--workspace-root", "/tmp", "--task", "task-a", "--generation", "1", "--apply", "--confirm", "task-b", "--operator", "test-operator"]
+          ""
+      code `shouldBe` ExitFailure 2
+      err `shouldContain` "must match"
 
     it "rejects an out-of-range ttl" $ do
       (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--workspace-root", "/tmp", "--ttl-days", "18446744073709551617"] ""
@@ -625,7 +776,7 @@ runSpec = hspec $ do
   describe "retention deletion execution" $ do
     it "records Deleted after removing the workspace and session" $
       withStoppedTask $ \root task -> do
-        result <- deleteRetainedTaskAt root 30 testNow task "test-operator"
+        result <- deleteRetainedTaskAt root 30 Nothing testNow task "test-operator"
         case result of
           Left err -> expectationFailure err
           Right (DeletionFailed record) -> expectationFailure ("unexpected deletion failure: " <> show record)
@@ -635,7 +786,7 @@ runSpec = hspec $ do
             Retention.retentionGeneration record `shouldBe` 1
             Retention.retentionStoppedAt record `shouldBe` addUTCTime (-31 * 86400) testNow
             Retention.retentionStartedAt record `shouldBe` testNow
-            Retention.retentionFinishedAt record `shouldBe` Just testNow
+            Retention.retentionFinishedAt record `shouldSatisfy` maybe False (>= testNow)
             Retention.retentionOperator record `shouldBe` "test-operator"
             Retention.retentionError record `shouldBe` Nothing
             Retention.readRetentionRecord root task `shouldReturn` Right (Just record)
@@ -651,7 +802,7 @@ runSpec = hspec $ do
             let workspace = root </> T.unpack (taskIdText task)
                 session = root </> "sessions" </> T.unpack (taskIdText task)
             setFileMode session 0o500
-            result <- deleteRetainedTaskAt root 30 testNow task "test-operator" `finally` setFileMode session 0o700
+            result <- deleteRetainedTaskAt root 30 Nothing testNow task "test-operator" `finally` setFileMode session 0o700
             case result of
               Left err -> expectationFailure err
               Right (DeletionCompleted record) -> expectationFailure ("unexpected deletion success: " <> show record)
@@ -677,7 +828,7 @@ runSpec = hspec $ do
                 session = root </> "sessions" </> T.unpack (taskIdText task)
             writeFile (workspace </> "keep") "keep"
             setFileMode workspace 0o500
-            result <- deleteRetainedTaskAt root 30 testNow task "test-operator" `finally` setFileMode workspace 0o700
+            result <- deleteRetainedTaskAt root 30 Nothing testNow task "test-operator" `finally` setFileMode workspace 0o700
             case result of
               Left err -> expectationFailure err
               Right (DeletionCompleted record) -> expectationFailure ("unexpected deletion success: " <> show record)
@@ -707,7 +858,7 @@ runSpec = hspec $ do
         (do
             started <- timeout 2000000 (takeMVar entered)
             started `shouldBe` Just ()
-            deleteRetainedTaskAt root 30 testNow task "test-operator" `shouldReturn` Left "lock_busy"
+            deleteRetainedTaskAt root 30 Nothing testNow task "test-operator" `shouldReturn` Left "lock_busy"
             doesFileExist (Retention.retentionPath root task) `shouldReturn` False
           ) `finally` stop
 
@@ -715,8 +866,17 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         writeRetention root task
           (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
-        deleteRetainedTaskAt root 30 testNow task "test-operator" `shouldReturn` Left "deletion_recorded"
+        deleteRetainedTaskAt root 30 Nothing testNow task "test-operator" `shouldReturn` Left "deletion_recorded"
         doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+
+    it "rejects a different generation before deleting" $
+      withStoppedTask $ \root task -> do
+        let session = root </> "sessions" </> T.unpack (taskIdText task) </> "session.jsonl"
+        beforeBytes <- BS.readFile session
+        deleteRetainedTaskAt root 30 (Just 2) testNow task "test-operator" `shouldReturn` Left "generation_mismatch"
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        BS.readFile session `shouldReturn` beforeBytes
 
   describe "mount id parsing" $ do
     it "reads the mount id from fdinfo" $
