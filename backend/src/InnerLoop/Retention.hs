@@ -126,8 +126,8 @@ readRecordIn retentionFd taskId = mask $ \_ -> do
   where
     name = unpack (taskIdText taskId) <> ".json"
 
--- | Atomically write a record. A 'Left' after the rename may still leave the
--- new record visible; callers must re-read under the task lock before retrying.
+-- | A 'Left' after the rename may still leave the new record visible; callers
+-- must re-read under the task lock before retrying.
 writeRetentionRecord :: FilePath -> TaskId -> RetentionRecord -> IO (Either String ())
 writeRetentionRecord root taskId record = mask $ \restore -> do
   opened <- try (openFd root ReadOnly directoryFlags) :: IO (Either IOException Fd)
@@ -154,8 +154,8 @@ writeRetentionRecord root taskId record = mask $ \restore -> do
         ) :: IO (Either IOException (Either String ()))
       pure $ either (const (Left "state_unwritable")) id result
 
--- | Write relative to an already-open state directory. The caller keeps
--- ownership of the state directory and must sync the root directory.
+-- | The caller keeps ownership of the state directory and must sync the root
+-- directory.
 writeRetentionRecordAt :: Fd -> TaskId -> RetentionRecord -> IO (Either String ())
 writeRetentionRecordAt stateFd taskId record = mask $ \restore -> do
   stateStatus <- try (getFdStatus stateFd) :: IO (Either IOException FileStatus)
