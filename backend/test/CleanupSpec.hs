@@ -2,9 +2,9 @@
 
 module Main (main) where
 
-import Control.Concurrent (forkIO, threadDelay)
-import Control.Exception (bracket)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent (forkFinally, killThread, threadDelay)
+import Control.Exception (IOException, SomeException, bracket, onException, throwIO, try)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
 import Control.Monad (unless, void, when)
 import Data.Aeson (encode)
 import Data.Either (isLeft)
@@ -22,8 +22,8 @@ import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeStat
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
-import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getModificationTime, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
-import System.FilePath ((</>))
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
+import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
 import System.Exit (ExitCode (..))
@@ -259,24 +259,21 @@ runSpec = hspec $ do
 
     it "excludes a candidate while the task lock is held" $
       withStoppedTask $ \root task -> do
-        entered <- newEmptyMVar
-        release <- newEmptyMVar
-        _ <- forkIO $ withResumeTaskLock root (taskIdText task) (putMVar entered () >> takeMVar release)
-        takeMVar entered
-        report <- scanOrFail root testNow
-        itemFor task report `shouldSatisfy` excludedBy "lock_busy"
-        cleanupHadErrors report `shouldBe` True
-        putMVar release ()
+        withHeldTaskLock root task $ do
+          report <- scanOrFail root testNow
+          itemFor task report `shouldSatisfy` excludedBy "lock_busy"
+          cleanupHadErrors report `shouldBe` True
 
-    it "shares the in-process gate across root spellings" $
+    it "shares the in-process gate across symlinked and real roots" $
       withStoppedTask $ \root task -> do
-        entered <- newEmptyMVar
-        release <- newEmptyMVar
-        _ <- forkIO $ withResumeTaskLock root (taskIdText task) (putMVar entered () >> takeMVar release)
-        takeMVar entered
-        report <- scanOrFail (root <> "/") testNow
-        itemFor task report `shouldSatisfy` excludedBy "lock_busy"
-        putMVar release ()
+        cwd <- getCurrentDirectory
+        let linkRoot = cwd </> ("inner-loop-cleanup-link-" <> takeFileName root)
+        bracket
+          (createDirectoryLink root linkRoot >> pure linkRoot)
+          removeFile
+          (\linkedRoot -> withHeldTaskLock linkedRoot task $ do
+             report <- scanOrFail root testNow
+             itemFor task report `shouldSatisfy` excludedBy "lock_busy")
 
     it "observes cross-process lock contention" $
       withStoppedTask $ \root task -> do
@@ -304,6 +301,13 @@ runSpec = hspec $ do
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "lock_unsafe"
         cleanupHadErrors report `shouldBe` True
+
+    it "refuses a FIFO write lock" $
+      withStoppedTask $ \root task -> do
+        removeFile (resumePath root (taskIdText task) <> ".lock")
+        createNamedPipe (resumePath root (taskIdText task) <> ".lock") 0o600
+        result <- try (withResumeTaskLock root (taskIdText task) (pure ())) :: IO (Either IOException ())
+        result `shouldSatisfy` isLeft
 
     it "rejects a FIFO lock without blocking" $
       withStoppedTask $ \root task -> do
@@ -384,6 +388,45 @@ cleanupChild :: (a, b, c, ProcessHandle) -> IO ()
 cleanupChild (_, _, _, child) = do
   code <- getProcessExitCode child
   when (isNothing code) (terminateProcess child >> void (waitForProcess child))
+
+withHeldTaskLock :: FilePath -> TaskId -> IO a -> IO a
+withHeldTaskLock root task action =
+  bracket acquire release (const action)
+  where
+    acquire = do
+      entered <- newEmptyMVar :: IO (MVar (Either SomeException ()))
+      releaseVar <- newEmptyMVar
+      done <- newEmptyMVar :: IO (MVar (Either SomeException ()))
+      worker <- forkFinally
+        (withResumeTaskLock root (taskIdText task) (putMVar entered (Right ()) >> takeMVar releaseVar))
+        (\result -> do
+           putMVar done result
+           case result of
+             Left err -> void (tryPutMVar entered (Left err))
+             Right () -> pure ())
+      let cleanupWorker = do
+            killThread worker
+            putMVar releaseVar ()
+            void (timeout 5000000 (readMVar done))
+      ready <- timeout 5000000 (takeMVar entered) `onException` cleanupWorker
+      case ready of
+        Nothing -> do
+          cleanupWorker
+          expectationFailure "lock holder did not start"
+          error "unreachable"
+        Just (Left err) -> cleanupWorker >> throwIO err
+        Just (Right ()) -> pure (releaseVar, done, worker)
+    release (releaseVar, done, worker) = do
+      putMVar releaseVar ()
+      finished <- timeout 5000000 (readMVar done)
+      case finished of
+        Just (Right ()) -> pure ()
+        Just (Left err) -> throwIO err
+        Nothing -> do
+          killThread worker
+          _ <- timeout 5000000 (readMVar done)
+          expectationFailure "lock holder did not finish"
+          error "unreachable"
 
 waitForFile :: FilePath -> IO ()
 waitForFile path = do

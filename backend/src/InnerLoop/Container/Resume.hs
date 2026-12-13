@@ -46,12 +46,12 @@ import Data.Time.Clock (UTCTime)
 import GHC.Generics (Generic)
 import InnerLoop.Container.State (ensureStateDirectory)
 import System.Directory (doesFileExist, removeFile, renameFile)
-import System.FilePath (normalise, takeFileName, (</>))
+import System.FilePath (takeFileName, (</>))
 import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush)
 import System.IO.Error (ioeGetErrorType, isDoesNotExistError)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Posix.Files (FileStatus, getFdStatus, isRegularFile)
-import System.Posix.Types (Fd)
+import System.Posix.Files (FileStatus, deviceID, fileID, getFdStatus, isRegularFile)
+import System.Posix.Types (DeviceID, Fd, FileID)
 import System.Posix.Unistd (fileSynchronise)
 import GHC.IO.Exception (IOErrorType (InvalidArgument, PermissionDenied, ResourceExhausted))
 import System.Posix.IO
@@ -287,22 +287,28 @@ removeLaunchMarker root taskId = do
     _ -> pure ()
 
 {-# NOINLINE resumeLocks #-}
-resumeLocks :: MVar (Map FilePath (MVar ()))
+type ResumeLockKey = (DeviceID, FileID, FilePath)
+
+resumeLocks :: MVar (Map ResumeLockKey (MVar ()))
 resumeLocks = unsafePerformIO (newMVar Map.empty)
 
 tryWithResumeTaskReadLockAt :: Fd -> FilePath -> Text -> IO a -> IO (Either String a)
 tryWithResumeTaskReadLockAt stateFd key taskId action = mask $ \restore -> do
-  let normalizedKey = normalise key
-  gate <- modifyMVar resumeLocks $ \locks ->
-    case Map.lookup normalizedKey locks of
-      Just value -> pure (locks, value)
-      Nothing -> do
-        value <- newMVar ()
-        pure (Map.insert normalizedKey value locks, value)
-  taken <- tryTakeMVar gate
-  case taken of
-    Nothing -> pure (Left "lock_busy")
-    Just () -> restore readLock `finally` putMVar gate ()
+  identityResult <- try (getFdStatus stateFd) :: IO (Either IOException FileStatus)
+  case identityResult of
+    Left _ -> pure (Left "lock_error")
+    Right identity -> do
+      let lockKey = (deviceID identity, fileID identity, takeFileName key)
+      gate <- modifyMVar resumeLocks $ \locks ->
+        case Map.lookup lockKey locks of
+          Just value -> pure (locks, value)
+          Nothing -> do
+            value <- newMVar ()
+            pure (Map.insert lockKey value locks, value)
+      taken <- tryTakeMVar gate
+      case taken of
+        Nothing -> pure (Left "lock_busy")
+        Just () -> restore readLock `finally` putMVar gate ()
   where
     readLock = mask $ \restore -> do
       opened <- try (openFdAt (Just stateFd) (takeFileName key) ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
@@ -328,21 +334,29 @@ withResumeTaskLock root taskId = withResumeTaskLockWith root taskId (pure ())
 
 withResumeTaskLockWith :: FilePath -> Text -> IO () -> IO a -> IO a
 withResumeTaskLockWith root taskId onContention action = do
-  gate <- modifyMVar resumeLocks $ \locks ->
-    case Map.lookup path locks of
-      Just value -> pure (locks, value)
-      Nothing -> do
-        value <- newMVar ()
-        pure (Map.insert path value locks, value)
-  withMVar gate $ \_ ->
-    bracket acquire release (const action)
+  ensureStateDirectory root
+  bracket (openFd (root </> "state") ReadOnly defaultFileFlags {directory = True, nofollow = True}) closeFd $ \stateFd -> do
+    stateStatus <- getFdStatus stateFd
+    let path = resumePath root taskId <> ".lock"
+        lockName = takeFileName path
+        lockKey = (deviceID stateStatus, fileID stateStatus, lockName)
+    gate <- modifyMVar resumeLocks $ \locks ->
+      case Map.lookup lockKey locks of
+        Just value -> pure (locks, value)
+        Nothing -> do
+          value <- newMVar ()
+          pure (Map.insert lockKey value locks, value)
+    withMVar gate $ \_ ->
+      bracket (acquire stateFd lockName) release (const action)
   where
-    path = normalise (resumePath root taskId <> ".lock")
-    acquire = do
-      ensureStateDirectory root
-      fd <- openFd path ReadWrite defaultFileFlags {creat = Just 0o600}
-      acquireLockWith fd onContention `onException` closeFd fd
-      pure fd
+    acquire stateFd lockName = do
+      fd <- openFdAt (Just stateFd) lockName ReadWrite defaultFileFlags {creat = Just 0o600, nofollow = True, cloexec = True, nonBlock = True}
+      status <- getFdStatus fd `onException` closeFd fd
+      if not (isRegularFile status)
+        then closeFd fd >> ioError (userError "lock file is not regular")
+        else do
+          acquireLockWith fd onContention `onException` closeFd fd
+          pure fd
     release = closeFd
 
 acquireLockWith :: Fd -> IO () -> IO ()
