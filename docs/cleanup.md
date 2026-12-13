@@ -141,8 +141,8 @@ inner-loop-cleanup audit \
   --limit 20
 ```
 
-This reads the local audit stream without modifying it. It prints the newest
-events first when `--limit` is set, then a summary. A missing stream reports
+This reads the local audit stream without modifying it. With `--limit`, it prints
+the newest events in their original log order, then a summary. A missing stream reports
 `audit events=0`; an unreadable or malformed stream exits `1`. The reader uses
 the same regular-file, owner, mode, and no-follow checks as the writer and takes
 a shared lock while reading.

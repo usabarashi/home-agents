@@ -1136,6 +1136,7 @@ runSpec = hspec $ do
         (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "audit events=0 shown=0"
+        doesDirectoryExist (root </> "state" </> "audit") `shouldReturn` False
 
     it "rejects an invalid audit log" $
       withStoppedTask $ \root _ -> do
