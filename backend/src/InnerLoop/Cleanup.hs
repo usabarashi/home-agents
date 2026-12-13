@@ -300,11 +300,47 @@ recoverRetainedTaskAt root expectedGeneration tid operator
                         Right (Just record)
                           | retentionGeneration record /= expectedGeneration -> pure (Left "generation_mismatch")
                           | not (recoverableRetentionRecord record) -> pure (Left (T.unpack (exclusionReason record)))
-                          | otherwise -> recoveryDeletion fd stateHandle tid operator record
+                          | otherwise -> do
+                              identity <- recoveryIdentityMatches stateHandle tid record
+                              case identity of
+                                Left reason -> pure (Left reason)
+                                Right () -> recoveryDeletion fd stateHandle tid operator record
                     pure (either Left id locked)
                   pure $ case stateResult of
                     Left reason -> Left (T.unpack reason)
                     Right value -> value
+
+recoveryIdentityMatches :: Fd -> TaskId -> RetentionRecord -> IO (Either String ())
+recoveryIdentityMatches stateFd task record = do
+  let raw = T.unpack (taskIdText task)
+  launch <- readRegularFileAt stateFd (raw <> ".json")
+  case launch of
+    FileMissing -> pure (Left "identity_unknown")
+    FileUnsafe _ -> pure (Left "state_unreadable")
+    FileContent launchBytes _ ->
+      case eitherDecodeStrict' launchBytes :: Either String LaunchRecord of
+        Left _ -> pure (Left "invalid_state")
+        Right launchRecordValue
+          | launchTaskId launchRecordValue /= taskIdText task -> pure (Left "identity_launch_task")
+          | launchGeneration launchRecordValue /= retentionGeneration record -> pure (Left "identity_launch_generation")
+          | otherwise -> checkResume raw
+  where
+    checkResume raw = do
+      resume <- readRegularFileAt stateFd (raw <> ".resume.json")
+      pure $ case resume of
+        FileMissing -> Left "identity_unknown"
+        FileUnsafe _ -> Left "state_unreadable"
+        FileContent resumeBytes _ ->
+          case eitherDecodeStrict' resumeBytes >>= validateResumeState of
+            Left _ -> Left "invalid_state"
+            Right state
+              | resumeCurrentGeneration state /= Just (retentionGeneration record) -> Left "identity_current_generation"
+              | resumeStoppedGeneration state /= Just (retentionGeneration record) -> Left "identity_stopped_generation"
+              | resumeStoppedAt state /= Just (retentionStoppedAt record) -> Left "identity_stopped_at"
+              | resumeStopPending state /= Nothing -> Left "identity_busy"
+              | not (Map.null (resumeClaims state)) -> Left "identity_busy"
+              | not (Set.null (resumeFences state)) -> Left "identity_busy"
+              | otherwise -> Right ()
 
 recoveryDeletion :: Fd -> Fd -> TaskId -> Text -> RetentionRecord -> IO (Either String DeletionOutcome)
 recoveryDeletion rootFd stateFd task operatorName record = do
