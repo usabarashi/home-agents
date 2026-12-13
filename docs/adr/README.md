@@ -19,32 +19,35 @@ This directory records design decisions for inner-loop. Per the implementation b
 
 | Number | Title | Status | Phase |
 | --- | --- | --- | --- |
-| [0001](./0001-task-state-machine.md) | Task state machine | Proposed | Pre-holiday / (e) |
-| [0002](./0002-http-mcp-contract.md) | HTTP API and MCP contract | Proposed | Pre-holiday / (a) |
-| [0003](./0003-build-toolchain.md) | Build and toolchain | Proposed | Pre-holiday / (a) |
-| [0004](./0004-github-token-and-resource-defaults.md) | GitHub token and resource defaults | Proposed | Pre-holiday / (b)(d) |
-| [0005](./0005-pi-invocation.md) | Pi invocation contract | Proposed | (a) / M1-0 |
-| [0006](./0006-container-launch-method.md) | Container launch method | Proposed | (b) |
+| [0001](./0001-task-state-machine.md) | Task state machine | Accepted | Pre-holiday / (e) |
+| [0002](./0002-http-mcp-contract.md) | HTTP API and MCP contract | Accepted | Pre-holiday / (a) |
+| [0003](./0003-build-toolchain.md) | Build and toolchain | Accepted | Pre-holiday / (a) |
+| [0004](./0004-github-token-and-resource-defaults.md) | GitHub token and resource defaults | Accepted | Pre-holiday / (b)(d) |
+| [0005](./0005-pi-invocation.md) | Pi invocation contract | Accepted | (a) / M1-0 |
+| [0006](./0006-container-launch-method.md) | Container launch method | Accepted | (b) |
 | [0007](./0007-remote-mcp-authentication.md) | Remote MCP authentication boundary | Proposed | (c) |
 | [0008](./0008-egress-isolation.md) | Task egress isolation | Proposed | (d) |
-| [0009](./0009-metadata-and-log-storage.md) | Metadata and log storage | Proposed | (e) |
-| [0010](./0010-pi-optchat-evaluation.md) | pi-optchat evaluation | Proposed | (g) |
-| [0011](./0011-repository-access-boundary.md) | Repository access boundary | Proposed | Repository preparation |
+| [0009](./0009-metadata-and-log-storage.md) | Metadata and log storage | Accepted | (e) |
+| [0010](./0010-pi-optchat-evaluation.md) | pi-optchat evaluation | Rejected | (g) |
+| [0011](./0011-repository-access-boundary.md) | Repository access boundary | Accepted | Repository preparation |
 | [0012](./0012-session-identity.md) | Session identity and read boundary | Accepted | (e) |
 | [0013](./0013-startup-restart-policy.md) | Startup restart policy | Accepted | (e) |
-| [0014](./0014-web-ui-first-slice.md) | Web UI first slice | Proposed | (f) |
-| [0015](./0015-web-session-list.md) | Web session list | Proposed | (f) |
-| [0016](./0016-web-task-logs.md) | Web task logs | Proposed | (f) |
-| [0017](./0017-web-task-cancel.md) | Web task cancellation | Proposed | (f) |
+| [0014](./0014-web-ui-first-slice.md) | Web UI first slice | Accepted | (f) |
+| [0015](./0015-web-session-list.md) | Web session list | Accepted | (f) |
+| [0016](./0016-web-task-logs.md) | Web task logs | Accepted | (f) |
+| [0017](./0017-web-task-cancel.md) | Web task cancellation | Accepted | (f) |
 | [0018](./0018-web-task-resume.md) | Web task resume | Accepted | (f) |
 | [0019](./0019-web-task-creation.md) | Web task creation | Accepted | (f) |
-| [0020](./0020-elm-client-generation-evaluation.md) | Elm client generation evaluation | Proposed | (f) |
-| [0021](./0021-nspawn-resume-spike.md) | nspawn resume spike | Proposed | (e) |
-| [0022](./0022-nspawn-resume-lifecycle.md) | nspawn resume lifecycle and retention | Proposed | (e) |
-| [0023](./0023-retention-cleanup-dry-run.md) | Retention cleanup dry run | Proposed | (e) |
-| [0024](./0024-retention-deletion-records.md) | Retention deletion records and resume blocking | Proposed | M5 retention |
-| [0025](./0025-operator-retention-deletion.md) | Operator retention deletion command | Proposed | M5 retention |
-| [0026](./0026-failed-retention-recovery.md) | Failed retention recovery | Proposed | M5 retention |
+| [0020](./0020-elm-client-generation-evaluation.md) | Elm client generation evaluation | Rejected | (f) |
+| [0021](./0021-nspawn-resume-spike.md) | nspawn resume spike | Superseded | (e) |
+| [0022](./0022-nspawn-resume-lifecycle.md) | nspawn resume lifecycle and retention | Accepted | (e) |
+| [0023](./0023-retention-cleanup-dry-run.md) | Retention cleanup dry run | Accepted | (e) |
+| [0024](./0024-retention-deletion-records.md) | Retention deletion records and resume blocking | Accepted | M5 retention |
+| [0025](./0025-operator-retention-deletion.md) | Operator retention deletion command | Accepted | M5 retention |
+| [0026](./0026-failed-retention-recovery.md) | Failed retention recovery | Accepted | M5 retention |
+| [0027](./0027-security-first-scope.md) | Security-first scope decisions | Accepted | Cross-phase |
+
+ADR-0027 records the security-first scope review. Accepted entries are the current operating contract within that scope. ADR-0007 and ADR-0008 remain Proposed because infrastructure-owned ingress authentication and egress enforcement cannot be verified in the current environment.
 
 Add later ADRs when a phase needs them.
 

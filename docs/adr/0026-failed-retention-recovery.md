@@ -1,6 +1,6 @@
 # ADR-0026: Failed retention recovery
 
-- Status: **Proposed**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-13
 - Source: ADR-0024 and ADR-0025 open questions
 - Deciders: User (on acceptance)
@@ -105,3 +105,7 @@ recovery can be considered safe for that path.
 - ADR-0024, retention deletion records and resume blocking
 - ADR-0025, operator retention deletion command
 - `docs/cleanup.md`
+
+## Acceptance scope (ADR-0027)
+
+Accepted for explicit single-task recovery. Automatic recovery and manual record clearing remain outside the accepted contract. The audit fail-closed start requirement is not yet implemented. Production use remains prohibited until that audit path is implemented and verified.

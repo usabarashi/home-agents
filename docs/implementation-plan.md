@@ -414,6 +414,11 @@ inner-loop/
 
 ## 6. Open decisions and gates
 
+> Historical plan. ADR-0027 records the current security-first scope. Where
+> this section conflicts with an ADR status, `docs/adr/README.md` and ADR-0027
+> take precedence.
+
+
 ### 6.1 Gates
 
 | Gate | When | Decision | Decider | If undecided |

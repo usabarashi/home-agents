@@ -45,8 +45,8 @@ A session is exactly one task across all of its attempts.
 
 ## Open questions
 
-- The exact session list and detail fields remain Proposed in ADR-0002. The task-ID cursor and allowlist-ID `repository` field are provisional read-shape choices.
-- Retention, off-host log delivery, and nspawn resume remain undecided.
+- The exact session list and detail fields remain provisional within the accepted ADR-0002 contract. The task-ID cursor and allowlist-ID `repository` field are provisional read-shape choices.
+- Off-host log delivery remains deferred; retention and nspawn resume are covered by ADR-0027 and ADR-0022.
 
 ## References
 

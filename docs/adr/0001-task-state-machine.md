@@ -1,6 +1,6 @@
 # ADR-0001: Task state machine
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-11-30
 - Source: Implementation brief sections 5.1, 8.1.1, and 9 (pre-holiday and phase e)
 - Deciders: User (on acceptance)
@@ -189,3 +189,7 @@ The model is design-level. It does not prove that the Haskell store or runner co
 - Implementation brief sections 5.1, 5.5, 8.1.1, and 9
 - `docs/implementation-plan.md`, M1 and M5
 - ADR-0002 (API contract), ADR-0004 (concurrency and resources)
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the current task-state contract. The pi-optchat profile choice is not adopted (ADR-0010).

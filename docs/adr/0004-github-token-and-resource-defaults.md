@@ -1,6 +1,6 @@
 # ADR-0004: GitHub token and resource defaults
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-11-30
 - Source: Implementation brief sections 3.2 (pre-holiday item 4), 5.2, 5.4, 8.2, and 9
 - Deciders: User (on acceptance)
@@ -164,3 +164,7 @@ memory limits, so requests carrying `cpu` or `memory_mib` are rejected before a
 task is inserted or launched instead of being accepted and ignored. A future
 runner that can enforce those limits must add them with an explicit policy and
 tests; this addendum does not choose production CPU or memory values.
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the least-privilege token and resource boundary. This does not verify deployed permissions, and unsupported CPU/memory overrides are rejected rather than treated as enforced.

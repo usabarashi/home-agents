@@ -1,6 +1,6 @@
 # ADR-0005: Pi invocation contract
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-11-30
 - Source: Implementation brief sections 5.1, 5.4, 5.5, and M1-0
 - Deciders: User (on acceptance)
@@ -69,3 +69,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 - `docs/adr/0004-github-token-and-resource-defaults.md`
 - `backend/src/InnerLoop/Runner.hs`
 - Pi CLI and RPC documentation
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the current Pi invocation contract.

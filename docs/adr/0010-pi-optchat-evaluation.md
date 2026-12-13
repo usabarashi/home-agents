@@ -1,6 +1,6 @@
 # ADR-0010: pi-optchat evaluation
 
-- Status: **Proposed (not adopted)**
+- Status: **Rejected** (not adopted; evaluation recorded in ADR-0027)
 - Date: 2026-12-11
 - Source: Implementation plan M7 (phase g)
 - Deciders: User (on acceptance)
@@ -180,3 +180,7 @@ If adoption becomes desirable, the evidence points to these conditions:
 - `docs/implementation-plan.md`, M7 and G6
 - ADR-0001, task state machine
 - `pi-optchat` storage, core, and Durable Object documentation
+
+## Status note
+
+The evaluation remains valid, but adopting `pi-optchat` for the current scope is rejected (ADR-0027). This is not a rejection of the evaluation work.

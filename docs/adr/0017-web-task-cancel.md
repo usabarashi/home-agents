@@ -1,6 +1,6 @@
 # ADR-0017: Web task cancellation
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-10
 - Source: Implementation plan M6 (phase f)
 - Deciders: User (on acceptance)
@@ -94,3 +94,7 @@ Add an explicit two-step cancel action to the existing detail screen.
 - ADR-0014, Web UI first slice
 - ADR-0015, Web session list
 - ADR-0016, Web task logs
+
+## Acceptance scope (ADR-0027)
+
+Accepted for the development-only cancellation flow. Production hosting, authentication, and polling/SSE choices are not accepted here.

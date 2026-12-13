@@ -1,6 +1,6 @@
 # ADR-0016: Web task logs
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-10
 - Source: Implementation plan M6 (phase f)
 - Deciders: User (on acceptance)
@@ -62,3 +62,7 @@ Add an on-demand read-only log view to the existing detail screen.
 - ADR-0009, metadata and log storage
 - ADR-0014, Web UI first slice
 - ADR-0015, Web session list
+
+## Acceptance scope (ADR-0027)
+
+Accepted with polling-only log updates. SSE and automatic refresh are not adopted.

@@ -1,6 +1,6 @@
 # ADR-0006: Container launch method
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-02
 - Source: Implementation brief sections 5.3, 8.2, and phase (b)
 - Deciders: User (on acceptance)
@@ -134,3 +134,7 @@ Responses use `op` and only the fields for that operation:
 - `docs/implementation-plan.md`
 - `docs/adr/0004-github-token-and-resource-defaults.md`
 - `docs/adr/0005-pi-invocation.md`
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the current nspawn launch method. It does not claim container isolation or egress safety; the local runner remains trusted-development-only.

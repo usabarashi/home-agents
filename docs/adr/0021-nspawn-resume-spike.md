@@ -1,6 +1,6 @@
 # ADR-0021: nspawn resume spike
 
-- Status: **Proposed (not adopted)**
+- Status: **Superseded** by ADR-0022
 - Date: 2026-12-11
 - Source: Implementation plan M5 (phase e)
 - Deciders: User (on acceptance)
@@ -146,3 +146,7 @@ decisions:
 - ADR-0013, startup restart policy
 - ADR-0018, web task resume
 - Pi session and CLI documentation
+
+## Status note
+
+Superseded by ADR-0022 for the implemented resume lifecycle. The spike remains historical evidence.

@@ -1,6 +1,6 @@
 # ADR-0009: Metadata and log storage
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-07
 - Source: Implementation plan M5 (phase e), ADR-0001, ADR-0002
 - Deciders: User (on acceptance)
@@ -118,3 +118,7 @@ Reconciliation is the confirmed restart policy. It prevents a restored `running`
 
 - `docs/implementation-plan.md`, M5
 - ADR-0001, ADR-0002, ADR-0008, ADR-0012, ADR-0013
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the current persistence choice: SQLite metadata and local JSONL logs. It does not satisfy an external audit-sink requirement; cloud stores are deferred.

@@ -1,6 +1,6 @@
 # ADR-0024: Retention deletion records and resume blocking
 
-- Status: **Proposed**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-13
 - Source: ADR-0023 deferred deletion requirements
 - Deciders: User (on acceptance)
@@ -158,6 +158,10 @@ A future deletion slice should, at minimum:
 
 ## Addendum
 
-ADR-0025 (Proposed) exposes the operator deletion command. ADR-0026 (Proposed)
+ADR-0025 (Accepted) exposes the operator deletion command. ADR-0026 (Accepted)
 defines the explicit `Failed` recovery procedure left open here; it preserves
 the first failure in the record and never removes the record during recovery.
+
+## Acceptance scope (ADR-0027)
+
+Accepted for retention records and resume blocking. The audit sink and fail-closed audit start are separate requirements and are not yet implemented. Production use remains prohibited until that audit path is implemented and verified.

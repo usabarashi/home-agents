@@ -1,6 +1,6 @@
 # ADR-0022: nspawn resume lifecycle and retention
 
-- Status: **Proposed (not adopted)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-11
 - Source: Implementation plan; ADR-0021
 - Deciders: User (on acceptance)
@@ -383,3 +383,7 @@ The retention default, TTL, and the operator-facing cleanup surface remain open.
 - ADR-0018, web task resume
 - ADR-0021, nspawn resume spike
 - Pi 1.8.0 CLI session options
+
+## Acceptance scope (ADR-0027)
+
+Accepted for the explicit resume lifecycle and manual reconciliation. Automatic resume and relaunch remain prohibited.
