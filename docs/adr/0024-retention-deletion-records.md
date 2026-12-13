@@ -96,9 +96,9 @@ A future deletion slice should, at minimum:
   the returned paths to a path-based recursive delete;
 - record `Deleting` before any destructive filesystem change and `Failed` on a
   partial result;
-- define deletion durability before writing `Deleted`: the primitive does not
-  fsync removed directories or their parents, so the caller must sync the
-  affected parent directories and order that against the record write;
+- ensure deletion is durable before recording `Deleted`. The primitive does not
+  fsync removed directories or their parents; the durability mechanism remains
+  a caller design decision;
 - account for recursion depth and per-directory entry buffering when deleting
   very large trees; both are acceptable workspace-scale limits but are not
   enforced by the primitive;
