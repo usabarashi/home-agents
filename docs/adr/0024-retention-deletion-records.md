@@ -72,6 +72,10 @@ A future deletion slice should, at minimum:
 - record `Deleting` before any destructive filesystem change and `Failed` on a
   partial result;
 - never retry a `Failed` record without operator action;
+- define whether a fresh start with a retained task ID is rejected, since this
+  slice does not block it (task IDs are assumed unique);
+- define when an operator may remove or replace a `Failed` record after a
+  partial deletion;
 - test concurrent resume, crash recovery, symlink replacement, repeated
   cleanup, and partial deletion.
 
@@ -84,6 +88,11 @@ A future deletion slice should, at minimum:
 - An operator who creates a malformed record can block resume for that task
   until the record is corrected manually. This is intentional fail-closed
   behavior.
+- A `Failed` record keeps blocking resume until an operator completes the
+  recovery procedure. That procedure is not defined in this slice.
+- A fresh start is not blocked by a record. Task IDs are assumed unique, so a
+  retained ID is not expected to be started again; the writer slice must make
+  that assumption explicit.
 
 ## Open questions
 
@@ -93,6 +102,8 @@ A future deletion slice should, at minimum:
 - Should the audit sink remain a local record or be mirrored to Cloud Logging?
 - Which identity should the operator label carry, and for how long should
   records be retained?
+- What exact checks make it safe to remove or replace a `Failed` record?
+- Should a fresh start with a retained task ID be rejected explicitly?
 - Should API metadata gain a deleted marker so session history can show why its
   artifacts are gone?
 
