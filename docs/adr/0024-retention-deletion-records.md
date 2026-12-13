@@ -85,6 +85,10 @@ A future deletion slice should, at minimum:
   launch marker, and claims, and fail closed;
 - hold that lock through the record write so a concurrent resume cannot cross the
   check;
+- treat the preflight paths as strings, not capabilities: they may be replaced
+  after the preflight returns. Reopen from a pinned root/state FD and delete
+  FD-relative under the exclusive lock after revalidating identity; never pass
+  the returned paths to a path-based recursive delete;
 - record `Deleting` before any destructive filesystem change and `Failed` on a
   partial result;
 - never retry a `Failed` record without operator action;
