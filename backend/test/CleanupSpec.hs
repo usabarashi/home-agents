@@ -224,6 +224,19 @@ runSpec = hspec $ do
         doesDirectoryExist (root </> rawTask) `shouldReturn` True
         BS.readFile session `shouldReturn` beforeBytes
 
+    it "refuses an operator label too large for the final record" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", T.unpack (T.replicate 20000 "a")]
+            ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "state_too_large"
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
+        doesDirectoryExist (root </> rawTask) `shouldReturn` True
+
     it "refuses a task with a Failed retention record" $
       withStoppedTask $ \root task -> do
         let rawTask = T.unpack (taskIdText task)
@@ -893,6 +906,12 @@ runSpec = hspec $ do
         writeRetention root task
           (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
         deleteRetainedTaskAt root 30 Nothing testNow task "test-operator" `shouldReturn` Left "deletion_recorded"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+
+    it "refuses a record too large for the final write" $
+      withStoppedTask $ \root task -> do
+        deleteRetainedTaskAt root 30 Nothing testNow task (T.replicate 20000 "a") `shouldReturn` Left "state_too_large"
+        Retention.readRetentionRecord root task `shouldReturn` Right Nothing
         doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
 
     it "rejects a different generation before deleting" $

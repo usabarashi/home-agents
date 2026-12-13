@@ -38,7 +38,10 @@ outside the command. Automatic TTL deletion, bulk deletion, and forced deletion
 are not included.
 
 The command records a finish time observed after the destructive work (or after
-the failure) instead of reusing the eligibility time.
+the failure) instead of reusing the eligibility time. Before deleting, the
+executor checks that the final `Deleted` record fits the retention size cap, so
+an oversized operator label cannot leave a completed deletion stuck in
+`Deleting`.
 
 Fresh-start is out of scope for this command: the HTTP API constructs task IDs
 internally and the start request has no task-ID field. A future creation path

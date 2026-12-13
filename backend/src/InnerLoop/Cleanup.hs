@@ -30,7 +30,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import InnerLoop.Container.Resume (ResumeState (..), validateResumeState)
 import qualified InnerLoop.Container.Resume as Resume
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
-import InnerLoop.Retention (RetentionPhase (..), RetentionRecord (..), exclusionReason, readRetentionRecordAt, writeRetentionRecordAt)
+import InnerLoop.Retention (RetentionPhase (..), RetentionRecord (..), exclusionReason, readRetentionRecordAt, retentionRecordFitsWithHeadroom, writeRetentionRecordAt)
 import qualified InnerLoop.SafeDelete as SafeDelete
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Info (os)
@@ -263,33 +263,37 @@ deleteRetainedTaskAtWithHook beforeLock root ttlDays expectedGeneration now tid 
       case (cleanupGeneration item, cleanupStateModified item) of
         (Just generation, Just stoppedAt) -> do
           let deleting = RetentionRecord (taskIdText task) generation stoppedAt RetentionDeleting startedAt Nothing operatorName Nothing
-          written <- writeRetentionRecordAt stateFd task deleting
-          case written of
-            Left reason -> pure (Left reason)
-            Right () -> do
-              workspace <- SafeDelete.deleteTreeAt rootFd (BS8.pack raw)
-              case workspace of
-                Left _ -> failDeletion stateFd task deleting
+              deletedPreview = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just startedAt}
+          if not (retentionRecordFitsWithHeadroom deleting && retentionRecordFitsWithHeadroom deletedPreview)
+            then pure (Left "state_too_large")
+            else do
+              written <- writeRetentionRecordAt stateFd task deleting
+              case written of
+                Left reason -> pure (Left reason)
                 Right () -> do
-                  session <- withDirAt rootFd "sessions" $ \sessionsFd -> do
-                    deleted <- SafeDelete.deleteTreeAt sessionsFd (BS8.pack raw)
-                    case deleted of
-                      Left reason -> pure (Left reason)
-                      Right () -> do
-                        synced <- try (fileSynchronise sessionsFd) :: IO (Either IOException ())
-                        pure $ either (const (Left "delete_failed")) (const (Right ())) synced
-                  case session of
+                  workspace <- SafeDelete.deleteTreeAt rootFd (BS8.pack raw)
+                  case workspace of
                     Left _ -> failDeletion stateFd task deleting
-                    Right (Left _) -> failDeletion stateFd task deleting
-                    Right (Right ()) -> do
-                      synced <- try (fileSynchronise rootFd) :: IO (Either IOException ())
-                      case synced of
+                    Right () -> do
+                      session <- withDirAt rootFd "sessions" $ \sessionsFd -> do
+                        deleted <- SafeDelete.deleteTreeAt sessionsFd (BS8.pack raw)
+                        case deleted of
+                          Left reason -> pure (Left reason)
+                          Right () -> do
+                            synced <- try (fileSynchronise sessionsFd) :: IO (Either IOException ())
+                            pure $ either (const (Left "delete_failed")) (const (Right ())) synced
+                      case session of
                         Left _ -> failDeletion stateFd task deleting
-                        Right () -> do
-                          finishedAt <- getCurrentTime
-                          let deleted = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just finishedAt}
-                          result <- writeRetentionRecordAt stateFd task deleted
-                          pure $ either Left (const (Right (DeletionCompleted deleted))) result
+                        Right (Left _) -> failDeletion stateFd task deleting
+                        Right (Right ()) -> do
+                          synced <- try (fileSynchronise rootFd) :: IO (Either IOException ())
+                          case synced of
+                            Left _ -> failDeletion stateFd task deleting
+                            Right () -> do
+                              finishedAt <- getCurrentTime
+                              let deleted = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just finishedAt}
+                              result <- writeRetentionRecordAt stateFd task deleted
+                              pure $ either Left (const (Right (DeletionCompleted deleted))) result
         _ -> pure (Left "state_changed")
 
 failDeletion :: Fd -> TaskId -> RetentionRecord -> IO (Either String DeletionOutcome)

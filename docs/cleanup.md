@@ -108,7 +108,8 @@ per-directory name buffer are workspace-scale limits, not enforced bounds.
 ## Deletion executor
 
 `deleteRetainedTaskAt` acquires the exclusive task lock, repeats the preflight
-revalidation, checks the operator-supplied generation, writes `Deleting`,
+revalidation, checks the operator-supplied generation, verifies that both the
+`Deleting` and final `Deleted` records fit the retention size cap, writes `Deleting`,
 removes the workspace and session with the FD-relative primitive, fsyncs their
 parent directories, and then writes `Deleted`. A partial deletion writes
 `Failed` with the fixed `delete_failed` code and returns it as `DeletionFailed`,
