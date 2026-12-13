@@ -57,7 +57,13 @@ retention record, or expose a CLI command. A successful plan is not an
 authorization: the lock is released before the caller acts, so a future delete
 must revalidate under the exclusive task lock, persist `Deleting` there, and
 delete FD-relative from a pinned root rather than trusting the returned paths as
-capabilities.
+capabilities. An internal FD-relative recursive deletion primitive exists for
+that future caller; it refuses symlinked targets, escapes, and device
+boundaries, and no command invokes it yet. It preserves raw directory-entry bytes,
+so non-UTF-8 names are not re-encoded. Device-ID checks do not detect
+same-device bind mounts; the future caller must handle that case. FD-relative
+operations do not eliminate a concurrent rename of the final entry, so the
+delete caller must hold the task lock and exclude concurrent changes.
 
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the

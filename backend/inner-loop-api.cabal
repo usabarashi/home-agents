@@ -22,6 +22,7 @@ library
       InnerLoop.Store
       InnerLoop.Repository
       InnerLoop.Retention
+      InnerLoop.SafeDelete
       InnerLoop.Persistence
       InnerLoop.Runner
       InnerLoop.API
