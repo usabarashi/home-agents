@@ -58,6 +58,27 @@ An existing retention record, including `Failed`, is refused. Automatic TTL
 deletion, bulk deletion, forced deletion, and `Failed` recovery are not
 implemented.
 
+## Record inspection
+
+```sh
+inner-loop-cleanup retention \
+  --workspace-root /var/lib/inner-loop-helper \
+  --task task-...
+```
+
+This reads one retention record and prints its phase, generation, stopped and
+recorded timestamps, operator label, effective UID, and error code. It is
+read-only, does not require the workspace to remain, and neither recovers nor
+deletes anything. A missing record exits `1` with `state=none`; a malformed,
+unsafe, or symlinked record exits `1` with an inspection error. `--apply` is not
+accepted.
+
+Output example:
+
+```text
+retention record: task=task-... generation=1 phase=Deleted stopped_at=... started_at=... finished_at=... operator="alice" operator_uid=1000 error=-
+```
+
 ## Safety boundary
 
 A candidate is not permission to delete. Task discovery includes workspace,
@@ -126,6 +147,6 @@ task from candidates as `deletion_in_progress`, `deletion_recorded`, or
 resume even when its phase is not terminal. The writer is atomic, and the delete
 command writes records before and after the destructive work.
 
-Exit status is `0` for a completed report or successful deletion, `1` for
-inspection or deletion errors, and `2` for usage errors. A blocked delete
-preflight exits `1`.
+Exit status is `0` for a completed report, successful deletion, or a found
+retention record; `1` for inspection or deletion errors and a missing record;
+and `2` for usage errors. A blocked delete preflight exits `1`.
