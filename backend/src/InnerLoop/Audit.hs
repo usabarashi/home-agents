@@ -8,7 +8,7 @@ module InnerLoop.Audit
   , auditLogPath
   ) where
 
-import Control.Exception (IOException, bracket, mask, onException, try)
+import Control.Exception (IOException, bracket, mask, try)
 import Control.Monad (void)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (String), encode, withText)
 import qualified Data.ByteString as BS
@@ -17,13 +17,15 @@ import Data.Bits ((.&.))
 import Data.Text (Text, unpack)
 import Data.Time.Clock (UTCTime)
 import Foreign.C (CInt (..), CString, withCString)
-import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Error (Errno (..), eACCES, eAGAIN, throwErrnoIfMinus1_)
+import GHC.IO.Exception (ioe_errno)
 import GHC.Generics (Generic)
 import System.FilePath ((</>))
-import System.IO (Handle, SeekMode (AbsoluteSeek), hClose, hFlush)
+import System.IO (SeekMode (AbsoluteSeek))
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount)
-import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (append, cloexec, creat, directory, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdRead, fdSeek, fdToHandle, openFd, openFdAt, setLock)
+import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (append, cloexec, creat, directory, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdRead, fdSeek, openFd, openFdAt, setLock)
+import System.Posix.IO.ByteString (fdWrite)
 import System.Posix.Types (ByteCount, CMode (..), Fd (..), FileOffset)
 import System.Posix.User (getEffectiveUserID)
 import System.Posix.Unistd (fileSynchronise)
@@ -121,24 +123,29 @@ validateFile fd = do
           pure $ if fileOwner info == uid then Right () else Left "unsafe_file_type"
 
 writeEvent :: Fd -> AuditEvent -> IO (Either String ())
-writeEvent directory event = do
+writeEvent directory event = mask $ \_ -> do
   opened <- try (openFdAt (Just directory) "audit.jsonl" ReadWrite fileFlags) :: IO (Either IOException Fd)
   case opened of
     Left _ -> pure (Left "state_unwritable")
-    Right fd -> do
-      locked <- try (setLock fd (WriteLock, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+    Right fd -> bracket (pure fd) closeFd $ \handle -> do
+      locked <- try (setLock handle (WriteLock, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
       case locked of
-        Left _ -> closeQuietly fd >> pure (Left "audit_busy")
+        Left err ->
+          pure $ Left $
+            case Errno <$> ioe_errno err of
+              Just errno
+                | errno == eAGAIN || errno == eACCES -> "audit_busy"
+              _ -> "state_unwritable"
         Right () -> do
-          valid <- validateFile fd
+          valid <- validateFile handle
           case valid of
-            Left reason -> closeQuietly fd >> pure (Left reason)
+            Left reason -> pure (Left reason)
             Right () -> do
-              tailCheck <- checkTail fd
+              tailCheck <- checkTail handle
               case tailCheck of
-                Left reason -> closeQuietly fd >> pure (Left reason)
+                Left reason -> pure (Left reason)
                 Right () -> do
-                  stored <- try (writeBytes fd (BL.toStrict (encode event) <> "\n")) :: IO (Either IOException ())
+                  stored <- try (writeBytes handle (BL.toStrict (encode event) <> "\n") >> fileSynchronise handle) :: IO (Either IOException ())
                   case stored of
                     Left _ -> pure (Left "state_unwritable")
                     Right () -> do
@@ -146,10 +153,15 @@ writeEvent directory event = do
                       pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
 
 writeBytes :: Fd -> BS.ByteString -> IO ()
-writeBytes fd bytes = bracket (fdToHandle fd `onException` closeFd fd) hClose $ \handle -> do
-  BS.hPut handle bytes
-  hFlush handle
-  fileSynchronise fd
+writeBytes fd = go
+  where
+    go bytes
+      | BS.null bytes = pure ()
+      | otherwise = do
+          written <- fdWrite fd bytes
+          if written <= 0
+            then ioError (userError "audit write made no progress")
+            else go (BS.drop (fromIntegral written) bytes)
 
 openAuditDirectory :: Fd -> IO (Either String Fd)
 openAuditDirectory stateFd = do

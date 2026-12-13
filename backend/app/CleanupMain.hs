@@ -2,7 +2,7 @@
 
 module Main (main) where
 
-import Control.Exception (AsyncException, SomeException, fromException, throwIO, try)
+import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
 import Control.Monad (forM_)
 import Data.List (isPrefixOf)
 import Data.Text (Text)
@@ -335,7 +335,7 @@ applyDeletion options now = do
           ) :: IO (Either SomeException (Either String DeletionOutcome))
       case attempted of
         Left exception ->
-          case fromException exception :: Maybe AsyncException of
+          case fromException exception :: Maybe SomeAsyncException of
             Just async -> throwIO async
             Nothing -> finish AuditFailed (Just "internal_error") >> failWith "deletion failed: internal error"
         Right (Left message) -> finish AuditFailed (Just "delete_refused") >> failWith ("deletion refused: " <> message)
@@ -445,7 +445,7 @@ applyRecovery options = do
           ) :: IO (Either SomeException (Either String DeletionOutcome))
       case attempted of
         Left exception ->
-          case fromException exception :: Maybe AsyncException of
+          case fromException exception :: Maybe SomeAsyncException of
             Just async -> throwIO async
             Nothing -> finish AuditFailed (Just "internal_error") >> failWith "recovery failed: internal error"
         Right (Left message) -> finish AuditFailed (Just "recovery_refused") >> failWith ("recovery refused: " <> message)

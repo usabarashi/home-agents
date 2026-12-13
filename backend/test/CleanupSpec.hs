@@ -999,6 +999,7 @@ runSpec = hspec $ do
             auditDir = root </> "state" </> "audit"
             auditFile = Audit.auditLogPath root
         createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
         writeFile auditFile "\n"
         setFileMode auditFile 0o644
         (code, _, err) <-
@@ -1017,6 +1018,7 @@ runSpec = hspec $ do
             target = root </> "audit-target"
             auditFile = Audit.auditLogPath root
         createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
         writeFile target "\n"
         setFileMode target 0o600
         createSymbolicLink target auditFile
@@ -1036,6 +1038,7 @@ runSpec = hspec $ do
             target = root </> "audit-target"
             auditFile = Audit.auditLogPath root
         createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
         writeFile target "\n"
         setFileMode target 0o600
         createLink target auditFile
@@ -1053,6 +1056,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
             auditFile = Audit.auditLogPath root
         createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
         writeFile auditFile "\n"
         setFileMode auditFile 0o600
         fd <- openFd auditFile ReadWrite defaultFileFlags {nofollow = True, cloexec = True}
@@ -1074,6 +1078,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
             auditFile = Audit.auditLogPath root
         createDirectoryIfMissing True (root </> "state" </> "audit")
+        setFileMode (root </> "state" </> "audit") 0o700
         writeFile auditFile "{\"event\":1}"
         setFileMode auditFile 0o600
         (code, _, err) <-
