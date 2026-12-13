@@ -104,6 +104,25 @@ repository/model/resource policy.
 - Should creation require an additional confirmation beyond the review step?
 - Should a development-created task carry a distinct audit record?
 
+## Addendum (2026-12-13): development-only timeout override
+
+The development-only task creation form may expose
+`resources.timeout_seconds`.
+
+- The form accepts integer values from 1 to 86400 seconds
+  (24 hours), inclusive. A blank value uses the server default.
+- The 24-hour upper bound is a development UI guardrail against
+  accidental input, not an HTTP API contract or an enforced
+  resource policy.
+- The HTTP API retains its existing timeout validation semantics.
+  This change introduces no new upper bound for API clients.
+- CPU and memory overrides remain hidden because the runner does
+  not apply them.
+- The loopback, same-origin, review-before-create, and no-ingress
+  boundaries remain unchanged.
+- Production write authorization, resource limits, and the
+  concrete defaults discussed in ADR-0004 remain open.
+
 ## References
 
 - `docs/implementation-plan.md`, M6

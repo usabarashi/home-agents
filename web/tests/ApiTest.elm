@@ -316,9 +316,39 @@ createSuite =
                     |> Expect.equal (Ok { taskId = "task-new" })
         , test "omits blank optional fields from the request" <|
             \_ ->
-                Api.encodeTaskRequest { prompt = "do work", repository = Nothing, model = Nothing }
+                Api.encodeTaskRequest { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing }
                     |> Encode.encode 0
                     |> Expect.equal "{\"prompt\":\"do work\"}"
+        , test "encodes resource overrides and omits blanks" <|
+            \_ ->
+                Api.encodeTaskRequest
+                    { prompt = "do work"
+                    , repository = Nothing
+                    , model = Nothing
+                    , resources =
+                        Just
+                            { cpu = Just 2
+                            , memoryMiB = Nothing
+                            , timeoutSeconds = Just 600
+                            }
+                    }
+                    |> Encode.encode 0
+                    |> Expect.equal "{\"prompt\":\"do work\",\"resources\":{\"cpu\":2,\"timeout_seconds\":600}}"
+        , test "encodes a single resource override" <|
+            \_ ->
+                Api.encodeTaskRequest
+                    { prompt = "do work"
+                    , repository = Nothing
+                    , model = Nothing
+                    , resources =
+                        Just
+                            { cpu = Just 2
+                            , memoryMiB = Nothing
+                            , timeoutSeconds = Nothing
+                            }
+                    }
+                    |> Encode.encode 0
+                    |> Expect.equal "{\"prompt\":\"do work\",\"resources\":{\"cpu\":2}}"
         , test "maps a 500 to a backend error" <|
             \_ ->
                 Api.handleStartTaskResponse (Http.BadStatus_ (metadata 500) "{\"error\":{\"code\":\"invalid_request\"}}")

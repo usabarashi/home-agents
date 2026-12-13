@@ -200,6 +200,7 @@ modelWith detail =
     , createPrompt = ""
     , createRepository = ""
     , createModel = ""
+    , createTimeout = ""
     , createStatus = Main.CreateIdle
     , createRequest = 0
     , refreshRequest = 0
@@ -414,18 +415,84 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal (Main.CreateFailed Api.InvalidTaskRequest) failed.createStatus
                         , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot create task" ]
-                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "The task request was rejected. Check the prompt, repository, and model." ]
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "The task request was rejected. Check the prompt, repository, model, and resources." ]
                         ]
                         ()
-            , test "uses server defaults instead of resource inputs" <|
+            , test "shows the timeout override and states unapplied resource limits" <|
                 \_ ->
                     let
                         page =
                             Query.fromHtml (Main.view (modelWith sampleDetail))
                     in
                     Expect.all
-                        [ \_ -> page |> Query.has [ Selector.text "Resources: server defaults." ]
+                        [ \_ -> page |> Query.has [ Selector.id "create-timeout" ]
                         , \_ -> page |> Query.hasNot [ Selector.id "create-cpu" ]
+                        , \_ -> page |> Query.hasNot [ Selector.id "create-memory" ]
+                        , \_ -> page |> Query.has [ Selector.text "CPU and memory overrides are not applied by the runner." ]
+                        ]
+                        ()
+            , test "rejects an invalid resource before review" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( failed, _ ) =
+                            Main.update Main.ReviewCreate { base | createTimeout = "0" }
+                    in
+                    Expect.equal (Main.CreateFailed Api.InvalidTaskRequest) failed.createStatus
+            , test "rejects out-of-range and non-integer resource values" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        rejected value =
+                            Main.update Main.ReviewCreate { base | createTimeout = value }
+                                |> Tuple.first
+                                |> .createStatus
+                                |> (==) (Main.CreateFailed Api.InvalidTaskRequest)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True (rejected "86401")
+                        , \_ -> Expect.equal True (rejected "1.5")
+                        , \_ -> Expect.equal True (rejected "-1")
+                        , \_ -> Expect.equal False (rejected "86400")
+                        , \_ -> Expect.equal False (rejected "1")
+                        , \_ -> Expect.equal False (rejected "   ")
+                        ]
+                        ()
+            , test "reviews resource overrides" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate
+                                { base | createTimeout = "600" }
+
+                        ( _, request ) =
+                            Main.confirmCreate reviewing
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreateReview reviewing.createStatus
+                        , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.text "600" ]
+                        , \_ ->
+                            Expect.equal
+                                (Just
+                                    { prompt = "do work"
+                                    , repository = Nothing
+                                    , model = Nothing
+                                    , resources =
+                                        Just
+                                            { cpu = Nothing
+                                            , memoryMiB = Nothing
+                                            , timeoutSeconds = Just 600
+                                            }
+                                    }
+                                )
+                                request
                         ]
                         ()
             , test "reviews the payload with server defaults for blanks" <|
@@ -445,6 +512,40 @@ suite =
                         , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.class "preformatted" ]
                         , \_ -> Query.fromHtml (Main.view reviewing) |> Query.has [ Selector.text "Create task" ]
                         , \_ -> Query.fromHtml (Main.view reviewing) |> Query.hasNot [ Selector.text "Review task" ]
+                        ]
+                        ()
+            , test "editing after review replaces the timeout" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        ( reviewing, _ ) =
+                            Main.update Main.ReviewCreate { base | createTimeout = "600" }
+
+                        ( editing, _ ) =
+                            Main.update (Main.CreateTimeoutChanged "700") reviewing
+
+                        ( rereviewing, _ ) =
+                            Main.update Main.ReviewCreate editing
+
+                        ( _, request ) =
+                            Main.confirmCreate rereviewing
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreateIdle editing.createStatus
+                        , \_ -> Expect.equal "700" editing.createTimeout
+                        , \_ -> Expect.equal Main.CreateReview rereviewing.createStatus
+                        , \_ ->
+                            Expect.equal
+                                (Just
+                                    { prompt = "do work"
+                                    , repository = Nothing
+                                    , model = Nothing
+                                    , resources = Just { cpu = Nothing, memoryMiB = Nothing, timeoutSeconds = Just 700 }
+                                    }
+                                )
+                                request
                         ]
                         ()
             , test "editing returns to the form instead of the stale review" <|
@@ -498,7 +599,7 @@ suite =
                     Expect.all
                         [ \_ ->
                             Expect.equal
-                                (Just { prompt = "do work", repository = Nothing, model = Nothing })
+                                (Just { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing })
                                 reviewedRequest
                         , \_ -> Expect.equal (base.createRequest + 1) pending.createRequest
                         , \_ -> Expect.equal Nothing pendingRequest

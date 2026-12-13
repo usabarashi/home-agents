@@ -4,13 +4,15 @@ Development-only Elm client for persisted tasks. It lists recent sessions from
 `GET /v1/sessions`, loads more with the API cursor, and shows a selected task's
 current state, attempt history (state, step, timestamps), changed files, and
 log cursor from `GET /v1/sessions/{task_id}`. A task can be created from a
-prompt with an optional repository allowlist ID and model; resource overrides
-are not exposed and the server defaults apply. Logs are loaded on demand from
-`GET /v1/tasks/{task_id}/logs`. A queued, starting, or running task can be
-cancelled, and a terminal non-interrupted task can be resumed, each after a
-separate confirmation. Creation, cancellation, and resume are the only writes;
-creation is development-only, resume works only with the local runner, and
-nspawn returns `501`.
+prompt with an optional repository allowlist ID, model, and timeout override;
+a blank timeout uses the server default. The form rejects values outside
+1-86400 seconds as a UI guardrail; the HTTP API has no such upper bound. CPU and
+memory overrides are not applied by the runner, so the form does not expose
+them. Logs are loaded on demand from `GET /v1/tasks/{task_id}/logs`. A queued,
+starting, or running task can be cancelled, and a terminal non-interrupted task
+can be resumed, each after a separate confirmation. Creation, cancellation, and
+resume are the only writes; creation is development-only, and resume supports
+both local and nspawn runners.
 
 The page is deliberately not a production listener. It has no authentication or
 log streaming. The additional-instruction control is shown disabled because
