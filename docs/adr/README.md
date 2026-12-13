@@ -42,6 +42,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0021](./0021-nspawn-resume-spike.md) | nspawn resume spike | Proposed | (e) |
 | [0022](./0022-nspawn-resume-lifecycle.md) | nspawn resume lifecycle and retention | Proposed | (e) |
 | [0023](./0023-retention-cleanup-dry-run.md) | Retention cleanup dry run | Proposed | (e) |
+| [0024](./0024-retention-deletion-records.md) | Retention deletion records and resume blocking | Proposed | M5 retention |
 
 Add later ADRs when a phase needs them.
 

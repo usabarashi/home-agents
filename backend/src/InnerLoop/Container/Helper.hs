@@ -244,7 +244,7 @@ handleContainerRequest containers actions request =
                 published <- publishRunning containers tid (Resuming containerId) (Running startedId)
                 pure (if published then ContainerResumeStarted else ContainerFailed "not_ready")
               Left (ActionRejected code)
-                | code `elem` ["not_claimed", "already_started", "generation_mismatch", "resume_state_unreadable", "invalid_task_id", "not_ready"] ->
+                | code `elem` ["not_claimed", "already_started", "generation_mismatch", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "not_ready"] ->
                     pure (ContainerFailed code)
                 | otherwise -> do
                     setState containers tid (Resuming containerId) (Unknown containerId)

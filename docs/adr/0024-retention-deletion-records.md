@@ -1,0 +1,118 @@
+# ADR-0024: Retention deletion records and resume blocking
+
+- Status: **Proposed**
+- Date: 2026-12-13
+- Source: ADR-0023 deferred deletion requirements
+- Deciders: User (on acceptance)
+
+> This ADR prepares a deletion path. It does not enable deletion and does not
+> authorize `--apply`.
+
+## Context
+
+ADR-0023 defines a read-only retention report and lists the evidence needed
+before deletion. Two of those requirements are independent of the delete
+operation itself: a durable deletion record that survives a crash, and refusal
+of resume after deletion begins. Without them, a future delete command could
+race a resume or retry after an ambiguous crash.
+
+The cleanup report currently treats every stopped, old task as a candidate.
+Once a deletion record exists, reporting the same task as a candidate would
+invite a second deletion.
+
+## Proposal
+
+Store one record per task at
+`<workspace-root>/state/retention/<task-id>.json`. The record contains the task
+ID, stopped generation, stopped timestamp, phase, start and finish timestamps,
+operator label, and an optional fixed error code. It never contains prompts,
+session content, logs, or credentials.
+
+The phases are `Deleting`, `Deleted`, and `Failed`.
+
+- `Deleting` is written before any destructive filesystem change and has no finish
+time.
+- `Deleted` is written after the operation completes.
+- `Failed` records the fixed `delete_failed` code and requires manual follow-up.
+  The reader rejects unknown codes.
+
+The record lives in a dedicated `state/retention` directory. It is outside the
+workspace and session directories that a future deletion would remove, and its
+filenames cannot collide with launch records for valid task IDs. A future
+writer must be atomic:
+sync a temporary file, rename it, then sync the state and root directories.
+
+The cleanup report excludes any task with a valid record:
+
+- `Deleting` -> `deletion_in_progress`
+- `Deleted` -> `deletion_recorded`
+- `Failed` -> `deletion_failed`
+
+A malformed, oversized, or task-mismatched record is excluded as
+`invalid_state` or `inconsistent_state` and counts as an inspection error. The
+report does not fall back to a candidate.
+
+A record blocks resume independently of its phase. The helper checks the record
+before status, claim, fence, or start, and returns `resume_deleted`. An invalid
+or unreadable record blocks resume with `resume_state_unreadable`.
+
+## Deliberately not enabled
+
+This ADR does not add a writer command, `--apply`, automatic TTL deletion, or
+deletion of workspace or session content. ADR-0023's remaining requirements
+still apply to that separate change.
+
+A future deletion slice should, at minimum:
+
+- delete only helper-managed workspace and session directories;
+- retain API metadata and JSONL logs until their own retention policy exists;
+- require an explicit operator confirmation;
+- take the task lock, revalidate generation, stop timestamp, state identity,
+  launch marker, and claims, and fail closed;
+- hold that lock through the record write so a concurrent resume cannot cross the
+  check;
+- record `Deleting` before any destructive filesystem change and `Failed` on a
+  partial result;
+- never retry a `Failed` record without operator action;
+- define whether a fresh start with a retained task ID is rejected, since this
+  slice does not block it (task IDs are assumed unique);
+- define when an operator may remove or replace a `Failed` record after a
+  partial deletion;
+- test concurrent resume, crash recovery, symlink replacement, repeated
+  cleanup, and partial deletion.
+
+## Consequences
+
+- The retention report and resume path now fail closed when a record exists.
+- A record is small and survives removal of the workspace and session data.
+- No deletion becomes possible through this change; the record writer is not
+  exposed by the CLI.
+- An operator who creates a malformed record can block resume for that task
+  until the record is corrected manually. This is intentional fail-closed
+  behavior.
+- A `Failed` record keeps blocking resume until an operator completes the
+  recovery procedure. That procedure is not defined in this slice.
+- A fresh start is not blocked by a record. Task IDs are assumed unique, so a
+  retained ID is not expected to be started again; the writer slice must make
+  that assumption explicit.
+- The path changed from the pre-release `state/<task-id>.retention.json` layout.
+  No old records exist because no writer has shipped. A fallback to the old path
+  would reintroduce the launch-record collision, so none is provided.
+
+## Open questions
+
+- Should an operator explicitly retry a `Failed` record after a fresh eligibility
+  check, or must the operator remove it manually first? Either choice requires
+  explicit operator action.
+- Should the audit sink remain a local record or be mirrored to Cloud Logging?
+- Which identity should the operator label carry, and for how long should
+  records be retained?
+- What exact checks make it safe to remove or replace a `Failed` record?
+- Should a fresh start with a retained task ID be rejected explicitly?
+- Should API metadata gain a deleted marker so session history can show why its
+  artifacts are gone?
+
+## References
+
+- ADR-0023, retention cleanup dry run
+- `docs/cleanup.md`

@@ -16,6 +16,7 @@ module InnerLoop.Container.Resume
   , transitionResumeState
   , transitionResumeStateWith
   , transitionResumeStateIO
+  , transitionResumeStateIOGuarded
   , removeResumeState
   , removeResumeStateLocked
   , retainsGeneration
@@ -214,9 +215,23 @@ transitionResumeStateWith root taskId onContention step =
 transitionResumeStateIO :: FilePath -> Text -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
 transitionResumeStateIO root taskId = transitionResumeStateIOWith root taskId (pure ())
 
+transitionResumeStateIOGuarded :: FilePath -> Text -> IO (Either String ()) -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
+transitionResumeStateIOGuarded root taskId guard = transitionResumeStateIOWithGuard root taskId (pure ()) guard
+
+transitionResumeStateIOWithGuard :: FilePath -> Text -> IO () -> IO (Either String ()) -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
+transitionResumeStateIOWithGuard root taskId onContention guard step =
+  withResumeTaskLockWith root taskId onContention $ do
+    checked <- guard
+    case checked of
+      Left reason -> pure (Left reason)
+      Right () -> transitionUnderLock root taskId step
+
 transitionResumeStateIOWith :: FilePath -> Text -> IO () -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
 transitionResumeStateIOWith root taskId onContention step =
-  withResumeTaskLockWith root taskId onContention $ do
+  withResumeTaskLockWith root taskId onContention $ transitionUnderLock root taskId step
+
+transitionUnderLock :: FilePath -> Text -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
+transitionUnderLock root taskId step = do
     current <- readResumeState root taskId
     case current of
       Left _ -> pure (Left "resume_state_unreadable")

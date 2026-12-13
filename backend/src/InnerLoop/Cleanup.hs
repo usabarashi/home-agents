@@ -23,6 +23,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import InnerLoop.Container.Resume (ResumeState (..), validateResumeState)
 import qualified InnerLoop.Container.Resume as Resume
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
+import InnerLoop.Retention (RetentionRecord (..), exclusionReason, readRetentionRecordAt)
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Info (os)
 import qualified System.Posix.Directory as PosixDirectory
@@ -105,14 +106,17 @@ scanCleanupAtWithHooks beforeLock underLock root ttlDays now
     taskEntries parent rootPath = do
       workspace <- listDirectoryAt parent rootPath
       state <- listRelative parent rootPath "state"
+      retention <- listRetention parent rootPath
       sessions <- listRelative parent rootPath "sessions"
       pure $ do
         workspaceNames <- workspace
         stateNames <- state
+        retentionNames <- retention
         sessionNames <- sessions
         let discovered =
               filter taskEntry workspaceNames
                 ++ mapMaybe stateTaskId stateNames
+                ++ mapMaybe retentionTaskId retentionNames
                 ++ mapMaybe sessionTaskId sessionNames
         pure (Set.toAscList (Set.fromList (filter taskEntry discovered)))
     listRelative parent rootPath name = do
@@ -122,11 +126,32 @@ scanCleanupAtWithHooks beforeLock underLock root ttlDays now
         Left reason -> Left (T.unpack reason)
         Right (Left reason) -> Left reason
         Right (Right names) -> Right names
+    listRetention parent rootPath = do
+      result <- withDirAt parent "state" $ \stateFd -> do
+        inner <- withDirAt stateFd "retention" $ \retentionFd ->
+          listDirectoryAt retentionFd (rootPath </> "state" </> "retention")
+        pure $ case inner of
+          Left "missing" -> Right []
+          Left reason -> Left (T.unpack reason)
+          Right (Left reason) -> Left reason
+          Right (Right names) -> Right names
+      pure $ case result of
+        Left "missing" -> Right []
+        Left reason -> Left (T.unpack reason)
+        Right value -> value
     stateTaskId name =
       case [value | suffix <- [".resume.json", ".json", ".resume-launch"], Just value <- [T.stripSuffix suffix (T.pack name)]] of
         value : _ -> Just (T.unpack value)
         [] -> Nothing
+    retentionTaskId name =
+      case T.stripSuffix ".json" (T.pack name) of
+        Just value -> Just (T.unpack value)
+        Nothing -> Nothing
     sessionTaskId name = Just name
+
+retentionExclusion :: Text -> Bool
+retentionExclusion reason =
+  reason `elem` ["deletion_in_progress", "deletion_recorded", "deletion_failed"]
 
 cleanupCandidateMatches :: CleanupItem -> CleanupItem -> Bool
 cleanupCandidateMatches first second =
@@ -164,7 +189,12 @@ inspectTaskWithRevalidation beforeLock underLock root rootFd now ttlDays tid = d
                 Left reason -> pure (excluded tid (cleanupGeneration first) (cleanupStateModified first) (T.pack reason) True)
                 Right second@(item, _)
                   | cleanupCandidateMatches first item -> pure second
-                  | otherwise -> pure (excluded tid (cleanupGeneration item) (cleanupStateModified item) "state_changed" True)
+                  | otherwise ->
+                      case cleanupStatus item of
+                        CleanupCandidate -> pure (excluded tid (cleanupGeneration item) (cleanupStateModified item) "state_changed" True)
+                        CleanupExcluded reason
+                          | retentionExclusion reason -> pure second
+                          | otherwise -> pure (excluded tid (cleanupGeneration item) (cleanupStateModified item) "state_changed" True)
         pure $ case result of
           Left reason -> excluded tid (cleanupGeneration first) (cleanupStateModified first) reason True
           Right value -> value
@@ -172,6 +202,13 @@ inspectTaskWithRevalidation beforeLock underLock root rootFd now ttlDays tid = d
 
 inspectTaskInitial :: Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool, Maybe StateIdentity)
 inspectTaskInitial rootFd now ttlDays tid = do
+  retention <- inspectRetention rootFd tid
+  case retention of
+    Just (item, hadError) -> pure (item, hadError, Nothing)
+    Nothing -> inspectTaskInitialWithoutRetention rootFd now ttlDays tid
+
+inspectTaskInitialWithoutRetention :: Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool, Maybe StateIdentity)
+inspectTaskInitialWithoutRetention rootFd now ttlDays tid = do
   let raw = T.unpack (taskIdText tid)
   result <- withDirAt rootFd raw $ const $ do
     stateResult <- withDirAt rootFd "state" $ \stateFd -> do
@@ -187,8 +224,11 @@ inspectTaskInitial rootFd now ttlDays tid = do
     Right (value, identity) -> (fst value, snd value, identity)
 
 inspectTaskWithState :: Fd -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
-inspectTaskWithState rootFd stateFd now ttlDays tid =
-  inspectWorkspace rootFd tid (inspectTaskStateFrom rootFd stateFd now ttlDays tid)
+inspectTaskWithState rootFd stateFd now ttlDays tid = do
+  retention <- inspectRetentionAt stateFd tid
+  case retention of
+    Just item -> pure item
+    Nothing -> inspectWorkspace rootFd tid (inspectTaskStateFrom rootFd stateFd now ttlDays tid)
 
 inspectWorkspace :: Fd -> TaskId -> IO (CleanupItem, Bool) -> IO (CleanupItem, Bool)
 inspectWorkspace rootFd tid action = do
@@ -201,6 +241,13 @@ inspectWorkspace rootFd tid action = do
 
 inspectTaskStateFrom :: Fd -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
 inspectTaskStateFrom rootFd stateFd now ttlDays tid = do
+  retention <- inspectRetentionAt stateFd tid
+  case retention of
+    Just item -> pure item
+    Nothing -> inspectLaunchRecord rootFd stateFd now ttlDays tid
+
+inspectLaunchRecord :: Fd -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
+inspectLaunchRecord rootFd stateFd now ttlDays tid = do
   let raw = T.unpack (taskIdText tid)
   launch <- readRegularFileAt stateFd (raw <> ".json")
   case launch of
@@ -215,6 +262,23 @@ inspectTaskStateFrom rootFd stateFd now ttlDays tid = do
           | launchPhase record == Creating ->
               pure (excluded tid Nothing Nothing "inconsistent_state" True)
           | otherwise -> inspectResume rootFd stateFd now ttlDays tid record launchBytes launchModified
+
+inspectRetention :: Fd -> TaskId -> IO (Maybe (CleanupItem, Bool))
+inspectRetention rootFd tid = do
+  result <- withDirAt rootFd "state" $ \stateFd -> inspectRetentionAt stateFd tid
+  pure $ case result of
+    Right value -> value
+    Left "missing" -> Nothing
+    Left reason -> Just (excluded tid Nothing Nothing reason True)
+
+inspectRetentionAt :: Fd -> TaskId -> IO (Maybe (CleanupItem, Bool))
+inspectRetentionAt stateFd tid = do
+  retention <- readRetentionRecordAt stateFd tid
+  pure $ case retention of
+    Left reason -> Just (excluded tid Nothing Nothing (T.pack reason) True)
+    Right Nothing -> Nothing
+    Right (Just record) ->
+      Just (excluded tid (Just (retentionGeneration record)) Nothing (exclusionReason record) False)
 
 stateIdentity :: Fd -> IO StateIdentity
 stateIdentity fd = do

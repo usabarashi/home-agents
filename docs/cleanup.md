@@ -47,5 +47,12 @@ helper metadata. It does not read workspace contents,
 session contents, prompts, or logs. A symlink, special file, invalid JSON, future
 timestamp, inconsistent state, or inspection error is excluded and reported.
 
+The report also recognizes a durable retention record at
+`<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the
+task from candidates as `deletion_in_progress`, `deletion_recorded`, or
+`deletion_failed`; a malformed record is an inspection error. A record blocks
+resume even when its phase is not terminal. Writing records and deleting
+artifacts are not enabled in this slice (ADR-0024).
+
 Exit status is `0` for a completed report, `1` for inspection errors, and `2` for
 usage errors.

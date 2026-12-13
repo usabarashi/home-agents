@@ -20,6 +20,7 @@ import Data.Time.Clock (UTCTime (..), addUTCTime)
 import InnerLoop.Cleanup
 import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath, withResumeTaskLock)
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
+import qualified InnerLoop.Retention as Retention
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
@@ -328,6 +329,157 @@ runSpec = hspec $ do
         cleanupHadErrors report `shouldBe` True
         doesFileExist (resumePath root (taskIdText task) <> ".lock") `shouldReturn` False
 
+    it "reads a retention record" $
+      withStoppedTask $ \root task -> do
+        let record = Retention.RetentionRecord
+              { Retention.retentionTaskId = taskIdText task
+              , Retention.retentionGeneration = 1
+              , Retention.retentionStoppedAt = testNow
+              , Retention.retentionPhase = Retention.RetentionDeleting
+              , Retention.retentionStartedAt = testNow
+              , Retention.retentionFinishedAt = Nothing
+              , Retention.retentionOperator = "test"
+              , Retention.retentionError = Nothing
+              }
+        writeRetention root task record
+        stored <- Retention.readRetentionRecord root task
+        stored `shouldBe` Right (Just record)
+
+    it "excludes a task with a deleting retention record" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "deletion_in_progress"
+
+    it "discovers a deleted task from its retention record after workspace removal" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+        removeDirectoryRecursive (root </> T.unpack (taskIdText task))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "deletion_recorded"
+
+    it "excludes a task with a failed retention record" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed"))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "deletion_failed"
+
+    it "rejects a failed retention record with an unknown error code" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "prompt content"))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "invalid_state"
+
+    it "excludes a task whose retention record names another task" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord "task-other" 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "inconsistent_state"
+
+    it "rejects a symlinked retention record" $
+      withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        createSymbolicLink (root </> "missing") (Retention.retentionPath root task)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "state_unreadable"
+
+    it "rejects a FIFO retention record without blocking" $
+      withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        createNamedPipe (Retention.retentionPath root task) 0o600
+        result <- timeout 5000000 (scanOrFail root testNow)
+        case result of
+          Nothing -> expectationFailure "cleanup scan blocked on a FIFO"
+          Just report -> itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
+
+    it "fails closed for a symlinked retention namespace" $
+      withStoppedTask $ \root _ -> do
+        createDirectoryLink (root </> "missing") (root </> "state" </> "retention")
+        result <- scanCleanupAt root 30 testNow
+        result `shouldSatisfy` isLeft
+
+    it "fails closed when the retention namespace links to an existing directory" $
+      withStoppedTask $ \root _ -> do
+        createDirectory (root </> "state" </> "retention-target")
+        createDirectoryLink (root </> "state" </> "retention-target") (root </> "state" </> "retention")
+        result <- scanCleanupAt root 30 testNow
+        result `shouldSatisfy` isLeft
+
+    it "fails closed for a regular-file retention namespace" $
+      withStoppedTask $ \root _ -> do
+        writeFile (root </> "state" </> "retention") ""
+        result <- scanCleanupAt root 30 testNow
+        result `shouldSatisfy` isLeft
+
+    it "rejects an oversized retention record" $
+      withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        BS.writeFile (Retention.retentionPath root task) (BS.replicate 20000 32)
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "state_too_large"
+
+    it "does not report a candidate when a retention record appears before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = writeRetention root task
+              (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing)
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "deletion_in_progress"
+            cleanupHadErrors report `shouldBe` False
+
+    it "becomes state_changed when a malformed retention record appears before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = do
+              createDirectoryIfMissing True (root </> "state" </> "retention")
+              BS.writeFile (Retention.retentionPath root task) "{"
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "state_changed"
+            cleanupHadErrors report `shouldBe` True
+
+    it "reports deletion_recorded when a deleted record and workspace removal appear before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = do
+              writeRetention root task
+                (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+              removeDirectoryRecursive (root </> T.unpack (taskIdText task))
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "deletion_recorded"
+            cleanupHadErrors report `shouldBe` False
+
+    it "rejects a malformed retention record" $
+      withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        BS.writeFile (Retention.retentionPath root task) "{"
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "invalid_state"
+
+    it "does not report a candidate when a launch marker appears before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = writeFile (root </> "state" </> T.unpack (taskIdText task) <> ".resume-launch") ""
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> itemFor task report `shouldSatisfy` excludedBy "state_changed"
+
+    it "excludes a candidate while a resume launch marker exists" $
+      withStoppedTask $ \root task -> do
+        writeFile (root </> "state" </> T.unpack (taskIdText task) <> ".resume-launch") ""
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "launch_marker_present"
+
     it "treats legacy state without a stopped-at key as missing evidence" $
       withStoppedTask $ \root task -> do
         writeFile (resumePath root (taskIdText task)) "{\"resumeCurrentGeneration\":1,\"resumeStoppedGeneration\":1,\"resumeClaims\":{},\"resumeFences\":[]}"
@@ -427,6 +579,11 @@ withHeldTaskLock root task action =
           _ <- timeout 5000000 (readMVar done)
           expectationFailure "lock holder did not finish"
           error "unreachable"
+
+writeRetention :: FilePath -> TaskId -> Retention.RetentionRecord -> IO ()
+writeRetention root task record = do
+  createDirectoryIfMissing True (root </> "state" </> "retention")
+  BS.writeFile (Retention.retentionPath root task) (BL.toStrict (encode record))
 
 waitForFile :: FilePath -> IO ()
 waitForFile path = do
