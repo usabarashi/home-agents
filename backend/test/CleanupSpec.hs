@@ -1431,6 +1431,19 @@ runSpec = hspec $ do
         doesDirectoryExist (root </> "sessions" </> T.unpack (taskIdText task)) `shouldReturn` True
         Retention.readRetentionRecord root task `shouldReturn` Right (Just failed)
 
+    it "refuses recovery while a started resume claim exists" $
+      withStoppedTask $ \root task -> do
+        let stoppedAt = addUTCTime (-31 * 86400) testNow
+            failed = mkRetentionRecord (taskIdText task) 2 stoppedAt Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
+            claimed = (stoppedStateAt stoppedAt task 2) {resumeClaims = Map.singleton "attempt-1" (ResumeClaim "attempt-1" Started 1 2)}
+        writeRetention root task failed
+        State.writeLaunchRecord (State.statePath root (taskIdText task)) (launchRecord task 2)
+        setResume root task claimed
+        recoverRetainedTaskAt root 2 task "second" `shouldReturn` Left "identity_busy"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        doesDirectoryExist (root </> "sessions" </> T.unpack (taskIdText task)) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just failed)
+
     it "rejects a Deleted record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
