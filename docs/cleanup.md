@@ -63,7 +63,11 @@ boundaries, and no command invokes it yet. It preserves raw directory-entry byte
 so non-UTF-8 names are not re-encoded. Device-ID checks do not detect
 same-device bind mounts; the future caller must handle that case. FD-relative
 operations do not eliminate a concurrent rename of the final entry, so the
-delete caller must hold the task lock and exclude concurrent changes.
+delete caller must hold the task lock and exclude concurrent changes. The
+primitive does not fsync removed directories or their parents; the caller must
+define that durability step and its order relative to writing `Deleted`.
+Recursion depth and the per-directory name buffer are workspace-scale limits,
+not enforced bounds.
 
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the

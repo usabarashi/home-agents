@@ -96,6 +96,12 @@ A future deletion slice should, at minimum:
   the returned paths to a path-based recursive delete;
 - record `Deleting` before any destructive filesystem change and `Failed` on a
   partial result;
+- define deletion durability before writing `Deleted`: the primitive does not
+  fsync removed directories or their parents, so the caller must sync the
+  affected parent directories and order that against the record write;
+- account for recursion depth and per-directory entry buffering when deleting
+  very large trees; both are acceptable workspace-scale limits but are not
+  enforced by the primitive;
 - never retry a `Failed` record without operator action;
 - define whether a fresh start with a retained task ID is rejected, since this
   slice does not block it (task IDs are assumed unique);
