@@ -601,6 +601,91 @@ runSpec = hspec $ do
         report <- scanOrFail root testNow
         cleanupItems report `shouldSatisfy` all ((/= T.pack "bad name") . cleanupTaskId)
 
+  describe "cleanup deletion preflight" $ do
+    it "returns a non-destructive plan for a candidate" $
+      withStoppedTask $ \root task -> do
+        let resume = resumePath root (taskIdText task)
+            launch = State.statePath root (taskIdText task)
+        beforeResume <- BS.readFile resume
+        beforeLaunch <- BS.readFile launch
+        result <- preflightDeletionAt root 30 testNow task
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionBlocked item _) -> expectationFailure ("unexpected exclusion: " <> show item)
+          Right (DeletionReady plan) -> do
+            deletionTaskId plan `shouldBe` taskIdText task
+            deletionGeneration plan `shouldBe` 1
+            deletionStoppedAt plan `shouldBe` addUTCTime (-31 * 86400) testNow
+            deletionWorkspace plan `shouldBe` root </> T.unpack (taskIdText task)
+            deletionSession plan `shouldBe` root </> "sessions" </> T.unpack (taskIdText task)
+        BS.readFile resume `shouldReturn` beforeResume
+        BS.readFile launch `shouldReturn` beforeLaunch
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        doesDirectoryExist (root </> "sessions" </> T.unpack (taskIdText task)) `shouldReturn` True
+        doesFileExist (Retention.retentionPath root task) `shouldReturn` False
+
+    it "rejects reserved task IDs" $
+      withStoppedTask $ \root _ -> do
+        stateTask <- taskId "state"
+        sessionsTask <- taskId "sessions"
+        upperState <- taskId "STATE"
+        mixedSessions <- taskId "Sessions"
+        preflightDeletionAt root 30 testNow stateTask `shouldReturn` Left "reserved task id"
+        preflightDeletionAt root 30 testNow sessionsTask `shouldReturn` Left "reserved task id"
+        preflightDeletionAt root 30 testNow upperState `shouldReturn` Left "reserved task id"
+        preflightDeletionAt root 30 testNow mixedSessions `shouldReturn` Left "reserved task id"
+
+    it "rejects a non-positive ttl" $
+      withStoppedTask $ \root task -> do
+        preflightDeletionAt root 0 testNow task `shouldReturn` Left "ttl must be positive"
+
+    it "returns an inspection error as a blocked preflight" $
+      withStoppedTask $ \root task -> do
+        writeFile (resumePath root (taskIdText task)) "{"
+        result <- preflightDeletionAt root 30 testNow task
+        case result of
+          Right (DeletionBlocked item hadError) -> do
+            cleanupStatus item `shouldBe` CleanupExcluded "invalid_state"
+            hadError `shouldBe` True
+          _ -> expectationFailure ("unexpected result: " <> show result)
+
+    it "blocks a task with a retention record" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+        result <- preflightDeletionAt root 30 testNow task
+        case result of
+          Right (DeletionBlocked item hadError) -> do
+            cleanupStatus item `shouldBe` CleanupExcluded "deletion_recorded"
+            hadError `shouldBe` False
+          _ -> expectationFailure ("unexpected result: " <> show result)
+
+    it "blocks a task with a resume claim" $
+      withStoppedTask $ \root task -> do
+        let claim = ResumeClaim "resume-1" Claimed 1 2
+        setResume root task (stoppedState task 1)
+          { resumeCurrentGeneration = Just 2
+          , resumeStoppedGeneration = Nothing
+          , resumeStoppedAt = Nothing
+          , resumeClaims = Map.singleton "resume-1" claim
+          }
+        result <- preflightDeletionAt root 30 testNow task
+        case result of
+          Right (DeletionBlocked item hadError) -> do
+            cleanupStatus item `shouldBe` CleanupExcluded "claim_present"
+            hadError `shouldBe` False
+          _ -> expectationFailure ("unexpected result: " <> show result)
+
+    it "blocks a task whose workspace is missing" $
+      withStoppedTask $ \root task -> do
+        removeDirectoryRecursive (root </> T.unpack (taskIdText task))
+        result <- preflightDeletionAt root 30 testNow task
+        case result of
+          Right (DeletionBlocked item hadError) -> do
+            cleanupStatus item `shouldBe` CleanupExcluded "workspace_missing"
+            hadError `shouldBe` False
+          _ -> expectationFailure ("unexpected result: " <> show result)
+
 holdLock :: FilePath -> FilePath -> IO ()
 holdLock root task = withResumeTaskLock root (T.pack task) $ do
   writeFile (root </> "lock-ready") ""

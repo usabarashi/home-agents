@@ -47,6 +47,18 @@ helper metadata. It does not read workspace contents,
 session contents, prompts, or logs. A symlink, special file, invalid JSON, future
 timestamp, inconsistent state, or inspection error is excluded and reported.
 
+## Deletion preflight
+
+`preflightDeletionAt` is an internal, non-destructive helper for a future
+deletion path. It runs the same locked revalidation as the dry-run scan, then
+returns either a typed plan with the task's workspace and session paths or the
+same exclusion reason the report would show. It does not delete files, write a
+retention record, or expose a CLI command. A successful plan is not an
+authorization: the lock is released before the caller acts, so a future delete
+must revalidate under the exclusive task lock, persist `Deleting` there, and
+delete FD-relative from a pinned root rather than trusting the returned paths as
+capabilities.
+
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the
 task from candidates as `deletion_in_progress`, `deletion_recorded`, or

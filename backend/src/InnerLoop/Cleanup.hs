@@ -4,6 +4,9 @@ module InnerLoop.Cleanup
   ( CleanupCandidateStatus (..)
   , CleanupItem (..)
   , CleanupReport (..)
+  , DeletionPlan (..)
+  , DeletionPreflight (..)
+  , preflightDeletionAt
   , scanCleanupAt
   , scanCleanupAtWithHooks
   , cleanupCandidateMatches
@@ -54,6 +57,20 @@ data CleanupReport = CleanupReport
   , cleanupItems :: [CleanupItem]
   , cleanupHadErrors :: Bool
   }
+  deriving (Eq, Show)
+
+data DeletionPlan = DeletionPlan
+  { deletionTaskId :: Text
+  , deletionGeneration :: Integer
+  , deletionStoppedAt :: UTCTime
+  , deletionWorkspace :: FilePath
+  , deletionSession :: FilePath
+  }
+  deriving (Eq, Show)
+
+data DeletionPreflight
+  = DeletionReady DeletionPlan
+  | DeletionBlocked CleanupItem Bool
   deriving (Eq, Show)
 
 data FileRead
@@ -148,6 +165,46 @@ scanCleanupAtWithHooks beforeLock underLock root ttlDays now
         Just value -> Just (T.unpack value)
         Nothing -> Nothing
     sessionTaskId name = Just name
+
+-- | Compute a deletion plan without changing files. The plan is a snapshot
+-- taken under the shared task lock, not authorization: deletion must revalidate
+-- under the exclusive lock and persist 'Deleting' before removing anything.
+preflightDeletionAt :: FilePath -> Int -> UTCTime -> TaskId -> IO (Either String DeletionPreflight)
+preflightDeletionAt root ttlDays now tid
+  | T.toLower (taskIdText tid) `elem` ["state", "sessions"] = pure (Left "reserved task id")
+  | ttlDays <= 0 = pure (Left "ttl must be positive")
+  | otherwise = mask $ \restore -> do
+      opened <- openRootFd root
+      case opened of
+        Left reason -> pure (Left (T.unpack reason))
+        Right rootFd -> bracket (pure rootFd) closeFd $ \fd -> restore $ do
+          statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+          case statusResult of
+            Left _ -> pure (Left "inspection_error")
+            Right status
+              | not (isDirectory status) -> pure (Left "workspace root is not a directory")
+              | otherwise -> do
+                  attempted <- try (inspectTaskWithRevalidation (pure ()) (pure ()) root fd now ttlDays tid) :: IO (Either IOException (CleanupItem, Bool))
+                  pure $ Right $ case attempted of
+                    Left _ -> blocked (excluded tid Nothing Nothing "inspection_error" True)
+                    Right (item, hadError) ->
+                      case (cleanupStatus item, hadError) of
+                        (CleanupCandidate, False) ->
+                          case (cleanupGeneration item, cleanupStateModified item) of
+                            (Just generation, Just stoppedAt) ->
+                              DeletionReady
+                                DeletionPlan
+                                  { deletionTaskId = taskIdText tid
+                                  , deletionGeneration = generation
+                                  , deletionStoppedAt = stoppedAt
+                                  , deletionWorkspace = root </> raw
+                                  , deletionSession = root </> "sessions" </> raw
+                                  }
+                            _ -> DeletionBlocked item True
+                        _ -> DeletionBlocked item hadError
+  where
+    raw = T.unpack (taskIdText tid)
+    blocked (item, hadError) = DeletionBlocked item hadError
 
 retentionExclusion :: Text -> Bool
 retentionExclusion reason =
