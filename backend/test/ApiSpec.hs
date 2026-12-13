@@ -30,7 +30,7 @@ import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.Persistence (loadPersistedStore, openPersistence)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner
-import InnerLoop.Store (appendLogMessage, emptyStore, getTask, getTasks, logsFor, publishTask)
+import InnerLoop.Store (appendLogMessage, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
 import InnerLoop.Types
 import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status501, status503, statusMessage)
 import Network.Wai (Request (..))
@@ -180,6 +180,20 @@ spec = describe "HTTP API" $ do
     simpleStatus memory `shouldBe` badRequest400
     tasks <- getTasks <$> readTVarIO (envStore env)
     tasks `shouldBe` []
+
+  it "rejects resume of a task with unsupported resources before side effects" $ withResumeApi $ \env _ _ _ -> do
+    now <- getCurrentTime
+    let tid = either (error . show) id (mkTaskId "task-unsupported")
+        aid = either (error . show) id (mkAttemptId "attempt-unsupported")
+        client = either (error . show) id (mkClientLabel "test")
+        spec = TaskSpec "old task" Nothing Nothing (Just (Resources (Just 1) Nothing Nothing)) Nothing
+        task = newTask tid aid client now spec
+    atomically $ modifyTVar' (envStore env) $ \store -> either (error . show) id (insertTask task store)
+    before <- readTVarIO (envStore env)
+    response <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus response `shouldBe` badRequest400
+    after <- readTVarIO (envStore env)
+    after `shouldBe` before
 
   it "accepts a timeout above the UI guardrail" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (86401 :: Int)]])

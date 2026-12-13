@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, catch, finally, fromException, throwIO, throwTo, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, bracket_, catch, finally, fromException, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -3943,6 +3943,81 @@ runTests = hspec $ do
         runner <- newRunner config store
         adoptTask runner sampleTaskId sampleAttemptId directory sampleSpec target `shouldReturn` Right ()
         waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+
+    it "rejects adoption with unsupported resources and releases no slot" $
+      withSystemTempDirectory "inner-loop-runner-adopt-resources" $ \directory -> do
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        stops <- newIORef (0 :: Int)
+        let config =
+              (testRunnerConfig directory fake 5)
+                { runnerMaxConcurrency = 1
+                , runnerStop = \_ _ -> modifyIORef' stops (+ 1)
+                }
+            target = RunnerTarget "task-1" (pure ExitSuccess) (ContainerProcess "container-1")
+            unsupported = sampleSpec {taskResources = Just (Resources Nothing (Just 128) Nothing)}
+        runner <- newRunner config store
+        adoptTask runner sampleTaskId sampleAttemptId directory unsupported target
+          `shouldReturn` Left (RunnerUnsupportedResources sampleTaskId "resources cpu and memory_mib are not supported")
+        readIORef stops `shouldReturn` 1
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec `shouldReturn` Right ()
+        waitForTerminal store sampleTaskId `shouldReturn` Succeeded
+
+    it "does not release an unheld slot when adoption is rejected" $
+      withSystemTempDirectory "inner-loop-runner-adopt-slot" $ \directory -> do
+        store <- newTaskStore
+        stops <- newIORef (0 :: Int)
+        slotWaits <- newIORef (0 :: Int)
+        bWaiting <- newEmptyMVar
+        acquired <- newEmptyMVar
+        releaseWaiter <- newEmptyMVar
+        finished <- newEmptyMVar
+        let slotWait = do
+              n <- atomicModifyIORef' slotWaits (\value -> (value + 1, value + 1))
+              when (n == 2) (void (tryPutMVar bWaiting ()))
+            config =
+              (testRunnerConfig directory "unused" 5)
+                { runnerMaxConcurrency = 1
+                , runnerStop = \_ _ -> modifyIORef' stops (+ 1)
+                , runnerSlotWaitHook = Just slotWait
+                }
+            target = RunnerTarget "task-1" (pure ExitSuccess) (ContainerProcess "container-1")
+            unsupported = sampleSpec {taskResources = Just (Resources Nothing (Just 128) Nothing)}
+        runner <- newRunner config store
+        adoptTask runner sampleTaskId sampleAttemptId directory unsupported target
+          `shouldReturn` Left (RunnerUnsupportedResources sampleTaskId "resources cpu and memory_mib are not supported")
+        readIORef stops `shouldReturn` 1
+        timeout 3000000 (acquireRunnerSlot runner) `shouldReturn` Just ()
+        aHeld <- newIORef True
+        waiter <-
+          forkFinally
+            ( bracket_
+                (acquireRunnerSlot runner)
+                (releaseRunnerSlot runner)
+                (putMVar acquired () >> takeMVar releaseWaiter)
+            )
+            (\_ -> putMVar finished ())
+        let releaseA = do
+              held <- atomicModifyIORef' aHeld (\value -> (False, value))
+              when held (releaseRunnerSlot runner)
+            waitBlocked thread = do
+              status <- threadStatus thread
+              case status of
+                ThreadBlocked BlockedOnMVar -> pure ()
+                _ -> threadDelay 10000 >> waitBlocked thread
+            cleanup = do
+              void (try (killThread waiter) :: IO (Either SomeException ()))
+              releaseA
+        (do
+            timeout 3000000 (takeMVar bWaiting) `shouldReturn` Just ()
+            timeout 3000000 (waitBlocked waiter) `shouldReturn` Just ()
+            tryReadMVar acquired `shouldReturn` Nothing
+            releaseA
+            timeout 3000000 (takeMVar acquired) `shouldReturn` Just ()
+            putMVar releaseWaiter ()
+            timeout 3000000 (takeMVar finished) `shouldReturn` Just ()
+          )
+          `finally` cleanup
 
     it "reports adoption stopped after a pre-worker exception" $
       withSystemTempDirectory "inner-loop-runner-adopt-exception" $ \directory -> do
