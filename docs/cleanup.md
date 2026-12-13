@@ -185,10 +185,11 @@ remains and subsequent audit appends, including deletion and recovery start
 records, fail with `backup_exists`. If directory synchronization fails after
 unlinking, the command reports an error because removal durability cannot be
 guaranteed. If the backup remains, stop all writers, verify it, and restore it
-over `audit.jsonl`; sync the file, remove the backup, and sync the directory
-before restarting writers. Verify with `audit` that the restored log is readable,
-then retry. A cutoff in the future is rejected. A missing
-audit directory or log is reported as zero events and is not created.
+over `audit.jsonl`; sync the file and verify the restored log with `audit`
+while the backup still exists. Only then remove the backup, sync the directory,
+and restart writers. Retry after the verification succeeds. A cutoff in the
+future is rejected. A missing audit directory or log is reported as zero
+events and is not created.
 
 ## Safety boundary
 
