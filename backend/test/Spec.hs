@@ -1331,6 +1331,33 @@ runTests = hspec $ do
         removeFile (Retention.retentionPath workspace task)
         helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
 
+    it "fails closed on an unreadable retention record during a fresh start" $
+      withSystemTempDirectory "inner-loop-nspawn-unreadable-retention" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+            task = rightOrFail (mkTaskId "task-2")
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+            record = Retention.retentionPath workspace task
+        createDirectoryIfMissing True workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions config
+        createDirectoryIfMissing True (workspace </> "state" </> "retention")
+        writeFile record "not json"
+        helperStart actions task "test-prompt" `shouldReturn` Left "resume_state_unreadable"
+        doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
+        readFile record `shouldReturn` "not json"
+        removeFile record
+        helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
+
     it "keeps a resume start retryable after a retention rejection" $
       withSystemTempDirectory "inner-loop-nspawn-retention-start" $ \directory -> do
         let workspace = directory </> "workspace"
