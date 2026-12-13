@@ -5,7 +5,9 @@ module InnerLoop.Audit
   ( AuditEvent (..)
   , AuditResult (..)
   , appendAuditEvent
+  , AuditPrune (..)
   , auditLogPath
+  , pruneAuditEvents
   , readAuditEvents
   ) where
 
@@ -23,16 +25,18 @@ import Foreign.C.Error (Errno (..), eACCES, eAGAIN, throwErrnoIfMinus1_)
 import GHC.IO.Exception (ioe_errno)
 import GHC.Generics (Generic)
 import System.FilePath ((</>))
-import System.IO (Handle, SeekMode (AbsoluteSeek), hClose)
+import System.IO (Handle, SeekMode (AbsoluteSeek), hClose, hFlush, hSeek, hSetFileSize)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount)
-import System.Posix.IO (LockRequest (ReadLock, WriteLock), OpenFileFlags (append, cloexec, creat, directory, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdRead, fdSeek, fdToHandle, openFd, openFdAt, setLock)
+import System.Posix.IO (LockRequest (ReadLock, WriteLock), OpenFileFlags (append, cloexec, creat, directory, exclusive, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdRead, fdSeek, fdToHandle, openFd, openFdAt, setLock)
 import System.Posix.IO.ByteString (fdWrite)
 import System.Posix.Types (ByteCount, CMode (..), Fd (..), FileOffset)
 import System.Posix.User (getEffectiveUserID)
 import System.Posix.Unistd (fileSynchronise)
 
 foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
+
+foreign import ccall unsafe "unlinkat" c_unlinkat :: CInt -> CString -> CInt -> IO CInt
 
 data AuditResult
   = AuditStarted
@@ -114,6 +118,137 @@ readAuditEvents root = mask $ \restore -> do
                                           | BS.length bytes > maxAuditReadBytes -> Left "state_too_large"
                                           | not (BS.null bytes) && BS.last bytes /= 10 -> Left "audit_corrupt"
                                           | otherwise -> traverse eitherDecodeStrict' (BS8.lines bytes)
+
+data AuditPrune = AuditPrune
+  { auditPrunedCount :: Int
+  , auditRetainedCount :: Int
+  }
+  deriving (Eq, Show)
+
+pruneAuditEvents :: FilePath -> UTCTime -> Bool -> IO (Either String AuditPrune)
+pruneAuditEvents root cutoff dryRun = mask $ \restore -> do
+  opened <- try (openFd root ReadOnly rootFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure (Left "state_unreadable")
+    Right rootFd -> bracket (pure rootFd) closeFd $ \rootHandle -> do
+      stateOpened <- try (openFdAt (Just rootHandle) "state" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+      case stateOpened of
+        Left _ -> pure (Left "state_unreadable")
+        Right stateFd -> bracket (pure stateFd) closeFd $ \stateHandle -> do
+          auditOpened <- try (openFdAt (Just stateHandle) "audit" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          case auditOpened of
+            Left err
+              | isDoesNotExistError err -> pure (Right (AuditPrune 0 0))
+              | otherwise -> pure (Left "state_unreadable")
+            Right auditFd -> bracket (pure auditFd) closeFd $ \auditHandle -> do
+              let mode = if dryRun then ReadOnly else ReadWrite
+                  flags = if dryRun then readFlags else readWriteFlags
+              fileOpened <- try (openFdAt (Just auditHandle) "audit.jsonl" mode flags) :: IO (Either IOException Fd)
+              case fileOpened of
+                Left err
+                  | isDoesNotExistError err -> pure (Right (AuditPrune 0 0))
+                  | otherwise -> pure (Left "state_unreadable")
+                Right fd -> bracket (pure fd) closeQuietly $ \fileFd -> do
+                  valid <- validateFile fileFd
+                  case valid of
+                    Left reason -> pure (Left reason)
+                    Right () -> do
+                      let lockRequest = if dryRun then ReadLock else WriteLock
+                      locked <- try (setLock fileFd (lockRequest, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+                      case locked of
+                        Left _ -> pure (Left "audit_busy")
+                        Right () -> do
+                          status <- try (getFdStatus fileFd) :: IO (Either IOException FileStatus)
+                          case status of
+                            Left _ -> pure (Left "state_unreadable")
+                            Right info
+                              | fileSize info > fromIntegral maxAuditReadBytes -> pure (Left "state_too_large")
+                              | otherwise -> do
+                                  handleResult <- try (fdToHandle fileFd) :: IO (Either IOException Handle)
+                                  case handleResult of
+                                    Left _ -> pure (Left "state_unreadable")
+                                    Right handle -> bracket (pure handle) hClose $ \h -> do
+                                      bytesResult <- try (restore (BS.hGet h (fromIntegral (fileSize info) + 1))) :: IO (Either IOException BS.ByteString)
+                                      case bytesResult of
+                                        Left _ -> pure (Left "state_unreadable")
+                                        Right bytes
+                                          | BS.length bytes > maxAuditReadBytes -> pure (Left "state_too_large")
+                                          | not (BS.null bytes) && BS.last bytes /= 10 -> pure (Left "audit_corrupt")
+                                          | otherwise -> case traverse eitherDecodeStrict' (BS8.lines bytes) of
+                                              Left _ -> pure (Left "audit_corrupt")
+                                              Right events -> do
+                                                let linesWithEvents = zip (BS8.lines bytes) events
+                                                    keptLines = [line | (line, event) <- linesWithEvents, auditTimestamp event >= cutoff]
+                                                    pruned = length events - length keptLines
+                                                    result = AuditPrune pruned (length keptLines)
+                                                if dryRun || pruned == 0
+                                                  then pure (Right result)
+                                                  else do
+                                                    rewritten <- rewriteAuditFile auditHandle h fileFd bytes (BS8.unlines keptLines)
+                                                    pure (result <$ rewritten)
+
+rewriteAuditFile :: Fd -> Handle -> Fd -> BS.ByteString -> BS.ByteString -> IO (Either String ())
+rewriteAuditFile directory handle fileFd original kept = do
+  backup <- try (openFdAt (Just directory) backupName ReadWrite createFlags) :: IO (Either IOException Fd)
+  case backup of
+    Left err
+      | isAlreadyExistsError err -> pure (Left "backup_exists")
+      | otherwise -> pure (Left "state_unwritable")
+    Right backupFd -> bracket (pure backupFd) closeFd $ \backupHandle -> do
+      backed <- try (writeBytes backupHandle original >> fileSynchronise backupHandle >> fileSynchronise directory) :: IO (Either IOException ())
+      case backed of
+        Left _ -> do
+          cleanup <- removeBackup directory
+          pure $ case cleanup of
+            Left reason -> Left reason
+            Right () -> Left "state_unwritable"
+        Right () -> do
+          rewritten <- try (do
+            hSeek handle AbsoluteSeek 0
+            BS.hPut handle kept
+            hSetFileSize handle (fromIntegral (BS.length kept))
+            hFlush handle
+            fileSynchronise fileFd
+            fileSynchronise directory) :: IO (Either IOException ())
+          case rewritten of
+            Left _ -> do
+              restored <- try (do
+                hSeek handle AbsoluteSeek 0
+                BS.hPut handle original
+                hSetFileSize handle (fromIntegral (BS.length original))
+                hFlush handle
+                fileSynchronise fileFd
+                fileSynchronise directory) :: IO (Either IOException ())
+              case restored of
+                Right () -> do
+                  cleanup <- removeBackup directory
+                  pure $ case cleanup of
+                    Left reason -> Left reason
+                    Right () -> Left "state_unwritable"
+                Left _ -> pure (Left "state_unwritable")
+            Right () -> removeBackup directory
+
+backupName :: FilePath
+backupName = "audit.jsonl.pruned-backup"
+
+unlinkFileAt :: Fd -> FilePath -> IO ()
+unlinkFileAt directory name =
+  withCString name (\raw -> throwErrnoIfMinus1_ "unlinkat" (c_unlinkat (fdNumber directory) raw 0))
+
+removeBackup :: Fd -> IO (Either String ())
+removeBackup directory = do
+  removed <- try (unlinkFileAt directory backupName) :: IO (Either IOException ())
+  case removed of
+    Left _ -> pure (Left "backup_remove_failed")
+    Right () -> do
+      synced <- try (fileSynchronise directory) :: IO (Either IOException ())
+      pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
+
+readWriteFlags :: OpenFileFlags
+readWriteFlags = defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}
+
+createFlags :: OpenFileFlags
+createFlags = defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, cloexec = True, nonBlock = True}
 
 maxAuditReadBytes :: Int
 maxAuditReadBytes = 64 * 1024 * 1024
@@ -197,16 +332,29 @@ writeEvent directory event = mask $ \_ -> do
           case valid of
             Left reason -> pure (Left reason)
             Right () -> do
-              tailCheck <- checkTail handle
-              case tailCheck of
+              backupCheck <- checkBackupAbsent directory
+              case backupCheck of
                 Left reason -> pure (Left reason)
                 Right () -> do
-                  stored <- try (writeBytes handle (BL.toStrict (encode event) <> "\n") >> fileSynchronise handle) :: IO (Either IOException ())
-                  case stored of
-                    Left _ -> pure (Left "state_unwritable")
+                  tailCheck <- checkTail handle
+                  case tailCheck of
+                    Left reason -> pure (Left reason)
                     Right () -> do
-                      synced <- try (fileSynchronise directory) :: IO (Either IOException ())
-                      pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
+                      stored <- try (writeBytes handle (BL.toStrict (encode event) <> "\n") >> fileSynchronise handle) :: IO (Either IOException ())
+                      case stored of
+                        Left _ -> pure (Left "state_unwritable")
+                        Right () -> do
+                          synced <- try (fileSynchronise directory) :: IO (Either IOException ())
+                          pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
+
+checkBackupAbsent :: Fd -> IO (Either String ())
+checkBackupAbsent directory = do
+  opened <- try (openFdAt (Just directory) backupName ReadOnly readFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left err
+      | isDoesNotExistError err -> pure (Right ())
+      | otherwise -> pure (Left "state_unreadable")
+    Right fd -> closeQuietly fd >> pure (Left "backup_exists")
 
 writeBytes :: Fd -> BS.ByteString -> IO ()
 writeBytes fd = go

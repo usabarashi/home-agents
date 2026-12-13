@@ -152,6 +152,45 @@ audit event=... at=... operation=delete result=started task=task-... generation=
 audit events=2 shown=2
 ```
 
+## Audit retention pruning
+
+```sh
+inner-loop-cleanup audit-prune \
+  --workspace-root /var/lib/inner-loop-helper \
+  --before 2026-09-01T00:00:00Z
+```
+
+This is a dry run: it reports how many events are older than `--before` and
+leaves the log unchanged. Applying the rewrite requires an operator and a
+confirmation equal to the timestamp:
+
+```sh
+inner-loop-cleanup audit-prune \
+  --workspace-root /var/lib/inner-loop-helper \
+  --before 2026-09-01T00:00:00Z \
+  --apply \
+  --operator alice \
+  --confirm 2026-09-01T00:00:00Z \
+  --reason "90-day retention"
+```
+
+The command takes the exclusive audit lock, appends a start event, rewrites the
+log in place, and appends a completed or failed event. Events at or after the
+cutoff are kept without re-encoding. The original bytes are copied to
+`state/audit/audit.jsonl.pruned-backup` with mode `0600` before the rewrite.
+After a successful rewrite or restoration, the backup is unlinked and the
+directory is synchronized. If the rewrite fails, the command attempts to
+restore the original bytes. If restoration or unlinking fails, the backup
+remains and subsequent audit appends, including deletion and recovery start
+records, fail with `backup_exists`. If directory synchronization fails after
+unlinking, the command reports an error because removal durability cannot be
+guaranteed. If the backup remains, stop all writers, verify it, and restore it
+over `audit.jsonl`; sync the file and verify the restored log with `audit`
+while the backup still exists. Only then remove the backup, sync the directory,
+and restart writers. Retry after the verification succeeds. A cutoff in the
+future is rejected. A missing audit directory or log is reported as zero
+events and is not created.
+
 ## Safety boundary
 
 A candidate is not permission to delete. Task discovery includes workspace,
@@ -228,7 +267,7 @@ task from candidates as `deletion_in_progress`, `deletion_recorded`, or
 `deletion_failed`; a malformed record is an inspection error. A record blocks resume even when its phase is not terminal, and the nspawn helper rejects a fresh start for a task ID with a record. The writer is atomic, and the delete
 command writes records before and after the destructive work.
 
-Exit status is `0` for a completed report, successful deletion or recovery, a
-found retention record, or an audit listing; `1` for inspection, deletion,
-recovery, or audit-read errors, a missing record, and a blocked preflight; and
-`2` for usage errors.
+Exit status is `0` for a completed report, successful deletion, recovery, or
+audit prune, a found retention record, or an audit listing; `1` for inspection,
+deletion, recovery, audit-read, or audit-prune errors, a missing record, and a
+blocked preflight; and `2` for usage errors.

@@ -33,7 +33,7 @@ import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Environment (getArgs, getExecutablePath)
+import System.Environment (getArgs, getEnvironment, getExecutablePath)
 import System.Info (os)
 import System.IO.Error (isDoesNotExistError)
 import System.IO (SeekMode (AbsoluteSeek))
@@ -42,7 +42,7 @@ import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, file
 import System.Posix.IO (LockRequest (Unlock, WriteLock), OpenFileFlags (cloexec, nofollow), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
-import System.Process (ProcessHandle, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
+import System.Process (CreateProcess (env), ProcessHandle, createProcess, getProcessExitCode, proc, readCreateProcessWithExitCode, readProcessWithExitCode, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Test.Hspec
 
@@ -1160,6 +1160,82 @@ runSpec = hspec $ do
         (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "audit read failed"
+
+  describe "audit retention pruning" $ do
+    it "prunes only events older than the cutoff" $
+      withStoppedTask $ \root _ -> do
+        let auditDir = root </> "state" </> "audit"
+            cutoff = UTCTime (fromGregorian 2025 6 1) 0
+            oldEvent name = Audit.AuditEvent (T.pack name) (UTCTime (fromGregorian 2024 1 1) 0) "delete" Audit.AuditCompleted "task-old" 1 "operator" (Just 1) Nothing
+            boundaryEvent = Audit.AuditEvent "boundary" cutoff "delete" Audit.AuditCompleted "task-boundary" 1 "operator" (Just 1) Nothing
+            newEvent = Audit.AuditEvent "new" testNow "delete" Audit.AuditCompleted "task-new" 1 "operator" (Just 1) Nothing
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        BS.writeFile (Audit.auditLogPath root) (BS.concat [BL.toStrict (encode event) <> "\n" | event <- [oldEvent "old-1", oldEvent "old-2", boundaryEvent, newEvent]])
+        setFileMode (Audit.auditLogPath root) 0o600
+        before <- BS.readFile (Audit.auditLogPath root)
+        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"] ""
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        out `shouldContain` "mode=dry-run pruned=2 retained=2"
+        BS.readFile (Audit.auditLogPath root) `shouldReturn` before
+        (applyCode, applyOut, applyErr) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--reason", "90-day retention", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
+        applyCode `shouldBe` ExitSuccess
+        applyErr `shouldBe` ""
+        applyOut `shouldContain` "mode=applied pruned=2 retained=3"
+        eventsResult <- Audit.readAuditEvents root
+        case eventsResult of
+          Left message -> expectationFailure message
+          Right events -> do
+            map Audit.auditEventId (take 2 events) `shouldBe` ["boundary", "new"]
+            length events `shouldBe` 4
+            map Audit.auditOperation (drop 2 events) `shouldBe` ["audit_prune", "audit_prune"]
+            map Audit.auditResult events `shouldBe` [Audit.AuditCompleted, Audit.AuditCompleted, Audit.AuditStarted, Audit.AuditCompleted]
+            map Audit.auditReason (drop 2 events) `shouldBe` [Just "90-day retention", Nothing]
+        doesFileExist (Audit.auditLogPath root <> ".pruned-backup") `shouldReturn` False
+
+    it "refuses pruning when a recovery backup already exists" $
+      withStoppedTask $ \root _ -> do
+        let auditDir = root </> "state" </> "audit"
+            oldEvent = Audit.AuditEvent "old" (UTCTime (fromGregorian 2024 1 1) 0) "delete" Audit.AuditCompleted "task-old" 1 "operator" (Just 1) Nothing
+            backup = Audit.auditLogPath root <> ".pruned-backup"
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        BS.writeFile (Audit.auditLogPath root) (BL.toStrict (encode oldEvent) <> "\n")
+        setFileMode (Audit.auditLogPath root) 0o600
+        BS.writeFile backup (BL.toStrict (encode oldEvent) <> "\n")
+        setFileMode backup 0o600
+        auditBefore <- BS.readFile (Audit.auditLogPath root)
+        backupBefore <- BS.readFile backup
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "backup_exists"
+        BS.readFile (Audit.auditLogPath root) `shouldReturn` auditBefore
+        BS.readFile backup `shouldReturn` backupBefore
+
+    it "lets --workspace-root override the environment default" $
+      withStoppedTask $ \root _ -> do
+        env <- getEnvironment
+        let configured = ("INNER_LOOP_HELPER_WORKSPACE_ROOT", root) : filter ((/= "INNER_LOOP_HELPER_WORKSPACE_ROOT") . fst) env
+            command = (proc "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"]) {env = Just configured}
+        (code, out, err) <- readCreateProcessWithExitCode command ""
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        out `shouldContain` "pruned=0"
+
+    it "rejects a cutoff in the future" $
+      withStoppedTask $ \root _ -> do
+        let auditDir = root </> "state" </> "audit"
+            event = Audit.AuditEvent "old" (UTCTime (fromGregorian 2024 1 1) 0) "delete" Audit.AuditCompleted "task-old" 1 "operator" (Just 1) Nothing
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        BS.writeFile (Audit.auditLogPath root) (BL.toStrict (encode event) <> "\n")
+        setFileMode (Audit.auditLogPath root) 0o600
+        before <- BS.readFile (Audit.auditLogPath root)
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2999-01-01T00:00:00Z"] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "--before must not be in the future"
+        BS.readFile (Audit.auditLogPath root) `shouldReturn` before
 
   describe "retention deletion execution" $ do
     it "records Deleted after removing the workspace and session" $
