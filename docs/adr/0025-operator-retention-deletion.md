@@ -112,4 +112,4 @@ automatic, or forced deletion.
 
 ## Acceptance scope (ADR-0027)
 
-Accepted for single-task operator deletion. Automatic, bulk, and forced deletion remain prohibited. The audit fail-closed start requirement is not yet implemented. Production use remains prohibited until that audit path is implemented and verified.
+Accepted for single-task operator deletion. Automatic, bulk, and forced deletion remain prohibited. The CLI audit start/result path is implemented; deployment verification remains. Production use remains prohibited until that audit path is verified in the deployment.

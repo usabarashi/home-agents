@@ -108,4 +108,4 @@ recovery can be considered safe for that path.
 
 ## Acceptance scope (ADR-0027)
 
-Accepted for explicit single-task recovery. Automatic recovery and manual record clearing remain outside the accepted contract. The audit fail-closed start requirement is not yet implemented. Production use remains prohibited until that audit path is implemented and verified.
+Accepted for explicit single-task recovery. Automatic recovery and manual record clearing remain outside the accepted contract. The CLI audit start/result path is implemented; deployment verification remains. Production use remains prohibited until that audit path is verified in the deployment.

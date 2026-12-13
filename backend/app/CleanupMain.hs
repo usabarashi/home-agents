@@ -2,15 +2,19 @@
 
 module Main (main) where
 
+import Control.Exception (AsyncException, SomeException, fromException, throwIO, try)
 import Control.Monad (forM_)
 import Data.List (isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import InnerLoop.Audit (AuditEvent (..), AuditResult (..), appendAuditEvent)
 import InnerLoop.Cleanup
 import qualified InnerLoop.Retention as Retention
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Environment (getArgs, lookupEnv)
+import System.Posix.Process (getProcessID)
+import System.Posix.User (getEffectiveUserID)
 import System.Exit (ExitCode (ExitFailure), exitSuccess, exitWith)
 import System.FilePath (isAbsolute)
 import System.IO (hPutStrLn, stderr)
@@ -290,22 +294,59 @@ planDeletion options now = do
 
 applyDeletion :: DeleteOptions -> UTCTime -> IO ()
 applyDeletion options now = do
-  result <-
-    deleteRetainedTaskAt
-      (deleteWorkspaceRoot options)
-      (deleteTtlDays options)
-      (Just (deleteGeneration options))
-      now
-      (deleteTask options)
-      (maybe "" id (deleteOperator options))
-  case result of
-    Left message -> failWith ("deletion refused: " <> message)
-    Right (DeletionCompleted record) -> do
-      renderRecord "deletion completed" record
-      exitSuccess
-    Right (DeletionFailed record) -> do
-      renderRecord "deletion failed" record
-      exitWith (ExitFailure 1)
+  uid <- fromIntegral <$> getEffectiveUserID
+  pid <- getProcessID
+  startedAt <- getCurrentTime
+  let root = deleteWorkspaceRoot options
+      eventId = T.pack (show startedAt <> "-" <> show pid)
+      event result timestamp reason =
+        AuditEvent
+          { auditEventId = eventId
+          , auditTimestamp = timestamp
+          , auditOperation = "delete"
+          , auditResult = result
+          , auditTaskId = taskIdText (deleteTask options)
+          , auditGeneration = deleteGeneration options
+          , auditOperator = maybe "" id (deleteOperator options)
+          , auditOperatorUid = Just uid
+          , auditReason = reason
+          }
+      finish result reason = do
+        finishedAt <- getCurrentTime
+        written <- appendAuditEvent root (event result finishedAt reason)
+        case written of
+          Left message -> do
+            hPutStrLn stderr ("audit result unavailable: " <> message)
+            exitWith (ExitFailure 1)
+          Right () -> pure ()
+  started <- appendAuditEvent root (event AuditStarted startedAt Nothing)
+  case started of
+    Left message -> failWith ("audit unavailable: " <> message)
+    Right () -> do
+      attempted <-
+        try
+          ( deleteRetainedTaskAt
+              root
+              (deleteTtlDays options)
+              (Just (deleteGeneration options))
+              now
+              (deleteTask options)
+              (maybe "" id (deleteOperator options))
+          ) :: IO (Either SomeException (Either String DeletionOutcome))
+      case attempted of
+        Left exception ->
+          case fromException exception :: Maybe AsyncException of
+            Just async -> throwIO async
+            Nothing -> finish AuditFailed (Just "internal_error") >> failWith "deletion failed: internal error"
+        Right (Left message) -> finish AuditFailed (Just "delete_refused") >> failWith ("deletion refused: " <> message)
+        Right (Right (DeletionCompleted record)) -> do
+          finish AuditCompleted Nothing
+          renderRecord "deletion completed" record
+          exitSuccess
+        Right (Right (DeletionFailed record)) -> do
+          finish AuditFailed (Just "delete_failed")
+          renderRecord "deletion failed" record
+          exitWith (ExitFailure 1)
 
 renderReport :: CleanupReport -> IO ()
 renderReport report = do
@@ -365,20 +406,57 @@ planRecovery options = do
 
 applyRecovery :: RecoverOptions -> IO ()
 applyRecovery options = do
-  result <-
-    recoverRetainedTaskAt
-      (recoverWorkspaceRoot options)
-      (recoverGeneration options)
-      (recoverTask options)
-      (maybe "" id (recoverOperator options))
-  case result of
-    Left message -> failWith ("recovery refused: " <> message)
-    Right (DeletionCompleted record) -> do
-      renderRecord "recovery completed" record
-      exitSuccess
-    Right (DeletionFailed record) -> do
-      renderRecord "recovery failed" record
-      exitWith (ExitFailure 1)
+  uid <- fromIntegral <$> getEffectiveUserID
+  pid <- getProcessID
+  startedAt <- getCurrentTime
+  let root = recoverWorkspaceRoot options
+      eventId = T.pack (show startedAt <> "-" <> show pid)
+      event result timestamp reason =
+        AuditEvent
+          { auditEventId = eventId
+          , auditTimestamp = timestamp
+          , auditOperation = "recover"
+          , auditResult = result
+          , auditTaskId = taskIdText (recoverTask options)
+          , auditGeneration = recoverGeneration options
+          , auditOperator = maybe "" id (recoverOperator options)
+          , auditOperatorUid = Just uid
+          , auditReason = reason
+          }
+      finish result reason = do
+        finishedAt <- getCurrentTime
+        written <- appendAuditEvent root (event result finishedAt reason)
+        case written of
+          Left message -> do
+            hPutStrLn stderr ("audit result unavailable: " <> message)
+            exitWith (ExitFailure 1)
+          Right () -> pure ()
+  started <- appendAuditEvent root (event AuditStarted startedAt Nothing)
+  case started of
+    Left message -> failWith ("audit unavailable: " <> message)
+    Right () -> do
+      attempted <-
+        try
+          ( recoverRetainedTaskAt
+              root
+              (recoverGeneration options)
+              (recoverTask options)
+              (maybe "" id (recoverOperator options))
+          ) :: IO (Either SomeException (Either String DeletionOutcome))
+      case attempted of
+        Left exception ->
+          case fromException exception :: Maybe AsyncException of
+            Just async -> throwIO async
+            Nothing -> finish AuditFailed (Just "internal_error") >> failWith "recovery failed: internal error"
+        Right (Left message) -> finish AuditFailed (Just "recovery_refused") >> failWith ("recovery refused: " <> message)
+        Right (Right (DeletionCompleted record)) -> do
+          finish AuditCompleted Nothing
+          renderRecord "recovery completed" record
+          exitSuccess
+        Right (Right (DeletionFailed record)) -> do
+          finish AuditFailed (Just "delete_failed")
+          renderRecord "recovery failed" record
+          exitWith (ExitFailure 1)
 
 retentionFailureAt :: Retention.RetentionRecord -> Maybe UTCTime
 retentionFailureAt = fmap Retention.retentionFailureFinishedAt . Retention.retentionOriginalFailure
