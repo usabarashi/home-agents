@@ -16,7 +16,7 @@ import System.FilePath (isAbsolute)
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 
-data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions
+data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions | Recover RecoverOptions
 
 data Options = Options
   { optionsWorkspaceRoot :: FilePath
@@ -37,6 +37,15 @@ data DeleteOptions = DeleteOptions
   , deleteApply :: Bool
   }
 
+data RecoverOptions = RecoverOptions
+  { recoverWorkspaceRoot :: FilePath
+  , recoverTask :: TaskId
+  , recoverGeneration :: Integer
+  , recoverOperator :: Maybe Text
+  , recoverConfirm :: Maybe Text
+  , recoverApply :: Bool
+  }
+
 main :: IO ()
 main = do
   args <- getArgs
@@ -46,10 +55,12 @@ main = do
     Right (DryRun options) -> runDryRun options
     Right (Delete options) -> runDelete options
     Right (Retention options) -> runRetention options
+    Right (Recover options) -> runRecover options
 
 parseCommand :: Maybe FilePath -> [String] -> Either String Command
 parseCommand envRoot ("delete" : rest) = Delete <$> parseDelete envRoot rest
 parseCommand envRoot ("retention" : rest) = Retention <$> parseRetention envRoot rest
+parseCommand envRoot ("recover" : rest) = Recover <$> parseRecover envRoot rest
 parseCommand envRoot args = DryRun <$> parseOptions envRoot args
 
 parseOptions :: Maybe FilePath -> [String] -> Either String Options
@@ -148,6 +159,56 @@ parseRetention envRoot = go envRoot Nothing False
           Right taskId -> go root (Just taskId) rootSet rest
     go _ _ _ ("--apply" : _) = Left "--apply is not supported for retention inspection"
     go _ _ _ (value : _) = Left ("unknown option: " <> value)
+
+parseRecover :: Maybe FilePath -> [String] -> Either String RecoverOptions
+parseRecover envRoot = go envRoot False Nothing Nothing Nothing Nothing False
+  where
+    go root _ task generation operator confirm apply [] =
+      case root of
+        Nothing -> Left recoverUsage
+        Just value
+          | not (isAbsolute value) -> Left "--workspace-root must be an absolute path"
+          | otherwise ->
+              case (task, generation) of
+                (Nothing, _) -> Left "--task is required"
+                (_, Nothing) -> Left "--generation is required"
+                (Just taskId, Just generationValue) ->
+                  if not apply
+                    then Right (RecoverOptions value taskId generationValue operator confirm apply)
+                    else case operator of
+                      Nothing -> Left "--operator is required with --apply"
+                      Just label
+                        | T.null (T.strip label) -> Left "--operator must not be empty"
+                        | otherwise -> case confirm of
+                            Nothing -> Left "--confirm is required with --apply"
+                            Just value' -> case compareConfirmation taskId value' of
+                              Just message -> Left message
+                              Nothing -> Right (RecoverOptions value taskId generationValue operator confirm apply)
+    go _ rootSet task generation operator confirm apply ("--workspace-root" : value : rest)
+      | rootSet = Left "--workspace-root specified more than once"
+      | otherwise = go (Just value) True task generation operator confirm apply rest
+    go root rootSet task generation operator confirm apply ("--task" : value : rest)
+      | Just _ <- task = Left "--task specified more than once"
+      | otherwise = case mkTaskId (T.pack value) of
+          Left err -> Left ("invalid task id: " <> show err)
+          Right taskId -> go root rootSet (Just taskId) generation operator confirm apply rest
+    go root rootSet task generation operator confirm apply ("--generation" : value : rest)
+      | Just _ <- generation = Left "--generation specified more than once"
+      | otherwise = case readMaybe value :: Maybe Integer of
+          Just generationValue | generationValue >= 1 -> go root rootSet task (Just generationValue) operator confirm apply rest
+          _ -> Left "--generation must be a positive integer"
+    go root rootSet task generation operator confirm apply ("--operator" : value : rest)
+      | Just _ <- operator = Left "--operator specified more than once"
+      | "--" `isPrefixOf` value = Left "--operator requires a value"
+      | otherwise = go root rootSet task generation (Just (T.pack value)) confirm apply rest
+    go root rootSet task generation operator confirm apply ("--confirm" : value : rest)
+      | Just _ <- confirm = Left "--confirm specified more than once"
+      | "--" `isPrefixOf` value = Left "--confirm requires a value"
+      | otherwise = go root rootSet task generation operator (Just (T.pack value)) apply rest
+    go root rootSet task generation operator confirm apply ("--apply" : rest)
+      | apply = Left "--apply specified more than once"
+      | otherwise = go root rootSet task generation operator confirm True rest
+    go _ _ _ _ _ _ _ (value : _) = Left ("unknown option: " <> value)
 
 compareConfirmation :: TaskId -> Text -> Maybe String
 compareConfirmation task confirm
@@ -265,6 +326,63 @@ renderReport report = do
       CleanupExcluded _ -> True
       CleanupCandidate -> False
 
+runRecover :: RecoverOptions -> IO ()
+runRecover options =
+  if recoverApply options
+    then applyRecovery options
+    else planRecovery options
+
+planRecovery :: RecoverOptions -> IO ()
+planRecovery options = do
+  result <- Retention.readRetentionRecord (recoverWorkspaceRoot options) (recoverTask options)
+  case result of
+    Left message -> failWith ("recovery preflight failed: " <> message)
+    Right Nothing -> blocked "retention_missing"
+    Right (Just record)
+      | Retention.retentionGeneration record /= recoverGeneration options -> blocked "generation_mismatch"
+      | not (Retention.recoverableRetentionRecord record) -> blocked (T.unpack (Retention.exclusionReason record))
+      | otherwise -> do
+          putStrLn
+            ( "recovery preflight: state=ready task="
+                <> T.unpack (Retention.retentionTaskId record)
+                <> " generation="
+                <> show (Retention.retentionGeneration record)
+                <> " phase="
+                <> phaseText (Retention.retentionPhase record)
+                <> " original_failure_at="
+                <> maybe "-" show (retentionFailureAt record)
+            )
+          exitSuccess
+  where
+    blocked reason = do
+      putStrLn
+        ( "recovery preflight: state=blocked task="
+            <> T.unpack (taskIdText (recoverTask options))
+            <> " reason="
+            <> reason
+        )
+      exitWith (ExitFailure 1)
+
+applyRecovery :: RecoverOptions -> IO ()
+applyRecovery options = do
+  result <-
+    recoverRetainedTaskAt
+      (recoverWorkspaceRoot options)
+      (recoverGeneration options)
+      (recoverTask options)
+      (maybe "" id (recoverOperator options))
+  case result of
+    Left message -> failWith ("recovery refused: " <> message)
+    Right (DeletionCompleted record) -> do
+      renderRecord "recovery completed" record
+      exitSuccess
+    Right (DeletionFailed record) -> do
+      renderRecord "recovery failed" record
+      exitWith (ExitFailure 1)
+
+retentionFailureAt :: Retention.RetentionRecord -> Maybe UTCTime
+retentionFailureAt = fmap Retention.retentionFailureFinishedAt . Retention.retentionOriginalFailure
+
 renderRetentionRecord :: Retention.RetentionRecord -> IO ()
 renderRetentionRecord record =
   putStrLn
@@ -286,6 +404,7 @@ renderRetentionRecord record =
         <> maybe "unknown" show (Retention.retentionOperatorUid record)
         <> " error="
         <> maybe "-" T.unpack (Retention.retentionError record)
+        <> originalFailureText record
     )
 
 renderRecord :: String -> Retention.RetentionRecord -> IO ()
@@ -306,7 +425,23 @@ renderRecord label record =
         <> maybe "-" T.unpack (Retention.retentionError record)
         <> " operator_uid="
         <> maybe "-" show (Retention.retentionOperatorUid record)
+        <> " original_failure_at="
+        <> maybe "-" show (retentionFailureAt record)
     )
+
+originalFailureText :: Retention.RetentionRecord -> String
+originalFailureText record =
+  case Retention.retentionOriginalFailure record of
+    Nothing -> " original_failure=-"
+    Just failure ->
+      " original_failure_at="
+        <> show (Retention.retentionFailureFinishedAt failure)
+        <> " original_failure_operator="
+        <> show (Retention.retentionFailureOperator failure)
+        <> " original_failure_uid="
+        <> maybe "-" show (Retention.retentionFailureOperatorUid failure)
+        <> " original_failure_error="
+        <> maybe "-" T.unpack (Retention.retentionFailureError failure)
 
 phaseText :: Retention.RetentionPhase -> String
 phaseText phase = case phase of
@@ -343,3 +478,8 @@ deleteUsage :: String
 deleteUsage =
   "usage: inner-loop-cleanup delete --workspace-root PATH --task ID --generation N "
     <> "[--ttl-days DAYS] [--apply --confirm ID --operator LABEL]"
+
+recoverUsage :: String
+recoverUsage =
+  "usage: inner-loop-cleanup recover --workspace-root PATH --task ID --generation N "
+    <> "[--apply --confirm ID --operator LABEL]"

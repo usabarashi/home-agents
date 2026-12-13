@@ -1206,7 +1206,7 @@ runTests = hspec $ do
         let writeRecord phase finished err = do
               createDirectoryIfMissing True (workspace </> "state" </> "retention")
               BS.writeFile (Retention.retentionPath workspace (rightOrFail (mkTaskId "task-2")))
-                (BL.toStrict (encode (Retention.RetentionRecord "task-2" 1 now phase now finished "test" err Nothing)))
+                (BL.toStrict (encode (mkRetentionRecord "task-2" 1 now phase now finished "test" err Nothing)))
             blocks = do
               helperResumeStatus actions runnerTaskId `shouldReturn` Left "resume_deleted"
               helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "resume_deleted"
@@ -1230,7 +1230,7 @@ runTests = hspec $ do
             task = rightOrFail (mkTaskId "task-2")
             other = "task-2.retention" :: T.Text
             now = UTCTime (fromGregorian 2026 12 13) 0
-            record = Retention.RetentionRecord (taskIdText task) 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing
+            record = mkRetentionRecord (taskIdText task) 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing
         createDirectoryIfMissing True (workspace </> "state" </> "retention")
         writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
         callProcess "chmod" ["755", script]
@@ -1331,7 +1331,7 @@ runTests = hspec $ do
         helperClaimResume actions task attempt 1 `shouldReturn` Right Claimed
         createDirectoryIfMissing True (workspace </> "state" </> "retention")
         BS.writeFile (Retention.retentionPath workspace task)
-          (BL.toStrict (encode (Retention.RetentionRecord "task-2" 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing)))
+          (BL.toStrict (encode (mkRetentionRecord "task-2" 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing)))
         helperStartResume actions task attempt 1 "resume prompt" `shouldReturn` Left "resume_deleted"
         removeFile (Retention.retentionPath workspace task)
         helperStartResume actions task attempt 1 "resume prompt" `shouldReturn` Right "task-2"
@@ -4818,6 +4818,10 @@ t1 = UTCTime (fromGregorian 2026 12 10) 1
 
 t2 :: UTCTime
 t2 = UTCTime (fromGregorian 2026 12 10) 2
+
+mkRetentionRecord :: T.Text -> Integer -> UTCTime -> Retention.RetentionPhase -> UTCTime -> Maybe UTCTime -> T.Text -> Maybe T.Text -> Maybe Integer -> Retention.RetentionRecord
+mkRetentionRecord task generation stopped phase started finished operatorName err uid =
+  Retention.RetentionRecord task generation stopped phase started finished operatorName err uid Nothing
 
 rightOrFail :: Show e => Either e a -> a
 rightOrFail = either (error . show) id

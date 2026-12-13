@@ -29,7 +29,7 @@ import qualified InnerLoop.Retention as Retention
 import qualified InnerLoop.SafeDelete as SafeDelete
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
-import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
@@ -73,7 +73,7 @@ runSpec = hspec $ do
     it "prints a retention record without modifying it" $
       withStoppedTask $ \root task -> do
         let rawTask = T.unpack (taskIdText task)
-            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test-operator" Nothing (Just 42)
+            record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test-operator" Nothing (Just 42)
             path = Retention.retentionPath root task
         writeRetention root task record
         beforeBytes <- BS.readFile path
@@ -107,7 +107,7 @@ runSpec = hspec $ do
     it "reports a failed retention record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test-operator" (Just "delete_failed") (Just 42))
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test-operator" (Just "delete_failed") (Just 42))
         (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "phase=Failed"
@@ -140,7 +140,7 @@ runSpec = hspec $ do
     it "escapes control characters in the operator label" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "bad\nlabel" Nothing (Just 42))
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "bad\nlabel" Nothing (Just 42))
         (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "operator=\"bad\\nlabel\""
@@ -171,7 +171,7 @@ runSpec = hspec $ do
     it "reads a retention record after the workspace is removed" $
       withStoppedTask $ \root task -> do
         let rawTask = T.unpack (taskIdText task)
-            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test-operator" Nothing (Just 42)
+            record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test-operator" Nothing (Just 42)
         writeRetention root task record
         removeDirectoryRecursive (root </> rawTask)
         (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
@@ -351,7 +351,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         let rawTask = T.unpack (taskIdText task)
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed") Nothing)
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed") Nothing)
         (code, _, err) <-
           readProcessWithExitCode
             "inner-loop-cleanup"
@@ -663,6 +663,7 @@ runSpec = hspec $ do
               , Retention.retentionOperator = "test"
               , Retention.retentionError = Nothing
               , Retention.retentionOperatorUid = Nothing
+              , Retention.retentionOriginalFailure = Nothing
               }
         writeRetention root task record
         stored <- Retention.readRetentionRecord root task
@@ -687,7 +688,7 @@ runSpec = hspec $ do
 
     it "writes and replaces a retention record atomically" $
       withStoppedTask $ \root task -> do
-        let deleting = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
+        let deleting = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
             deleted = deleting
               { Retention.retentionPhase = Retention.RetentionDeleted
               , Retention.retentionFinishedAt = Just testNow
@@ -703,19 +704,23 @@ runSpec = hspec $ do
 
     it "rejects a mismatched or invalid retention record without replacing the stored record" $
       withStoppedTask $ \root task -> do
-        let stored = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
+        let stored = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
             mismatched = stored {Retention.retentionTaskId = "task-other"}
             invalid = stored {Retention.retentionPhase = Retention.RetentionDeleted}
             negativeUid = stored {Retention.retentionOperatorUid = Just (-1)}
+            badSnapshotUid = stored {Retention.retentionOriginalFailure = Just (Retention.RetentionFailure testNow "first" (Just (-1)) (Just "delete_failed"))}
+            badSnapshotError = stored {Retention.retentionOriginalFailure = Just (Retention.RetentionFailure testNow "first" Nothing (Just "unknown"))}
         Retention.writeRetentionRecord root task stored `shouldReturn` Right ()
         Retention.writeRetentionRecord root task mismatched `shouldReturn` Left "inconsistent_state"
         Retention.writeRetentionRecord root task invalid `shouldReturn` Left "invalid_state"
         Retention.writeRetentionRecord root task negativeUid `shouldReturn` Left "invalid_state"
+        Retention.writeRetentionRecord root task badSnapshotUid `shouldReturn` Left "invalid_state"
+        Retention.writeRetentionRecord root task badSnapshotError `shouldReturn` Left "invalid_state"
         Retention.readRetentionRecord root task `shouldReturn` Right (Just stored)
 
     it "removes the temporary file when the final rename fails" $
       withStoppedTask $ \root task -> do
-        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
+        let record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
             target = Retention.retentionPath root task
         createDirectoryIfMissing True (root </> "state" </> "retention")
         createDirectory target
@@ -725,14 +730,14 @@ runSpec = hspec $ do
 
     it "rejects an oversized retention record before writing" $
       withStoppedTask $ \root task -> do
-        let oversized = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing (T.replicate 20000 "a") Nothing Nothing
+        let oversized = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing (T.replicate 20000 "a") Nothing Nothing
         Retention.writeRetentionRecord root task oversized `shouldReturn` Left "state_too_large"
         doesFileExist (Retention.retentionPath root task) `shouldReturn` False
 
     it "refuses to write through a symlinked retention namespace" $
       withStoppedTask $ \root task -> do
         let target = root </> "state" </> "retention-target"
-            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
+            record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
         createDirectory target
         createDirectoryLink target (root </> "state" </> "retention")
         Retention.writeRetentionRecord root task record `shouldReturn` Left "state_unreadable"
@@ -740,7 +745,7 @@ runSpec = hspec $ do
 
     it "refuses a regular-file retention namespace" $
       withStoppedTask $ \root task -> do
-        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
+        let record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
         writeFile (root </> "state" </> "retention") "keep"
         Retention.writeRetentionRecord root task record `shouldReturn` Left "unsafe_file_type"
         readFile (root </> "state" </> "retention") `shouldReturn` "keep"
@@ -748,7 +753,7 @@ runSpec = hspec $ do
     it "replaces a symlinked retention record without following it" $
       withStoppedTask $ \root task -> do
         let target = root </> "retention-target"
-            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
+            record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
         createDirectoryIfMissing True (root </> "state" </> "retention")
         writeFile target "keep"
         createSymbolicLink target (Retention.retentionPath root task)
@@ -759,14 +764,14 @@ runSpec = hspec $ do
     it "excludes a task with a deleting retention record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "deletion_in_progress"
 
     it "discovers a deleted task from its retention record after workspace removal" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
         removeDirectoryRecursive (root </> T.unpack (taskIdText task))
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "deletion_recorded"
@@ -774,21 +779,21 @@ runSpec = hspec $ do
     it "excludes a task with a failed retention record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed") Nothing)
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed") Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "deletion_failed"
 
     it "rejects a failed retention record with an unknown error code" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "prompt content") Nothing)
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "prompt content") Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "invalid_state"
 
     it "excludes a task whose retention record names another task" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord "task-other" 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
+          (mkRetentionRecord "task-other" 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "inconsistent_state"
 
@@ -837,7 +842,7 @@ runSpec = hspec $ do
     it "does not report a candidate when a retention record appears before locking" $
       withStoppedTask $ \root task -> do
         let hook = writeRetention root task
-              (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
+              (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
         result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
         case result of
           Left err -> expectationFailure err
@@ -861,7 +866,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         let hook = do
               writeRetention root task
-                (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
+                (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
               removeDirectoryRecursive (root </> T.unpack (taskIdText task))
         result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
         case result of
@@ -1040,7 +1045,7 @@ runSpec = hspec $ do
     it "does not delete when a retention record already exists" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
         deleteRetainedTaskAt root 30 Nothing testNow task "test-operator" `shouldReturn` Left "deletion_recorded"
         doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
 
@@ -1080,6 +1085,263 @@ runSpec = hspec $ do
         Retention.readRetentionRecord root task `shouldReturn` Right Nothing
         doesDirectoryExist (root </> rawTask) `shouldReturn` True
         BS.readFile session `shouldReturn` beforeBytes
+
+  describe "retention recovery" $ do
+    it "recovers a Failed record and keeps the original failure" $
+      withStoppedTask $ \root task -> do
+        let failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first-operator" (Just "delete_failed") (Just 42)
+            originalFailure = Retention.RetentionFailure testNow "first-operator" (Just 42) (Just "delete_failed")
+        writeRetention root task failed
+        uid <- fromIntegral <$> getEffectiveUserID
+        result <- recoverRetainedTaskAt root 1 task "second-operator"
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionFailed record) -> expectationFailure ("unexpected recovery failure: " <> show record)
+          Right (DeletionCompleted record) -> do
+            Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
+            Retention.retentionOperator record `shouldBe` "second-operator"
+            Retention.retentionOperatorUid record `shouldBe` Just uid
+            Retention.retentionOriginalFailure record `shouldBe` Just originalFailure
+            Retention.retentionFinishedAt record `shouldSatisfy` maybe False (>= testNow)
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` False
+        doesDirectoryExist (root </> "sessions" </> T.unpack (taskIdText task)) `shouldReturn` False
+        stored <- Retention.readRetentionRecord root task
+        case stored of
+          Right (Just record) -> Retention.retentionOriginalFailure record `shouldBe` Just originalFailure
+          _ -> expectationFailure ("unexpected stored record: " <> show stored)
+
+    it "recovers when only the session remains" $
+      withStoppedTask $ \root task -> do
+        let failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
+        writeRetention root task failed
+        removeDirectoryRecursive (root </> T.unpack (taskIdText task))
+        result <- recoverRetainedTaskAt root 1 task "second"
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionFailed record) -> expectationFailure ("unexpected recovery failure: " <> show record)
+          Right (DeletionCompleted _) -> pure ()
+        doesDirectoryExist (root </> "sessions" </> T.unpack (taskIdText task)) `shouldReturn` False
+
+    it "recovers when only the workspace remains" $
+      withStoppedTask $ \root task -> do
+        let failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
+        writeRetention root task failed
+        removeDirectoryRecursive (root </> "sessions" </> T.unpack (taskIdText task))
+        result <- recoverRetainedTaskAt root 1 task "second"
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionFailed record) -> expectationFailure ("unexpected recovery failure: " <> show record)
+          Right (DeletionCompleted _) -> pure ()
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` False
+
+    it "recovers when both retained trees are already absent" $
+      withStoppedTask $ \root task -> do
+        let failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
+        writeRetention root task failed
+        removeDirectoryRecursive (root </> T.unpack (taskIdText task))
+        removeDirectoryRecursive (root </> "sessions")
+        result <- recoverRetainedTaskAt root 1 task "second"
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionFailed record) -> expectationFailure ("unexpected recovery failure: " <> show record)
+          Right (DeletionCompleted record) -> Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
+
+    it "keeps the first failure when recovery fails again" $
+      withStoppedTask $ \root task -> do
+        uid <- getEffectiveUserID
+        if uid == 0
+          then pendingWith "requires a non-root test user"
+          else do
+            let session = root </> "sessions" </> T.unpack (taskIdText task)
+                originalFailure = Retention.RetentionFailure testNow "first-operator" (Just 42) (Just "delete_failed")
+                failed = (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first-operator" (Just "delete_failed") (Just 42)) {Retention.retentionOriginalFailure = Just originalFailure}
+            writeRetention root task failed
+            setFileMode session 0o500
+            result <- recoverRetainedTaskAt root 1 task "second-operator" `finally` setFileMode session 0o700
+            case result of
+              Left err -> expectationFailure err
+              Right (DeletionCompleted record) -> expectationFailure ("unexpected recovery success: " <> show record)
+              Right (DeletionFailed record) -> do
+                Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+                Retention.retentionOperator record `shouldBe` "second-operator"
+                Retention.retentionOriginalFailure record `shouldBe` Just originalFailure
+            stored <- Retention.readRetentionRecord root task
+            case stored of
+              Right (Just record) -> Retention.retentionOriginalFailure record `shouldBe` Just originalFailure
+              _ -> expectationFailure ("unexpected stored record: " <> show stored)
+            result' <- recoverRetainedTaskAt root 1 task "third-operator"
+            case result' of
+              Left err -> expectationFailure err
+              Right (DeletionFailed record) -> expectationFailure ("unexpected recovery failure: " <> show record)
+              Right (DeletionCompleted record) -> Retention.retentionOriginalFailure record `shouldBe` Just originalFailure
+
+    it "resumes a recovery interrupted after writing Deleting" $
+      withStoppedTask $ \root task -> do
+        let snapshot = Retention.RetentionFailure testNow "first-operator" (Just 42) (Just "delete_failed")
+            interrupted = (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "second-operator" Nothing (Just 43)) {Retention.retentionOriginalFailure = Just snapshot}
+        writeRetention root task interrupted
+        result <- recoverRetainedTaskAt root 1 task "third-operator"
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionFailed record) -> expectationFailure ("unexpected recovery failure: " <> show record)
+          Right (DeletionCompleted record) -> do
+            Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
+            Retention.retentionOriginalFailure record `shouldBe` Just snapshot
+
+    it "fails closed when the sessions directory is a symlink" $
+      withStoppedTask $ \root task -> do
+        let sessions = root </> "sessions"
+            targetTask = root </> "outside-sessions" </> T.unpack (taskIdText task)
+            marker = targetTask </> "keep"
+            failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
+        createDirectoryIfMissing True targetTask
+        writeFile marker "keep"
+        removeDirectoryRecursive sessions
+        createDirectoryLink (root </> "outside-sessions") sessions
+        writeRetention root task failed
+        result <- recoverRetainedTaskAt root 1 task "second"
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionCompleted record) -> expectationFailure ("unexpected recovery success: " <> show record)
+          Right (DeletionFailed record) -> do
+            Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+            Retention.retentionOriginalFailure record `shouldBe` Just (Retention.RetentionFailure testNow "first" Nothing (Just "delete_failed"))
+        doesDirectoryExist targetTask `shouldReturn` True
+        readFile marker `shouldReturn` "keep"
+        pathIsSymbolicLink sessions `shouldReturn` True
+        stored <- Retention.readRetentionRecord root task
+        case stored of
+          Right (Just record) -> do
+            Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+            Retention.retentionOperator record `shouldBe` "second"
+            Retention.retentionOriginalFailure record `shouldBe` Just (Retention.RetentionFailure testNow "first" Nothing (Just "delete_failed"))
+          _ -> expectationFailure ("unexpected stored record: " <> show stored)
+
+    it "fails closed when the sessions path is a regular file" $
+      withStoppedTask $ \root task -> do
+        let sessions = root </> "sessions"
+            failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
+        removeDirectoryRecursive sessions
+        writeFile sessions "keep"
+        writeRetention root task failed
+        result <- recoverRetainedTaskAt root 1 task "second"
+        case result of
+          Left err -> expectationFailure err
+          Right (DeletionCompleted record) -> expectationFailure ("unexpected recovery success: " <> show record)
+          Right (DeletionFailed record) -> Retention.retentionPhase record `shouldBe` Retention.RetentionFailed
+        readFile sessions `shouldReturn` "keep"
+
+    it "rejects a Deleted record" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
+        recoverRetainedTaskAt root 1 task "test-operator" `shouldReturn` Left "deletion_recorded"
+
+    it "rejects an in-progress record without a failure snapshot" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
+        recoverRetainedTaskAt root 1 task "test-operator" `shouldReturn` Left "deletion_in_progress"
+
+    it "refuses recovery when the failure snapshot would exceed the size cap" $
+      withStoppedTask $ \root task -> do
+        let failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) (T.replicate 16000 "a") (Just "delete_failed") Nothing
+        writeRetention root task failed
+        recoverRetainedTaskAt root 1 task "second" `shouldReturn` Left "state_too_large"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just failed)
+
+    it "rejects a missing record" $
+      withStoppedTask $ \root task -> do
+        recoverRetainedTaskAt root 1 task "test-operator" `shouldReturn` Left "retention_missing"
+
+    it "rejects a different generation before deleting" $
+      withStoppedTask $ \root task -> do
+        let failed = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing
+        writeRetention root task failed
+        recoverRetainedTaskAt root 2 task "second" `shouldReturn` Left "generation_mismatch"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just failed)
+
+  describe "retention recovery command" $ do
+    it "prints a ready preflight for a Failed record" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing)
+        (code, out, _) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["recover", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1"]
+            ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "state=ready"
+        out `shouldContain` "phase=Failed"
+
+    it "blocks a Deleted record" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
+        (code, out, _) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["recover", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1"]
+            ""
+        code `shouldBe` ExitFailure 1
+        out `shouldContain` "reason=deletion_recorded"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        Retention.readRetentionRecord root task
+          `shouldReturn` Right (Just (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing))
+
+    it "requires an operator and confirmation to recover" $
+      withStoppedTask $ \root task -> do
+        let base = ["recover", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1"]
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" (base <> ["--apply"]) ""
+        code `shouldBe` ExitFailure 2
+        err `shouldContain` "--operator is required"
+        (code', _, err') <- readProcessWithExitCode "inner-loop-cleanup" (base <> ["--apply", "--operator", "second"]) ""
+        code' `shouldBe` ExitFailure 2
+        err' `shouldContain` "--confirm is required"
+
+    it "recovers only after explicit confirmation" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        writeRetention root task
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing)
+        (code, _, err) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["recover", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", "wrong", "--operator", "second"]
+            ""
+        code `shouldBe` ExitFailure 2
+        err `shouldContain` "--confirm must match --task"
+        (code', out, err') <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["recover", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "second"]
+            ""
+        code' `shouldBe` ExitSuccess
+        err' `shouldBe` ""
+        out `shouldContain` "recovery completed"
+        doesDirectoryExist (root </> rawTask) `shouldReturn` False
+        stored <- Retention.readRetentionRecord root task
+        case stored of
+          Right (Just record) -> do
+            Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
+            Retention.retentionOperator record `shouldBe` "second"
+            Retention.retentionOriginalFailure record `shouldSatisfy` maybe False ((== "first") . Retention.retentionFailureOperator)
+          _ -> expectationFailure ("unexpected stored record: " <> show stored)
+        (_, inspected, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        inspected `shouldContain` "original_failure_operator=\"first\""
+
+  describe "retention recovery boundary" $ do
+    it "leaves an interrupted recovery to the recover command" $
+      withStoppedTask $ \root task -> do
+        let snapshot = Retention.RetentionFailure testNow "first" (Just 42) (Just "delete_failed")
+            interrupted = (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "second" Nothing (Just 43)) {Retention.retentionOriginalFailure = Just snapshot}
+        writeRetention root task interrupted
+        deleteRetainedTaskAt root 30 (Just 1) testNow task "third" `shouldReturn` Left "deletion_in_progress"
+        doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+        Retention.readRetentionRecord root task `shouldReturn` Right (Just interrupted)
 
   describe "mount id parsing" $ do
     it "reads the mount id from fdinfo" $
@@ -1242,7 +1504,7 @@ runSpec = hspec $ do
     it "blocks a task with a retention record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
+          (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
         result <- preflightDeletionAt root 30 testNow task
         case result of
           Right (DeletionBlocked item hadError) -> do
@@ -1341,6 +1603,10 @@ waitForFile :: FilePath -> IO ()
 waitForFile path = do
   exists <- doesFileExist path
   unless exists (threadDelay 10000 >> waitForFile path)
+
+mkRetentionRecord :: Text -> Integer -> UTCTime -> Retention.RetentionPhase -> UTCTime -> Maybe UTCTime -> Text -> Maybe Text -> Maybe Integer -> Retention.RetentionRecord
+mkRetentionRecord task generation stopped phase started finished operatorName err uid =
+  Retention.RetentionRecord task generation stopped phase started finished operatorName err uid Nothing
 
 testNow :: UTCTime
 testNow = UTCTime (fromGregorian 2026 12 13) 0
