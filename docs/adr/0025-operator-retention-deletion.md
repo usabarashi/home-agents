@@ -49,6 +49,13 @@ that accepts an operator-supplied ID must reject an ID with a retention record
 before this policy is complete. This does not establish a general fresh-start
 invariant; it only records that the current API has no such path.
 
+## Record inspection
+
+The command also exposes a read-only single-task record inspection. It prints
+the phase, generation, timestamps, operator label, effective UID, and error code,
+works after the workspace is removed, and does not recover or delete anything.
+It exists so an operator can inspect a `Failed` record before manual follow-up.
+
 ## Relationship to ADR-0024
 
 ADR-0024 required the executor to stay internal until authorization,

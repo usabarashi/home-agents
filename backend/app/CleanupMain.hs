@@ -16,11 +16,16 @@ import System.FilePath (isAbsolute)
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 
-data Command = DryRun Options | Delete DeleteOptions
+data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions
 
 data Options = Options
   { optionsWorkspaceRoot :: FilePath
   , optionsTtlDays :: Int
+  }
+
+data RetentionOptions = RetentionOptions
+  { retentionWorkspaceRoot :: FilePath
+  , retentionTask :: TaskId
   }
 
 data DeleteOptions = DeleteOptions
@@ -40,9 +45,11 @@ main = do
     Left message -> usageError message
     Right (DryRun options) -> runDryRun options
     Right (Delete options) -> runDelete options
+    Right (Retention options) -> runRetention options
 
 parseCommand :: Maybe FilePath -> [String] -> Either String Command
 parseCommand envRoot ("delete" : rest) = Delete <$> parseDelete envRoot rest
+parseCommand envRoot ("retention" : rest) = Retention <$> parseRetention envRoot rest
 parseCommand envRoot args = DryRun <$> parseOptions envRoot args
 
 parseOptions :: Maybe FilePath -> [String] -> Either String Options
@@ -120,6 +127,28 @@ parseDelete envRoot = go envRoot 30 False False Nothing Nothing Nothing Nothing 
       | otherwise = go root ttl rootSet ttlSet task generation operator confirm True rest
     go _ _ _ _ _ _ _ _ _ (value : _) = Left ("unknown option: " <> value)
 
+parseRetention :: Maybe FilePath -> [String] -> Either String RetentionOptions
+parseRetention envRoot = go envRoot Nothing False
+  where
+    go root task _ [] =
+      case root of
+        Nothing -> Left retentionUsage
+        Just value
+          | not (isAbsolute value) -> Left "--workspace-root must be an absolute path"
+          | otherwise -> case task of
+              Nothing -> Left "--task is required"
+              Just taskId -> Right (RetentionOptions value taskId)
+    go _ task rootSet ("--workspace-root" : value : rest)
+      | rootSet = Left "--workspace-root specified more than once"
+      | otherwise = go (Just value) task True rest
+    go root task rootSet ("--task" : value : rest)
+      | Just _ <- task = Left "--task specified more than once"
+      | otherwise = case mkTaskId (T.pack value) of
+          Left err -> Left ("invalid task id: " <> show err)
+          Right taskId -> go root (Just taskId) rootSet rest
+    go _ _ _ ("--apply" : _) = Left "--apply is not supported for retention inspection"
+    go _ _ _ (value : _) = Left ("unknown option: " <> value)
+
 compareConfirmation :: TaskId -> Text -> Maybe String
 compareConfirmation task confirm
   | confirm == taskIdText task = Nothing
@@ -140,6 +169,18 @@ runDryRun options = do
     Right report -> do
       renderReport report
       if cleanupHadErrors report then exitWith (ExitFailure 1) else exitSuccess
+
+runRetention :: RetentionOptions -> IO ()
+runRetention options = do
+  result <- Retention.readRetentionRecord (retentionWorkspaceRoot options) (retentionTask options)
+  case result of
+    Left message -> failWith ("retention record failed: " <> message)
+    Right Nothing -> do
+      putStrLn ("retention record: task=" <> T.unpack (taskIdText (retentionTask options)) <> " state=none")
+      exitWith (ExitFailure 1)
+    Right (Just record) -> do
+      renderRetentionRecord record
+      exitSuccess
 
 runDelete :: DeleteOptions -> IO ()
 runDelete options = do
@@ -224,6 +265,29 @@ renderReport report = do
       CleanupExcluded _ -> True
       CleanupCandidate -> False
 
+renderRetentionRecord :: Retention.RetentionRecord -> IO ()
+renderRetentionRecord record =
+  putStrLn
+    ( "retention record: task="
+        <> T.unpack (Retention.retentionTaskId record)
+        <> " generation="
+        <> show (Retention.retentionGeneration record)
+        <> " phase="
+        <> phaseText (Retention.retentionPhase record)
+        <> " stopped_at="
+        <> show (Retention.retentionStoppedAt record)
+        <> " started_at="
+        <> show (Retention.retentionStartedAt record)
+        <> " finished_at="
+        <> maybe "-" show (Retention.retentionFinishedAt record)
+        <> " operator="
+        <> show (Retention.retentionOperator record)
+        <> " operator_uid="
+        <> maybe "unknown" show (Retention.retentionOperatorUid record)
+        <> " error="
+        <> maybe "-" T.unpack (Retention.retentionError record)
+    )
+
 renderRecord :: String -> Retention.RetentionRecord -> IO ()
 renderRecord label record =
   putStrLn
@@ -271,6 +335,9 @@ usageError message = do
 
 dryRunUsage :: String
 dryRunUsage = "usage: inner-loop-cleanup --workspace-root PATH [--ttl-days DAYS]"
+
+retentionUsage :: String
+retentionUsage = "usage: inner-loop-cleanup retention --workspace-root PATH --task ID"
 
 deleteUsage :: String
 deleteUsage =

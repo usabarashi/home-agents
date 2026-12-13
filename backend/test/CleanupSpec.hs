@@ -70,6 +70,114 @@ runSpec = hspec $ do
       code `shouldBe` ExitFailure 2
       err `shouldContain` "requires the delete subcommand"
 
+    it "prints a retention record without modifying it" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test-operator" Nothing (Just 42)
+            path = Retention.retentionPath root task
+        writeRetention root task record
+        beforeBytes <- BS.readFile path
+        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        out `shouldContain` "phase=Deleted"
+        out `shouldContain` "operator_uid=42"
+        BS.readFile path `shouldReturn` beforeBytes
+
+    it "reports a missing retention record" $
+      withStoppedTask $ \root task -> do
+        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        code `shouldBe` ExitFailure 1
+        out `shouldContain` "state=none"
+
+    it "reports a legacy retention record without an operator uid" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            json =
+              "{\"retentionTaskId\":\"" <> rawTask <> "\",\"retentionGeneration\":1,"
+                <> "\"retentionStoppedAt\":\"2026-12-13T00:00:00Z\",\"retentionPhase\":\"RetentionDeleting\","
+                <> "\"retentionStartedAt\":\"2026-12-13T00:00:00Z\",\"retentionFinishedAt\":null,"
+                <> "\"retentionOperator\":\"test\",\"retentionError\":null}"
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        writeFile (Retention.retentionPath root task) json
+        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "operator_uid=unknown"
+
+    it "reports a failed retention record" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test-operator" (Just "delete_failed") (Just 42))
+        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "phase=Failed"
+        out `shouldContain` "error=delete_failed"
+
+    it "refuses a symlinked retention record" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            target = root </> "retention-target"
+            json =
+              "{\"retentionTaskId\":\"" <> rawTask <> "\",\"retentionGeneration\":1,"
+                <> "\"retentionStoppedAt\":\"2026-12-13T00:00:00Z\",\"retentionPhase\":\"RetentionDeleted\","
+                <> "\"retentionStartedAt\":\"2026-12-13T00:00:00Z\",\"retentionFinishedAt\":\"2026-12-13T00:00:00Z\","
+                <> "\"retentionOperator\":\"test\",\"retentionError\":null}"
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        writeFile target json
+        createSymbolicLink target (Retention.retentionPath root task)
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "retention record failed"
+
+    it "does not create retention state when it is missing" $
+      withStoppedTask $ \root task -> do
+        let retentionDir = root </> "state" </> "retention"
+        doesDirectoryExist retentionDir `shouldReturn` False
+        (code, _, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        code `shouldBe` ExitFailure 1
+        doesDirectoryExist retentionDir `shouldReturn` False
+
+    it "escapes control characters in the operator label" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "bad\nlabel" Nothing (Just 42))
+        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "operator=\"bad\\nlabel\""
+
+    it "refuses a record for another task" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            json =
+              "{\"retentionTaskId\":\"task-other\",\"retentionGeneration\":1,"
+                <> "\"retentionStoppedAt\":\"2026-12-13T00:00:00Z\",\"retentionPhase\":\"RetentionDeleted\","
+                <> "\"retentionStartedAt\":\"2026-12-13T00:00:00Z\",\"retentionFinishedAt\":\"2026-12-13T00:00:00Z\","
+                <> "\"retentionOperator\":\"test\",\"retentionError\":null}"
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        writeFile (Retention.retentionPath root task) json
+        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "retention record failed"
+        out `shouldNotContain` "task-other"
+
+    it "reports an invalid retention record" $
+      withStoppedTask $ \root task -> do
+        createDirectoryIfMissing True (root </> "state" </> "retention")
+        writeFile (Retention.retentionPath root task) "not json"
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "retention record failed"
+
+    it "reads a retention record after the workspace is removed" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test-operator" Nothing (Just 42)
+        writeRetention root task record
+        removeDirectoryRecursive (root </> rawTask)
+        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "phase=Deleted"
+
     it "prints a ready preflight without deleting" $
       withStoppedTask $ \root task -> do
         let rawTask = T.unpack (taskIdText task)
