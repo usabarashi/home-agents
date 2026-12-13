@@ -17,7 +17,7 @@ import Data.Int (Int32)
 import Data.Map.Strict qualified as Map
 import Data.Word (Word8)
 import DBus (toVariant)
-import Data.List (intercalate, isInfixOf)
+import Data.List (intercalate, isInfixOf, isPrefixOf)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
@@ -1071,6 +1071,52 @@ runTests = hspec $ do
         `shouldReturn` ContainerFenced
 
   describe "nspawn actions" $ do
+    it "passes only PATH into systemd-nspawn and no host secrets" $
+      withSystemTempDirectory "inner-loop-nspawn-env" $ \directory -> do
+        let workspace = directory </> "workspace"
+            script = directory </> "systemd-nspawn"
+            envFile = directory </> "env"
+        createDirectoryIfMissing True workspace
+        writeFile script $ unlines
+          [ "#!/bin/sh"
+          , "env > " <> shellQuote envFile
+          , "trap '' TERM"
+          , "touch .ready"
+          , "while :; do sleep 1; done"
+          ]
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        previousToken <- lookupEnv "GITHUB_TOKEN"
+        previousHome <- lookupEnv "HOME"
+        previousRef <- lookupEnv "AGENT_GH_OP_REF"
+        let restore = do
+              maybe (unsetEnv "GITHUB_TOKEN") (\value -> setEnv "GITHUB_TOKEN" value) previousToken
+              maybe (unsetEnv "HOME") (\value -> setEnv "HOME" value) previousHome
+              maybe (unsetEnv "AGENT_GH_OP_REF") (\value -> setEnv "AGENT_GH_OP_REF" value) previousRef
+        (do
+            setEnv "GITHUB_TOKEN" "host-token"
+            setEnv "HOME" "/host-home"
+            setEnv "AGENT_GH_OP_REF" "op://host/credential"
+            started <- helperStart actions runnerTaskId "test-prompt"
+            started `shouldBe` Right "task-2"
+            waitForFile envFile
+            threadDelay 100000
+            envLines <- lines <$> readFile envFile
+            envLines `shouldSatisfy` any (\line -> "PATH=" `isPrefixOf` line)
+            envLines `shouldSatisfy` not . any (\line -> any (\prefix -> prefix `isPrefixOf` line) ["GITHUB_TOKEN=", "HOME=", "AGENT_GH_OP_REF="])
+            helperStop actions "task-2" `shouldReturn` Right ()
+            helperDestroy actions "task-2" `shouldReturn` Right ()
+          )
+          `finally` restore
+
     it "starts, waits, stops, and destroys with fixed arguments" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
