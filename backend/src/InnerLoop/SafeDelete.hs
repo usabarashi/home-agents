@@ -4,7 +4,7 @@ module InnerLoop.SafeDelete
   ( deleteTreeAt
   ) where
 
-import Control.Exception (IOException, bracket, mask, try)
+import Control.Exception (IOException, bracket, mask, onException, try)
 import qualified Data.ByteString as BS
 import Foreign.C (CInt (..), CString)
 import Foreign.C.Error (Errno (..), eLOOP, eNOENT, eNOTDIR, throwErrnoIfMinus1_)
@@ -45,8 +45,8 @@ deleteTreeEntry parent name = mask $ \restore -> do
               | not (isDirectory info) -> closeFd targetFd >> pure (Left "unsafe_file_type")
               | deviceID info /= deviceID parentInfo -> closeFd targetFd >> pure (Left "mount_boundary")
               | otherwise -> do
-                  parentMount <- mountIdAt parent
-                  targetMount <- mountIdAt targetFd
+                  parentMount <- mountIdAt parent `onException` closeFd targetFd
+                  targetMount <- mountIdAt targetFd `onException` closeFd targetFd
                   case (parentMount, targetMount) of
                     (Left _, _) -> closeFd targetFd >> pure (Left "delete_failed")
                     (_, Left _) -> closeFd targetFd >> pure (Left "delete_failed")
@@ -102,7 +102,7 @@ deleteEntryAt parent device mount name = mask $ \restore -> do
         Right status
           | deviceID status /= device -> closeFd fd >> pure (Left "mount_boundary")
           | otherwise -> do
-              childMount <- mountIdAt fd
+              childMount <- mountIdAt fd `onException` closeFd fd
               case childMount of
                 Left _ -> closeFd fd >> pure (Left "delete_failed")
                 Right childId

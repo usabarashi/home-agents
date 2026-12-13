@@ -34,6 +34,7 @@ import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
 import System.Info (os)
+import System.IO.Error (isDoesNotExistError)
 import System.Exit (ExitCode (..))
 import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
 import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
@@ -755,7 +756,9 @@ runSpec = hspec $ do
           createDirectory target
           mounted <- try (readProcessWithExitCode "mount" ["--bind", source, target] "") :: IO (Either IOException (ExitCode, String, String))
           case mounted of
-            Left err -> pendingWith ("mount is unavailable: " <> show err)
+            Left err
+              | isDoesNotExistError err -> pendingWith ("mount is unavailable: " <> show err)
+              | otherwise -> expectationFailure ("mount failed: " <> show err)
             Right (ExitFailure _, _, err)
               | isPermissionFailure err -> pendingWith "bind mounts require privileges"
               | otherwise -> expectationFailure ("mount failed: " <> err)
