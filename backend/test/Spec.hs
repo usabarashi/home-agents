@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, forkIOWithUnmask, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, bracket_, catch, finally, fromException, throwIO, throwTo, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, Exception, SomeException, bracket, bracketOnError, bracket_, catch, finally, fromException, mask, throwIO, throwTo, try)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Data.Aeson (Value, eitherDecode, eitherDecodeStrict', encode, object, (.=))
@@ -1071,6 +1071,9 @@ runTests = hspec $ do
         `shouldReturn` ContainerFenced
 
   describe "nspawn actions" $ do
+    it "uses a fixed minimal environment" $
+      minimalEnvironment `shouldReturn` [("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")]
+
     it "passes only PATH into systemd-nspawn and no host secrets" $
       withSystemTempDirectory "inner-loop-nspawn-env" $ \directory -> do
         let workspace = directory </> "workspace"
@@ -1097,25 +1100,38 @@ runTests = hspec $ do
         previousToken <- lookupEnv "GITHUB_TOKEN"
         previousHome <- lookupEnv "HOME"
         previousRef <- lookupEnv "AGENT_GH_OP_REF"
-        let restore = do
-              maybe (unsetEnv "GITHUB_TOKEN") (\value -> setEnv "GITHUB_TOKEN" value) previousToken
-              maybe (unsetEnv "HOME") (\value -> setEnv "HOME" value) previousHome
-              maybe (unsetEnv "AGENT_GH_OP_REF") (\value -> setEnv "AGENT_GH_OP_REF" value) previousRef
+        let restoreEnv = do
+              maybe (Posix.unsetEnv "GITHUB_TOKEN") (\value -> Posix.setEnv "GITHUB_TOKEN" value True) previousToken
+              maybe (Posix.unsetEnv "HOME") (\value -> Posix.setEnv "HOME" value True) previousHome
+              maybe (Posix.unsetEnv "AGENT_GH_OP_REF") (\value -> Posix.setEnv "AGENT_GH_OP_REF" value True) previousRef
+            shellAdded line = any (\prefix -> prefix `isPrefixOf` line) ["PWD=", "OLDPWD=", "SHLVL=", "_="]
+            isRightUnit (Right (Right ())) = True
+            isRightUnit _ = False
+            cleanup containerId = do
+              stopped <- try (helperStop actions containerId) :: IO (Either SomeException (Either String ()))
+              destroyed <- try (helperDestroy actions containerId) :: IO (Either SomeException (Either String ()))
+              stopped `shouldSatisfy` isRightUnit
+              destroyed `shouldSatisfy` isRightUnit
         (do
-            setEnv "GITHUB_TOKEN" "host-token"
-            setEnv "HOME" "/host-home"
-            setEnv "AGENT_GH_OP_REF" "op://host/credential"
-            started <- helperStart actions runnerTaskId "test-prompt"
-            started `shouldBe` Right "task-2"
-            waitForFile envFile
-            threadDelay 100000
-            envLines <- lines <$> readFile envFile
-            envLines `shouldSatisfy` any (\line -> "PATH=" `isPrefixOf` line)
-            envLines `shouldSatisfy` not . any (\line -> any (\prefix -> prefix `isPrefixOf` line) ["GITHUB_TOKEN=", "HOME=", "AGENT_GH_OP_REF="])
-            helperStop actions "task-2" `shouldReturn` Right ()
-            helperDestroy actions "task-2" `shouldReturn` Right ()
+            Posix.setEnv "GITHUB_TOKEN" "host-token" True
+            Posix.setEnv "HOME" "/host-home" True
+            Posix.setEnv "AGENT_GH_OP_REF" "op://host/credential" True
+            mask $ \restore -> do
+              started <- helperStart actions runnerTaskId "test-prompt"
+              case started of
+                Left err -> expectationFailure ("unexpected start failure: " <> err)
+                Right containerId ->
+                  (do
+                      containerId `shouldBe` "task-2"
+                      restore $ do
+                        waitForFile (workspace </> "task-2" </> ".ready")
+                        envLines <- lines <$> readFile envFile
+                        filter (not . shellAdded) envLines
+                          `shouldBe` ["PATH=/run/current-system/sw/bin:/usr/bin:/bin"]
+                    )
+                    `finally` cleanup containerId
           )
-          `finally` restore
+          `finally` restoreEnv
 
     it "starts, waits, stops, and destroys with fixed arguments" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
