@@ -912,6 +912,28 @@ runTests = hspec $ do
       handleContainerRequest containers flaky (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
 
+    it "keeps a claimed resume retryable after a retention rejection" $ do
+      containers <- newMVar Map.empty
+      calls <- newIORef (0 :: Int)
+      let retained = actions
+            { helperClaimResume = \_ _ _ -> pure (Right Claimed)
+            , helperStartResume = \_ _ _ _ -> do
+                n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
+                pure (if n == 1 then Left "resume_deleted" else Right "container-1")
+            , helperResumeStatus = \_ -> pure (Right Nothing)
+            }
+      _ <- handleContainerRequest containers retained (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers retained (StopContainer sampleTaskId)
+        `shouldReturn` ContainerStopped
+      handleContainerRequest containers retained (ClaimResume sampleTaskId sampleAttemptId 1)
+        `shouldReturn` ContainerResumeClaimed
+      handleContainerRequest containers retained (StartResume sampleTaskId sampleAttemptId 1 "test-prompt")
+        `shouldReturn` ContainerFailed "resume_deleted"
+      handleContainerRequest containers retained (StartResume sampleTaskId sampleAttemptId 1 "test-prompt")
+        `shouldReturn` ContainerResumeStarted
+      handleContainerRequest containers retained (WaitContainer sampleTaskId)
+        `shouldReturn` ContainerExited 0 Nothing
+
     it "serializes competing resume starts" $ do
       containers <- newMVar Map.empty
       entered <- newEmptyMVar
