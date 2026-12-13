@@ -64,6 +64,22 @@ runSpec = hspec $ do
       cleanupCandidateMatches first first {cleanupGeneration = Just 2} `shouldBe` False
       cleanupCandidateMatches first first {cleanupStateModified = Just (addUTCTime 1 testNow)} `shouldBe` False
 
+    it "detects a state-directory replacement before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = do
+              let oldState = root </> "state-old"
+                  newState = root </> "state"
+              renameDirectory (root </> "state") oldState
+              createDirectory newState
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".json") (newState </> T.unpack (taskIdText task) <> ".json")
+              copyFile (oldState </> T.unpack (taskIdText task) <> ".resume.json") (newState </> T.unpack (taskIdText task) <> ".resume.json")
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> do
+            itemFor task report `shouldSatisfy` excludedBy "state_changed"
+            cleanupHadErrors report `shouldBe` True
+
     it "detects a state-directory replacement under the lock" $
       withStoppedTask $ \root task -> do
         let hook = do
@@ -73,7 +89,7 @@ runSpec = hspec $ do
               createDirectory newState
               copyFile (oldState </> T.unpack (taskIdText task) <> ".json") (newState </> T.unpack (taskIdText task) <> ".json")
               copyFile (oldState </> T.unpack (taskIdText task) <> ".resume.json") (newState </> T.unpack (taskIdText task) <> ".resume.json")
-        result <- scanCleanupAtWithHook hook root 30 testNow
+        result <- scanCleanupAtWithHooks (pure ()) hook root 30 testNow
         case result of
           Left err -> expectationFailure err
           Right report -> do
@@ -83,7 +99,7 @@ runSpec = hspec $ do
     it "does not report a candidate that changes during revalidation" $
       withStoppedTask $ \root task -> do
         let hook = BL.writeFile (resumePath root (taskIdText task)) (encode emptyResumeState)
-        result <- scanCleanupAtWithHook hook root 30 testNow
+        result <- scanCleanupAtWithHooks (pure ()) hook root 30 testNow
         case result of
           Left err -> expectationFailure err
           Right report -> do

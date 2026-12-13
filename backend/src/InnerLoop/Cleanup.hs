@@ -5,7 +5,7 @@ module InnerLoop.Cleanup
   , CleanupItem (..)
   , CleanupReport (..)
   , scanCleanupAt
-  , scanCleanupAtWithHook
+  , scanCleanupAtWithHooks
   , cleanupCandidateMatches
   ) where
 
@@ -31,7 +31,7 @@ import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFdStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
 import System.Posix.IO (OpenFileFlags (cloexec, directory, nofollow, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
-import System.Posix.Types (Fd)
+import System.Posix.Types (DeviceID, Fd, FileID)
 
 data CleanupCandidateStatus
   = CleanupCandidate
@@ -65,10 +65,10 @@ maxStateBytes :: Int
 maxStateBytes = 65536
 
 scanCleanupAt :: FilePath -> Int -> UTCTime -> IO (Either String CleanupReport)
-scanCleanupAt = scanCleanupAtWithHook (pure ())
+scanCleanupAt = scanCleanupAtWithHooks (pure ()) (pure ())
 
-scanCleanupAtWithHook :: IO () -> FilePath -> Int -> UTCTime -> IO (Either String CleanupReport)
-scanCleanupAtWithHook hook root ttlDays now
+scanCleanupAtWithHooks :: IO () -> IO () -> FilePath -> Int -> UTCTime -> IO (Either String CleanupReport)
+scanCleanupAtWithHooks beforeLock underLock root ttlDays now
   | ttlDays <= 0 = pure (Left "ttl must be positive")
   | otherwise = mask $ \restore -> do
       opened <- openRootFd root
@@ -87,7 +87,7 @@ scanCleanupAtWithHook hook root ttlDays now
                     case mkTaskId (T.pack entry) of
                       Left _ -> pure Nothing
                       Right tid -> do
-                        attempted <- try (inspectTaskWithRevalidation hook root fd now ttlDays tid) :: IO (Either IOException (CleanupItem, Bool))
+                        attempted <- try (inspectTaskWithRevalidation beforeLock underLock root fd now ttlDays tid) :: IO (Either IOException (CleanupItem, Bool))
                         pure $ case attempted of
                           Left _ -> Just (excluded tid Nothing Nothing "inspection_error" True)
                           Right value -> Just value
@@ -134,35 +134,57 @@ cleanupCandidateMatches first second =
     && cleanupGeneration second == cleanupGeneration first
     && cleanupStateModified second == cleanupStateModified first
 
-inspectTaskWithRevalidation :: IO () -> FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
-inspectTaskWithRevalidation hook root rootFd now ttlDays tid = do
-  first <- inspectTask root rootFd now ttlDays tid
-  case cleanupStatus (fst first) of
-    CleanupCandidate -> do
-      result <- withDirAt rootFd "state" $ \stateFd -> do
-        let revalidate = do
-              hook
-              second <- inspectTaskWithState rootFd stateFd now ttlDays tid
-              case cleanupStatus (fst second) of
-                CleanupCandidate -> do
-                  sameState <- sameStateDirectory rootFd stateFd
-                  pure $ if sameState
-                    then second
-                    else excluded tid (cleanupGeneration (fst second)) (cleanupStateModified (fst second)) "state_changed" True
-                _ -> pure second
-        locked <- Resume.tryWithResumeTaskReadLockAt stateFd (Resume.resumePath root (taskIdText tid) <> ".lock") (taskIdText tid) revalidate
-        case locked of
-          Left reason -> pure (excluded tid (cleanupGeneration (fst first)) (cleanupStateModified (fst first)) (T.pack reason) True)
-          Right second@(item, _)
-            | cleanupCandidateMatches (fst first) item -> pure second
-            | otherwise -> pure (excluded tid (cleanupGeneration item) (cleanupStateModified item) "state_changed" True)
-      pure $ case result of
-        Left reason -> excluded tid (cleanupGeneration (fst first)) (cleanupStateModified (fst first)) reason True
-        Right value -> value
-    _ -> pure first
+type StateIdentity = (DeviceID, FileID)
 
-inspectTask :: FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
-inspectTask _root rootFd now ttlDays tid = inspectWorkspace rootFd tid (inspectTaskState rootFd now ttlDays tid)
+inspectTaskWithRevalidation :: IO () -> IO () -> FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
+inspectTaskWithRevalidation beforeLock underLock root rootFd now ttlDays tid = do
+  (first, firstError, initialIdentity) <- inspectTaskInitial rootFd now ttlDays tid
+  case cleanupStatus first of
+    CleanupCandidate -> case initialIdentity of
+      Nothing -> pure (excluded tid (cleanupGeneration first) (cleanupStateModified first) "state_changed" True)
+      Just initialState -> do
+        beforeLock
+        result <- withDirAt rootFd "state" $ \stateFd -> do
+          sameInitial <- sameStateIdentity initialState stateFd
+          if not sameInitial
+            then pure (excluded tid (cleanupGeneration first) (cleanupStateModified first) "state_changed" True)
+            else do
+              let revalidate = do
+                    underLock
+                    second <- inspectTaskWithState rootFd stateFd now ttlDays tid
+                    case cleanupStatus (fst second) of
+                      CleanupCandidate -> do
+                        sameState <- sameStateDirectory rootFd stateFd
+                        pure $ if sameState
+                          then second
+                          else excluded tid (cleanupGeneration (fst second)) (cleanupStateModified (fst second)) "state_changed" True
+                      _ -> pure second
+              locked <- Resume.tryWithResumeTaskReadLockAt stateFd (Resume.resumePath root (taskIdText tid) <> ".lock") (taskIdText tid) revalidate
+              case locked of
+                Left reason -> pure (excluded tid (cleanupGeneration first) (cleanupStateModified first) (T.pack reason) True)
+                Right second@(item, _)
+                  | cleanupCandidateMatches first item -> pure second
+                  | otherwise -> pure (excluded tid (cleanupGeneration item) (cleanupStateModified item) "state_changed" True)
+        pure $ case result of
+          Left reason -> excluded tid (cleanupGeneration first) (cleanupStateModified first) reason True
+          Right value -> value
+    _ -> pure (first, firstError)
+
+inspectTaskInitial :: Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool, Maybe StateIdentity)
+inspectTaskInitial rootFd now ttlDays tid = do
+  let raw = T.unpack (taskIdText tid)
+  result <- withDirAt rootFd raw $ const $ do
+    stateResult <- withDirAt rootFd "state" $ \stateFd -> do
+      identity <- stateIdentity stateFd
+      value <- inspectTaskStateFrom rootFd stateFd now ttlDays tid
+      pure (value, identity)
+    pure $ case stateResult of
+      Left reason -> (excluded tid Nothing Nothing reason True, Nothing)
+      Right (value, identity) -> (value, Just identity)
+  pure $ case result of
+    Left "missing" -> let (item, err) = excluded tid Nothing Nothing "workspace_missing" False in (item, err, Nothing)
+    Left reason -> let (item, err) = excluded tid Nothing Nothing reason True in (item, err, Nothing)
+    Right (value, identity) -> (fst value, snd value, identity)
 
 inspectTaskWithState :: Fd -> Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
 inspectTaskWithState rootFd stateFd now ttlDays tid =
@@ -174,13 +196,6 @@ inspectWorkspace rootFd tid action = do
   result <- withDirAt rootFd raw (const action)
   pure $ case result of
     Left "missing" -> excluded tid Nothing Nothing "workspace_missing" False
-    Left reason -> excluded tid Nothing Nothing reason True
-    Right value -> value
-
-inspectTaskState :: Fd -> UTCTime -> Int -> TaskId -> IO (CleanupItem, Bool)
-inspectTaskState rootFd now ttlDays tid = do
-  result <- withDirAt rootFd "state" (\stateFd -> inspectTaskStateFrom rootFd stateFd now ttlDays tid)
-  pure $ case result of
     Left reason -> excluded tid Nothing Nothing reason True
     Right value -> value
 
@@ -200,6 +215,14 @@ inspectTaskStateFrom rootFd stateFd now ttlDays tid = do
           | launchPhase record == Creating ->
               pure (excluded tid Nothing Nothing "inconsistent_state" True)
           | otherwise -> inspectResume rootFd stateFd now ttlDays tid record launchBytes launchModified
+
+stateIdentity :: Fd -> IO StateIdentity
+stateIdentity fd = do
+  status <- getFdStatus fd
+  pure (deviceID status, fileID status)
+
+sameStateIdentity :: StateIdentity -> Fd -> IO Bool
+sameStateIdentity identity fd = (== identity) <$> stateIdentity fd
 
 sameStateDirectory :: Fd -> Fd -> IO Bool
 sameStateDirectory rootFd stateFd = do
