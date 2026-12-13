@@ -30,9 +30,11 @@ session content, logs, or credentials.
 
 The phases are `Deleting`, `Deleted`, and `Failed`.
 
-- `Deleting` is written before any filesystem change and has no finish time.
+- `Deleting` is written before any destructive filesystem change and has no finish
+time.
 - `Deleted` is written after the operation completes.
-- `Failed` records a fixed error code and requires manual follow-up.
+- `Failed` records the fixed `delete_failed` code and requires manual follow-up.
+  The reader rejects unknown codes.
 
 The record lives in the protected state area, outside the workspace and session
 directories that a future deletion would remove. A future writer must be atomic:
@@ -49,8 +51,8 @@ A malformed, oversized, or task-mismatched record is excluded as
 report does not fall back to a candidate.
 
 A record blocks resume independently of its phase. The helper checks the record
-before status, claim, fence, or start, and returns `resume_deleted`. A read
-error blocks resume as well.
+before status, claim, fence, or start, and returns `resume_deleted`. An invalid
+or unreadable record blocks resume with `resume_state_unreadable`.
 
 ## Deliberately not enabled
 
@@ -67,8 +69,8 @@ A future deletion slice should, at minimum:
   launch marker, and claims, and fail closed;
 - hold that lock through the record write so a concurrent resume cannot cross the
   check;
-- record `Deleting` before changing the filesystem and `Failed` on a partial
-  result;
+- record `Deleting` before any destructive filesystem change and `Failed` on a
+  partial result;
 - never retry a `Failed` record without operator action;
 - test concurrent resume, crash recovery, symlink replacement, repeated
   cleanup, and partial deletion.
@@ -85,8 +87,9 @@ A future deletion slice should, at minimum:
 
 ## Open questions
 
-- Should `Failed` records be retryable after a fresh eligibility check, or must
-  an operator remove them manually?
+- Should an operator explicitly retry a `Failed` record after a fresh eligibility
+  check, or must the operator remove it manually first? Either choice requires
+  explicit operator action.
 - Should the audit sink remain a local record or be mirrored to Cloud Logging?
 - Which identity should the operator label carry, and for how long should
   records be retained?

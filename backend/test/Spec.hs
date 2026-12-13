@@ -1196,21 +1196,19 @@ runTests = hspec $ do
         blocks
         removeFile (Retention.retentionPath workspace (rightOrFail (mkTaskId "task-2")))
         createSymbolicLink (directory </> "missing") (Retention.retentionPath workspace (rightOrFail (mkTaskId "task-2")))
-        helperResumeStatus actions runnerTaskId `shouldReturn` Left "resume_deleted"
+        helperResumeStatus actions runnerTaskId `shouldReturn` Left "resume_state_unreadable"
+        helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "resume_state_unreadable"
+        helperFenceResume actions runnerTaskId attempt `shouldReturn` Left "resume_state_unreadable"
 
     it "does not transition resume state when the retention guard blocks" $
       withSystemTempDirectory "inner-loop-nspawn-retention-guard" $ \directory -> do
         let workspace = directory </> "workspace"
             task = rightOrFail (mkTaskId "task-1")
-            now = UTCTime (fromGregorian 2026 12 13) 0
-            guard = do
-              createDirectoryIfMissing True (workspace </> "state")
-              BS.writeFile (Retention.retentionPath workspace task)
-                (BL.toStrict (encode (Retention.RetentionRecord (taskIdText task) 1 now Retention.RetentionDeleting now Nothing "test" Nothing)))
-              pure True
-        result <- transitionResumeStateIOGuarded workspace (taskIdText task) guard $ \state ->
+            guard = pure (Left "resume_state_unreadable")
+        result <- transitionResumeStateIOGuarded workspace (taskIdText task) guard $ \state -> do
+          expectationFailure "transition executed despite blocked retention guard"
           pure (Right ((), state))
-        result `shouldBe` Left "resume_deleted"
+        result `shouldBe` Left "resume_state_unreadable"
         state <- readResumeState workspace (taskIdText task)
         state `shouldBe` Right emptyResumeState
 

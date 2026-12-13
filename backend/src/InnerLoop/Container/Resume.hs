@@ -215,16 +215,16 @@ transitionResumeStateWith root taskId onContention step =
 transitionResumeStateIO :: FilePath -> Text -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
 transitionResumeStateIO root taskId = transitionResumeStateIOWith root taskId (pure ())
 
-transitionResumeStateIOGuarded :: FilePath -> Text -> IO Bool -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
+transitionResumeStateIOGuarded :: FilePath -> Text -> IO (Either String ()) -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
 transitionResumeStateIOGuarded root taskId guard = transitionResumeStateIOWithGuard root taskId (pure ()) guard
 
-transitionResumeStateIOWithGuard :: FilePath -> Text -> IO () -> IO Bool -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
+transitionResumeStateIOWithGuard :: FilePath -> Text -> IO () -> IO (Either String ()) -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
 transitionResumeStateIOWithGuard root taskId onContention guard step =
   withResumeTaskLockWith root taskId onContention $ do
-    blocked <- guard
-    if blocked
-      then pure (Left "resume_deleted")
-      else transitionUnderLock root taskId step
+    checked <- guard
+    case checked of
+      Left reason -> pure (Left reason)
+      Right () -> transitionUnderLock root taskId step
 
 transitionResumeStateIOWith :: FilePath -> Text -> IO () -> (ResumeState -> IO (Either String (a, ResumeState))) -> IO (Either String a)
 transitionResumeStateIOWith root taskId onContention step =

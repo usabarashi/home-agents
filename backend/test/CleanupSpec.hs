@@ -367,6 +367,13 @@ runSpec = hspec $ do
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "deletion_failed"
 
+    it "rejects a failed retention record with an unknown error code" $
+      withStoppedTask $ \root task -> do
+        writeRetention root task
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "prompt content"))
+        report <- scanOrFail root testNow
+        itemFor task report `shouldSatisfy` excludedBy "invalid_state"
+
     it "excludes a task whose retention record names another task" $
       withStoppedTask $ \root task -> do
         writeRetention root task
@@ -383,8 +390,10 @@ runSpec = hspec $ do
     it "rejects a FIFO retention record without blocking" $
       withStoppedTask $ \root task -> do
         createNamedPipe (Retention.retentionPath root task) 0o600
-        report <- scanOrFail root testNow
-        itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
+        result <- timeout 5000000 (scanOrFail root testNow)
+        case result of
+          Nothing -> expectationFailure "cleanup scan blocked on a FIFO"
+          Just report -> itemFor task report `shouldSatisfy` excludedBy "unsafe_file_type"
 
     it "rejects an oversized retention record" $
       withStoppedTask $ \root task -> do
@@ -418,6 +427,14 @@ runSpec = hspec $ do
         BS.writeFile (Retention.retentionPath root task) "{"
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "invalid_state"
+
+    it "does not report a candidate when a launch marker appears before locking" $
+      withStoppedTask $ \root task -> do
+        let hook = writeFile (root </> "state" </> T.unpack (taskIdText task) <> ".resume-launch") ""
+        result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
+        case result of
+          Left err -> expectationFailure err
+          Right report -> itemFor task report `shouldSatisfy` excludedBy "state_changed"
 
     it "excludes a candidate while a resume launch marker exists" $
       withStoppedTask $ \root task -> do

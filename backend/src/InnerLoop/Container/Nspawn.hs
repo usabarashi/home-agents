@@ -180,26 +180,26 @@ nspawnActions config = do
 reservedContainerId :: String -> Bool
 reservedContainerId value = value == "state" || value == "sessions"
 
-resumeDeleted :: NspawnConfig -> TaskId -> IO Bool
-resumeDeleted config tid = do
+retentionBlocked :: NspawnConfig -> TaskId -> IO (Either String ())
+retentionBlocked config tid = do
   result <- Retention.readRetentionRecord (nspawnWorkspaceRoot config) tid
   pure $ case result of
-    Left _ -> True
-    Right Nothing -> False
-    Right (Just _) -> True
+    Left _ -> Left "resume_state_unreadable"
+    Right Nothing -> Right ()
+    Right (Just _) -> Left "resume_deleted"
 
 claimResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> Integer -> IO (Either String Resume.ClaimPhase)
 claimResumeContainer config tid aid expected
   | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
   | otherwise = do
-      deleted <- resumeDeleted config tid
-      if deleted
-        then pure (Left "resume_deleted")
-        else claimResumeContainerNotDeleted config tid aid expected
+      blocked <- retentionBlocked config tid
+      case blocked of
+        Left code -> pure (Left code)
+        Right () -> claimResumeContainerNotDeleted config tid aid expected
 
 claimResumeContainerNotDeleted :: NspawnConfig -> TaskId -> AttemptId -> Integer -> IO (Either String Resume.ClaimPhase)
 claimResumeContainerNotDeleted config tid aid expected =
-  Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (resumeDeleted config tid) $ \state ->
+  Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (retentionBlocked config tid) $ \state ->
     case Map.lookup (attemptIdText aid) (Resume.resumeClaims state) of
       Just claim
         | Resume.claimStoppedGeneration claim == expected -> pure (Right (Resume.claimPhase claim, state))
@@ -221,18 +221,18 @@ claimStatusContainer :: NspawnConfig -> TaskId -> AttemptId -> IO (Either String
 claimStatusContainer config tid aid
   | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
   | otherwise = do
-      deleted <- resumeDeleted config tid
-      if deleted
-        then pure (Left "resume_deleted")
-        else claimStatusContainerNotDeleted config tid aid
+      blocked <- retentionBlocked config tid
+      case blocked of
+        Left code -> pure (Left code)
+        Right () -> claimStatusContainerNotDeleted config tid aid
 
 claimStatusContainerNotDeleted :: NspawnConfig -> TaskId -> AttemptId -> IO (Either String (Maybe Resume.ClaimPhase))
 claimStatusContainerNotDeleted config tid aid =
   Resume.withResumeTaskLock (nspawnWorkspaceRoot config) (taskIdText tid) $ do
-    deleted <- resumeDeleted config tid
-    if deleted
-      then pure (Left "resume_deleted")
-      else do
+    blocked <- retentionBlocked config tid
+    case blocked of
+      Left code -> pure (Left code)
+      Right () -> do
         state <- Resume.readResumeState (nspawnWorkspaceRoot config) (taskIdText tid)
         pure $ case state of
           Left _ -> Left "resume_state_unreadable"
@@ -242,14 +242,14 @@ fenceResumeContainer :: NspawnConfig -> TaskId -> AttemptId -> IO (Either String
 fenceResumeContainer config tid aid
   | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
   | otherwise = do
-      deleted <- resumeDeleted config tid
-      if deleted
-        then pure (Left "resume_deleted")
-        else fenceResumeContainerNotDeleted config tid aid
+      blocked <- retentionBlocked config tid
+      case blocked of
+        Left code -> pure (Left code)
+        Right () -> fenceResumeContainerNotDeleted config tid aid
 
 fenceResumeContainerNotDeleted :: NspawnConfig -> TaskId -> AttemptId -> IO (Either String (Maybe Resume.ClaimPhase))
 fenceResumeContainerNotDeleted config tid aid =
-  Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (resumeDeleted config tid) $ \state ->
+  Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (retentionBlocked config tid) $ \state ->
     let (decision, next) = Resume.fenceResume (attemptIdText aid) state
         phase = case decision of
           Resume.FenceObserved value -> Just value
@@ -389,10 +389,10 @@ resumeStatusContainer :: NspawnConfig -> TaskId -> IO (Either String (Maybe Inte
 resumeStatusContainer config tid
   | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
   | otherwise = do
-      deleted <- resumeDeleted config tid
-      if deleted
-        then pure (Left "resume_deleted")
-        else resumeStatusContainerNotDeleted config tid
+      blocked <- retentionBlocked config tid
+      case blocked of
+        Left code -> pure (Left code)
+        Right () -> resumeStatusContainerNotDeleted config tid
 
 resumeStatusContainerNotDeleted :: NspawnConfig -> TaskId -> IO (Either String (Maybe Integer))
 resumeStatusContainerNotDeleted config tid = do
@@ -404,10 +404,10 @@ resumeStatusContainerNotDeleted config tid = do
           | isDoesNotExistError err -> pure (Right Nothing)
           | otherwise -> pure (Left "resume_state_unreadable")
         Right _ -> Resume.withResumeTaskLock root task $ do
-          deleted <- resumeDeleted config tid
-          if deleted
-            then pure (Left "resume_deleted")
-            else do
+          blocked <- retentionBlocked config tid
+          case blocked of
+            Left code -> pure (Left code)
+            Right () -> do
               state <- Resume.readResumeState root task
               pure $ case state of
                 Left _ -> Left "resume_state_unreadable"
@@ -417,20 +417,20 @@ startResumeContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef
 startResumeContainer config containers generations tid aid expected prompt
   | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
   | otherwise = do
-      deleted <- resumeDeleted config tid
-      if deleted
-        then pure (Left "resume_deleted")
-        else startResumeContainerNotDeleted config containers generations tid aid expected prompt
+      blocked <- retentionBlocked config tid
+      case blocked of
+        Left code -> pure (Left code)
+        Right () -> startResumeContainerNotDeleted config containers generations tid aid expected prompt
 
 startResumeContainerNotDeleted :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> T.Text -> IO (Either String String)
 startResumeContainerNotDeleted config containers generations tid aid expected prompt = do
   let root = nspawnWorkspaceRoot config
       task = taskIdText tid
   preflight <- Resume.withResumeTaskLock root task $ do
-    deleted <- resumeDeleted config tid
-    if deleted
-      then pure (Left "resume_deleted")
-      else do
+    blocked <- retentionBlocked config tid
+    case blocked of
+      Left code -> pure (Left code)
+      Right () -> do
         state <- Resume.readResumeState root task
         case state of
           Left _ -> pure (Left "resume_state_unreadable")
@@ -674,7 +674,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                    then case mode of
                      FreshLaunch -> pure (Right containerId)
                      ResumeLaunch aid _ -> do
-                       marked <- try (Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (resumeDeleted config tid) $ \state ->
+                       marked <- try (Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (retentionBlocked config tid) $ \state ->
                          pure $ case Resume.markStarted (attemptIdText aid) generation state of
                            Left err -> Left (resumeErrorCode err)
                            Right next -> Right ((), next)) :: IO (Either IOException (Either String ()))

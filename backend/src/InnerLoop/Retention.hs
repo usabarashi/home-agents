@@ -121,6 +121,9 @@ validateRetentionRecord record
   | not (validPhase record) = Left "invalid retention phase"
   | otherwise = Right record
 
+validRetentionError :: Text -> Bool
+validRetentionError code = code `elem` ["delete_failed"]
+
 validPhase :: RetentionRecord -> Bool
 validPhase record =
   case retentionPhase record of
@@ -129,4 +132,4 @@ validPhase record =
     RetentionDeleted ->
       retentionFinishedAt record /= Nothing && retentionError record == Nothing
     RetentionFailed ->
-      retentionFinishedAt record /= Nothing && retentionError record /= Nothing
+      retentionFinishedAt record /= Nothing && maybe False validRetentionError (retentionError record)
