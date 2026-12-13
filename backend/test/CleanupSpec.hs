@@ -33,7 +33,7 @@ import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Environment (getArgs, getExecutablePath)
+import System.Environment (getArgs, getEnvironment, getExecutablePath)
 import System.Info (os)
 import System.IO.Error (isDoesNotExistError)
 import System.IO (SeekMode (AbsoluteSeek))
@@ -42,7 +42,7 @@ import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, file
 import System.Posix.IO (LockRequest (Unlock, WriteLock), OpenFileFlags (cloexec, nofollow), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
-import System.Process (ProcessHandle, createProcess, getProcessExitCode, proc, readProcessWithExitCode, terminateProcess, waitForProcess)
+import System.Process (CreateProcess (env), ProcessHandle, createProcess, getProcessExitCode, proc, readCreateProcessWithExitCode, readProcessWithExitCode, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Test.Hspec
 
@@ -1179,7 +1179,7 @@ runSpec = hspec $ do
         err `shouldBe` ""
         out `shouldContain` "mode=dry-run pruned=2 retained=2"
         BS.readFile (Audit.auditLogPath root) `shouldReturn` before
-        (applyCode, applyOut, applyErr) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
+        (applyCode, applyOut, applyErr) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--reason", "90-day retention", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
         applyCode `shouldBe` ExitSuccess
         applyErr `shouldBe` ""
         applyOut `shouldContain` "mode=applied pruned=2 retained=3"
@@ -1191,6 +1191,7 @@ runSpec = hspec $ do
             length events `shouldBe` 4
             map Audit.auditOperation (drop 2 events) `shouldBe` ["audit_prune", "audit_prune"]
             map Audit.auditResult events `shouldBe` [Audit.AuditCompleted, Audit.AuditCompleted, Audit.AuditStarted, Audit.AuditCompleted]
+            map Audit.auditReason (drop 2 events) `shouldBe` [Just "90-day retention", Nothing]
         doesFileExist (Audit.auditLogPath root <> ".pruned-backup") `shouldReturn` False
 
     it "refuses pruning when a recovery backup already exists" $
@@ -1211,6 +1212,16 @@ runSpec = hspec $ do
         err `shouldContain` "backup_exists"
         BS.readFile (Audit.auditLogPath root) `shouldReturn` auditBefore
         BS.readFile backup `shouldReturn` backupBefore
+
+    it "lets --workspace-root override the environment default" $
+      withStoppedTask $ \root _ -> do
+        env <- getEnvironment
+        let configured = ("INNER_LOOP_HELPER_WORKSPACE_ROOT", root) : filter ((/= "INNER_LOOP_HELPER_WORKSPACE_ROOT") . fst) env
+            command = (proc "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"]) {env = Just configured}
+        (code, out, err) <- readCreateProcessWithExitCode command ""
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        out `shouldContain` "pruned=0"
 
     it "rejects a cutoff in the future" $
       withStoppedTask $ \root _ -> do

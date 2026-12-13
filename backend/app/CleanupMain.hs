@@ -254,9 +254,9 @@ parseAudit envRoot = go envRoot Nothing False
     go _ _ _ (value : _) = Left ("unknown option: " <> value)
 
 parsePrune :: Maybe FilePath -> [String] -> Either String PruneOptions
-parsePrune envRoot = go envRoot Nothing Nothing Nothing Nothing Nothing False
+parsePrune envRoot = go envRoot False Nothing Nothing Nothing Nothing Nothing False
   where
-    go root before beforeText operator reason confirm apply [] =
+    go root rootSet before beforeText operator reason confirm apply [] =
       case (root, before, beforeText) of
         (Nothing, _, _) -> Left pruneUsage
         (_, Nothing, _) -> Left "--before is required"
@@ -270,25 +270,29 @@ parsePrune envRoot = go envRoot Nothing Nothing Nothing Nothing Nothing False
                 | otherwise -> case confirm of
                     Just value' | value' == rawCutoff -> Right (PruneOptions value cutoff rawCutoff operator reason apply)
                     _ -> Left "--confirm must equal --before with --apply"
-    go root before beforeText operator reason confirm apply ("--workspace-root" : value : rest) = case root of
-      Just _ -> Left "--workspace-root specified more than once"
-      Nothing -> go (Just value) before beforeText operator reason confirm apply rest
-    go root before _ operator reason confirm apply ("--before" : value : rest)
+    go root rootSet before beforeText operator reason confirm apply ("--workspace-root" : value : rest)
+      | rootSet = Left "--workspace-root specified more than once"
+      | otherwise = go (Just value) True before beforeText operator reason confirm apply rest
+    go root rootSet before _ operator reason confirm apply ("--before" : value : rest)
       | Just _ <- before = Left "--before specified more than once"
       | otherwise = case parseBefore value of
           Nothing -> Left "--before must be an ISO-8601 UTC timestamp"
-          Just cutoff -> go root (Just cutoff) (Just value) operator reason confirm apply rest
-    go root before beforeText operator _ confirm apply ("--operator" : value : rest) = case operator of
-      Just _ -> Left "--operator specified more than once"
-      Nothing -> go root before beforeText (Just (T.pack value)) Nothing confirm apply rest
-    go root before beforeText operator reason confirm apply ("--reason" : value : rest) = case reason of
-      Just _ -> Left "--reason specified more than once"
-      Nothing -> go root before beforeText operator (Just (T.pack value)) confirm apply rest
-    go root before beforeText operator reason confirm apply ("--confirm" : value : rest) = case confirm of
-      Just _ -> Left "--confirm specified more than once"
-      Nothing -> go root before beforeText operator reason (Just value) apply rest
-    go root before beforeText operator reason confirm _ ("--apply" : rest) = go root before beforeText operator reason confirm True rest
-    go _ _ _ _ _ _ _ (value : _) = Left ("unknown option: " <> value)
+          Just cutoff -> go root rootSet (Just cutoff) (Just value) operator reason confirm apply rest
+    go root rootSet before beforeText operator reason confirm apply ("--operator" : value : rest) =
+      case operator of
+        Just _ -> Left "--operator specified more than once"
+        Nothing -> go root rootSet before beforeText (Just (T.pack value)) reason confirm apply rest
+    go root rootSet before beforeText operator reason confirm apply ("--reason" : value : rest) =
+      case reason of
+        Just _ -> Left "--reason specified more than once"
+        Nothing -> go root rootSet before beforeText operator (Just (T.pack value)) confirm apply rest
+    go root rootSet before beforeText operator reason confirm apply ("--confirm" : value : rest) =
+      case confirm of
+        Just _ -> Left "--confirm specified more than once"
+        Nothing -> go root rootSet before beforeText operator reason (Just value) apply rest
+    go root rootSet before beforeText operator reason confirm _ ("--apply" : rest) =
+      go root rootSet before beforeText operator reason confirm True rest
+    go _ _ _ _ _ _ _ _ (value : _) = Left ("unknown option: " <> value)
 
 parseBefore :: String -> Maybe UTCTime
 parseBefore value = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" value
@@ -596,7 +600,10 @@ applyPrune options = do
     Right () -> do
       applied <- Audit.pruneAuditEvents root (pruneBefore options) False
       case applied of
-        Left message -> finish AuditFailed (Just "prune_failed") >> failWith ("audit prune failed: " <> message)
+        Left message -> do
+          hPutStrLn stderr ("audit prune failed: " <> message)
+          finish AuditFailed (Just "prune_failed")
+          exitWith (ExitFailure 1)
         Right plan -> do
           finish AuditCompleted Nothing
           renderPrune "applied" plan
