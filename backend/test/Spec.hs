@@ -3712,6 +3712,22 @@ runTests = hspec $ do
         attempt <- currentAttemptIO store sampleTaskId
         attemptState attempt `shouldBe` Queued
 
+    it "rejects unsupported cpu and memory resources before spawning" $
+      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+        fake <- writeFakePi directory "exit 0"
+        store <- newTaskStore
+        called <- newIORef False
+        let spawn :: RunnerSpawn
+            spawn _ _ _ = writeIORef called True >> pure (Left "spawn should not run")
+            config = (testRunnerConfig directory fake 5) { runnerSpawn = spawn }
+            unsupported = sampleSpec {taskResources = Just (Resources (Just 1) Nothing Nothing)}
+        runner <- newRunner config store
+        launchTask runner sampleTaskId sampleAttemptId directory unsupported
+          `shouldReturn` Left (RunnerUnsupportedResources sampleTaskId "resources cpu and memory_mib are not supported")
+        readIORef called `shouldReturn` False
+        attempt <- currentAttemptIO store sampleTaskId
+        attemptState attempt `shouldBe` Queued
+
     it "rejects a working directory that escapes through a symlink" $
       withSystemTempDirectory "inner-loop-runner" $ \directory -> do
         let workspace = directory </> "workspace"

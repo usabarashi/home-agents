@@ -151,6 +151,7 @@ data RunnerError
   | RunnerCancelConflict AttemptId TaskState
   | RunnerStoreFailure StoreError
   | RunnerSpawnFailure TaskId String
+  | RunnerUnsupportedResources TaskId Text
   | RunnerAdoptionStopped String
   deriving stock (Eq, Show)
 
@@ -165,6 +166,7 @@ runnerErrorText err = case err of
   RunnerCancelConflict _ state -> "task is not cancellable: " <> stateToText state
   RunnerStoreFailure storeError -> storeErrorText storeError
   RunnerSpawnFailure tid message -> "cannot spawn " <> taskIdText tid <> ": " <> T.pack message
+  RunnerUnsupportedResources tid message -> "unsupported resources for " <> taskIdText tid <> ": " <> message
   RunnerAdoptionStopped message -> "adoption failed after teardown: " <> T.pack message
 
 defaultPiModel :: String
@@ -326,7 +328,13 @@ launchTaskWithSpawnReserved :: Runner -> RunnerSpawn -> Maybe RunnerTarget -> Ta
 launchTaskWithSpawnReserved = launchTaskWithSpawnMode True
 
 launchTaskWithSpawnMode :: Bool -> Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
-launchTaskWithSpawnMode reserved runner spawn prestarted tid aid cwd spec = mask $ \restore -> do
+launchTaskWithSpawnMode reserved runner spawn prestarted tid aid cwd spec =
+  case taskResources spec >>= resourcePolicyError of
+    Just message -> pure (Left (RunnerUnsupportedResources tid message))
+    Nothing -> launchTaskWithSpawnModeUnchecked reserved runner spawn prestarted tid aid cwd spec
+
+launchTaskWithSpawnModeUnchecked :: Bool -> Runner -> RunnerSpawn -> Maybe RunnerTarget -> TaskId -> AttemptId -> FilePath -> TaskSpec -> IO (Either RunnerError ())
+launchTaskWithSpawnModeUnchecked reserved runner spawn prestarted tid aid cwd spec = mask $ \restore -> do
   attempt <- readAttempt runner tid
   case attempt of
     Left err -> pure (Left err)

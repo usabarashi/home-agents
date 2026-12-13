@@ -506,11 +506,9 @@ startHandler env request clientHeader = do
     Just model
       | not (validModel model) -> throwApiError status400 "invalid_request" "invalid model"
       | otherwise -> pure ()
-  case startResources request of
+  case startResources request >>= resourcePolicyError of
     Nothing -> pure ()
-    Just resources
-      | invalidResources resources -> throwApiError status400 "invalid_request" "invalid resources"
-      | otherwise -> pure ()
+    Just message -> throwApiError status400 "invalid_request" message
   when (isJust (startRepository request) && isJust (startResearchRepository request)) $
     throwApiError status400 "invalid_request" "repository and research_repository are mutually exclusive"
   when (isJust (startResearchRepository request)) $
@@ -553,6 +551,9 @@ resumePrepared env tid aid client now = do
   case getTask tid store of
     Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
     Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+    Right task
+      | Just message <- taskResources (taskSpec task) >>= resourcePolicyError ->
+          pure (Left (status400, "invalid_request", message))
     Right task -> do
       unprivileged <- (/= 0) <$> getEffectiveUserID
       let current = currentAttempt task
@@ -964,9 +965,6 @@ validModel model =
     && not (T.isPrefixOf "-" model)
     && not (T.any (\character -> isControl character || isSpace character) model)
 
-invalidResources :: Resources -> Bool
-invalidResources resources =
-  any (maybe False (<= 0)) [resourceCpu resources, resourceMemoryMiB resources, resourceTimeoutSeconds resources]
 
 lastMay :: [a] -> Maybe a
 lastMay [] = Nothing

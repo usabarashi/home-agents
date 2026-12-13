@@ -21,6 +21,7 @@ module InnerLoop.Types
   , parseFailureReason
   , TaskSpec (..)
   , Resources (..)
+  , resourcePolicyError
   , LogStream (..)
   , LogLevel (..)
   , LogEntry (..)
@@ -50,6 +51,7 @@ import Data.Aeson.Types (Parser)
 import Data.Char (isControl)
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
+import Data.Maybe (isJust)
 import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -210,6 +212,14 @@ instance FromJSON Resources where
       <$> objectValue .:? "cpu"
       <*> objectValue .:? "memory_mib"
       <*> objectValue .:? "timeout_seconds"
+
+resourcePolicyError :: Resources -> Maybe Text
+resourcePolicyError resources
+  | isJust (resourceCpu resources) || isJust (resourceMemoryMiB resources) =
+      Just "resources cpu and memory_mib are not supported"
+  | maybe False (<= 0) (resourceTimeoutSeconds resources) =
+      Just "resources.timeout_seconds must be positive"
+  | otherwise = Nothing
 
 data TaskSpec = TaskSpec
   { taskPrompt :: Text

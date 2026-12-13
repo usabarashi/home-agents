@@ -156,3 +156,11 @@ These assume roughly 8 vCPU and 16 GiB. **They are placeholders, not decisions.*
 - Implementation brief sections 3.2, 5.2, 5.4, 8.2, and 9
 - ADR-0002 (`resources` fields), ADR-0003 (build)
 - `docs/implementation-plan.md`, M2, M4, and M5
+
+## Addendum: unsupported resource overrides
+
+The runner enforces concurrency and the task timeout. It does not enforce CPU or
+memory limits, so requests carrying `cpu` or `memory_mib` are rejected before a
+task is inserted or launched instead of being accepted and ignored. A future
+runner that can enforce those limits must add them with an explicit policy and
+tests; this addendum does not choose production CPU or memory values.

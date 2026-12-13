@@ -173,6 +173,14 @@ spec = describe "HTTP API" $ do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (-1 :: Int)]])
     simpleStatus response `shouldBe` badRequest400
 
+  it "rejects unsupported cpu and memory resources" $ withApi $ \env -> do
+    cpu <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["cpu" .= (1 :: Int)]])
+    simpleStatus cpu `shouldBe` badRequest400
+    memory <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["memory_mib" .= (128 :: Int)]])
+    simpleStatus memory `shouldBe` badRequest400
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    tasks `shouldBe` []
+
   it "accepts a timeout above the UI guardrail" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "resources" .= object ["timeout_seconds" .= (86401 :: Int)]])
     simpleStatus response `shouldBe` accepted202
