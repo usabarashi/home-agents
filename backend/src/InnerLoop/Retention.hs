@@ -133,20 +133,26 @@ writeRetentionRecord root taskId record = mask $ \restore -> do
   opened <- try (openFd root ReadOnly directoryFlags) :: IO (Either IOException Fd)
   case opened of
     Left _ -> pure (Left "state_unreadable")
-    Right rootFd ->
-      bracket (pure rootFd) closeFd $ \rootHandle -> do
-        stateOpened <- try (openFdAt (Just rootHandle) "state" ReadOnly directoryFlags) :: IO (Either IOException Fd)
-        case stateOpened of
-          Left _ -> pure (Left "state_unreadable")
-          Right stateFd ->
-            bracket (pure stateFd) closeFd $ \stateHandle -> do
-              result <- try (restore (writeRetentionRecordAt stateHandle taskId record)) :: IO (Either IOException (Either String ()))
-              case result of
-                Left _ -> pure (Left "state_unreadable")
-                Right (Left err) -> pure (Left err)
-                Right (Right ()) -> do
-                  synced <- try (restore (fileSynchronise rootHandle)) :: IO (Either IOException ())
-                  pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
+    Right rootFd -> do
+      result <- try
+        (bracket (pure rootFd) closeFd $ \rootHandle -> do
+          stateOpened <- try (openFdAt (Just rootHandle) "state" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          case stateOpened of
+            Left _ -> pure (Left "state_unreadable")
+            Right stateFd -> do
+              written <- try
+                (bracket (pure stateFd) closeFd $ \stateHandle -> do
+                  result <- try (restore (writeRetentionRecordAt stateHandle taskId record)) :: IO (Either IOException (Either String ()))
+                  case result of
+                    Left _ -> pure (Left "state_unreadable")
+                    Right (Left err) -> pure (Left err)
+                    Right (Right ()) -> do
+                      synced <- try (restore (fileSynchronise rootHandle)) :: IO (Either IOException ())
+                      pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
+                ) :: IO (Either IOException (Either String ()))
+              pure $ either (const (Left "state_unwritable")) id written
+        ) :: IO (Either IOException (Either String ()))
+      pure $ either (const (Left "state_unwritable")) id result
 
 -- | Write relative to an already-open state directory. The caller keeps
 -- ownership of the state directory and must sync the root directory.
@@ -163,10 +169,13 @@ writeRetentionRecordAt stateFd taskId record = mask $ \restore -> do
           opened <- openRetentionDirectory stateFd
           case opened of
             Left err -> pure (Left err)
-            Right retentionFd ->
-              bracket (pure retentionFd) closeFd $ \fd -> do
-                result <- try (restore (writeRecordIn stateFd fd taskId record)) :: IO (Either IOException (Either String ()))
-                pure $ either (const (Left "state_unwritable")) id result
+            Right retentionFd -> do
+              written <- try
+                (bracket (pure retentionFd) closeFd $ \fd -> do
+                  result <- try (restore (writeRecordIn stateFd fd taskId record)) :: IO (Either IOException (Either String ()))
+                  pure $ either (const (Left "state_unwritable")) id result
+                ) :: IO (Either IOException (Either String ()))
+              pure $ either (const (Left "state_unwritable")) id written
 
 openRetentionDirectory :: Fd -> IO (Either String Fd)
 openRetentionDirectory stateFd = do
