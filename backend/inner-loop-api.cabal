@@ -21,6 +21,7 @@ library
       InnerLoop.StateMachine
       InnerLoop.Store
       InnerLoop.Repository
+      InnerLoop.MountId
       InnerLoop.Retention
       InnerLoop.SafeDelete
       InnerLoop.Persistence

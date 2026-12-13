@@ -8,7 +8,9 @@ import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar,
 import Control.Monad (unless, void, when)
 import Data.Aeson (encode)
 import Data.Bits ((.&.))
+import Data.Char (toLower)
 import Data.Either (isLeft)
+import Data.List (isInfixOf)
 import Data.Maybe (isNothing)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -22,6 +24,7 @@ import Data.Time.Clock (UTCTime (..), addUTCTime)
 import InnerLoop.Cleanup
 import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath, withResumeTaskLock)
 import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
+import InnerLoop.MountId (MountId (..), mountIdAt, parseMountId, sameMount)
 import qualified InnerLoop.Retention as Retention
 import qualified InnerLoop.SafeDelete as SafeDelete
 import qualified InnerLoop.Container.State as State
@@ -30,6 +33,7 @@ import System.Directory (canonicalizePath, copyFile, createDirectory, createDire
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Environment (getArgs, getExecutablePath)
+import System.Info (os)
 import System.Exit (ExitCode (..))
 import System.Posix.Files (createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
 import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
@@ -45,6 +49,17 @@ main = do
   case args of
     ["--hold-lock", root, task] -> holdLock root task
     _ -> runSpec
+
+isPermissionFailure :: String -> Bool
+isPermissionFailure err = any (\needle -> needle `isInfixOf` map toLower err) ["permission", "not permitted", "superuser"]
+
+unmountTarget :: FilePath -> IO ()
+unmountTarget target = do
+  result <- try (readProcessWithExitCode "umount" [target] "") :: IO (Either IOException (ExitCode, String, String))
+  case result of
+    Right (ExitSuccess, _, _) -> pure ()
+    Right (_, _, err) -> expectationFailure ("umount failed: " <> err)
+    Left err -> expectationFailure ("umount failed: " <> show err)
 
 runSpec :: IO ()
 runSpec = hspec $ do
@@ -701,6 +716,54 @@ runSpec = hspec $ do
           (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
         deleteRetainedTaskAt root 30 testNow task "test-operator" `shouldReturn` Left "deletion_recorded"
         doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
+
+  describe "mount id parsing" $ do
+    it "reads the mount id from fdinfo" $
+      parseMountId "pos:\t0\nmnt_id:\t42\nino:\t1\n" `shouldBe` Just (MountId "42")
+
+    it "rejects fdinfo without a mount id" $
+      parseMountId "pos:\t0\nino:\t1\n" `shouldBe` Nothing
+
+    it "rejects a non-numeric mount id" $ do
+      parseMountId "mnt_id:\tgarbage\n" `shouldBe` Nothing
+      parseMountId "mnt_id:\n" `shouldBe` Nothing
+
+    it "treats only equal known mount ids as the same mount" $ do
+      sameMount (Just (MountId "42")) (Just (MountId "42")) `shouldBe` True
+      sameMount (Just (MountId "42")) (Just (MountId "43")) `shouldBe` False
+      sameMount Nothing Nothing `shouldBe` (os /= "linux")
+      sameMount (Just (MountId "42")) Nothing `shouldBe` False
+
+    it "reads a mount id from a live descriptor on Linux" $
+      when (os == "linux") $
+        withSystemTempDirectory "inner-loop-mount-id" $ \rawRoot -> do
+          root <- canonicalizePath rawRoot
+          withRootFd root $ \fd -> do
+            result <- mountIdAt fd
+            case result of
+              Right (Just _) -> pure ()
+              _ -> expectationFailure ("expected a mount id, got " <> show result)
+
+    it "rejects a same-device bind mount on Linux" $
+      when (os == "linux") $
+        withSystemTempDirectory "inner-loop-bind-mount" $ \rawRoot -> do
+          root <- canonicalizePath rawRoot
+          let source = root </> "source"
+              target = root </> "target"
+          createDirectory source
+          writeFile (source </> "keep") "keep"
+          createDirectory target
+          mounted <- try (readProcessWithExitCode "mount" ["--bind", source, target] "") :: IO (Either IOException (ExitCode, String, String))
+          case mounted of
+            Left err -> pendingWith ("mount is unavailable: " <> show err)
+            Right (ExitFailure _, _, err)
+              | isPermissionFailure err -> pendingWith "bind mounts require privileges"
+              | otherwise -> expectationFailure ("mount failed: " <> err)
+            Right (ExitSuccess, _, _) -> do
+              result <- withRootFd root (\fd -> SafeDelete.deleteTreeAt fd "target")
+                `finally` unmountTarget target
+              result `shouldBe` Left "mount_boundary"
+              readFile (source </> "keep") `shouldReturn` "keep"
 
   describe "safe deletion" $ do
     it "removes a directory tree without following symlinks" $

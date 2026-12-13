@@ -10,6 +10,7 @@ import Foreign.C (CInt (..), CString)
 import Foreign.C.Error (Errno (..), eLOOP, eNOENT, eNOTDIR, throwErrnoIfMinus1_)
 import System.Info (os)
 import GHC.IO.Exception (ioe_errno)
+import InnerLoop.MountId (MountId, mountIdAt, sameMount)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.ByteString.FilePath (RawFilePath)
 import System.Posix.Directory.ByteString (DirStream, closeDirStream, readDirStreamMaybe)
@@ -44,11 +45,19 @@ deleteTreeEntry parent name = mask $ \restore -> do
               | not (isDirectory info) -> closeFd targetFd >> pure (Left "unsafe_file_type")
               | deviceID info /= deviceID parentInfo -> closeFd targetFd >> pure (Left "mount_boundary")
               | otherwise -> do
-                  result <- try (withDirectoryStream restore targetFd (deleteContents targetFd (deviceID info))) :: IO (Either IOException (Either String ()))
-                  case result of
-                    Left _ -> pure (Left "delete_failed")
-                    Right (Left reason) -> pure (Left reason)
-                    Right (Right ()) -> unlinkAt parent name removeDirectoryFlag
+                  parentMount <- mountIdAt parent
+                  targetMount <- mountIdAt targetFd
+                  case (parentMount, targetMount) of
+                    (Left _, _) -> closeFd targetFd >> pure (Left "delete_failed")
+                    (_, Left _) -> closeFd targetFd >> pure (Left "delete_failed")
+                    (Right parentId, Right targetId)
+                      | not (sameMount parentId targetId) -> closeFd targetFd >> pure (Left "mount_boundary")
+                      | otherwise -> do
+                          result <- try (withDirectoryStream restore targetFd (deleteContents targetFd (deviceID info) targetId)) :: IO (Either IOException (Either String ()))
+                          case result of
+                            Left _ -> pure (Left "delete_failed")
+                            Right (Left reason) -> pure (Left reason)
+                            Right (Right ()) -> unlinkAt parent name removeDirectoryFlag
 
 withDirectoryStream :: (IO a -> IO a) -> Fd -> (DirStream -> IO a) -> IO a
 withDirectoryStream restore fd action =
@@ -57,14 +66,14 @@ withDirectoryStream restore fd action =
     closeDirStream
     (restore . action)
 
-deleteContents :: Fd -> DeviceID -> DirStream -> IO (Either String ())
-deleteContents parent device stream = do
+deleteContents :: Fd -> DeviceID -> Maybe MountId -> DirStream -> IO (Either String ())
+deleteContents parent device mount stream = do
   names <- readNames stream []
   go names
   where
     go [] = pure (Right ())
     go (name : rest) = do
-      deleted <- deleteEntryAt parent device name
+      deleted <- deleteEntryAt parent device mount name
       case deleted of
         Left reason -> pure (Left reason)
         Right () -> go rest
@@ -78,8 +87,8 @@ readNames stream names = do
       | name == "." || name == ".." -> readNames stream names
       | otherwise -> readNames stream (name : names)
 
-deleteEntryAt :: Fd -> DeviceID -> RawFilePath -> IO (Either String ())
-deleteEntryAt parent device name = mask $ \restore -> do
+deleteEntryAt :: Fd -> DeviceID -> Maybe MountId -> RawFilePath -> IO (Either String ())
+deleteEntryAt parent device mount name = mask $ \restore -> do
   opened <- try (openFdAt (Just parent) name ReadOnly directoryFlags) :: IO (Either IOException Fd)
   case opened of
     Left err
@@ -93,10 +102,16 @@ deleteEntryAt parent device name = mask $ \restore -> do
         Right status
           | deviceID status /= device -> closeFd fd >> pure (Left "mount_boundary")
           | otherwise -> do
-              contents <- withDirectoryStream restore fd (deleteContents fd device)
-              case contents of
-                Left reason -> pure (Left reason)
-                Right () -> removeDirectoryAt parent name
+              childMount <- mountIdAt fd
+              case childMount of
+                Left _ -> closeFd fd >> pure (Left "delete_failed")
+                Right childId
+                  | not (sameMount mount childId) -> closeFd fd >> pure (Left "mount_boundary")
+                  | otherwise -> do
+                      contents <- withDirectoryStream restore fd (deleteContents fd device childId)
+                      case contents of
+                        Left reason -> pure (Left reason)
+                        Right () -> removeDirectoryAt parent name
 
 
 nonDirectoryEntry :: IOException -> Bool
