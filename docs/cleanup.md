@@ -1,10 +1,11 @@
-# Retention cleanup dry run
+# Retention cleanup
 
-`inner-loop-cleanup` reports retained task artifacts without deleting anything.
-It is an operator-only diagnostic. The command rejects `--apply`; deletion is
-not implemented.
+`inner-loop-cleanup` reports retained task artifacts and can delete one
+explicitly confirmed stopped task. Reporting is read-only. Deletion is a
+separate subcommand and requires an explicit task, generation, confirmation,
+and `--apply`.
 
-## Usage
+## Dry-run report
 
 ```sh
 cabal run inner-loop-cleanup -- \
@@ -24,6 +25,38 @@ CANDIDATE task=task-... generation=1 stopped_at=...
 SKIP task=task-... reason=not_old_enough
 summary: candidates=1 skipped=1 errors=no
 ```
+
+## Deletion command
+
+```sh
+inner-loop-cleanup delete \
+  --workspace-root /var/lib/inner-loop-helper \
+  --task task-... \
+  --generation 1
+```
+
+Without `--apply` this runs the single-task preflight and prints either the
+ready plan or the exclusion reason. It never deletes in this mode.
+
+```sh
+inner-loop-cleanup delete \
+  --workspace-root /var/lib/inner-loop-helper \
+  --task task-... \
+  --generation 1 \
+  --operator alice \
+  --apply \
+  --confirm task-...
+```
+
+`--confirm` must equal `--task`. `--operator` is audit metadata, not
+authentication. Authorization is the operating system's permission to modify
+the helper root, so only trusted administrators should have that access. The
+generation is checked again under the exclusive task lock; a changed generation
+refuses the deletion.
+
+An existing retention record, including `Failed`, is refused. Automatic TTL
+deletion, bulk deletion, forced deletion, and `Failed` recovery are not
+implemented.
 
 ## Safety boundary
 
@@ -49,21 +82,21 @@ timestamp, inconsistent state, or inspection error is excluded and reported.
 
 ## Deletion preflight
 
-`preflightDeletionAt` is an internal, non-destructive helper for a future
-deletion path. It runs the same locked revalidation as the dry-run scan, then
-returns either a typed plan with the task's workspace and session paths or the
-same exclusion reason the report would show. It does not delete files, write a
-retention record, or expose a CLI command. A successful plan is not an
-authorization: the lock is released before the caller acts, so a future delete
-must revalidate under the exclusive task lock, persist `Deleting` there, and
-delete FD-relative from a pinned root rather than trusting the returned paths as
-capabilities. An internal FD-relative recursive deletion primitive exists for
-that future caller; it refuses symlinked targets, escapes, and device
-boundaries. It preserves raw directory-entry bytes,
-so non-UTF-8 names are not re-encoded. Device-ID checks alone do not detect
-same-device bind mounts; on Linux the primitive also compares mount IDs from
-`/proc/self/fdinfo` and reports `mount_boundary` when they differ. An unreadable or malformed mount ID fails
-closed, and Linux never treats a missing mount ID as equal. FD-relative
+`preflightDeletionAt` runs the same locked revalidation as the dry-run scan for
+one task, then returns either a typed plan with the task's workspace and session
+paths or the same exclusion reason the report would show. It does not delete
+files or write a retention record. A successful plan is not an authorization:
+the lock is released before the caller acts, so the delete path revalidates
+under the exclusive task lock, persists `Deleting` there, and deletes
+FD-relative from a pinned root rather than trusting the returned paths as
+capabilities.
+
+The FD-relative recursive primitive refuses symlinked targets, escapes, and
+device boundaries. It preserves raw directory-entry bytes, so non-UTF-8 names
+are not re-encoded. Device-ID checks alone do not detect same-device bind mounts;
+on Linux the primitive also compares mount IDs from `/proc/self/fdinfo` and
+reports `mount_boundary` when they differ. An unreadable or malformed mount ID
+fails closed, and Linux never treats a missing mount ID as equal. FD-relative
 operations do not eliminate a concurrent rename of the final entry, so the
 delete caller must hold the task lock and exclude concurrent changes.
 
@@ -72,30 +105,27 @@ primitive does not fsync removed directories or their parents; the durability
 mechanism remains a caller design decision. Recursion depth and the
 per-directory name buffer are workspace-scale limits, not enforced bounds.
 
-## Internal deletion executor
+## Deletion executor
 
-`deleteRetainedTaskAt` is not exposed by a command. It takes the operator label
-from its caller, acquires the exclusive task lock, repeats the same revalidation
-as the preflight, writes `Deleting`, removes the workspace and session with the
-FD-relative primitive, fsyncs their parent directories, and then writes
-`Deleted`. A partial deletion writes `Failed` with the fixed `delete_failed`
-code and returns it as `DeletionFailed`, distinct from `DeletionCompleted`.
-`retentionFinishedAt` is the caller-supplied `now` used for eligibility, not a
-separately observed completion time. A future operator CLI should capture a
-distinct finish time if the audit record needs one. A `Failed` record is not retried automatically.
+`deleteRetainedTaskAt` acquires the exclusive task lock, repeats the preflight
+revalidation, checks the operator-supplied generation, verifies that both the
+`Deleting` and final `Deleted` records fit the retention size cap, writes `Deleting`,
+removes the workspace and session with the FD-relative primitive, fsyncs their
+parent directories, and then writes `Deleted`. A partial deletion writes
+`Failed` with the fixed `delete_failed` code and returns it as `DeletionFailed`,
+distinct from `DeletionCompleted`. A `Failed` record is not retried
+automatically.
 
-The executor does not define operator authorization, confirmation, fresh-start
-policy for a retained task ID, or `Failed` recovery. Those remain caller and
-policy decisions before a CLI can expose it. The primitive rejects same-device bind mounts on Linux by comparing mount IDs.
-The executor still stays internal until authorization, confirmation,
-fresh-start, and `Failed` recovery are defined.
+`retentionFinishedAt` is observed after the destructive work completes, or after
+the failure is detected. It is not the eligibility timestamp.
 
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the
 task from candidates as `deletion_in_progress`, `deletion_recorded`, or
 `deletion_failed`; a malformed record is an inspection error. A record blocks
-resume even when its phase is not terminal. An internal atomic writer exists for tests and future use; no command
-writes records and deleting artifacts is not enabled in this slice (ADR-0024).
+resume even when its phase is not terminal. The writer is atomic, and the delete
+command writes records before and after the destructive work.
 
-Exit status is `0` for a completed report, `1` for inspection errors, and `2` for
-usage errors.
+Exit status is `0` for a completed report or successful deletion, `1` for
+inspection or deletion errors, and `2` for usage errors. A blocked delete
+preflight exits `1`.

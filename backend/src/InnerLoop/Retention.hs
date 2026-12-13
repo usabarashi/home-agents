@@ -9,6 +9,7 @@ module InnerLoop.Retention
   , readRetentionRecordAt
   , writeRetentionRecord
   , writeRetentionRecordAt
+  , retentionRecordFitsWithHeadroom
   , blocksResume
   , exclusionReason
   ) where
@@ -206,6 +207,9 @@ openRetentionDirectory stateFd = do
         Right status
           | isDirectory status -> pure (Right fd)
           | otherwise -> closeQuietly fd >> pure (Left "unsafe_file_type")
+
+retentionRecordFitsWithHeadroom :: RetentionRecord -> Bool
+retentionRecordFitsWithHeadroom record = BS.length (BL.toStrict (encode record)) + 64 <= maxRetentionBytes
 
 writeRecordIn :: Fd -> Fd -> TaskId -> RetentionRecord -> IO (Either String ())
 writeRecordIn stateFd retentionFd taskId record = mask $ \restore -> do
