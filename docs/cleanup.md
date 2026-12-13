@@ -133,6 +133,25 @@ against the record's task, generation, and stopped timestamp; missing state,
 a different generation, a pending stop, or an active claim refuses recovery.
 It does not perform a full TTL re-check. It is not automatic, bulk, or forced.
 
+## Audit inspection
+
+```sh
+inner-loop-cleanup audit \
+  --workspace-root /var/lib/inner-loop-helper \
+  --limit 20
+```
+
+This reads the local audit stream without modifying it. With `--limit`, it prints
+the newest events in their original log order, then a summary. A missing stream reports
+`audit events=0`; an unreadable or malformed stream exits `1`. The reader uses
+the same regular-file, owner, mode, and no-follow checks as the writer and takes
+a shared lock while reading.
+
+```text
+audit event=... at=... operation=delete result=started task=task-... generation=1 operator="alice" uid=1000 reason=-
+audit events=2 shown=2
+```
+
 ## Safety boundary
 
 A candidate is not permission to delete. Task discovery includes workspace,
@@ -209,6 +228,7 @@ task from candidates as `deletion_in_progress`, `deletion_recorded`, or
 `deletion_failed`; a malformed record is an inspection error. A record blocks resume even when its phase is not terminal, and the nspawn helper rejects a fresh start for a task ID with a record. The writer is atomic, and the delete
 command writes records before and after the destructive work.
 
-Exit status is `0` for a completed report, successful deletion or recovery, or
-a found retention record; `1` for inspection, deletion, or recovery errors, a
-missing record, and a blocked preflight; and `2` for usage errors.
+Exit status is `0` for a completed report, successful deletion or recovery, a
+found retention record, or an audit listing; `1` for inspection, deletion,
+recovery, or audit-read errors, a missing record, and a blocked preflight; and
+`2` for usage errors.

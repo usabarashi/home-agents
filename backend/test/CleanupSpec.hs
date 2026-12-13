@@ -1108,6 +1108,59 @@ runSpec = hspec $ do
         map Audit.auditResult events `shouldBe` [Audit.AuditStarted, Audit.AuditCompleted]
         map Audit.auditOperator events `shouldBe` ["recovery-operator", "recovery-operator"]
 
+    it "lists audit events without modifying the log" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        (_, _, _) <-
+          readProcessWithExitCode
+            "inner-loop-cleanup"
+            ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
+            ""
+        before <- BS.readFile (Audit.auditLogPath root)
+        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        out `shouldContain` "operation=delete"
+        out `shouldContain` "result=started"
+        out `shouldContain` "result=completed"
+        out `shouldContain` "audit events=2 shown=2"
+        BS.readFile (Audit.auditLogPath root) `shouldReturn` before
+        (_, limited, _) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root, "--limit", "1"] ""
+        limited `shouldContain` "result=completed"
+        limited `shouldContain` "audit events=2 shown=1"
+        (_, reordered, _) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--limit", "1", "--workspace-root", root] ""
+        reordered `shouldContain` "audit events=2 shown=1"
+
+    it "reports an empty audit log" $
+      withStoppedTask $ \root _ -> do
+        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        code `shouldBe` ExitSuccess
+        out `shouldContain` "audit events=0 shown=0"
+        doesDirectoryExist (root </> "state" </> "audit") `shouldReturn` False
+
+    it "rejects an unterminated audit event" $
+      withStoppedTask $ \root _ -> do
+        let auditDir = root </> "state" </> "audit"
+            event = Audit.AuditEvent "event-1" testNow "delete" Audit.AuditStarted "task-1" 1 "operator" (Just 1) Nothing
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        BS.writeFile (Audit.auditLogPath root) (BL.toStrict (encode event))
+        setFileMode (Audit.auditLogPath root) 0o600
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit_corrupt"
+
+    it "rejects an invalid audit log" $
+      withStoppedTask $ \root _ -> do
+        let auditDir = root </> "state" </> "audit"
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        writeFile (Audit.auditLogPath root) "not json"
+        setFileMode (Audit.auditLogPath root) 0o600
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit read failed"
+
   describe "retention deletion execution" $ do
     it "records Deleted after removing the workspace and session" $
       withStoppedTask $ \root task -> do
