@@ -1,6 +1,6 @@
 # ADR-0020: Elm client generation evaluation
 
-- Status: **Proposed (not adopted)**
+- Status: **Rejected** (not adopted; evaluation recorded in ADR-0027)
 - Date: 2026-12-11
 - Source: Implementation plan M6, work item 1
 - Deciders: User (on acceptance)
@@ -114,3 +114,7 @@ these becomes available:
 - `web/tests/ApiTest.elm`
 - `backend/src/InnerLoop/API.hs`
 - `backend/src/InnerLoop/Types.hs`
+
+## Status note
+
+The evaluation remains valid, but adopting generated Elm clients for the current scope is rejected (ADR-0027). This is not a rejection of the evaluation work.

@@ -1,6 +1,6 @@
 # ADR-0011: Repository access boundary
 
-- Status: **Proposed (direction confirmed 2026-12-07; details unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-07
 - Source: Repository preparation discussion; ADR-0002 and ADR-0008
 - Deciders: User (on acceptance)
@@ -110,3 +110,7 @@ The two fields are mutually exclusive. The MCP tools expose the same distinction
 - `docs/adr/0004-github-token-and-resource-defaults.md`
 - `docs/adr/0008-egress-isolation.md`
 - `docs/implementation-plan.md`
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the repository access boundary. The self-hosted runner group restriction remains a mandatory public-release gate and is not verified here.

@@ -1,6 +1,6 @@
 # ADR-0025: Operator retention deletion command
 
-- Status: **Proposed**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-13
 - Source: ADR-0024 deferred operator policy
 - Deciders: User (on acceptance)
@@ -58,7 +58,7 @@ It exists so an operator can inspect a `Failed` record before manual follow-up.
 
 ## Addendum: Failed recovery
 
-ADR-0026 (Proposed) adds a separate `recover` command for a `Failed` record.
+ADR-0026 (Accepted) adds a separate `recover` command for a `Failed` record.
 The delete command still refuses every existing record, including `Failed`.
 Recovery keeps the record in place, preserves an immutable snapshot of the first
 failure, and blocks resume throughout. It is explicit, single-task, and not
@@ -109,3 +109,7 @@ automatic, or forced deletion.
 - ADR-0023, retention cleanup dry run
 - ADR-0024, retention deletion records and resume blocking
 - `docs/cleanup.md`
+
+## Acceptance scope (ADR-0027)
+
+Accepted for single-task operator deletion. Automatic, bulk, and forced deletion remain prohibited. The audit fail-closed start requirement is not yet implemented. Production use remains prohibited until that audit path is implemented and verified.

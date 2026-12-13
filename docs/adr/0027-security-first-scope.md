@@ -1,0 +1,141 @@
+# ADR-0027: Security-first scope decisions
+
+- Status: **Accepted**
+- Date: 2026-12-13
+- Source: ADR status review and security-first advisor review
+- Deciders: User (security-first scope decision)
+
+## Context
+
+Most implemented behavior was still described by `Proposed` ADRs, so readers
+could not tell whether a document was an unconfirmed option or the current
+operating contract. At the same time, several open items concerned irreversible
+or externally visible behavior: task-ID reuse, automatic deletion, runtime
+instruction injection, credentials, and public CI runners. Leaving those as
+implicit defaults makes the system harder to audit than making an explicit
+security-first decision.
+
+## Decision
+
+### 1. Public release gate
+
+The self-hosted runner must be restricted to trusted workflows and refs before
+this repository becomes public. A workflow `if` condition is not access control
+because a pull request can change the workflow itself. If the runner group
+cannot be restricted, remove this repository's access to the self-hosted runner
+instead. Until the restriction is verified by the administrator, the repository
+must remain private.
+
+Accepting this ADR records the policy. It does not verify the external GitHub
+setting.
+
+### 2. Task identity
+
+Never intentionally reuse a task ID after deletion, retention recovery, or a
+failed task. The current generator derives IDs from a process-local counter and
+timestamp and checks only the live task store; it does not check retained
+artifacts or retention records. A future explicit-ID creation path must reject
+an ID with a retention record or any retained artifact. Until that check exists,
+non-reuse is a policy, not an enforced invariant.
+
+### 3. Automatic retention deletion
+
+TTL is a candidate filter only. Do not delete automatically when a TTL expires.
+Deletion remains a single-task operator command with an explicit generation and
+confirmation.
+
+### 4. Reconciliation
+
+A claimed, started, or otherwise ambiguous task is reconciled manually. Do not
+relaunch it automatically. The operator must stop or confirm the old process,
+verify that no writer remains, record the reason, and move the attempt to a
+failed terminal state. Re-execution is a new task or an explicit resume after
+the old writer is proven gone.
+
+### 5. Audit
+
+Record security-relevant operations in a local append-only audit stream
+separate from task logs. Start with a 90-day retention period. If the start
+record for a destructive operation cannot be persisted, refuse the operation.
+A result-record failure leaves a visible investigation marker.
+
+Audit records include the actor that can be identified, time, operation, target
+IDs, reason, operation ID, start, and result. They must not include credentials,
+authorization headers, full prompts, full model output, or file contents.
+
+A local file is not a tamper-proof audit trail. It is an implementation boundary
+that can be replaced by an off-host sink later.
+
+Acceptance of this audit policy is a design decision, not authorization for
+production use. Production deletion and recovery remain prohibited until the
+required audit sink and fail-closed audit start are implemented and verified.
+
+### 6. Web and instruction surface
+
+Use polling for log updates. Do not add SSE now.
+
+Do not add a runtime additional-instruction API. Use a new task or the explicit
+resume path when a new instruction is required.
+
+### 7. Local persistence and external stores
+
+SQLite plus local JSONL logs are the accepted store for the current
+single-host deployment. nixpkgs `haskellPackages` is the accepted build
+toolchain; `haskell.nix` is evaluated but not adopted. Cloud Logging, GCS, Firestore, managed volumes, and
+hosted `Store` implementations are deferred. They require a separate decision
+about credentials, tenancy, data classification, and failure behavior.
+
+### 8. GitHub writes
+
+Automatic branch push and repository writes remain disabled. The default is
+read-only repository access with human-controlled merges. Enabling writes
+requires a separate decision with a narrow token scope, short lifetime, and an
+explicit audit path.
+
+### 9. Module boundaries
+
+`API.hs` and `Cleanup.hs` are not split as a standalone refactor. Split them
+during the next relevant feature change so authorization, deletion, and
+recovery behavior are re-tested with the change rather than in a large
+behavior-neutral rewrite.
+
+### 10. ADR status review
+
+The following ADRs are accepted as the current operating contract, subject to
+the scope limits above:
+
+- 0001, 0002, 0003, 0004, 0005, 0006, 0009, 0011, 0014, 0015, 0016, 0017,
+  0022, 0023, 0024, 0025, 0026.
+
+ADR-0010 and ADR-0020 are rejected for adoption. Their evaluations remain
+recorded, but `pi-optchat` and generated Elm clients are not adopted. ADR-0021
+is superseded by ADR-0022.
+
+ADR-0007 and ADR-0008 remain Proposed because they depend on infrastructure-owned
+ingress authentication and egress enforcement that cannot be verified in the
+current environment.
+
+## Consequences
+
+- Implemented behavior and the documented contract now agree for the accepted
+  ADRs.
+- The policy prohibits intentional ID reuse, automatic deletion, runtime
+  instruction injection, background writes, and external stores. Current
+  enforcement covers live task-store collisions, not collisions with retained
+  artifacts or retention records.
+- The public-release gate depends on an external GitHub runner-group setting;
+  this repository cannot complete it.
+- The local audit stream and its fail-closed start record still need
+  implementation.
+- Infrastructure-owned ingress authentication and egress isolation remain the
+  only open decisions in this set.
+
+## References
+
+- `docs/development.md`, self-hosted runner warning
+- ADR-0004, resource and GitHub-token boundary
+- ADR-0006, container launch method
+- ADR-0009, metadata and log storage
+- ADR-0011, repository access boundary
+- ADR-0022, nspawn resume lifecycle
+- ADR-0023 through ADR-0026, retention cleanup, deletion, and recovery

@@ -1,6 +1,6 @@
 # ADR-0002: HTTP API and MCP contract
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-11-30
 - Source: Implementation brief sections 5.1, 8.2, and 9 (pre-holiday and phase a)
 - Deciders: User (on acceptance)
@@ -430,3 +430,7 @@ Proposal (do not implement, or mark clearly if the UI is built first):
 - Implementation brief sections 5.1, 8.2, and 9
 - ADR-0001 (state machine), ADR-0004 (resources)
 - Pi CLI and RPC documentation (`pi --help`, `docs/rpc.md`)
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the current HTTP/MCP operating contract. It does not approve remote exposure or an ingress authentication method, and field-level details marked provisional remain provisional.

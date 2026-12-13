@@ -1,6 +1,6 @@
 # ADR-0014: Web UI first slice
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-09
 - Source: Implementation plan M6 (phase f)
 - Deciders: User (on acceptance)
@@ -62,3 +62,7 @@ Build the first slice as a read-only task inspector for one task ID.
 - `docs/implementation-plan.md`, M6
 - ADR-0002, HTTP and MCP contract
 - ADR-0012, session identity and read boundary
+
+## Acceptance scope (ADR-0027)
+
+Accepted for the development-only UI slice. Production hosting, authentication, and restricted API routing are not accepted here.

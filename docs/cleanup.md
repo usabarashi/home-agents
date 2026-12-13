@@ -28,6 +28,10 @@ summary: candidates=1 skipped=1 errors=no
 
 ## Deletion command
 
+> Production deletion is prohibited until the audit sink and fail-closed
+> audit start required by ADR-0027 are implemented and verified. The current
+> command does not enforce that gate.
+
 ```sh
 inner-loop-cleanup delete \
   --workspace-root /var/lib/inner-loop-helper \
@@ -88,6 +92,11 @@ original_failure_at=... original_failure_operator="bob" original_failure_uid=100
 ```
 
 ## Recovery command
+
+> Production recovery is prohibited until the audit sink and fail-closed
+> audit start required by ADR-0027 are implemented and verified. The current
+> command does not enforce that gate.
+
 
 ```sh
 inner-loop-cleanup recover \

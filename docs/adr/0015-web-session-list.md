@@ -1,6 +1,6 @@
 # ADR-0015: Web session list
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-09
 - Source: Implementation plan M6 (phase f)
 - Deciders: User (on acceptance)
@@ -57,3 +57,7 @@ Add a read-only recent-session list to the same page.
 - ADR-0002, HTTP and MCP contract
 - ADR-0012, session identity and read boundary
 - ADR-0014, Web UI first slice
+
+## Acceptance scope (ADR-0027)
+
+Accepted for the development-only session list. Production hosting and authentication are not accepted here.

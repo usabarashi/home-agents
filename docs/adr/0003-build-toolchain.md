@@ -1,6 +1,6 @@
 # ADR-0003: Build and toolchain
 
-- Status: **Proposed (unconfirmed)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-11-30
 - Source: Implementation brief sections 6, 8.2, and 9 (pre-holiday and phases a/b)
 - Deciders: User (on acceptance)
@@ -117,3 +117,7 @@ The current flake provides only `devShells` and `formatter`. The following is th
 - Implementation brief sections 6, 7, and 9
 - `flake.nix` (current devShell)
 - ADR-0004 (resource defaults)
+
+## Acceptance scope (ADR-0027)
+
+Accepted as the current build toolchain: nixpkgs `haskellPackages` is used. `haskell.nix` remains evaluated but not adopted.

@@ -1,6 +1,6 @@
 # ADR-0023: Retention cleanup dry run
 
-- Status: **Proposed (not adopted)**
+- Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-13
 - Source: Implementation plan M5 (phase e); ADR-0022
 - Deciders: User (on acceptance)
@@ -154,3 +154,7 @@ design.
 - `docs/implementation-plan.md`
 - ADR-0022, nspawn resume lifecycle and retention
 - ADR-0013, startup restart policy
+
+## Acceptance scope (ADR-0027)
+
+Accepted for the read-only cleanup dry run. TTL is a candidate filter only; automatic deletion is not adopted.
