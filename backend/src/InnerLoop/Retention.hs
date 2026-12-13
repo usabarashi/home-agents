@@ -58,6 +58,7 @@ data RetentionRecord = RetentionRecord
   , retentionFinishedAt :: Maybe UTCTime
   , retentionOperator :: Text
   , retentionError :: Maybe Text
+  , retentionOperatorUid :: Maybe Integer
   }
   deriving (Eq, Show, Generic)
 
@@ -307,6 +308,7 @@ exclusionReason record =
 validateRetentionRecord :: RetentionRecord -> Either String RetentionRecord
 validateRetentionRecord record
   | retentionGeneration record < 1 = Left "invalid retention generation"
+  | maybe False (< 0) (retentionOperatorUid record) = Left "invalid retention operator uid"
   | not (validPhase record) = Left "invalid retention phase"
   | otherwise = Right record
 

@@ -75,15 +75,13 @@ manual. None of these choices authorizes bulk, automatic, or forced deletion.
 - A generation change between preflight and deletion causes refusal.
   Eligibility is re-evaluated under the exclusive task lock.
 - A `Failed` record continues to block resume and requires manual follow-up.
-- The audit record contains a caller-supplied operator label and a measured
-  finish time, but not the executing UID.
+- The audit record contains a caller-supplied operator label, the executing UID,
+  and a measured finish time.
 - The command is only as strong as the filesystem permissions around the helper
   root.
 
 ## Open questions
 
-- Should the audit record capture the executing UID in addition to the operator
-  label?
 - Should `Failed` recovery become a dedicated command with its own checks?
 - How should a future creation path accepting explicit task IDs enforce the
   retention-record exclusion?

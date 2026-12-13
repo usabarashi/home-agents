@@ -110,6 +110,7 @@ runSpec = hspec $ do
           Right (Just record) -> do
             Retention.retentionPhase record `shouldBe` Retention.RetentionDeleted
             Retention.retentionOperator record `shouldBe` "test-operator"
+            Retention.retentionOperatorUid record `shouldSatisfy` maybe False (>= 0)
             Retention.retentionFinishedAt record `shouldSatisfy` maybe False (>= testNow)
           _ -> expectationFailure ("unexpected stored record: " <> show stored)
 
@@ -241,7 +242,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         let rawTask = T.unpack (taskIdText task)
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed"))
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed") Nothing)
         (code, _, err) <-
           readProcessWithExitCode
             "inner-loop-cleanup"
@@ -552,6 +553,7 @@ runSpec = hspec $ do
               , Retention.retentionFinishedAt = Nothing
               , Retention.retentionOperator = "test"
               , Retention.retentionError = Nothing
+              , Retention.retentionOperatorUid = Nothing
               }
         writeRetention root task record
         stored <- Retention.readRetentionRecord root task
@@ -559,7 +561,7 @@ runSpec = hspec $ do
 
     it "writes and replaces a retention record atomically" $
       withStoppedTask $ \root task -> do
-        let deleting = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+        let deleting = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
             deleted = deleting
               { Retention.retentionPhase = Retention.RetentionDeleted
               , Retention.retentionFinishedAt = Just testNow
@@ -575,17 +577,19 @@ runSpec = hspec $ do
 
     it "rejects a mismatched or invalid retention record without replacing the stored record" $
       withStoppedTask $ \root task -> do
-        let stored = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+        let stored = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
             mismatched = stored {Retention.retentionTaskId = "task-other"}
             invalid = stored {Retention.retentionPhase = Retention.RetentionDeleted}
+            negativeUid = stored {Retention.retentionOperatorUid = Just (-1)}
         Retention.writeRetentionRecord root task stored `shouldReturn` Right ()
         Retention.writeRetentionRecord root task mismatched `shouldReturn` Left "inconsistent_state"
         Retention.writeRetentionRecord root task invalid `shouldReturn` Left "invalid_state"
+        Retention.writeRetentionRecord root task negativeUid `shouldReturn` Left "invalid_state"
         Retention.readRetentionRecord root task `shouldReturn` Right (Just stored)
 
     it "removes the temporary file when the final rename fails" $
       withStoppedTask $ \root task -> do
-        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
             target = Retention.retentionPath root task
         createDirectoryIfMissing True (root </> "state" </> "retention")
         createDirectory target
@@ -595,14 +599,14 @@ runSpec = hspec $ do
 
     it "rejects an oversized retention record before writing" $
       withStoppedTask $ \root task -> do
-        let oversized = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing (T.replicate 20000 "a") Nothing
+        let oversized = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing (T.replicate 20000 "a") Nothing Nothing
         Retention.writeRetentionRecord root task oversized `shouldReturn` Left "state_too_large"
         doesFileExist (Retention.retentionPath root task) `shouldReturn` False
 
     it "refuses to write through a symlinked retention namespace" $
       withStoppedTask $ \root task -> do
         let target = root </> "state" </> "retention-target"
-            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
         createDirectory target
         createDirectoryLink target (root </> "state" </> "retention")
         Retention.writeRetentionRecord root task record `shouldReturn` Left "state_unreadable"
@@ -610,7 +614,7 @@ runSpec = hspec $ do
 
     it "refuses a regular-file retention namespace" $
       withStoppedTask $ \root task -> do
-        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+        let record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
         writeFile (root </> "state" </> "retention") "keep"
         Retention.writeRetentionRecord root task record `shouldReturn` Left "unsafe_file_type"
         readFile (root </> "state" </> "retention") `shouldReturn` "keep"
@@ -618,7 +622,7 @@ runSpec = hspec $ do
     it "replaces a symlinked retention record without following it" $
       withStoppedTask $ \root task -> do
         let target = root </> "retention-target"
-            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing
+            record = Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
         createDirectoryIfMissing True (root </> "state" </> "retention")
         writeFile target "keep"
         createSymbolicLink target (Retention.retentionPath root task)
@@ -629,14 +633,14 @@ runSpec = hspec $ do
     it "excludes a task with a deleting retention record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing)
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "deletion_in_progress"
 
     it "discovers a deleted task from its retention record after workspace removal" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
         removeDirectoryRecursive (root </> T.unpack (taskIdText task))
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "deletion_recorded"
@@ -644,21 +648,21 @@ runSpec = hspec $ do
     it "excludes a task with a failed retention record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed"))
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed") Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "deletion_failed"
 
     it "rejects a failed retention record with an unknown error code" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "prompt content"))
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionFailed testNow (Just testNow) "test" (Just "prompt content") Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "invalid_state"
 
     it "excludes a task whose retention record names another task" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord "task-other" 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing)
+          (Retention.RetentionRecord "task-other" 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
         report <- scanOrFail root testNow
         itemFor task report `shouldSatisfy` excludedBy "inconsistent_state"
 
@@ -707,7 +711,7 @@ runSpec = hspec $ do
     it "does not report a candidate when a retention record appears before locking" $
       withStoppedTask $ \root task -> do
         let hook = writeRetention root task
-              (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing)
+              (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing)
         result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
         case result of
           Left err -> expectationFailure err
@@ -731,7 +735,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         let hook = do
               writeRetention root task
-                (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+                (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
               removeDirectoryRecursive (root </> T.unpack (taskIdText task))
         result <- scanCleanupAtWithHooks hook (pure ()) root 30 testNow
         case result of
@@ -904,7 +908,7 @@ runSpec = hspec $ do
     it "does not delete when a retention record already exists" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
         deleteRetainedTaskAt root 30 Nothing testNow task "test-operator" `shouldReturn` Left "deletion_recorded"
         doesDirectoryExist (root </> T.unpack (taskIdText task)) `shouldReturn` True
 
@@ -1106,7 +1110,7 @@ runSpec = hspec $ do
     it "blocks a task with a retention record" $
       withStoppedTask $ \root task -> do
         writeRetention root task
-          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing)
+          (Retention.RetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
         result <- preflightDeletionAt root 30 testNow task
         case result of
           Right (DeletionBlocked item hadError) -> do

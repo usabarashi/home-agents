@@ -41,6 +41,7 @@ import System.IO.Error (isDoesNotExistError)
 import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFdStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
 import System.Posix.IO (OpenFileFlags (cloexec, directory, nofollow, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
 import System.Posix.Types (DeviceID, Fd, FileID)
+import System.Posix.User (getEffectiveUserID)
 import System.Posix.Unistd (fileSynchronise)
 
 data CleanupCandidateStatus
@@ -262,7 +263,8 @@ deleteRetainedTaskAtWithHook beforeLock root ttlDays expectedGeneration now tid 
     executeDeletion rootFd stateFd task operatorName startedAt item =
       case (cleanupGeneration item, cleanupStateModified item) of
         (Just generation, Just stoppedAt) -> do
-          let deleting = RetentionRecord (taskIdText task) generation stoppedAt RetentionDeleting startedAt Nothing operatorName Nothing
+          uid <- fromIntegral <$> getEffectiveUserID
+          let deleting = RetentionRecord (taskIdText task) generation stoppedAt RetentionDeleting startedAt Nothing operatorName Nothing (Just uid)
               deletedPreview = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just startedAt}
           if not (retentionRecordFitsWithHeadroom deleting && retentionRecordFitsWithHeadroom deletedPreview)
             then pure (Left "state_too_large")
