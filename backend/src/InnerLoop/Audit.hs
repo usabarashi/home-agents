@@ -112,6 +112,7 @@ readAuditEvents root = mask $ \restore -> do
                                         Left _ -> Left "state_unreadable"
                                         Right bytes
                                           | BS.length bytes > maxAuditReadBytes -> Left "state_too_large"
+                                          | not (BS.null bytes) && BS.last bytes /= 10 -> Left "audit_corrupt"
                                           | otherwise -> traverse eitherDecodeStrict' (BS8.lines bytes)
 
 maxAuditReadBytes :: Int

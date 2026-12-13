@@ -1138,6 +1138,18 @@ runSpec = hspec $ do
         out `shouldContain` "audit events=0 shown=0"
         doesDirectoryExist (root </> "state" </> "audit") `shouldReturn` False
 
+    it "rejects an unterminated audit event" $
+      withStoppedTask $ \root _ -> do
+        let auditDir = root </> "state" </> "audit"
+            event = Audit.AuditEvent "event-1" testNow "delete" Audit.AuditStarted "task-1" 1 "operator" (Just 1) Nothing
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        BS.writeFile (Audit.auditLogPath root) (BL.toStrict (encode event))
+        setFileMode (Audit.auditLogPath root) 0o600
+        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "audit_corrupt"
+
     it "rejects an invalid audit log" $
       withStoppedTask $ \root _ -> do
         let auditDir = root </> "state" </> "audit"
