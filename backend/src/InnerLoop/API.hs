@@ -649,7 +649,7 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
                   started <- restore (start tid aid expected resumePromptText) `onException` releaseSlot
                   case started of
                     Left code
-                      | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
+                      | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
                           let (status, message) = helperError code
                           cleanup >> pure (Left (status, message, "resume start rejected"))
                       | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
@@ -682,6 +682,7 @@ isDefiniteClaimCode code = code `elem`
   , "session_ambiguous"
   , "session_invalid"
   , "resume_state_unreadable"
+  , "resume_deleted"
   , "invalid_task_id"
   , "not_ready"
   ]

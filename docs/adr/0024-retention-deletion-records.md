@@ -1,0 +1,99 @@
+# ADR-0024: Retention deletion records and resume blocking
+
+- Status: **Proposed**
+- Date: 2026-12-13
+- Source: ADR-0023 deferred deletion requirements
+- Deciders: User (on acceptance)
+
+> This ADR prepares a deletion path. It does not enable deletion and does not
+> authorize `--apply`.
+
+## Context
+
+ADR-0023 defines a read-only retention report and lists the evidence needed
+before deletion. Two of those requirements are independent of the delete
+operation itself: a durable deletion record that survives a crash, and refusal
+of resume after deletion begins. Without them, a future delete command could
+race a resume or retry after an ambiguous crash.
+
+The cleanup report currently treats every stopped, old task as a candidate.
+Once a deletion record exists, reporting the same task as a candidate would
+invite a second deletion.
+
+## Proposal
+
+Store one record per task at
+`<workspace-root>/state/<task-id>.retention.json`. The record contains the task
+ID, stopped generation, stopped timestamp, phase, start and finish timestamps,
+operator label, and an optional fixed error code. It never contains prompts,
+session content, logs, or credentials.
+
+The phases are `Deleting`, `Deleted`, and `Failed`.
+
+- `Deleting` is written before any filesystem change and has no finish time.
+- `Deleted` is written after the operation completes.
+- `Failed` records a fixed error code and requires manual follow-up.
+
+The record lives in the protected state area, outside the workspace and session
+directories that a future deletion would remove. A future writer must be atomic:
+sync a temporary file, rename it, then sync the state and root directories.
+
+The cleanup report excludes any task with a valid record:
+
+- `Deleting` -> `deletion_in_progress`
+- `Deleted` -> `deletion_recorded`
+- `Failed` -> `deletion_failed`
+
+A malformed, oversized, or task-mismatched record is excluded as
+`invalid_state` or `inconsistent_state` and counts as an inspection error. The
+report does not fall back to a candidate.
+
+A record blocks resume independently of its phase. The helper checks the record
+before status, claim, fence, or start, and returns `resume_deleted`. A read
+error blocks resume as well.
+
+## Deliberately not enabled
+
+This ADR does not add a writer command, `--apply`, automatic TTL deletion, or
+deletion of workspace or session content. ADR-0023's remaining requirements
+still apply to that separate change.
+
+A future deletion slice should, at minimum:
+
+- delete only helper-managed workspace and session directories;
+- retain API metadata and JSONL logs until their own retention policy exists;
+- require an explicit operator confirmation;
+- take the task lock, revalidate generation, stop timestamp, state identity,
+  launch marker, and claims, and fail closed;
+- hold that lock through the record write so a concurrent resume cannot cross the
+  check;
+- record `Deleting` before changing the filesystem and `Failed` on a partial
+  result;
+- never retry a `Failed` record without operator action;
+- test concurrent resume, crash recovery, symlink replacement, repeated
+  cleanup, and partial deletion.
+
+## Consequences
+
+- The retention report and resume path now fail closed when a record exists.
+- A record is small and survives removal of the workspace and session data.
+- No deletion becomes possible through this change; the record writer is not
+  exposed by the CLI.
+- An operator who creates a malformed record can block resume for that task
+  until the record is corrected manually. This is intentional fail-closed
+  behavior.
+
+## Open questions
+
+- Should `Failed` records be retryable after a fresh eligibility check, or must
+  an operator remove them manually?
+- Should the audit sink remain a local record or be mirrored to Cloud Logging?
+- Which identity should the operator label carry, and for how long should
+  records be retained?
+- Should API metadata gain a deleted marker so session history can show why its
+  artifacts are gone?
+
+## References
+
+- ADR-0023, retention cleanup dry run
+- `docs/cleanup.md`

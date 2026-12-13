@@ -32,13 +32,14 @@ import InnerLoop.Container.Runner (nspawnFenceResume)
 import InnerLoop.Container.Resume
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit
+import qualified InnerLoop.Retention as Retention
 import InnerLoop.Persistence (PendingResumeDisposition (..), closePersistence, loadPersistedStore, openPersistence, persistTask, reconcilePendingResumesWith, reconcileStartup, setJournalSyncFailure, withMetadata)
 import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
 import qualified PersistenceSpec
-import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive, removeFile)
 import System.Environment (getArgs, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitWith)
 import qualified System.Posix.Env as Posix
@@ -47,7 +48,7 @@ import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
-import System.Posix.Files (fileMode, getFileStatus, setFileMode)
+import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, setFileMode)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.IO.Unsafe (unsafePerformIO)
@@ -1165,6 +1166,54 @@ runTests = hspec $ do
       completeStop UnitStopped exitVar `shouldReturn` True
 
   describe "nspawn resume state" $ do
+    it "blocks resume when a retention record exists" $
+      withSystemTempDirectory "inner-loop-nspawn-retention" $ \directory -> do
+        let workspace = directory </> "workspace"
+            attempt = rightOrFail (mkAttemptId "resume-1")
+            now = UTCTime (fromGregorian 2026 12 13) 0
+        createDirectoryIfMissing True workspace
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = directory </> "systemd-nspawn"
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnHooks = defaultNspawnHooks
+          }
+        let writeRecord phase finished err =
+              BS.writeFile (Retention.retentionPath workspace (rightOrFail (mkTaskId "task-2")))
+                (BL.toStrict (encode (Retention.RetentionRecord "task-2" 1 now phase now finished "test" err)))
+            blocks = do
+              helperResumeStatus actions runnerTaskId `shouldReturn` Left "resume_deleted"
+              helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "resume_deleted"
+              helperFenceResume actions runnerTaskId attempt `shouldReturn` Left "resume_deleted"
+        writeRecord Retention.RetentionDeleting Nothing Nothing
+        blocks
+        writeRecord Retention.RetentionDeleted (Just now) Nothing
+        blocks
+        writeRecord Retention.RetentionFailed (Just now) (Just "delete_failed")
+        blocks
+        removeFile (Retention.retentionPath workspace (rightOrFail (mkTaskId "task-2")))
+        createSymbolicLink (directory </> "missing") (Retention.retentionPath workspace (rightOrFail (mkTaskId "task-2")))
+        helperResumeStatus actions runnerTaskId `shouldReturn` Left "resume_deleted"
+
+    it "does not transition resume state when the retention guard blocks" $
+      withSystemTempDirectory "inner-loop-nspawn-retention-guard" $ \directory -> do
+        let workspace = directory </> "workspace"
+            task = rightOrFail (mkTaskId "task-1")
+            now = UTCTime (fromGregorian 2026 12 13) 0
+            guard = do
+              createDirectoryIfMissing True (workspace </> "state")
+              BS.writeFile (Retention.retentionPath workspace task)
+                (BL.toStrict (encode (Retention.RetentionRecord (taskIdText task) 1 now Retention.RetentionDeleting now Nothing "test" Nothing)))
+              pure True
+        result <- transitionResumeStateIOGuarded workspace (taskIdText task) guard $ \state ->
+          pure (Right ((), state))
+        result `shouldBe` Left "resume_deleted"
+        state <- readResumeState workspace (taskIdText task)
+        state `shouldBe` Right emptyResumeState
+
     it "records a stopped generation, admits one claim, and removes state on destroy" $
       withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
