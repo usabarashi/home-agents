@@ -8,6 +8,7 @@ import Data.List (isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import Data.Time.Format (defaultTimeLocale, parseTimeM)
 import InnerLoop.Audit (AuditEvent (..), AuditResult (..), appendAuditEvent)
 import qualified InnerLoop.Audit as Audit
 import InnerLoop.Cleanup
@@ -21,7 +22,7 @@ import System.FilePath (isAbsolute)
 import System.IO (hPutStrLn, stderr)
 import Text.Read (readMaybe)
 
-data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions | Recover RecoverOptions | Audit AuditOptions
+data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions | Recover RecoverOptions | Audit AuditOptions | Prune PruneOptions
 
 data Options = Options
   { optionsWorkspaceRoot :: FilePath
@@ -47,6 +48,15 @@ data AuditOptions = AuditOptions
   , auditLimit :: Maybe Int
   }
 
+data PruneOptions = PruneOptions
+  { pruneWorkspaceRoot :: FilePath
+  , pruneBefore :: UTCTime
+  , pruneBeforeText :: String
+  , pruneOperator :: Maybe Text
+  , pruneReason :: Maybe Text
+  , pruneApply :: Bool
+  }
+
 data RecoverOptions = RecoverOptions
   { recoverWorkspaceRoot :: FilePath
   , recoverTask :: TaskId
@@ -67,12 +77,14 @@ main = do
     Right (Retention options) -> runRetention options
     Right (Recover options) -> runRecover options
     Right (Audit options) -> runAudit options
+    Right (Prune options) -> runPrune options
 
 parseCommand :: Maybe FilePath -> [String] -> Either String Command
 parseCommand envRoot ("delete" : rest) = Delete <$> parseDelete envRoot rest
 parseCommand envRoot ("retention" : rest) = Retention <$> parseRetention envRoot rest
 parseCommand envRoot ("recover" : rest) = Recover <$> parseRecover envRoot rest
 parseCommand envRoot ("audit" : rest) = Audit <$> parseAudit envRoot rest
+parseCommand envRoot ("audit-prune" : rest) = Prune <$> parsePrune envRoot rest
 parseCommand envRoot args = DryRun <$> parseOptions envRoot args
 
 parseOptions :: Maybe FilePath -> [String] -> Either String Options
@@ -240,6 +252,46 @@ parseAudit envRoot = go envRoot Nothing False
           Just count | count >= 1 -> go root (Just count) rootSet rest
           _ -> Left "--limit must be a positive integer"
     go _ _ _ (value : _) = Left ("unknown option: " <> value)
+
+parsePrune :: Maybe FilePath -> [String] -> Either String PruneOptions
+parsePrune envRoot = go envRoot Nothing Nothing Nothing Nothing Nothing False
+  where
+    go root before beforeText operator reason confirm apply [] =
+      case (root, before, beforeText) of
+        (Nothing, _, _) -> Left pruneUsage
+        (_, Nothing, _) -> Left "--before is required"
+        (Just value, Just cutoff, Just rawCutoff)
+          | not (isAbsolute value) -> Left "--workspace-root must be an absolute path"
+          | not apply -> Right (PruneOptions value cutoff rawCutoff operator reason apply)
+          | otherwise -> case operator of
+              Nothing -> Left "--operator is required with --apply"
+              Just label
+                | T.null (T.strip label) -> Left "--operator must not be empty"
+                | otherwise -> case confirm of
+                    Just value' | value' == rawCutoff -> Right (PruneOptions value cutoff rawCutoff operator reason apply)
+                    _ -> Left "--confirm must equal --before with --apply"
+    go root before beforeText operator reason confirm apply ("--workspace-root" : value : rest) = case root of
+      Just _ -> Left "--workspace-root specified more than once"
+      Nothing -> go (Just value) before beforeText operator reason confirm apply rest
+    go root before _ operator reason confirm apply ("--before" : value : rest)
+      | Just _ <- before = Left "--before specified more than once"
+      | otherwise = case parseBefore value of
+          Nothing -> Left "--before must be an ISO-8601 UTC timestamp"
+          Just cutoff -> go root (Just cutoff) (Just value) operator reason confirm apply rest
+    go root before beforeText operator _ confirm apply ("--operator" : value : rest) = case operator of
+      Just _ -> Left "--operator specified more than once"
+      Nothing -> go root before beforeText (Just (T.pack value)) Nothing confirm apply rest
+    go root before beforeText operator reason confirm apply ("--reason" : value : rest) = case reason of
+      Just _ -> Left "--reason specified more than once"
+      Nothing -> go root before beforeText operator (Just (T.pack value)) confirm apply rest
+    go root before beforeText operator reason confirm apply ("--confirm" : value : rest) = case confirm of
+      Just _ -> Left "--confirm specified more than once"
+      Nothing -> go root before beforeText operator reason (Just value) apply rest
+    go root before beforeText operator reason confirm _ ("--apply" : rest) = go root before beforeText operator reason confirm True rest
+    go _ _ _ _ _ _ _ (value : _) = Left ("unknown option: " <> value)
+
+parseBefore :: String -> Maybe UTCTime
+parseBefore value = parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" value
 
 compareConfirmation :: TaskId -> Text -> Maybe String
 compareConfirmation task confirm
@@ -497,6 +549,70 @@ runAudit options = do
       forM_ shown renderAuditEvent
       putStrLn ("audit events=" <> show (length events) <> " shown=" <> show (length shown))
 
+runPrune :: PruneOptions -> IO ()
+runPrune options = do
+  now <- getCurrentTime
+  if pruneBefore options > now
+    then failWith "--before must not be in the future"
+    else pure ()
+  planned <- Audit.pruneAuditEvents (pruneWorkspaceRoot options) (pruneBefore options) True
+  case planned of
+    Left message -> failWith ("audit prune failed: " <> message)
+    Right plan
+      | not (pruneApply options) -> renderPrune "dry-run" plan >> exitSuccess
+      | Audit.auditPrunedCount plan == 0 -> renderPrune "noop" plan >> exitSuccess
+      | otherwise -> applyPrune options
+
+applyPrune :: PruneOptions -> IO ()
+applyPrune options = do
+  uid <- fromIntegral <$> getEffectiveUserID
+  pid <- getProcessID
+  startedAt <- getCurrentTime
+  let root = pruneWorkspaceRoot options
+      eventId = T.pack (show startedAt <> "-" <> show pid)
+      event result timestamp reason =
+        AuditEvent
+          { auditEventId = eventId
+          , auditTimestamp = timestamp
+          , auditOperation = "audit_prune"
+          , auditResult = result
+          , auditTaskId = "audit"
+          , auditGeneration = 0
+          , auditOperator = maybe "" id (pruneOperator options)
+          , auditOperatorUid = Just uid
+          , auditReason = reason
+          }
+      finish result reason = do
+        finishedAt <- getCurrentTime
+        written <- appendAuditEvent root (event result finishedAt reason)
+        case written of
+          Left message -> do
+            hPutStrLn stderr ("audit result unavailable: " <> message)
+            exitWith (ExitFailure 1)
+          Right () -> pure ()
+  started <- appendAuditEvent root (event AuditStarted startedAt (pruneReason options))
+  case started of
+    Left message -> failWith ("audit unavailable: " <> message)
+    Right () -> do
+      applied <- Audit.pruneAuditEvents root (pruneBefore options) False
+      case applied of
+        Left message -> finish AuditFailed (Just "prune_failed") >> failWith ("audit prune failed: " <> message)
+        Right plan -> do
+          finish AuditCompleted Nothing
+          renderPrune "applied" plan
+          exitSuccess
+
+renderPrune :: String -> Audit.AuditPrune -> IO ()
+renderPrune mode plan =
+  putStrLn
+    ( "audit prune: mode="
+        <> mode
+        <> " pruned="
+        <> show (Audit.auditPrunedCount plan)
+        <> " retained="
+        <> show (Audit.auditRetainedCount plan)
+    )
+
 renderAuditEvent :: Audit.AuditEvent -> IO ()
 renderAuditEvent event =
   putStrLn
@@ -622,6 +738,9 @@ retentionUsage = "usage: inner-loop-cleanup retention --workspace-root PATH --ta
 
 auditUsage :: String
 auditUsage = "usage: inner-loop-cleanup audit --workspace-root PATH [--limit N]"
+
+pruneUsage :: String
+pruneUsage = "usage: inner-loop-cleanup audit-prune --workspace-root PATH --before TIMESTAMP [--apply --operator NAME --confirm TIMESTAMP] [--reason TEXT]"
 
 deleteUsage :: String
 deleteUsage =

@@ -129,9 +129,27 @@ current environment.
 - The public-release gate depends on an external GitHub runner-group setting;
   this repository cannot complete it.
 - The local audit start/result path is implemented for CLI deletion and
-  recovery; deployment verification and retention pruning remain.
+  recovery; retention pruning is implemented as an explicit operator command
+  with a recovery backup. Deployment verification remains.
 - Infrastructure-owned ingress authentication and egress isolation remain the
   only open decisions in this set.
+
+## Addendum: audit retention pruning
+
+`audit-prune` is a separate destructive command, not an automatic TTL job. It
+requires an explicit cutoff, an operator, and a matching confirmation. It keeps
+the audit start/result contract: a start event is appended before the rewrite,
+and a failed result remains as an investigation marker.
+
+The rewrite is in place under the exclusive audit lock, so the append path and
+the prune path cannot overlap. The original bytes are written to a recovery
+backup first. A failed rewrite attempts to restore the original bytes; the
+backup is removed only after a successful restore and a directory sync. If
+restore or removal fails, the backup remains and all audit appends fail closed
+so no event after the recovery point can be lost. A retained backup can also
+prevent the failed-result event from being appended; the start event and the
+backup are then the visible investigation markers. Future cutoffs are rejected.
+The local file is still not a tamper-proof audit trail.
 
 ## References
 
