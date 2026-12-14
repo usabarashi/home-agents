@@ -3,10 +3,11 @@ module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model,
 import Api
 import Browser
 import Dict
-import Html exposing (Html, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, textarea, ul)
+import Html exposing (Html, aside, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
+import Time
 
 
 type Status
@@ -64,6 +65,7 @@ type alias Model =
     , nextCursor : Maybe String
     , sessionsStatus : SessionsStatus
     , sessionsRequest : Int
+    , pollRequest : Int
     , logs : List Api.LogEntry
     , logCursor : String
     , logsStatus : LogsStatus
@@ -101,6 +103,8 @@ type Msg
     | RefreshSessions
     | LoadMoreSessions
     | GotSessions Int Bool (Result Api.Error Api.SessionsPage)
+    | GotPollSessions Int (Result Api.Error Api.SessionsPage)
+    | Poll
     | LoadLogs
     | LoadNewerLogs
     | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
@@ -126,6 +130,7 @@ init _ =
       , nextCursor = Nothing
       , sessionsStatus = SessionsLoading False
       , sessionsRequest = 1
+      , pollRequest = 0
       , logs = []
       , logCursor = ""
       , logsStatus = LogsIdle
@@ -331,6 +336,52 @@ update msg model =
 
                     Err error ->
                         ( { model | sessionsStatus = SessionsFailed error }, Cmd.none )
+
+        GotPollSessions requestId result ->
+            if requestId /= model.pollRequest then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok page ->
+                        ( { model
+                            | sessions = mergePolledSessions model.sessions page.items
+                            , sessionsStatus = SessionsReady
+                          }
+                        , Cmd.none
+                        )
+
+                    Err _ ->
+                        ( model, Cmd.none )
+
+        Poll ->
+            let
+                ( withSessions, sessionsCommand ) =
+                    if sessionsLoading model.sessionsStatus then
+                        ( model, Cmd.none )
+
+                    else
+                        let
+                            requestId =
+                                model.pollRequest + 1
+                        in
+                        ( { model | pollRequest = requestId }
+                        , Api.fetchSessions Nothing (GotPollSessions requestId)
+                        )
+
+                ( withDetail, detailCommand ) =
+                    case withSessions.status of
+                        Loaded detail ->
+                            if withSessions.refreshing || withSessions.cancelStatus == CancelPending || resumePending withSessions detail.session.taskId then
+                                ( withSessions, Cmd.none )
+
+                            else
+                                startRefresh withSessions detail.session.taskId
+
+                        _ ->
+                            ( withSessions, Cmd.none )
+            in
+            ( withDetail, Cmd.batch [ sessionsCommand, detailCommand ] )
 
         LoadLogs ->
             case model.status of
@@ -742,6 +793,37 @@ cancellableAction status =
             False
 
 
+mergePolledSessions : List Api.SessionSummary -> List Api.SessionSummary -> List Api.SessionSummary
+mergePolledSessions current pageItems =
+    let
+        currentById =
+            Dict.fromList (List.map (\row -> ( row.taskId, row )) current)
+
+        pageIds =
+            Dict.fromList (List.map (\row -> ( row.taskId, () )) pageItems)
+
+        mergedPage =
+            List.map
+                (\row ->
+                    case Dict.get row.taskId currentById of
+                        Just existing ->
+                            if isNewer row.updatedAt existing.updatedAt then
+                                row
+
+                            else
+                                existing
+
+                        Nothing ->
+                            row
+                )
+                pageItems
+
+        rest =
+            List.filter (\row -> Dict.get row.taskId pageIds == Nothing) current
+    in
+    mergedPage ++ rest
+
+
 mergeRows : List Api.SessionSummary -> List Api.SessionSummary -> List Api.SessionSummary
 mergeRows current =
     let
@@ -1008,33 +1090,35 @@ sessionsLoading status =
 
 view : Model -> Html Msg
 view model =
-    main_ [ class "page" ]
-        [ h1 [] [ text "inner-loop task inspector" ]
-        , p [ class "lede" ]
-            [ text "Create tasks, inspect persisted sessions, and explicitly request cancellation or resume." ]
-        , viewCreate model
-        , viewSessions model
-        , section [ class "lookup" ]
-            [ label [ for "task-id" ] [ text "Task ID" ]
-            , div [ class "lookup-row" ]
-                [ input
-                    [ id "task-id"
-                    , type_ "text"
-                    , value model.input
-                    , onInput InputChanged
-                    , placeholder "task-..."
-                    , autocomplete False
-                    , spellcheck False
+    div [ class "page" ]
+        [ aside [ class "sidebar" ]
+            [ h1 [] [ text "inner-loop task inspector" ]
+            , p [ class "lede" ]
+                [ text "Create tasks, inspect persisted sessions, and explicitly request cancellation or resume." ]
+            , viewCreate model
+            , viewSessions model
+            , section [ class "lookup" ]
+                [ label [ for "task-id" ] [ text "Task ID" ]
+                , div [ class "lookup-row" ]
+                    [ input
+                        [ id "task-id"
+                        , type_ "text"
+                        , value model.input
+                        , onInput InputChanged
+                        , placeholder "task-..."
+                        , autocomplete False
+                        , spellcheck False
+                        ]
+                        []
+                    , button
+                        [ onClick Load
+                        , disabled (String.trim model.input == "")
+                        ]
+                        [ text "Load" ]
                     ]
-                    []
-                , button
-                    [ onClick Load
-                    , disabled (String.trim model.input == "")
-                    ]
-                    [ text "Load" ]
                 ]
             ]
-        , viewStatus model
+        , main_ [ class "detail" ] [ viewStatus model ]
         ]
 
 
@@ -1705,5 +1789,5 @@ main =
         { init = init
         , update = update
         , view = view
-        , subscriptions = \_ -> Sub.none
+        , subscriptions = \_ -> Time.every 5000 (\_ -> Poll)
         }

@@ -1,9 +1,12 @@
 # inner-loop task inspector
 
-Development-only Elm client for persisted tasks. It lists recent sessions from
-`GET /v1/sessions`, loads more with the API cursor, and shows a selected task's
-current state, attempt history (state, step, timestamps), changed files, and
-log cursor from `GET /v1/sessions/{task_id}`. A task can be created from a
+Development-only Elm client for persisted tasks. It uses a two-pane layout: a
+session sidebar with creation, pagination, and task-ID lookup, and a detail pane
+for the selected task. It lists recent sessions from `GET /v1/sessions`, loads
+more with the API cursor, and shows a selected task's current state, attempt
+history (state, step, timestamps), changed files, and log cursor from
+`GET /v1/sessions/{task_id}`. The session list and selected task are refreshed
+by polling every five seconds; log loading remains manual. A task can be created from a
 prompt with an optional repository allowlist ID, model, and timeout override;
 a blank timeout uses the server default. The form rejects values outside
 1-86400 seconds as a UI guardrail; the HTTP API has no such upper bound. CPU and

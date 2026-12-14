@@ -178,6 +178,35 @@ sampleDetail =
     }
 
 
+pollSummary : String -> String -> String -> Api.SessionSummary
+pollSummary taskId updatedAt state =
+    { taskId = taskId
+    , createdAt = "2026-01-01T00:00:00Z"
+    , updatedAt = updatedAt
+    , state = state
+    , promptExcerpt = taskId
+    , repository = Nothing
+    , client = { label = "web" }
+    }
+
+
+modelForPoll : Main.Model
+modelForPoll =
+    let
+        base =
+            modelWith sampleDetail
+    in
+    { base
+        | sessions =
+            [ pollSummary "task-a" "2026-01-01T00:00:00Z" "queued"
+            , pollSummary "task-b" "2026-01-01T00:00:00Z" "queued"
+            ]
+        , nextCursor = Just "next"
+        , pollRequest = 3
+    }
+
+
+
 modelWith : Api.SessionDetail -> Main.Model
 modelWith detail =
     { input = detail.session.taskId
@@ -187,6 +216,7 @@ modelWith detail =
     , nextCursor = Nothing
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
+    , pollRequest = 0
     , logs = []
     , logCursor = ""
     , logsStatus = Main.LogsIdle
@@ -242,7 +272,38 @@ sampleSummary =
 suite : Test
 suite =
     describe "task inspector"
-        [ describe "request ordering"
+        [ describe "session polling"
+                [ test "merges polled sessions without dropping loaded pages" <|
+                    \_ ->
+                        let
+                            page =
+                                { items =
+                                    [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running"
+                                    , pollSummary "task-c" "2026-01-01T00:02:00Z" "queued"
+                                    ]
+                                , nextCursor = Just "newer"
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.equal
+                            [ "task-a", "task-c", "task-b" ]
+                            (List.map .taskId updated.sessions)
+                , test "ignores a stale poll response" <|
+                    \_ ->
+                        let
+                            page =
+                                { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
+                                , nextCursor = Nothing
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 2 (Ok page)) modelForPoll
+                        in
+                        Expect.equal modelForPoll.sessions updated.sessions
+                ]
+        , describe "request ordering"
             [ test "ignores an older same-ID error while a newer request is pending" <|
                 \_ ->
                     let
