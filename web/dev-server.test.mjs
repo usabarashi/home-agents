@@ -302,6 +302,24 @@ test("rejects malformed static targets and remains available", async () => {
   assert.equal(response.status, 200);
 });
 
+test("serves the SPA shell for a task URL", async () => {
+  const response = await fetch(`${inspectorBase}/tasks/task-ok`);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /<div id="app"><\/div>/);
+});
+
+test("serves the SPA shell for an invalid task path so the client can report it", async () => {
+  const response = await fetch(`${inspectorBase}/tasks/bad%21id`);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /<div id="app"><\/div>/);
+});
+
+test("does not hide missing static files with the SPA shell", async () => {
+  const response = await fetch(`${inspectorBase}/dist/missing.js`);
+  assert.equal(response.status, 404);
+});
+
+
 test("rejects a non-loopback development listener", () => {
   assert.throws(
     () => readConfig({ INNER_LOOP_WEB_HOST: "0.0.0.0" }),

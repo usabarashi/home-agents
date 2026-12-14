@@ -3,6 +3,7 @@ module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), In
 import Api
 import Browser
 import Browser.Dom
+import Browser.Navigation as Nav
 import Browser.Events
 import Dict
 import Json.Decode as Decode
@@ -13,6 +14,7 @@ import Html.Events exposing (on, onClick, onInput, preventDefaultOn)
 import Platform.Sub as Sub
 import Task
 import Time
+import Url
 
 
 type Status
@@ -60,6 +62,12 @@ type ResumeStatus
     | ResumeRetryable Api.Error
     | ResumeRequested String
     | ResumeUnknown String
+
+
+type Route
+    = RouteHome
+    | RouteTask String
+    | RouteInvalid String
 
 
 type ProjectFilter
@@ -177,6 +185,8 @@ type alias Model =
     , refreshRequest : Int
     , refreshing : Bool
     , refreshError : Maybe Api.Error
+    , navKey : Maybe Nav.Key
+    , currentPath : String
     }
 
 
@@ -239,6 +249,8 @@ type Msg
     | GotRefresh Int String (Result Api.Error Api.SessionDetail)
     | SelectSession String
     | SelectProject ProjectFilter
+    | UrlChanged Url.Url
+    | UrlRequested Browser.UrlRequest
 
 
 init : () -> ( Model, Cmd Msg )
@@ -298,6 +310,8 @@ init _ =
       , refreshRequest = 0
       , refreshing = False
       , refreshError = Nothing
+      , navKey = Nothing
+      , currentPath = "/"
       }
     , Cmd.batch
         [ Api.fetchSessions Nothing (GotSessions 1 False)
@@ -306,11 +320,212 @@ init _ =
     )
 
 
+initApp : () -> Url.Url -> Nav.Key -> ( Model, Cmd Msg )
+initApp _ url key =
+    let
+        ( base, baseCommand ) =
+            init ()
+
+        ( model, routeCommand ) =
+            applyRoute url { base | navKey = Just key }
+    in
+    ( model, Cmd.batch [ baseCommand, routeCommand ] )
+
+
+applyRoute : Url.Url -> Model -> ( Model, Cmd Msg )
+applyRoute url model =
+    let
+        route =
+            routeFromUrl url
+
+        sameTask =
+            case route of
+                RouteTask taskId ->
+                    selectedTaskId model == Just taskId
+
+                _ ->
+                    selectedTaskId model == Nothing
+
+        mustProtect =
+            fileDirty model || model.createStatus == CreatePending
+    in
+    if mustProtect && not sameTask then
+        ( model, restoreUrl model )
+
+    else
+        case route of
+            RouteTask taskId ->
+                if selectedTaskId model == Just taskId then
+                    ( { model | currentPath = url.path }, Cmd.none )
+
+                else
+                    let
+                        ( loaded, command ) =
+                            loadSession model taskId
+                    in
+                    ( { loaded | currentPath = url.path }, command )
+
+            RouteInvalid rawId ->
+                ( { model
+                    | status = Failed Api.InvalidTaskId
+                    , input = rawId
+                    , createOpen = False
+                    , recentOpen = False
+                    , lookupOpen = False
+                    , currentPath = url.path
+                  }
+                , Cmd.none
+                )
+
+            RouteHome ->
+                let
+                    cleared =
+                        clearTaskView { model | input = "" }
+                in
+                ( { cleared
+                    | recentOpen = not cleared.createOpen && not cleared.lookupOpen
+                    , currentPath = url.path
+                  }
+                , Cmd.none
+                )
+
+
+routeFromUrl : Url.Url -> Route
+routeFromUrl url =
+    case String.split "/" url.path of
+        [ "", "tasks", taskId ] ->
+            if Api.isValidTaskId taskId then
+                RouteTask taskId
+
+            else
+                RouteInvalid taskId
+
+        [ "" ] ->
+            RouteHome
+
+        _ ->
+            RouteHome
+
+
+clearTaskView : Model -> Model
+clearTaskView model =
+    { model
+        | status = Idle
+        , logs = []
+        , logCursor = ""
+        , logsStatus = LogsIdle
+        , logsTaskId = Nothing
+        , logsAutoRemaining = 0
+        , forceLogScroll = False
+        , cancelStatus = CancelIdle
+        , instructionDraft = ""
+        , instructionModel = ""
+        , modelMenuOpen = False
+        , modelDraft = ""
+        , instructionStatus = InstructionIdle
+        , instructionTaskId = Nothing
+        , workspaceEntries = []
+        , workspaceStatus = WorkspaceIdle
+        , workspaceTaskId = Nothing
+        , selectedFilePath = Nothing
+        , fileContent = ""
+        , fileBaseline = ""
+        , fileStatus = FileIdle
+        , refreshError = Nothing
+    }
+
+
+selectedTaskId : Model -> Maybe String
+selectedTaskId model =
+    case model.status of
+        Loaded detail ->
+            Just detail.session.taskId
+
+        Loading taskId _ ->
+            Just taskId
+
+        _ ->
+            Nothing
+
+
+restoreUrl : Model -> Cmd Msg
+restoreUrl model =
+    case model.navKey of
+        Just key ->
+            Nav.replaceUrl key
+                (case selectedTaskId model of
+                    Just taskId ->
+                        taskPath taskId
+
+                    Nothing ->
+                        "/"
+                )
+
+        Nothing ->
+            Cmd.none
+
+
+navigateHome : Model -> Cmd Msg
+navigateHome model =
+    case model.navKey of
+        Just key ->
+            if model.currentPath == "/" then
+                Cmd.none
+
+            else
+                Nav.pushUrl key "/"
+
+        Nothing ->
+            Cmd.none
+
+
+taskPath : String -> String
+taskPath taskId =
+    "/tasks/" ++ taskId
+
+
+openTask : Model -> String -> ( Model, Cmd Msg )
+openTask model taskId =
+    let
+        prepared =
+            { model
+                | input = taskId
+                , createOpen = False
+                , recentOpen = False
+                , lookupOpen = False
+            }
+    in
+    case model.navKey of
+        Just key ->
+            if selectedTaskId model == Just taskId then
+                ( model, Cmd.none )
+
+            else
+                ( prepared, Nav.pushUrl key (taskPath taskId) )
+
+        Nothing ->
+            loadSession prepared taskId
+
+
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
     case msg of
         InputChanged value ->
             ( { model | input = value }, Cmd.none )
+
+        UrlChanged url ->
+            applyRoute url model
+
+        UrlRequested request ->
+            case ( model.navKey, request ) of
+                ( Just key, Browser.Internal url ) ->
+                    ( model, Nav.pushUrl key (Url.toString url) )
+
+                ( Just _, Browser.External url ) ->
+                    ( model, Nav.load url )
+
+                ( Nothing, _ ) ->
+                    ( model, Cmd.none )
 
         CreatePromptChanged value ->
             updateCreateField { model | createPrompt = value }
@@ -330,7 +545,7 @@ update msg model =
 
             else
                 ( { model | createOpen = True, recentOpen = False, lookupOpen = False, createReturnRecent = model.recentOpen }
-                , Cmd.batch [ resetDetailScroll, Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp) ]
+                , Cmd.batch [ resetDetailScroll, Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp), navigateHome model ]
                 )
 
         ToggleSidebar ->
@@ -379,7 +594,7 @@ update msg model =
 
             else
                 ( { model | createOpen = False, recentOpen = True, lookupOpen = False, createStatus = CreateIdle, projectFilter = AllProjects }
-                , Cmd.batch [ resetDetailScroll, focusRecentTasks ]
+                , Cmd.batch [ resetDetailScroll, focusRecentTasks, navigateHome model ]
                 )
 
         ShowLookup ->
@@ -388,7 +603,7 @@ update msg model =
 
             else
                 ( { model | createOpen = False, recentOpen = False, lookupOpen = True }
-                , Cmd.batch [ resetDetailScroll, focusLookup ]
+                , Cmd.batch [ resetDetailScroll, focusLookup, navigateHome model ]
                 )
 
         CloseCreate ->
@@ -405,7 +620,7 @@ update msg model =
                             "new-task"
                 in
                 ( { model | createOpen = False, recentOpen = model.createReturnRecent, createStatus = CreateIdle }
-                , Cmd.batch [ resetDetailScroll, Browser.Dom.focus focusTarget |> Task.attempt (\_ -> NoOp) ]
+                , Cmd.batch [ resetDetailScroll, Browser.Dom.focus focusTarget |> Task.attempt (\_ -> NoOp), navigateHome model ]
                 )
 
         ReviewCreate ->
@@ -445,7 +660,7 @@ update msg model =
             else
                 case result of
                     Ok accepted ->
-                        loadSession
+                        openTask
                             { model
                                 | createStatus = CreateAccepted accepted.taskId
                                 , createPrompt = ""
@@ -477,7 +692,7 @@ update msg model =
                 else
                     let
                         ( loaded, command ) =
-                            loadSession { model | createStatus = CreateIdle } taskId
+                            openTask { model | createStatus = CreateIdle } taskId
                     in
                     ( loaded, Cmd.batch [ selectionFocus model, command ] )
 
@@ -1462,7 +1677,7 @@ update msg model =
                             , lookupOpen = False
                             , createStatus = CreateIdle
                           }
-                        , Cmd.batch [ resetDetailScroll, focusRecentTasks ]
+                        , Cmd.batch [ resetDetailScroll, focusRecentTasks, navigateHome model ]
                         )
 
                     _ ->
@@ -1470,7 +1685,7 @@ update msg model =
                             Just summary ->
                                 let
                                     ( loaded, command ) =
-                                        loadSession
+                                        openTask
                                             { model
                                                 | projectFilter = filter
                                                 , createStatus = CreateIdle
@@ -1501,7 +1716,7 @@ update msg model =
                 else
                     let
                         ( loaded, command ) =
-                            loadSession { model | input = taskId, createStatus = CreateIdle } taskId
+                            openTask { model | input = taskId, createStatus = CreateIdle } taskId
                     in
                     ( loaded, Cmd.batch [ selectionFocus model, command ] )
 
@@ -4090,16 +4305,35 @@ attributeRole role =
     Html.Attributes.attribute "role" role
 
 
+subscriptions : Model -> Sub Msg
+subscriptions _ =
+    Sub.batch
+        [ Time.every 5000 (\_ -> Poll)
+        , Browser.Events.onResize (\width _ -> GotViewport width)
+        , Browser.Events.onKeyDown (Decode.map KeyDown (Decode.field "key" Decode.string))
+        ]
+
+
+document : Model -> Browser.Document Msg
+document model =
+    { title =
+        case model.status of
+            Loaded detail ->
+                detail.session.taskId ++ " · inner-loop"
+
+            _ ->
+                "inner-loop"
+    , body = [ view model ]
+    }
+
+
 main : Program () Model Msg
 main =
-    Browser.element
-        { init = init
+    Browser.application
+        { init = initApp
         , update = update
-        , view = view
-        , subscriptions = \_ ->
-            Sub.batch
-                [ Time.every 5000 (\_ -> Poll)
-                , Browser.Events.onResize (\width _ -> GotViewport width)
-                , Browser.Events.onKeyDown (Decode.map KeyDown (Decode.field "key" Decode.string))
-                ]
+        , view = document
+        , subscriptions = subscriptions
+        , onUrlChange = UrlChanged
+        , onUrlRequest = UrlRequested
         }

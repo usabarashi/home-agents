@@ -14,6 +14,7 @@ const taskResumeRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\
 const taskMessageRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/messages$/;
 const taskFilesRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/files$/;
 const taskFileRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/file$/;
+const taskUiRoute = /^\/tasks\/[^/]+$/;
 const taskCreatePath = "/api/v1/tasks";
 const maxCreateBodyBytes = 256 * 1024;
 
@@ -68,19 +69,31 @@ function serveStatic(request, response, root) {
   }
 
   try {
-    const stat = statSync(filePath);
-    if (!stat.isFile()) throw new Error("not a file");
-    response.writeHead(200, {
-      "content-type": mimeTypes.get(extname(filePath)) ?? "application/octet-stream",
-      "cache-control": "no-store",
-    });
-    if (request.method === "HEAD") {
-      response.end();
-    } else {
-      createReadStream(filePath).pipe(response);
-    }
+    serveFile(filePath, request, response);
   } catch {
-    sendText(response, 404, "not found\n");
+    if (taskUiRoute.test(requestPath)) {
+      try {
+        serveFile(resolve(root, "index.html"), request, response);
+      } catch {
+        sendText(response, 404, "not found\n");
+      }
+    } else {
+      sendText(response, 404, "not found\n");
+    }
+  }
+}
+
+function serveFile(filePath, request, response) {
+  const stat = statSync(filePath);
+  if (!stat.isFile()) throw new Error("not a file");
+  response.writeHead(200, {
+    "content-type": mimeTypes.get(extname(filePath)) ?? "application/octet-stream",
+    "cache-control": "no-store",
+  });
+  if (request.method === "HEAD") {
+    response.end();
+  } else {
+    createReadStream(filePath).pipe(response);
   }
 }
 

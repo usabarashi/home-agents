@@ -42,7 +42,7 @@ cd web
 node dev-server.mjs
 ```
 
-Open `http://127.0.0.1:8081/` and select a task or paste a task ID. The dev
+Open `http://127.0.0.1:8081/` and select a task or paste a task ID. A task is also directly addressable at `/tasks/<task-id>`; reload, bookmark, and browser back/forward are supported. The development server serves the Elm shell for `/tasks/<single-segment>` but does not disguise missing static files. The dev
 server serves the static files and proxies the validated routes listed below to
 `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`). Configure it with:
 

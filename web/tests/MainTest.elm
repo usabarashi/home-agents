@@ -10,6 +10,7 @@ import Test exposing (Test, describe, test)
 import Test.Html.Event as Event
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
+import Url
 
 
 sampleSession : Api.SessionInfo
@@ -287,6 +288,8 @@ modelWith detail =
     , refreshRequest = 0
     , refreshing = False
     , refreshError = Nothing
+    , navKey = Nothing
+    , currentPath = "/"
     }
 
 
@@ -3176,6 +3179,133 @@ suite =
                         ]
                         ()
             ]
+        , describe "task URL routing"
+            [ test "loads a task from /tasks/<task-id>" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        url =
+                            Url.fromString "http://localhost/tasks/task-request"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) start)) url
+                    in
+                    case routed of
+                        Just model ->
+                            case model.status of
+                                Main.Loading taskId _ ->
+                                    Expect.equal "task-request" taskId
+
+                                _ ->
+                                    Expect.fail "the task URL did not start loading the task"
+
+                        Nothing ->
+                            Expect.fail "could not build the task URL"
+            , test "shows an error for an invalid task URL" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        url =
+                            Url.fromString "http://localhost/tasks/bad%21id"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) start)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.equal (Main.Failed Api.InvalidTaskId) model.status
+
+                        Nothing ->
+                            Expect.fail "could not build the invalid task URL"
+            , test "protects a dirty file from browser navigation" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        loaded =
+                            { start
+                                | status = Main.Loaded sampleDetail
+                                , currentPath = "/tasks/task-example"
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "new"
+                                , fileBaseline = "old"
+                            }
+
+                        url =
+                            Url.fromString "http://localhost/"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) loaded)) url
+                    in
+                    case routed of
+                        Just model ->
+                            case model.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "the dirty task was replaced"
+
+                        Nothing ->
+                            Expect.fail "could not build the root URL"
+            , test "protects a pending creation from browser navigation" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        pending =
+                            { start | createStatus = Main.CreatePending, createOpen = True }
+
+                        url =
+                            Url.fromString "http://localhost/tasks/task-other"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) pending)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal Main.CreatePending model.createStatus
+                                , \_ -> Expect.equal True model.createOpen
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the task URL"
+
+            , test "returns to the task list at /" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        loaded =
+                            { start | status = Main.Loaded sampleDetail, recentOpen = False }
+
+                        url =
+                            Url.fromString "http://localhost/"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) loaded)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal Main.Idle model.status
+                                , \_ -> Expect.equal True model.recentOpen
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the root URL"
+            ]
+
         , describe "session list"
             [ test "appends the next page and updates the cursor" <|
                 \_ ->
