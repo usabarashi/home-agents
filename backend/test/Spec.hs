@@ -169,6 +169,11 @@ runTests = hspec $ do
         readWorkspaceFile root "pipe" `shouldReturn` Left WorkspaceNotRegular
         readWorkspaceFile root "hard" `shouldReturn` Left WorkspaceNotRegular
 
+    it "rejects a listing over the entry limit" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        mapM_ (\index -> BS.writeFile (root </> show index) BS.empty) [1 .. 501 :: Int]
+        listWorkspace root "" `shouldReturn` Left WorkspaceListingTooLarge
+
     it "rejects non-UTF-8 and oversized files" $
       withSystemTempDirectory "inner-loop-workspace" $ \root -> do
         BS.writeFile (root </> "binary") (BS.pack [0xff, 0xfe])

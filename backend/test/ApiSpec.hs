@@ -340,6 +340,22 @@ spec = describe "HTTP API" $ do
       Left err -> expectationFailure (show err)
       Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
 
+  it "checks the actual nspawn generation before appending an oversized follow-up" $
+    withNspawnResumeApiWithGeneration True (10 ^ 1000) $ \env -> do
+      response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+      StartTaskResponse tid <- decodeBody response
+      waitForTerminal env tid `shouldReturn` "succeeded"
+      let nearLimit = T.replicate 65000 "x"
+      sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= nearLimit])
+      simpleStatus sent `shouldBe` badRequest400
+      errorBody <- decodeBody sent
+      errorCode errorBody `shouldBe` "prompt_too_large"
+      stored <- readTVarIO (envStore env)
+      case getTask tid stored of
+        Left err -> expectationFailure (show err)
+        Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
+      waitForTerminal env tid `shouldReturn` "succeeded"
+
   it "rejects an empty additional instruction" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -374,14 +390,16 @@ spec = describe "HTTP API" $ do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
     waitForTerminal env tid `shouldReturn` "succeeded"
-    writeFile releasePath ""
     first <- newEmptyMVar
     second <- newEmptyMVar
     _ <- forkIO (postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object []) >>= putMVar first)
-    _ <- forkIO (postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("next" :: Text)]) >>= putMVar second)
-    one <- takeMVar first
-    two <- takeMVar second
-    sort (map simpleStatus [one, two]) `shouldBe` [accepted202, conflict409]
+    _ <- forkIO (postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Continue next" :: Text)]) >>= putMVar second)
+    firstResponse <- timeout 5000000 (takeMVar first)
+    secondResponse <- timeout 5000000 (takeMVar second)
+    writeFile releasePath ""
+    case (firstResponse, secondResponse) of
+      (Just one, Just two) -> sort (map simpleStatus [one, two]) `shouldBe` [accepted202, conflict409]
+      _ -> expectationFailure "the concurrent requests did not both complete"
     waitForTerminal env tid `shouldReturn` "succeeded"
     stored <- readTVarIO (envStore env)
     case getTask tid stored of
@@ -772,6 +790,18 @@ spec = describe "HTTP API" $ do
     simpleStatus saved `shouldBe` ok200
     readFile (workspace </> "src" </> "Main.hs") `shouldReturn` "hello changed\n"
 
+
+  it "accepts a bounded file save whose JSON body exceeds 256 KiB" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-large-edit")
+        workspace = envWorkspaceRoot env </> "task-large-edit"
+        original = T.replicate (90 * 1024) "\\"
+        changed = T.replicate (90 * 1024 - 1) "\\" <> "x"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True workspace
+    writeFile (workspace </> "large.txt") (T.unpack original)
+    saved <- putPath env "/v1/tasks/task-large-edit/file" (object ["path" .= ("large.txt" :: Text), "content" .= changed, "expected_content" .= original])
+    simpleStatus saved `shouldBe` ok200
+    readFile (workspace </> "large.txt") `shouldReturn` T.unpack changed
 
   it "keeps a human save in the workspace used by the next instruction" $ withResumeApi $ \env sessionRoot _ _ -> do
     let tid = either (error . show) id (mkTaskId "task-repo")
@@ -1213,7 +1243,10 @@ withNspawnResumeApi :: (AppEnv -> IO a) -> IO a
 withNspawnResumeApi = withNspawnResumeApiWith True
 
 withNspawnResumeApiWith :: Bool -> (AppEnv -> IO a) -> IO a
-withNspawnResumeApiWith supported action =
+withNspawnResumeApiWith supported = withNspawnResumeApiWithGeneration supported 1
+
+withNspawnResumeApiWithGeneration :: Bool -> Integer -> (AppEnv -> IO a) -> IO a
+withNspawnResumeApiWithGeneration supported generation action =
   withSystemTempDirectory "inner-loop-api-nspawn-resume" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
@@ -1228,7 +1261,7 @@ withNspawnResumeApiWith supported action =
             , runnerMaxConcurrency = 1
             , runnerStop = \_ _ -> pure ()
             , runnerResumeSupported = supported
-            , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+            , runnerResumeStatus = Just (\_ -> pure (Right (Just generation)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Right target))
             }

@@ -17,6 +17,7 @@ const taskFileRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/f
 const taskUiRoute = /^\/tasks\/[^/]+$/;
 const taskCreatePath = "/api/v1/tasks";
 const maxCreateBodyBytes = 256 * 1024;
+const maxWorkspaceBodyBytes = 2 * 1024 * 1024;
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -105,7 +106,7 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
       response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows PUT for file saves" } }));
       return;
     }
-    proxyJsonRequest(request, response, apiBase, "PUT", `/v1/tasks/${fileMatch[1]}/file`, createTimeoutMillis);
+    proxyJsonRequest(request, response, apiBase, "PUT", `/v1/tasks/${fileMatch[1]}/file`, createTimeoutMillis, maxWorkspaceBodyBytes);
     return;
   }
   if (request.method === "POST") {
@@ -208,7 +209,7 @@ function isSameOrigin(request) {
   return typeof origin === "string" && typeof host === "string" && origin === `http://${host.toLowerCase()}`;
 }
 
-function proxyJsonRequest(request, response, apiBase, method, upstreamPath, createTimeoutMillis) {
+function proxyJsonRequest(request, response, apiBase, method, upstreamPath, createTimeoutMillis, maxBodyBytes = maxCreateBodyBytes) {
   if (!isSameOrigin(request)) {
     sendJson(response, 403, { error: { code: "invalid_origin", message: "the request requires a same-origin Origin" } });
     request.resume();
@@ -226,7 +227,7 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
     request.resume();
     return;
   }
-  if (Number(contentLength) > maxCreateBodyBytes) {
+  if (Number(contentLength) > maxBodyBytes) {
     sendJson(response, 413, { error: { code: "body_too_large", message: "task creation body is too large" } });
     request.resume();
     return;
@@ -245,7 +246,7 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
   request.on("data", (chunk) => {
     if (settled) return;
     received += chunk.length;
-    if (received > maxCreateBodyBytes) {
+    if (received > maxBodyBytes) {
       reject(413, "body_too_large", "task creation body is too large");
       return;
     }

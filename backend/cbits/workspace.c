@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +30,17 @@ char *inner_loop_list_dir(int fd, size_t *out_len, size_t max_entries, int *over
 
   struct dirent *entry;
   size_t count = 0;
-  while ((entry = readdir(dir)) != NULL) {
+  for (;;) {
+    errno = 0;
+    entry = readdir(dir);
+    if (entry == NULL) {
+      if (errno != 0) {
+        free(buffer);
+        closedir(dir);
+        return NULL;
+      }
+      break;
+    }
     const char *name = entry->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
       continue;

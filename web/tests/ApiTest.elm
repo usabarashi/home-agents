@@ -308,6 +308,43 @@ resumeSuite =
                 Api.handleResumeResponse (Http.BadStatus_ (metadata 501) "{}")
                     |> isResumeUnavailable
                     |> Expect.equal True
+        , test "maps a model override rejection to a default-model error" <|
+            \_ ->
+                Api.handleInstructionResponse
+                    (Http.BadStatus_
+                        (metadata 409)
+                        "{\"error\":{\"code\":\"model_override_unavailable\",\"message\":\"model override is not supported by this runner\"}}"
+                    )
+                    |> isModelOverrideUnavailable
+                    |> Expect.equal True
+        , test "preserves invalid instruction details instead of reporting an invalid task ID" <|
+            \_ ->
+                case
+                    Api.handleInstructionResponse
+                        (Http.BadStatus_
+                            (metadata 400)
+                            "{\"error\":{\"code\":\"invalid_request\",\"message\":\"invalid model\"}}"
+                        )
+                of
+                    Err (Api.InstructionRejected detail) ->
+                        Expect.equal "The instruction was rejected: invalid model" detail
+
+                    _ ->
+                        Expect.fail "expected an instruction rejection"
+        , test "maps an oversized instruction to a rejection" <|
+            \_ ->
+                case
+                    Api.handleInstructionResponse
+                        (Http.BadStatus_
+                            (metadata 400)
+                            "{\"error\":{\"code\":\"prompt_too_large\",\"message\":\"prompt is too large for the nspawn helper\"}}"
+                        )
+                of
+                    Err (Api.InstructionRejected _) ->
+                        Expect.pass
+
+                    _ ->
+                        Expect.fail "expected an instruction rejection"
         ]
 
 
@@ -452,6 +489,16 @@ isResumeUnavailable : Result Api.Error a -> Bool
 isResumeUnavailable result =
     case result of
         Err Api.ResumeUnavailable ->
+            True
+
+        _ ->
+            False
+
+
+isModelOverrideUnavailable : Result Api.Error a -> Bool
+isModelOverrideUnavailable result =
+    case result of
+        Err Api.ModelOverrideUnavailable ->
             True
 
         _ ->

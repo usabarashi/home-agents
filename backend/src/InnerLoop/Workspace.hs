@@ -32,7 +32,7 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import System.FilePath (isAbsolute, splitDirectories, (</>))
-import System.IO (hClose, hFlush)
+import System.IO (Handle, hClose, hFlush)
 import System.Posix.Files (FileStatus, fileMode, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount, setFdMode)
 import System.Posix.IO
   ( OpenFileFlags (..)
@@ -251,12 +251,26 @@ readFileAt parent name rawPath = do
           if fileSize status > fromIntegral maxWorkspaceFileBytes
             then closeFd fd >> pure (Left WorkspaceTooLarge)
             else bracket (fdToHandle fd) hClose $ \handle -> do
-              bytes <- BS.hGetContents handle
-              case TE.decodeUtf8' bytes of
-                Left _ -> pure (Left WorkspaceNotText)
-                Right content
-                  | T.any (== '\NUL') content -> pure (Left WorkspaceNotText)
-                  | otherwise -> pure (Right (WorkspaceFile rawPath content (BS.length bytes)))
+              bytes <- readBounded handle (maxWorkspaceFileBytes + 1)
+              if BS.length bytes > maxWorkspaceFileBytes
+                then pure (Left WorkspaceTooLarge)
+                else case TE.decodeUtf8' bytes of
+                  Left _ -> pure (Left WorkspaceNotText)
+                  Right content
+                    | T.any (== '\NUL') content -> pure (Left WorkspaceNotText)
+                    | otherwise -> pure (Right (WorkspaceFile rawPath content (BS.length bytes)))
+
+
+readBounded :: Handle -> Int -> IO BS.ByteString
+readBounded handle limit = go 0 []
+  where
+    go total chunks
+      | total >= limit = pure (BS.concat (reverse chunks))
+      | otherwise = do
+          chunk <- BS.hGet handle (limit - total)
+          if BS.null chunk
+            then pure (BS.concat (reverse chunks))
+            else go (total + BS.length chunk) (chunk : chunks)
 
 saveFileAt :: Fd -> FilePath -> Text -> BS.ByteString -> BS.ByteString -> IO (Either WorkspaceError WorkspaceFile)
 saveFileAt parent name rawPath expected bytes = do
@@ -355,7 +369,7 @@ listEntries fd parentPath = do
                     then pure [WorkspaceEntry nameText relative WorkspaceFileEntry (Just (fromIntegral (fileSize status)))]
                     else pure []
       if length entries > maxWorkspaceEntries
-        then pure (Left (WorkspaceTooLarge))
+        then pure (Left WorkspaceListingTooLarge)
         else pure (Right (sortOn (T.toLower . workspaceEntryName) entries))
 
 

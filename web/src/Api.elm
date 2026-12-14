@@ -40,6 +40,7 @@ module Api exposing
     , handleCancelResponse
     , handleLogsResponse
     , handleResumeResponse
+    , handleInstructionResponse
     , handleResponse
     , handleStartTaskResponse
     , handleSessionsResponse
@@ -210,6 +211,8 @@ type Error
     | TaskNotResumable
     | ResumeUnavailable
     | InvalidTaskRequest
+    | InstructionRejected String
+    | ModelOverrideUnavailable
     | BackendError Int
     | BackendUnavailable
     | InvalidResponse
@@ -311,7 +314,7 @@ sendInstruction taskId prompt model toMsg =
                         :: optionalField "model" model
                     )
                 )
-        , expect = Http.expectStringResponse toMsg handleResumeResponse
+        , expect = Http.expectStringResponse toMsg handleInstructionResponse
         }
 
 
@@ -454,6 +457,68 @@ handleCancelResponse =
 handleResumeResponse : Http.Response String -> Result Error ResumeTask
 handleResumeResponse =
     responseResult errorForResumeStatus decodeResumeTask
+
+
+handleInstructionResponse : Http.Response String -> Result Error ResumeTask
+handleInstructionResponse response =
+    case response of
+        Http.BadUrl_ _ ->
+            Err InvalidResponse
+
+        Http.Timeout_ ->
+            Err BackendUnavailable
+
+        Http.NetworkError_ ->
+            Err BackendUnavailable
+
+        Http.BadStatus_ metadata body ->
+            Err (instructionErrorForStatus metadata.statusCode body)
+
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString decodeResumeTask body
+                |> Result.mapError (always InvalidResponse)
+
+
+instructionErrorForStatus : Int -> String -> Error
+instructionErrorForStatus status body =
+    let
+        code =
+            errorFieldFromBody "code" body
+
+        detail =
+            errorFieldFromBody "message" body
+    in
+    if status == 409 && code == "model_override_unavailable" then
+        ModelOverrideUnavailable
+
+    else if status == 400 && code == "invalid_request" then
+        InstructionRejected
+            (if String.isEmpty detail then
+                "The instruction was rejected."
+
+             else
+                "The instruction was rejected: " ++ detail
+            )
+
+    else if status == 400 && code == "prompt_too_large" then
+        InstructionRejected
+            (if String.isEmpty detail then
+                "The instruction is too large for this runner."
+
+             else
+                "The instruction was rejected: " ++ detail
+            )
+
+    else
+        errorForResumeStatus status
+
+
+errorFieldFromBody : String -> String -> String
+errorFieldFromBody field body =
+    Decode.decodeString
+        (Decode.field "error" (Decode.field field Decode.string))
+        body
+        |> Result.withDefault ""
 
 
 handleSessionsResponse : Http.Response String -> Result Error SessionsPage
@@ -809,6 +874,12 @@ errorMessage error =
 
         InvalidTaskRequest ->
             "The task request was rejected. Check the prompt, repository, model, and resources."
+
+        InstructionRejected detail ->
+            detail
+
+        ModelOverrideUnavailable ->
+            "This runner does not support model overrides. Select the default model and try again."
 
         BackendError status ->
             "The API returned HTTP " ++ String.fromInt status ++ "."

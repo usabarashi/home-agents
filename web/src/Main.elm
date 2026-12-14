@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, encodeDraftForSave, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
 
 import Api
 import Browser
@@ -246,6 +246,7 @@ type Msg
     | LoadWorkspaceFile String
     | GotWorkspaceFile Int String String (Result Api.Error Api.WorkspaceFile)
     | FileContentChanged String
+    | DiscardFileDraft
     | SaveFile
     | GotSaveFile Int String (Result Api.Error Api.SaveFile)
     | RefreshSession
@@ -605,7 +606,7 @@ update msg model =
                 )
 
         ShowLookup ->
-            if model.createStatus == CreatePending || fileDirty model then
+            if model.createStatus == CreatePending || fileDirty model || instructionInFlight model then
                 ( model, Cmd.none )
 
             else
@@ -685,7 +686,7 @@ update msg model =
                             ( { model | createStatus = CreateFailed error }, Cmd.none )
 
         Load ->
-            if model.createStatus == CreatePending then
+            if model.createStatus == CreatePending || instructionInFlight model then
                 ( model, Cmd.none )
 
             else
@@ -931,6 +932,9 @@ update msg model =
                                         if append then
                                             mergeLogs model.logs page.entries
 
+                                        else if List.isEmpty page.entries then
+                                            model.logs
+
                                         else
                                             page.entries
                                     , logCursor = page.nextCursor
@@ -942,8 +946,16 @@ update msg model =
                                         else
                                             model.logsAutoRemaining
                                 }
+                            consumeForceScroll =
+                                updated.forceLogScroll && not (List.isEmpty page.entries)
+                            finalModel =
+                                if consumeForceScroll then
+                                    { updated | forceLogScroll = False }
+
+                                else
+                                    updated
                             scrollMode =
-                                if not append || updated.forceLogScroll then
+                                if not append || consumeForceScroll then
                                     ScrollForce
 
                                 else
@@ -956,11 +968,11 @@ update msg model =
                                 else
                                     scrollConversation scrollMode
                         in
-                        if updated.logsAutoRemaining > 0 && not (List.isEmpty page.entries) && page.nextCursor /= model.logCursor then
+                        if finalModel.logsAutoRemaining > 0 && not (List.isEmpty page.entries) && page.nextCursor /= model.logCursor then
                             let
                                 ( nextModel, nextCommand ) =
                                     loadLogs
-                                        { updated | logsAutoRemaining = updated.logsAutoRemaining - 1 }
+                                        { finalModel | logsAutoRemaining = finalModel.logsAutoRemaining - 1 }
                                         taskId
                                         (Just page.nextCursor)
                                         True
@@ -968,7 +980,7 @@ update msg model =
                             ( nextModel, Cmd.batch [ scrollCommand, nextCommand ] )
 
                         else
-                            ( { updated | logsAutoRemaining = 0 }, scrollCommand )
+                            ( { finalModel | logsAutoRemaining = 0 }, scrollCommand )
 
                     Err error ->
                         ( { model | logsStatus = LogsFailed error, logsAutoRemaining = 0 }, Cmd.none )
@@ -1116,15 +1128,15 @@ update msg model =
                             ( Loaded detail, Ok response ) ->
                                 if detail.session.taskId == taskId && response.taskId == taskId then
                                     let
-                                        attemptChanged =
-                                            response.attemptId /= baseline
-
                                         updated =
                                             if currentAttemptId detail == Just baseline then
                                                 applyResumeResponse detail response
 
                                             else
                                                 detail
+
+                                        attemptChanged =
+                                            currentAttemptId detail /= currentAttemptId updated
                                         base =
                                             { updatedModel
                                                 | status = Loaded updated
@@ -1493,10 +1505,21 @@ update msg model =
                 , Cmd.none
                 )
 
+        DiscardFileDraft ->
+            ( { model
+                | selectedFilePath = Nothing
+                , fileContent = ""
+                , fileBaseline = ""
+                , fileStatus = FileIdle
+                , fileRequest = model.fileRequest + 1
+              }
+            , Cmd.none
+            )
+
         SaveFile ->
             case ( model.status, model.selectedFilePath ) of
                 ( Loaded detail, Just path ) ->
-                    if fileDirty model && not (fileSaving model) && detail.session.repository /= Nothing then
+                    if fileDirty model && model.workspaceStatus == WorkspaceReady && model.workspaceTaskId == Just detail.session.taskId && not (fileSaving model) && detail.session.repository /= Nothing then
                         let
                             taskId =
                                 detail.session.taskId
@@ -1514,7 +1537,7 @@ update msg model =
                         , Api.saveWorkspaceFile
                             taskId
                             { path = path
-                            , content = snapshot
+                            , content = encodeDraftForSave model.fileBaseline snapshot
                             , expectedContent = model.fileBaseline
                             }
                             (GotSaveFile requestId taskId)
@@ -1539,8 +1562,21 @@ update msg model =
                         else
                             case result of
                                 Ok _ ->
+                                    let
+                                        savedContent =
+                                            encodeDraftForSave model.fileBaseline snapshot
+
+                                        editedDuringSave =
+                                            model.fileContent /= snapshot
+                                    in
                                     ( { model
-                                        | fileBaseline = snapshot
+                                        | fileBaseline = savedContent
+                                        , fileContent =
+                                            if editedDuringSave then
+                                                model.fileContent
+
+                                            else
+                                                savedContent
                                         , fileStatus = FileSaved
                                       }
                                     , Cmd.none
@@ -1610,16 +1646,23 @@ update msg model =
                             case result of
                                 Ok refreshed ->
                                     let
+                                        retainedDetail =
+                                            if refreshed == detail then
+                                                detail
+
+                                            else
+                                                refreshed
+
                                         resetCancel =
-                                            currentAttemptId detail /= currentAttemptId refreshed
+                                            currentAttemptId detail /= currentAttemptId retainedDetail
 
                                         becameTerminal =
-                                            not (resumable detail.session.state) && resumable refreshed.session.state
+                                            not (resumable detail.session.state) && resumable retainedDetail.session.state
                                     in
                                     let
                                         base =
                                             { model
-                                                | status = Loaded refreshed
+                                                | status = Loaded retainedDetail
                                                 , forceLogScroll =
                                                     if becameTerminal then
                                                         True
@@ -1627,12 +1670,12 @@ update msg model =
                                                     else
                                                         model.forceLogScroll
                                                 , resumeStatuses =
-                                                    Dict.update taskId (Maybe.map (reconcileResume refreshed)) model.resumeStatuses
+                                                    Dict.update taskId (Maybe.map (reconcileResume retainedDetail)) model.resumeStatuses
                                                 , instructionStatus =
-                                                    reconcileInstruction refreshed model.instructionStatus
+                                                    reconcileInstruction retainedDetail model.instructionStatus
                                                 , refreshing = False
                                                 , refreshError = Nothing
-                                                , sessions = syncSummary refreshed model.sessions
+                                                , sessions = syncSummary retainedDetail model.sessions
                                             }
 
                                         updatedModel =
@@ -1932,7 +1975,75 @@ projectFilters sessions =
 
 fileDirty : Model -> Bool
 fileDirty model =
-    model.selectedFilePath /= Nothing && model.fileContent /= model.fileBaseline
+    case model.selectedFilePath of
+        Nothing ->
+            False
+
+        Just _ ->
+            if model.fileContent == model.fileBaseline then
+                False
+
+            else if hasMixedLineEndings model.fileBaseline then
+                True
+
+            else
+                encodeDraftForSave model.fileBaseline model.fileContent /= model.fileBaseline
+
+
+type LineEndingStyle
+    = UnixLineEndings
+    | WindowsLineEndings
+    | MixedLineEndings
+
+
+hasMixedLineEndings : String -> Bool
+hasMixedLineEndings value =
+    lineEndingStyle value == MixedLineEndings
+
+
+lineEndingStyle : String -> LineEndingStyle
+lineEndingStyle value =
+    let
+        crlf =
+            occurrenceCount "\r\n" value
+
+        lf =
+            occurrenceCount "\n" value
+
+        cr =
+            occurrenceCount "\r" value
+    in
+    if crlf > 0 && lf == crlf && cr == crlf then
+        WindowsLineEndings
+
+    else if cr == 0 then
+        UnixLineEndings
+
+    else
+        MixedLineEndings
+
+
+occurrenceCount : String -> String -> Int
+occurrenceCount needle haystack =
+    max 0 (List.length (String.split needle haystack) - 1)
+
+
+normalizeNewlines : String -> String
+normalizeNewlines value =
+    String.replace "\r" "\n" (String.replace "\r\n" "\n" value)
+
+
+encodeDraftForSave : String -> String -> String
+encodeDraftForSave baseline draft =
+    case lineEndingStyle baseline of
+        WindowsLineEndings ->
+            String.join "\r\n" (String.split "\n" (normalizeNewlines draft))
+
+        UnixLineEndings ->
+            normalizeNewlines draft
+
+        MixedLineEndings ->
+            normalizeNewlines draft
 
 
 resetAttemptScopedState : Model -> Model
@@ -1944,6 +2055,7 @@ resetAttemptScopedState model =
     { model
         | cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
+        , forceLogScroll = False
         , workspaceStatus = WorkspaceIdle
         , workspaceEntries = []
         , workspaceTaskId = Nothing
@@ -2208,17 +2320,8 @@ reconcileInstruction detail status =
             else
                 status
 
-        InstructionUnknown baseline ->
-            case currentAttemptId detail of
-                Just attemptId ->
-                    if attemptId /= baseline then
-                        InstructionIdle
-
-                    else
-                        status
-
-                Nothing ->
-                    status
+        InstructionUnknown _ ->
+            status
 
         _ ->
             status
@@ -2352,8 +2455,20 @@ loadLogs model taskId since append =
 
 mergeLogs : List Api.LogEntry -> List Api.LogEntry -> List Api.LogEntry
 mergeLogs existing incoming =
-    List.foldl (\entry index -> Dict.insert entry.seq entry index) Dict.empty (existing ++ incoming)
-        |> Dict.values
+    if List.isEmpty incoming then
+        existing
+
+    else
+        let
+            merged =
+                List.foldl (\entry index -> Dict.insert entry.seq entry index) Dict.empty (existing ++ incoming)
+                    |> Dict.values
+        in
+        if merged == existing then
+            existing
+
+        else
+            merged
 
 
 logsPollable : LogsStatus -> Bool
@@ -3540,6 +3655,9 @@ viewFiles model detail =
     if detail.session.repository == Nothing then
         p [ class "hint" ] [ text "Direct editing is available only for tasks with a repository workspace." ]
 
+    else if fileDirty model && (not (resumable detail.session.state) || model.workspaceStatus /= WorkspaceReady || not (fileEditable model)) then
+        viewDraftRecovery model detail
+
     else if not (resumable detail.session.state) then
         p [ class "hint" ] [ text "Files can be edited after the task finishes." ]
 
@@ -3578,6 +3696,54 @@ viewFiles model detail =
                         ul [ class "file-list" ] (List.map (viewWorkspaceEntry model) model.workspaceEntries)
                     , viewFileEditor model
                     ]
+
+
+viewDraftRecovery : Model -> Api.SessionDetail -> Html Msg
+viewDraftRecovery model detail =
+    let
+        terminal =
+            resumable detail.session.state
+    in
+    div [ class "file-editor draft-recovery" ]
+        [ div [ class "file-editor-heading" ]
+            [ strong [] [ text (Maybe.withDefault "" model.selectedFilePath) ]
+            , span [ class "file-dirty" ] [ text "unsaved draft" ]
+            ]
+        , p [ class "hint" ]
+            [ text
+                (if terminal then
+                    "The workspace listing is unavailable. Your draft is preserved; copy it or load the files again."
+
+                 else
+                    "The task is not editable right now. Your draft is preserved; copy it or discard it."
+                )
+            ]
+        , case model.workspaceStatus of
+            WorkspaceFailed error ->
+                div [ class "error", attributeRole "alert" ]
+                    [ strong [] [ text "Cannot load files" ]
+                    , p [] [ text (Api.errorMessage error) ]
+                    ]
+
+            _ ->
+                text ""
+        , textarea
+            [ id "file-draft-recovery"
+            , rows 12
+            , value model.fileContent
+            , attribute "readonly" "readonly"
+            , spellcheck False
+            ]
+            []
+        , div [ class "actions" ]
+            [ if terminal then
+                button [ class "secondary", onClick LoadWorkspace ] [ text "Load files" ]
+
+              else
+                text ""
+            , button [ class "danger", onClick DiscardFileDraft ] [ text "Discard draft" ]
+            ]
+        ]
 
 
 viewWorkspaceEntry : Model -> Api.WorkspaceEntry -> Html Msg
@@ -3637,6 +3803,11 @@ viewFileEditor model =
 
                     _ ->
                         text ""
+                , if editable && hasMixedLineEndings model.fileBaseline then
+                    p [ class "hint" ] [ text "This file has mixed line endings. Saving normalizes them to LF." ]
+
+                  else
+                    text ""
                 , if editable then
                     textarea
                         [ id "file-editor"
@@ -3653,6 +3824,11 @@ viewFileEditor model =
                 , div [ class "actions" ]
                     [ button [ onClick SaveFile, disabled (not editable || not (fileDirty model) || fileSaving model) ] [ text (if fileSaving model then "Saving..." else "Save file") ]
                     , button [ class "secondary", onClick (LoadWorkspaceFile path), disabled (fileSaving model) ] [ text (if fileDirty model then "Reload (discard changes)" else "Reload") ]
+                    , if fileDirty model then
+                        button [ class "secondary", onClick DiscardFileDraft, disabled (fileSaving model) ] [ text "Discard draft" ]
+
+                      else
+                        text ""
                     ]
                 , case model.fileStatus of
                     FileSaved ->
@@ -4058,21 +4234,37 @@ chatTextPartDecoder =
 
 toolStartDecoder : Decode.Decoder ChatLogEvent
 toolStartDecoder =
-    Decode.map3
-        (\toolId toolName args -> ChatLogToolStart toolId toolName (toolSummary toolName args))
-        (Decode.field "toolCallId" Decode.string)
-        (Decode.field "toolName" Decode.string)
-        (Decode.field "args" Decode.value)
+    Decode.field "type" Decode.string
+        |> Decode.andThen
+            (\kind ->
+                if kind == "tool_execution_start" then
+                    Decode.map3
+                        (\toolId toolName args -> ChatLogToolStart toolId toolName (toolSummary toolName args))
+                        (Decode.field "toolCallId" Decode.string)
+                        (Decode.field "toolName" Decode.string)
+                        (Decode.field "args" Decode.value)
+
+                else
+                    Decode.fail "not a tool start"
+            )
 
 
 toolEndDecoder : Decode.Decoder ChatLogEvent
 toolEndDecoder =
-    Decode.map4
-        (\toolId toolName isError result -> ChatLogToolEnd toolId toolName isError result)
-        (Decode.field "toolCallId" Decode.string)
-        (Decode.field "toolName" Decode.string)
-        (Decode.field "isError" Decode.bool)
-        (Decode.field "result" toolResultDecoder)
+    Decode.field "type" Decode.string
+        |> Decode.andThen
+            (\kind ->
+                if kind == "tool_execution_end" then
+                    Decode.map4
+                        (\toolId toolName isError result -> ChatLogToolEnd toolId toolName isError result)
+                        (Decode.field "toolCallId" Decode.string)
+                        (Decode.field "toolName" Decode.string)
+                        (Decode.field "isError" Decode.bool)
+                        (Decode.field "result" toolResultDecoder)
+
+                else
+                    Decode.fail "not a tool end"
+            )
 
 
 toolResultDecoder : Decode.Decoder String

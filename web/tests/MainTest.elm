@@ -748,6 +748,9 @@ suite =
 
                         ( refreshed, _ ) =
                             Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) dirty
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile refreshed
                     in
                     Expect.all
                         [ \_ -> Expect.equal "draft" refreshed.fileContent
@@ -755,6 +758,8 @@ suite =
                         , \_ -> Expect.equal (Just "README.md") refreshed.selectedFilePath
                         , \_ -> Expect.equal Main.FileIdle refreshed.fileStatus
                         , \_ -> Expect.equal Main.WorkspaceIdle refreshed.workspaceStatus
+                        , \_ -> Expect.equal refreshed.fileRequest afterSave.fileRequest
+                        , \_ -> Expect.equal Main.FileIdle afterSave.fileStatus
                         ]
                         ()
             , test "does not dismiss a pending instruction as unknown" <|
@@ -774,6 +779,97 @@ suite =
                     in
                     Expect.equal (Main.InstructionPending "attempt-two") dismissed.instructionStatus
 
+            , test "keeps a pending instruction guard across lookup and an invalid task ID" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( looked, _ ) =
+                            Main.update Main.ShowLookup pending
+
+                        ( typed, _ ) =
+                            Main.update (Main.InputChanged "//invalid") looked
+
+                        ( loaded, _ ) =
+                            Main.update Main.Load typed
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") loaded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False looked.lookupOpen
+                        , \_ ->
+                            case loaded.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "the invalid load replaced the task detail"
+                        , \_ -> Expect.equal (Main.InstructionPending "attempt-two") loaded.instructionStatus
+                        , \_ -> Expect.equal "next" loaded.instructionDraft
+                        , \_ ->
+                            case selected.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "task switching was not blocked"
+                        ]
+                        ()
+            , test "keeps an unknown instruction guard across lookup and an invalid task ID" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        unknown =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionUnknown "attempt-two"
+                            }
+
+                        ( looked, _ ) =
+                            Main.update Main.ShowLookup unknown
+
+                        ( typed, _ ) =
+                            Main.update (Main.InputChanged "//invalid") looked
+
+                        ( loaded, _ ) =
+                            Main.update Main.Load typed
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") loaded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False looked.lookupOpen
+                        , \_ ->
+                            case loaded.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "the invalid load replaced the task detail"
+                        , \_ -> Expect.equal (Main.InstructionUnknown "attempt-two") loaded.instructionStatus
+                        , \_ -> Expect.equal "next" loaded.instructionDraft
+                        , \_ ->
+                            case selected.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "task switching was not blocked"
+                        , \_ -> Expect.equal (Main.InstructionUnknown "attempt-two") selected.instructionStatus
+                        ]
+                        ()
             , test "does not clear a saving state when a workspace listing arrives" <|
                 \_ ->
                     let
@@ -877,6 +973,152 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal "next" failed.fileContent
                         , \_ -> Expect.equal (Main.FileSaveFailed Api.FileConflict) failed.fileStatus
+                        ]
+                        ()
+            , test "preserves CRLF when saving a uniformly CRLF file" <|
+                \_ ->
+                    Expect.all
+                        [ \_ -> Expect.equal "A\r\nb\r\n" (Main.encodeDraftForSave "a\r\nb\r\n" "A\nb\n")
+                        , \_ -> Expect.equal "A\nb\n" (Main.encodeDraftForSave "a\nb\n" "A\nb\n")
+                        , \_ -> Expect.equal "A\nb\n" (Main.encodeDraftForSave "a\r\nb\n" "A\nb\n")
+                        ]
+                        ()
+            , test "does not mark an unchanged CRLF file dirty" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "a\r\nb\r\n"
+                                , fileBaseline = "a\r\nb\r\n"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal model.fileRequest afterSave.fileRequest
+                        , \_ -> Expect.equal Main.FileReady afterSave.fileStatus
+                        ]
+                        ()
+            , test "marks mixed-ending files explicitly when saving" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "A\nb\n"
+                                , fileBaseline = "a\r\nb\n"
+                                , fileStatus = Main.FileReady
+                            }
+                    in
+                    Query.fromHtml (Main.view model)
+                        |> Query.has [ Selector.text "This file has mixed line endings. Saving normalizes them to LF." ]
+            , test "shows a retained draft when the workspace listing is unavailable" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceFailed Api.BackendUnavailable
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileIdle
+                            }
+
+                        page =
+                            Query.fromHtml (Main.view model)
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.find [ Selector.id "file-draft-recovery" ]
+                                |> Query.has [ Selector.attribute (Attributes.value "draft") ]
+                        , \_ -> page |> Query.has [ Selector.text "Discard draft" ]
+                        ]
+                        ()
+            , test "shows a retained draft when the task is interrupted" <|
+                \_ ->
+                    let
+                        interruptedAttempt =
+                            sampleAttempt "attempt-one"
+
+                        detail =
+                            { sampleDetail
+                                | session = { sampleSession | state = "interrupted", repository = Just "demo" }
+                                , attempts = [ { interruptedAttempt | state = "interrupted" } ]
+                            }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileIdle
+                            }
+                    in
+                    Query.fromHtml (Main.view model)
+                        |> Query.find [ Selector.id "file-draft-recovery" ]
+                        |> Query.has [ Selector.attribute (Attributes.value "draft") ]
+            , test "discards a retained draft and allows navigation" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceFailed Api.BackendUnavailable
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileIdle
+                            }
+
+                        ( discarded, _ ) =
+                            Main.update Main.DiscardFileDraft model
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") discarded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Nothing discarded.selectedFilePath
+                        , \_ -> Expect.equal "" discarded.fileContent
+                        , \_ ->
+                            case selected.status of
+                                Main.Loading "task-other" _ ->
+                                    Expect.pass
+
+                                _ ->
+                                    Expect.fail "navigation stayed blocked"
                         ]
                         ()
             ]
@@ -1021,6 +1263,46 @@ suite =
                         , \_ -> page |> Query.has [ Selector.text "git status --short" ]
                         ]
                         ()
+            , test "ignores tool_execution_update records when building tool cards" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_start","toolCallId":"call-1","toolName":"bash","args":{"command":"git status"}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:02Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_update","toolCallId":"call-1","toolName":"bash","args":{"command":"git status"}}"""
+                              }
+                            , { seq = 3
+                              , ts = "2026-01-01T00:00:03Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"clean"}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.findAll [ Selector.class "chat-tool" ]
+                        |> Query.count (Expect.equal 1)
             , test "does not duplicate a turn_end copy of an assistant message" <|
                 \_ ->
                     let
@@ -2223,6 +2505,59 @@ suite =
                         , \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor acknowledged "task-example")
                         ]
                         ()
+            , test "does not reset a newer attempt's workspace on a late resume acknowledgement" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith resumedThree
+
+                        model =
+                            { base
+                                | resumeTokens = Dict.fromList [ ( "task-example", 1 ) ]
+                                , resumeStatuses = Dict.fromList [ ( "task-example", Main.ResumePending "attempt-two" ) ]
+                                , workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "edited"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( acknowledged, _ ) =
+                            Main.update
+                                (Main.GotResume 1 "task-example" (Ok { resumeAcknowledgement | attemptId = "attempt-two" }))
+                                model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.WorkspaceReady acknowledged.workspaceStatus
+                        , \_ -> Expect.equal "edited" acknowledged.fileContent
+                        , \_ -> Expect.equal Main.FileReady acknowledged.fileStatus
+                        , \_ ->
+                            case acknowledged.status of
+                                Main.Loaded detail ->
+                                    Expect.equal (Just "attempt-three") (Api.currentAttempt detail |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        ]
+                        ()
+            , test "keeps the instruction unknown warning when another attempt appears" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | refreshRequest = 1
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionUnknown "attempt-two"
+                            }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) model
+                    in
+                    Expect.equal (Main.InstructionUnknown "attempt-two") refreshed.instructionStatus
             , test "resets cancellation tracking when resume adds an attempt" <|
                 \_ ->
                     let
@@ -3144,6 +3479,26 @@ suite =
                         , \_ -> Expect.equal Main.LogsReady loadedMore.logsStatus
                         ]
                         ()
+            , test "consumes the forced scroll flag after one nonempty log page" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logs = [ sampleLog 1 "first" ]
+                                , logCursor = "1"
+                                , logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsReady
+                                , forceLogScroll = True
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" True (Ok (sampleLogsPage [ sampleLog 2 "second" ] "2"))) model
+                    in
+                    Expect.equal False loaded.forceLogScroll
             , test "keeps newer-log loading available after an empty page" <|
                 \_ ->
                     let

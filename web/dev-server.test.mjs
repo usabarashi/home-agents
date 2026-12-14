@@ -777,6 +777,35 @@ test("forwards a same-origin workspace file save", async () => {
   });
 });
 
+test("forwards a bounded workspace file save whose escaped JSON exceeds 256 KiB", async () => {
+  const before = upstreamRequests.length;
+  const content = "\\".repeat(90 * 1024);
+  const expected = "\\".repeat(90 * 1024);
+  const body = JSON.stringify({ path: "src/Main.elm", content, expected_content: expected });
+  assert.ok(Buffer.byteLength(body) > 256 * 1024);
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
+    method: "PUT",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body,
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.equal(upstreamRequests[before].body.content.length, 90 * 1024);
+});
+
+test("rejects an oversized workspace file save body", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
+    method: "PUT",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify({ path: "src/Main.elm", content: "x".repeat(2 * 1024 * 1024), expected_content: "" }),
+  });
+
+  assert.equal(response.status, 413);
+  assert.equal(upstreamRequests.length, before);
+});
+
 test("rejects a workspace file save without a matching loopback Origin", async () => {
   const before = upstreamRequests.length;
   const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
