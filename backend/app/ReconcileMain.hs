@@ -44,6 +44,8 @@ parseOptions database logRoot = go Nothing Nothing Nothing Nothing Nothing Nothi
         (_, _, Nothing, _) -> Left "--task is required"
         (_, _, _, Nothing) -> Left "--attempt is required"
         (Just databasePath, Just logRootPath, Just taskId, Just attemptId)
+          | null databasePath -> Left "--database must not be empty"
+          | null logRootPath -> Left "--log-root must not be empty"
           | not apply -> Right (Options databasePath logRootPath taskId attemptId reason apply)
           | otherwise -> case reason of
               Nothing -> Left "--reason is required with --apply"

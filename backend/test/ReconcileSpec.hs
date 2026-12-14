@@ -117,6 +117,46 @@ main = hspec $ do
         againErr `shouldContain` "not a retained pending resume"
 
 
+
+    it "rejects empty path arguments before changing the task" $
+      withSystemTempDirectory "inner-loop-reconcile-empty-path" $ \root -> do
+        let database = root </> "metadata.db"
+            taskId = either (error . show) id (mkTaskId "task-1")
+            attemptId = either (error . show) id (mkAttemptId "attempt-1")
+        seeded <- seedPending database taskId attemptId
+        seeded `shouldBe` Right ()
+        (logCode, _, logErr) <-
+          run
+            [ "--database", database
+            , "--log-root", ""
+            , "--task", "task-1"
+            , "--attempt", "attempt-1"
+            , "--reason", "verified old unit inactive"
+            , "--apply"
+            , "--confirm", "task-1"
+            ]
+        logCode `shouldBe` ExitFailure 2
+        logErr `shouldContain` "--log-root must not be empty"
+        (dbCode, _, dbErr) <-
+          run
+            [ "--database", ""
+            , "--log-root", (root </> "logs")
+            , "--task", "task-1"
+            , "--attempt", "attempt-1"
+            , "--reason", "verified old unit inactive"
+            , "--apply"
+            , "--confirm", "task-1"
+            ]
+        dbCode `shouldBe` ExitFailure 2
+        dbErr `shouldContain` "--database must not be empty"
+        reopened <- either (error . show) pure =<< openPersistence database
+        loaded <- either (error . show) pure =<< loadPersistedStore reopened
+        case getTask taskId loaded of
+          Left errValue -> expectationFailure (show errValue)
+          Right taskValue -> do
+            attemptState (currentAttempt taskValue) `shouldBe` Queued
+            attemptStep (currentAttempt taskValue) `shouldBe` Just resumeLaunchStep
+        closePersistence reopened
 seedPending :: FilePath -> TaskId -> AttemptId -> IO (Either String ())
 seedPending database taskId attemptId = do
   opened <- openPersistence database
@@ -129,6 +169,7 @@ seedPending database taskId attemptId = do
       result <- persistTask persistence pendingTask
       closePersistence persistence
       pure (either (Left . show) (const (Right ())) result)
+
 
 run :: [String] -> IO (ExitCode, String, String)
 run args = readProcessWithExitCode "inner-loop-reconcile" args ""
