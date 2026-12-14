@@ -706,6 +706,18 @@ suite =
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
                         ]
                         ()
+            , test "sidebar owns the toggle and there is no top header" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.hasNot [ Selector.class "app-header" ]
+                        , \_ -> page |> Query.find [ Selector.id "task-sidebar" ] |> Query.find [ Selector.class "sidebar-controls" ] |> Query.has [ Selector.id "sidebar-toggle" ]
+                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-controls" "task-sidebar") ]
+                        ]
+                        ()
             , test "collapsed rail keeps navigation available" <|
                 \_ ->
                     let
@@ -801,6 +813,43 @@ suite =
                     page
                         |> Query.find [ Selector.id "recent-tasks" ]
                         |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Recent tasks") ]
+            , test "Escape and the backdrop close the mobile drawer" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = True }
+
+                        ( escaped, _ ) =
+                            Main.update (Main.KeyDown "Escape") mobile
+
+                        ( clicked, _ ) =
+                            Main.update Main.CloseMobileSidebar mobile
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False escaped.mobileSidebarOpen
+                        , \_ -> Expect.equal False clicked.mobileSidebarOpen
+                        ]
+                        ()
+            , test "mobile expanded drawer covers and inerts the detail pane" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = True }
+
+                        page =
+                            Query.fromHtml (Main.view mobile)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.class "sidebar-backdrop" ]
+                        , \_ -> page |> Query.find [ Selector.id "detail-pane" ] |> Query.has [ Selector.attribute (Attributes.attribute "inert" "") ]
+                        ]
+                        ()
             , test "mobile rail is present while collapsed" <|
                 \_ ->
                     let

@@ -5,7 +5,8 @@ import Browser
 import Browser.Dom
 import Browser.Events
 import Dict
-import Html exposing (Html, aside, button, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, text, textarea, ul)
+import Json.Decode as Decode
+import Html exposing (Html, aside, button, div, h1, h2, h3, input, label, li, main_, nav, p, section, span, strong, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
@@ -110,6 +111,8 @@ type Msg
     | ShowRecentTasks
     | ShowLookup
     | ToggleSidebar
+    | CloseMobileSidebar
+    | KeyDown String
     | GotViewport Int
     | NoOp
     | ReviewCreate
@@ -217,6 +220,16 @@ update msg model =
 
             else
                 ( { model | sidebarCollapsed = not model.sidebarCollapsed }, Cmd.none )
+
+        CloseMobileSidebar ->
+            ( { model | mobileSidebarOpen = False }, focusSidebarToggle )
+
+        KeyDown key ->
+            if key == "Escape" && model.isMobile && model.mobileSidebarOpen then
+                ( { model | mobileSidebarOpen = False }, focusSidebarToggle )
+
+            else
+                ( model, Cmd.none )
 
         GotViewport width ->
             let
@@ -1297,56 +1310,71 @@ view model =
                 )
     in
     div [ class "app-shell" ]
-        [ header [ class "app-header" ]
-            [ button
-                [ id "sidebar-toggle"
-                , class "icon-button"
-                , type_ "button"
-                , onClick ToggleSidebar
-                , attribute "aria-controls" "task-sidebar"
-                , attribute "aria-expanded"
-                    (if sidebarOpen then
-                        "true"
-
-                     else
-                        "false"
-                    )
-                , attribute "aria-label"
-                    (if sidebarOpen then
-                        "Collapse sidebar"
-
-                     else
-                        "Expand sidebar"
-                    )
-                , Html.Attributes.title
-                    (if sidebarOpen then
-                        "Collapse sidebar"
-
-                     else
-                        "Expand sidebar"
-                    )
-                ]
-                [ span [ attribute "aria-hidden" "true" ] [ text (if sidebarOpen then "«" else "»") ] ]
-            , div [ class "brand" ]
-                [ h1 [] [ text "inner-loop task inspector" ]
-                , p [ class "lede" ]
-                    [ text "Create tasks, inspect persisted tasks, and explicitly request cancellation or resume." ]
-                ]
-            ]
-        , div [ class pageClass ]
+        [ div [ class pageClass ]
             [ aside [ id "task-sidebar", class "sidebar" ]
-                [ nav [ class "sidebar-nav", attribute "aria-label" "Task navigation" ]
-                    [ navItem model "new-task" "＋" "New task" model.createOpen OpenCreate
-                    , navItem model "recent-tasks" "☷" "Recent tasks" model.recentOpen ShowRecentTasks
-                    , navItem model "task-lookup" "⌕" "Task ID lookup" model.lookupOpen ShowLookup
-                    ]
-                , if sidebarOpen then
-                    viewSidebarPreview model
+                [ div [ class "sidebar-controls" ]
+                    [ button
+                        [ id "sidebar-toggle"
+                        , class "icon-button"
+                        , type_ "button"
+                        , onClick ToggleSidebar
+                        , attribute "aria-controls" "task-sidebar"
+                        , attribute "aria-expanded"
+                            (if sidebarOpen then
+                                "true"
 
-                  else
-                    text ""
+                             else
+                                "false"
+                            )
+                        , attribute "aria-label"
+                            (if sidebarOpen then
+                                "Collapse sidebar"
+
+                             else
+                                "Expand sidebar"
+                            )
+                        , Html.Attributes.title
+                            (if sidebarOpen then
+                                "Collapse sidebar"
+
+                             else
+                                "Expand sidebar"
+                            )
+                        ]
+                        [ span [ attribute "aria-hidden" "true" ] [ text (if sidebarOpen then "«" else "»") ] ]
+                    , div [ class "sidebar-brand" ]
+                        [ h1 [] [ text "inner-loop task inspector" ]
+                        , p [ class "lede" ]
+                            [ text "Create tasks, inspect persisted tasks, and explicitly request cancellation or resume." ]
+                        ]
+                    ]
+                , div [ class "sidebar-content" ]
+                    [ nav [ class "sidebar-nav", attribute "aria-label" "Task navigation" ]
+                        [ navItem model "new-task" "＋" "New task" model.createOpen OpenCreate
+                        , navItem model "recent-tasks" "☷" "Recent tasks" model.recentOpen ShowRecentTasks
+                        , navItem model "task-lookup" "⌕" "Task ID lookup" model.lookupOpen ShowLookup
+                        ]
+                    , if sidebarOpen then
+                        viewSidebarPreview model
+
+                      else
+                        text ""
+                    ]
                 ]
-            , main_ [ id "detail-pane", class "detail" ]
+            , if model.isMobile && model.mobileSidebarOpen then
+                div [ class "sidebar-backdrop", onClick CloseMobileSidebar ] []
+
+              else
+                text ""
+            , main_
+                ([ id "detail-pane", class "detail" ]
+                    ++ (if model.isMobile && model.mobileSidebarOpen then
+                            [ attribute "inert" "" ]
+
+                        else
+                            []
+                       )
+                )
                 (viewAcceptedNotice model
                     ++ [ if model.createOpen then
                             viewCreate model
@@ -2149,5 +2177,6 @@ main =
             Sub.batch
                 [ Time.every 5000 (\_ -> Poll)
                 , Browser.Events.onResize (\width _ -> GotViewport width)
+                , Browser.Events.onKeyDown (Decode.map KeyDown (Decode.field "key" Decode.string))
                 ]
         }
