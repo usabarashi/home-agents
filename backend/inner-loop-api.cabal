@@ -26,6 +26,7 @@ library
       InnerLoop.Retention
       InnerLoop.SafeDelete
       InnerLoop.Persistence
+      InnerLoop.Reconcile
       InnerLoop.Runner
       InnerLoop.API
       InnerLoop.Cleanup
@@ -166,6 +167,26 @@ test-suite api-spec
   default-language: GHC2021
   ghc-options: -Wall -threaded
 
+test-suite reconcile-spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: ReconcileSpec.hs
+  build-depends:
+      base
+    , directory
+    , filepath
+    , hspec
+    , inner-loop-api
+    , process
+    , stm
+    , temporary
+    , text
+    , time
+  build-tool-depends:
+      inner-loop-api:inner-loop-reconcile
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
 executable inner-loop-cleanup
   hs-source-dirs: app
   main-is: CleanupMain.hs
@@ -177,6 +198,20 @@ executable inner-loop-cleanup
     , text
     , time
     , unix
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable inner-loop-reconcile
+  hs-source-dirs: app
+  main-is: ReconcileMain.hs
+  build-depends:
+      base
+    , directory
+    , filepath
+    , inner-loop-api
+    , stm
+    , text
+    , time
   default-language: GHC2021
   ghc-options: -Wall -threaded
 

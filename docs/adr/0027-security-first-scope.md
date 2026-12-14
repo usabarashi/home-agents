@@ -131,10 +131,10 @@ current environment.
 - The local audit start/result path is implemented for CLI deletion and
   recovery; retention pruning is implemented as an explicit operator command
   with a recovery backup. Deployment verification remains.
-- A manual reconciliation runbook is documented in
-  `docs/reconciliation.md`. It deliberately stops at quarantine because no
-  supported command can transition a retained pending-resume attempt to a
-  failed terminal state yet.
+- A manual reconciliation runbook and a local `inner-loop-reconcile` command
+  are implemented. The command only accepts the retained `queued`/
+  `resume_launch` attempt under the metadata lock; proving the old writer is
+  gone remains an operator prerequisite.
 - Infrastructure-owned ingress authentication and egress isolation remain the
   only open decisions in this set.
 
