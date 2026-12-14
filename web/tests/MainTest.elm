@@ -247,6 +247,7 @@ modelWith detail =
     , logsRequest = 0
     , logsTaskId = Nothing
     , logsAutoRemaining = 0
+    , forceLogScroll = False
     , cancelStatus = Main.CancelIdle
     , cancelRequest = 0
     , resumeStatuses = Dict.empty

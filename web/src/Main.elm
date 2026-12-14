@@ -138,6 +138,7 @@ type alias Model =
     , logsRequest : Int
     , logsTaskId : Maybe String
     , logsAutoRemaining : Int
+    , forceLogScroll : Bool
     , cancelStatus : CancelStatus
     , cancelRequest : Int
     , resumeStatuses : Dict.Dict String ResumeStatus
@@ -250,6 +251,7 @@ init _ =
       , logsRequest = 0
       , logsTaskId = Nothing
       , logsAutoRemaining = 0
+      , forceLogScroll = False
       , cancelStatus = CancelIdle
       , cancelRequest = 0
       , resumeStatuses = Dict.empty
@@ -499,14 +501,18 @@ update msg model =
 
                                     Err _ ->
                                         model.projectFilter
+                            , forceLogScroll = False
                           }
                         , case result of
                             Ok _ ->
-                                if shouldFocusTaskDetail model then
-                                    focusTaskDetail
+                                Cmd.batch
+                                    [ if shouldFocusTaskDetail model then
+                                        focusTaskDetail
 
-                                else
-                                    Cmd.none
+                                      else
+                                        Cmd.none
+                                    , scrollConversation ScrollForce
+                                    ]
 
                             Err _ ->
                                 if shouldFocusTaskDetail model then
@@ -639,8 +645,26 @@ update msg model =
 
                         _ ->
                             ( withSessions, Cmd.none )
+
+                ( withLogs, logsCommand ) =
+                    case withDetail.status of
+                        Loaded detail ->
+                            if
+                                withDetail.logsTaskId
+                                    == Just detail.session.taskId
+                                    && logsPollable withDetail.logsStatus
+                                    && withDetail.logsAutoRemaining
+                                    == 0
+                            then
+                                loadLogs withDetail detail.session.taskId (Just withDetail.logCursor) True
+
+                            else
+                                ( withDetail, Cmd.none )
+
+                        _ ->
+                            ( withDetail, Cmd.none )
             in
-            ( withDetail, Cmd.batch [ sessionsCommand, detailCommand ] )
+            ( withLogs, Cmd.batch [ sessionsCommand, detailCommand, logsCommand ] )
 
         LoadLogs ->
             case model.status of
@@ -683,16 +707,33 @@ update msg model =
                                         else
                                             model.logsAutoRemaining
                                 }
+                            scrollMode =
+                                if not append || updated.forceLogScroll then
+                                    ScrollForce
+
+                                else
+                                    ScrollFollow
+
+                            scrollCommand =
+                                if List.isEmpty page.entries then
+                                    Cmd.none
+
+                                else
+                                    scrollConversation scrollMode
                         in
                         if updated.logsAutoRemaining > 0 && not (List.isEmpty page.entries) && page.nextCursor /= model.logCursor then
-                            loadLogs
-                                { updated | logsAutoRemaining = updated.logsAutoRemaining - 1 }
-                                taskId
-                                (Just page.nextCursor)
-                                True
+                            let
+                                ( nextModel, nextCommand ) =
+                                    loadLogs
+                                        { updated | logsAutoRemaining = updated.logsAutoRemaining - 1 }
+                                        taskId
+                                        (Just page.nextCursor)
+                                        True
+                            in
+                            ( nextModel, Cmd.batch [ scrollCommand, nextCommand ] )
 
                         else
-                            ( { updated | logsAutoRemaining = 0 }, Cmd.none )
+                            ( { updated | logsAutoRemaining = 0 }, scrollCommand )
 
                     Err error ->
                         ( { model | logsStatus = LogsFailed error, logsAutoRemaining = 0 }, Cmd.none )
@@ -1261,9 +1302,18 @@ update msg model =
                                     let
                                         resetCancel =
                                             currentAttemptId detail /= currentAttemptId refreshed
+
+                                        becameTerminal =
+                                            not (resumable detail.session.state) && resumable refreshed.session.state
                                     in
                                     ( { model
                                         | status = Loaded refreshed
+                                        , forceLogScroll =
+                                            if becameTerminal then
+                                                True
+
+                                            else
+                                                model.forceLogScroll
                                         , resumeStatuses =
                                             Dict.update taskId (Maybe.map (reconcileResume refreshed)) model.resumeStatuses
                                         , instructionStatus =
@@ -1332,7 +1382,11 @@ update msg model =
                                             else
                                                 model.fileRequest
                                       }
-                                    , Cmd.none
+                                    , if becameTerminal then
+                                        scrollConversation ScrollForce
+
+                                      else
+                                        Cmd.none
                                     )
 
                                 Err error ->
@@ -1423,6 +1477,7 @@ loadSession model taskId =
         , logsTaskId = Just taskId
         , logsRequest = model.logsRequest + 1
         , logsAutoRemaining = 20
+        , forceLogScroll = False
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
         , instructionDraft = ""
@@ -1991,6 +2046,42 @@ sessionsLoading status =
 
         _ ->
             False
+
+
+type ScrollMode
+    = ScrollForce
+    | ScrollFollow
+
+
+scrollConversation : ScrollMode -> Cmd Msg
+scrollConversation mode =
+    Browser.Dom.getViewportOf "conversation-scroll"
+        |> Task.andThen
+            (\info ->
+                if info.scene.height > info.viewport.height + 1 then
+                    if mode == ScrollForce || nearBottom info then
+                        Browser.Dom.setViewportOf "conversation-scroll" 0 info.scene.height
+
+                    else
+                        Task.succeed ()
+
+                else
+                    Browser.Dom.getViewport
+                        |> Task.andThen
+                            (\windowInfo ->
+                                if mode == ScrollForce || nearBottom windowInfo then
+                                    Browser.Dom.setViewport 0 windowInfo.scene.height
+
+                                else
+                                    Task.succeed ()
+                            )
+            )
+        |> Task.attempt (\_ -> NoOp)
+
+
+nearBottom : Browser.Dom.Viewport -> Bool
+nearBottom info =
+    info.viewport.y + info.viewport.height >= info.scene.height - 80
 
 
 focusSidebarToggle : Cmd Msg
