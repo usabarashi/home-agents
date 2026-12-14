@@ -235,6 +235,8 @@ modelWith detail =
     , createTimeout = ""
     , createStatus = Main.CreateIdle
     , createOpen = False
+    , recentOpen = False
+    , createReturnRecent = False
     , sidebarCollapsed = False
     , mobileSidebarOpen = False
     , isMobile = False
@@ -673,6 +675,117 @@ suite =
                         , \_ -> Expect.equal False mobile.mobileSidebarOpen
                         , \_ -> Expect.equal True desktop.sidebarCollapsed
                         , \_ -> Expect.equal False desktop.isMobile
+                        ]
+                        ()
+            ]
+        , describe "sidebar navigation"
+            [ test "Recent tasks closes the create form and is active" <|
+                \_ ->
+                    let
+                        form =
+                            modelForCreate "do work"
+
+                        base =
+                            { form | sessions = [ sampleSummary ] }
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks base
+
+                        page =
+                            Query.fromHtml (Main.view recent)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False recent.createOpen
+                        , \_ -> Expect.equal True recent.recentOpen
+                        , \_ -> Expect.equal Main.CreateIdle recent.createStatus
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "page") ]
+                        , \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.hasNot [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.class "session-list" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        ]
+                        ()
+            , test "detail view has no current navigation item" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "false") ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "false") ]
+                        ]
+                        ()
+            , test "Recent tasks preserves the pagination cursor" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial | nextCursor = Just "next-page", recentOpen = False }
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks base
+                    in
+                    Expect.equal (Just "next-page") recent.nextCursor
+            , test "repeated New task clicks keep the Recent tasks return target" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial | recentOpen = True }
+
+                        ( once, _ ) =
+                            Main.update Main.OpenCreate base
+
+                        ( twice, _ ) =
+                            Main.update Main.OpenCreate once
+
+                        ( closed, _ ) =
+                            Main.update Main.CloseCreate twice
+                    in
+                    Expect.equal True closed.recentOpen
+            , test "empty Recent tasks offers a New task action" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial | sessions = [], sessionsStatus = Main.SessionsReady, recentOpen = True }
+
+                        page =
+                            Query.fromHtml (Main.view base)
+
+                        detail =
+                            page |> Query.find [ Selector.class "detail" ]
+                    in
+                    Expect.all
+                        [ \_ -> detail |> Query.has [ Selector.text "No tasks recorded." ]
+                        , \_ -> detail |> Query.has [ Selector.text "New task" ]
+                        ]
+                        ()
+            , test "New task marks the navigation item active" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate base
+
+                        page =
+                            Query.fromHtml (Main.view opened)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "page") ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.hasNot [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.class "session-list" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
                         ]
                         ()
             ]
@@ -2361,7 +2474,7 @@ suite =
                             Main.update (Main.GotRefresh 1 "task-example" (Ok refreshedDetail)) refreshing
 
                         listRow =
-                            Query.fromHtml (Main.view refreshed)
+                            Query.fromHtml (Main.view { refreshed | recentOpen = True })
                                 |> Query.find [ Selector.class "session-list" ]
                     in
                     Expect.all
@@ -2582,7 +2695,7 @@ suite =
                             modelWith sampleDetail
 
                         model =
-                            { base | sessions = [ sampleSummary ] }
+                            { base | sessions = [ sampleSummary ], recentOpen = True }
 
                         list =
                             Query.fromHtml (Main.view model)

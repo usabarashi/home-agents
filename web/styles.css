@@ -75,9 +75,28 @@ body {
   min-width: 0;
 }
 
-.new-task {
-  width: 100%;
+.detail-nav {
+  margin-bottom: 0.5rem;
+}
+
+.sidebar-nav {
+  display: grid;
+  gap: 0.35rem;
   margin: 1rem 0;
+}
+
+.nav-item {
+  width: 100%;
+  border-color: transparent;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.nav-item.active {
+  border-color: #1c1c1a;
+  background: #1c1c1a;
+  color: #fff;
 }
 
 .detail .create {

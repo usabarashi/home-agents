@@ -1,9 +1,11 @@
 # inner-loop task inspector
 
 Development-only Elm client for persisted tasks. It uses a two-pane layout: a
-task sidebar with a New task button, pagination, and task-ID lookup, and
-a detail pane for the selected task. The create form opens in the detail pane
-instead of occupying the sidebar. A persistent header button collapses the
+task sidebar with New task / Recent tasks navigation and task-ID lookup, and a
+detail pane that shows the create form, the recent task list, or the selected
+task detail. New task opens the create form in the detail pane; Recent tasks opens the
+paginated task list there, and selecting a list item switches the detail pane
+to that task. A persistent header button collapses the
 desktop sidebar; on narrow screens the sidebar starts closed and opens in place
 without taking over the page. It lists recent tasks from `GET /v1/sessions`, loads
 more with the API cursor, and shows a selected task's current state, attempt

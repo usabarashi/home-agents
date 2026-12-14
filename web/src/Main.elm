@@ -5,7 +5,7 @@ import Browser
 import Browser.Dom
 import Browser.Events
 import Dict
-import Html exposing (Html, aside, button, div, h1, h2, h3, header, input, label, li, main_, p, section, span, strong, text, textarea, ul)
+import Html exposing (Html, aside, button, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, hidden, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
@@ -86,6 +86,8 @@ type alias Model =
     , createTimeout : String
     , createStatus : CreateStatus
     , createOpen : Bool
+    , recentOpen : Bool
+    , createReturnRecent : Bool
     , sidebarCollapsed : Bool
     , mobileSidebarOpen : Bool
     , isMobile : Bool
@@ -104,6 +106,7 @@ type Msg
     | CreateTimeoutChanged String
     | OpenCreate
     | CloseCreate
+    | ShowRecentTasks
     | ToggleSidebar
     | CloseMobileSidebar
     | GotViewport Int
@@ -162,6 +165,8 @@ init _ =
       , createTimeout = ""
       , createStatus = CreateIdle
       , createOpen = False
+      , recentOpen = True
+      , createReturnRecent = False
       , sidebarCollapsed = False
       , mobileSidebarOpen = False
       , isMobile = False
@@ -196,11 +201,11 @@ update msg model =
             updateCreateField { model | createTimeout = value }
 
         OpenCreate ->
-            if model.createStatus == CreatePending then
+            if model.createStatus == CreatePending || model.createOpen then
                 ( model, Cmd.none )
 
             else
-                ( { model | createOpen = True, mobileSidebarOpen = False }
+                ( { model | createOpen = True, recentOpen = False, createReturnRecent = model.recentOpen, mobileSidebarOpen = False }
                 , Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp)
                 )
 
@@ -234,6 +239,15 @@ update msg model =
         NoOp ->
             ( model, Cmd.none )
 
+        ShowRecentTasks ->
+            if model.createStatus == CreatePending then
+                ( model, Cmd.none )
+
+            else
+                ( { model | createOpen = False, recentOpen = True, createStatus = CreateIdle, mobileSidebarOpen = False }
+                , focusRecentTasks
+                )
+
         CloseCreate ->
             if model.createStatus == CreatePending then
                 ( model, Cmd.none )
@@ -247,7 +261,7 @@ update msg model =
                         else
                             "new-task"
                 in
-                ( { model | createOpen = False, createStatus = CreateIdle }
+                ( { model | createOpen = False, recentOpen = model.createReturnRecent, createStatus = CreateIdle }
                 , Browser.Dom.focus focusTarget |> Task.attempt (\_ -> NoOp)
                 )
 
@@ -322,7 +336,7 @@ update msg model =
                         ( loaded, command ) =
                             loadSession { model | createStatus = CreateIdle, mobileSidebarOpen = False } taskId
                     in
-                    ( loaded, Cmd.batch [ mobileCloseCommand model, command ] )
+                    ( loaded, Cmd.batch [ selectionFocus model, command ] )
 
         GotSession requestId taskId result ->
             case model.status of
@@ -351,7 +365,20 @@ update msg model =
                                     Err _ ->
                                         model.resumeStatuses
                           }
-                        , Cmd.none
+                        , case result of
+                            Ok _ ->
+                                if model.createOpen || model.recentOpen then
+                                    Cmd.none
+
+                                else
+                                    focusTaskDetail
+
+                            Err _ ->
+                                if model.createOpen || model.recentOpen then
+                                    Cmd.none
+
+                                else
+                                    focusTaskError
                         )
 
                     else
@@ -814,7 +841,7 @@ update msg model =
                     ( loaded, command ) =
                         loadSession { model | input = taskId, createStatus = CreateIdle, mobileSidebarOpen = False } taskId
                 in
-                ( loaded, Cmd.batch [ mobileCloseCommand model, command ] )
+                ( loaded, Cmd.batch [ selectionFocus model, command ] )
 
 
 loadSession : Model -> String -> ( Model, Cmd Msg )
@@ -838,6 +865,7 @@ loadSession model taskId =
         , refreshing = False
         , refreshError = Nothing
         , createOpen = False
+        , recentOpen = False
       }
     , Api.fetchSession taskId (GotSession requestId taskId)
     )
@@ -1199,8 +1227,23 @@ focusSidebarToggle =
     Browser.Dom.focus "sidebar-toggle" |> Task.attempt (\_ -> NoOp)
 
 
-mobileCloseCommand : Model -> Cmd Msg
-mobileCloseCommand model =
+focusTaskDetail : Cmd Msg
+focusTaskDetail =
+    Browser.Dom.focus "task-detail-heading" |> Task.attempt (\_ -> NoOp)
+
+
+focusRecentTasks : Cmd Msg
+focusRecentTasks =
+    Browser.Dom.focus "recent-tasks-heading" |> Task.attempt (\_ -> NoOp)
+
+
+focusTaskError : Cmd Msg
+focusTaskError =
+    Browser.Dom.focus "task-error" |> Task.attempt (\_ -> NoOp)
+
+
+selectionFocus : Model -> Cmd Msg
+selectionFocus model =
     if model.isMobile && model.mobileSidebarOpen then
         focusSidebarToggle
 
@@ -1280,21 +1323,50 @@ view model =
             ]
         , div [ class pageClass ]
             [ aside [ id "task-sidebar", class "sidebar", hidden (not sidebarOpen) ]
-                [ button
-                    [ id "new-task"
-                , class
-                    (if model.createOpen then
-                        "new-task active"
+                [ nav [ class "sidebar-nav" ]
+                    [ button
+                        [ id "new-task"
+                        , class
+                            (if model.createOpen then
+                                "nav-item active"
 
-                     else
-                        "new-task"
-                    )
-                , type_ "button"
-                , onClick OpenCreate
-                , disabled (model.createStatus == CreatePending)
-                ]
-                [ text "New task" ]
-            , viewSessions model
+                             else
+                                "nav-item"
+                            )
+                        , type_ "button"
+                        , onClick OpenCreate
+                        , attribute "aria-current"
+                            (if model.createOpen then
+                                "page"
+
+                             else
+                                "false"
+                            )
+                        , disabled (model.createStatus == CreatePending)
+                        ]
+                        [ text "New task" ]
+                    , button
+                        [ id "recent-tasks"
+                        , class
+                            (if model.recentOpen then
+                                "nav-item active"
+
+                             else
+                                "nav-item"
+                            )
+                        , type_ "button"
+                        , onClick ShowRecentTasks
+                        , attribute "aria-current"
+                            (if model.recentOpen then
+                                "page"
+
+                             else
+                                "false"
+                            )
+                        , disabled (model.createStatus == CreatePending)
+                        ]
+                        [ text "Recent tasks" ]
+                    ]
             , section [ class "lookup" ]
                 [ label [ for "task-id" ] [ text "Task ID" ]
                 , div [ class "lookup-row" ]
@@ -1320,6 +1392,9 @@ view model =
                 (viewAcceptedNotice model
                     ++ [ if model.createOpen then
                             viewCreate model
+
+                         else if model.recentOpen then
+                            viewSessions model
 
                          else
                             viewStatus model
@@ -1603,7 +1678,7 @@ viewSessions : Model -> Html Msg
 viewSessions model =
     section [ class "sessions" ]
         [ div [ class "section-heading" ]
-            [ h2 [] [ text "Recent tasks" ]
+            [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text "Recent tasks" ]
             , button
                 [ class "secondary"
                 , onClick RefreshSessions
@@ -1621,7 +1696,7 @@ viewSessions model =
             _ ->
                 text ""
         , if List.isEmpty model.sessions then
-            viewEmptySessions model.sessionsStatus
+            viewEmptySessions model
 
           else
             ul [ class "session-list" ] (List.map (viewSessionSummary model) model.sessions)
@@ -1639,9 +1714,9 @@ viewSessions model =
         ]
 
 
-viewEmptySessions : SessionsStatus -> Html Msg
-viewEmptySessions status =
-    case status of
+viewEmptySessions : Model -> Html Msg
+viewEmptySessions model =
+    case model.sessionsStatus of
         SessionsLoading _ ->
             p [ class "hint" ] [ text "Loading tasks..." ]
 
@@ -1649,7 +1724,10 @@ viewEmptySessions status =
             p [ class "hint" ] [ text "No tasks available." ]
 
         SessionsReady ->
-            p [ class "hint" ] [ text "No tasks recorded." ]
+            div []
+                [ p [ class "hint" ] [ text "No tasks recorded." ]
+                , button [ class "secondary", onClick OpenCreate ] [ text "New task" ]
+                ]
 
 
 viewSessionSummary : Model -> Api.SessionSummary -> Html Msg
@@ -1691,7 +1769,7 @@ viewStatus model =
             p [ class "hint" ] [ text ("Loading " ++ taskId ++ "...") ]
 
         Failed error ->
-            div [ class "error", attributeRole "alert" ]
+            div [ id "task-error", class "error", attributeRole "alert", attribute "tabindex" "-1" ]
                 [ strong [] [ text "Cannot load task" ]
                 , p [] [ text (Api.errorMessage error) ]
                 ]
@@ -1703,7 +1781,14 @@ viewStatus model =
 viewSession : Model -> Api.SessionDetail -> Html Msg
 viewSession model detail =
     section [ class "session" ]
-        [ h2 [] [ text detail.session.taskId ]
+        [ div [ class "detail-nav" ]
+            [ button
+                [ class "secondary"
+                , onClick ShowRecentTasks
+                ]
+                [ text "Recent tasks" ]
+            ]
+        , h2 [ id "task-detail-heading", attribute "tabindex" "-1" ] [ text detail.session.taskId ]
         , div [ class "state-row" ]
             [ span [ class "state" ] [ text detail.session.state ]
             , span [ class "client" ] [ text ("client: " ++ detail.session.client.label) ]
