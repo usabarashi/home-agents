@@ -5,7 +5,7 @@ module Main (main) where
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
-import Control.Monad (void, when)
+import Control.Monad (forM_, void, when)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
@@ -16,7 +16,7 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (isRight)
-import Data.List (isInfixOf, sort)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Text (Text)
 import qualified Data.List.NonEmpty as NE
 import GHC.Clock (getMonotonicTime)
@@ -355,6 +355,44 @@ spec = describe "HTTP API" $ do
         Left err -> expectationFailure (show err)
         Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
       waitForTerminal env tid `shouldReturn` "succeeded"
+
+  it "rejects nspawn resume when the stopped generation changes before the claim" $
+    withNspawnResumeStatusSequenceApi True [Right (Just 1), Right (Just 2)] $ \env -> do
+      response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+      StartTaskResponse tid <- decodeBody response
+      waitForTerminal env tid `shouldReturn` "succeeded"
+      sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+      simpleStatus sent `shouldBe` conflict409
+      errorBody <- decodeBody sent
+      errorCode errorBody `shouldBe` "generation_mismatch"
+      stored <- readTVarIO (envStore env)
+      case getTask tid stored of
+        Left err -> expectationFailure (show err)
+        Right task -> do
+          length (NE.toList (taskAttempts task)) `shouldBe` 2
+          attemptState (currentAttempt task) `shouldBe` Failed
+
+  it "does not append an attempt when nspawn preflight cannot confirm a stopped generation" $ do
+    forM_
+      [ (Left "resume_state_unreadable", "resume_state_unreadable")
+      , (Right Nothing, "resume_not_stopped")
+      ]
+      $ \(statusResult, expectedCode) ->
+        withNspawnResumeStatusApi True statusResult $ \env -> do
+          response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+          StartTaskResponse tid <- decodeBody response
+          waitForTerminal env tid `shouldReturn` "succeeded"
+          sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+          simpleStatus sent `shouldBe` conflict409
+          errorBody <- decodeBody sent
+          errorCode errorBody `shouldBe` expectedCode
+          stored <- readTVarIO (envStore env)
+          case getTask tid stored of
+            Left err -> expectationFailure (show err)
+            Right task -> do
+              length (NE.toList (taskAttempts task)) `shouldBe` 1
+              attemptPrompt (currentAttempt task) `shouldBe` Just "fix"
+          waitForTerminal env tid `shouldReturn` "succeeded"
 
   it "rejects an empty additional instruction" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
@@ -803,6 +841,28 @@ spec = describe "HTTP API" $ do
     simpleStatus saved `shouldBe` ok200
     readFile (workspace </> "large.txt") `shouldReturn` T.unpack changed
 
+  it "serializes concurrent saves and rejects the stale expected content" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-concurrent-save")
+        workspace = envWorkspaceRoot env </> "task-concurrent-save"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True workspace
+    writeFile (workspace </> "race.txt") "original"
+    first <- newEmptyMVar
+    second <- newEmptyMVar
+    _ <- forkIO (putPath env "/v1/tasks/task-concurrent-save/file" (object ["path" .= ("race.txt" :: Text), "content" .= ("first" :: Text), "expected_content" .= ("original" :: Text)]) >>= putMVar first)
+    _ <- forkIO (putPath env "/v1/tasks/task-concurrent-save/file" (object ["path" .= ("race.txt" :: Text), "content" .= ("second" :: Text), "expected_content" .= ("original" :: Text)]) >>= putMVar second)
+    one <- timeout 5000000 (takeMVar first)
+    two <- timeout 5000000 (takeMVar second)
+    case (one, two) of
+      (Just firstResponse, Just secondResponse) -> sort (map simpleStatus [firstResponse, secondResponse]) `shouldBe` [ok200, conflict409]
+      _ -> expectationFailure "the concurrent saves did not both complete"
+    wrote <- try (readFile (workspace </> "race.txt")) :: IO (Either IOException String)
+    case wrote of
+      Left err -> expectationFailure (show err)
+      Right content -> content `shouldSatisfy` (\value -> value == "first" || value == "second")
+    entries <- listDirectory workspace
+    filter (isPrefixOf ".inner-loop-save-") entries `shouldBe` []
+
   it "keeps a human save in the workspace used by the next instruction" $ withResumeApi $ \env sessionRoot _ _ -> do
     let tid = either (error . show) id (mkTaskId "task-repo")
         workspace = envWorkspaceRoot env </> "task-repo"
@@ -1246,7 +1306,15 @@ withNspawnResumeApiWith :: Bool -> (AppEnv -> IO a) -> IO a
 withNspawnResumeApiWith supported = withNspawnResumeApiWithGeneration supported 1
 
 withNspawnResumeApiWithGeneration :: Bool -> Integer -> (AppEnv -> IO a) -> IO a
-withNspawnResumeApiWithGeneration supported generation action =
+withNspawnResumeApiWithGeneration supported generation =
+  withNspawnResumeStatusApi supported (Right (Just generation))
+
+withNspawnResumeStatusApi :: Bool -> Either String (Maybe Integer) -> (AppEnv -> IO a) -> IO a
+withNspawnResumeStatusApi supported statusResult =
+  withNspawnResumeStatusSequenceApi supported [statusResult]
+
+withNspawnResumeStatusSequenceApi :: Bool -> [Either String (Maybe Integer)] -> (AppEnv -> IO a) -> IO a
+withNspawnResumeStatusSequenceApi supported statuses action =
   withSystemTempDirectory "inner-loop-api-nspawn-resume" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
@@ -1254,14 +1322,22 @@ withNspawnResumeApiWithGeneration supported generation action =
     writeFile piPath "#!/bin/sh\nexit 0\n"
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
-    let target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
+    statusRef <- newIORef statuses
+    let nextStatus = do
+          current <- readIORef statusRef
+          case current of
+            (first : rest) -> do
+              if null rest then pure () else writeIORef statusRef rest
+              pure first
+            [] -> ioError (userError "empty nspawn status sequence")
+        target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
         config =
           (defaultRunnerConfig piPath workspace)
             { runnerLogRoot = directory </> "logs"
             , runnerMaxConcurrency = 1
             , runnerStop = \_ _ -> pure ()
             , runnerResumeSupported = supported
-            , runnerResumeStatus = Just (\_ -> pure (Right (Just generation)))
+            , runnerResumeStatus = Just (\_ -> nextStatus)
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Right target))
             }

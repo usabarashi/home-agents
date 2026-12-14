@@ -57,11 +57,15 @@ The implementation:
 - opens the final file with no-follow and non-blocking flags, rejects anything
   that is not a single-link regular file, and caps both reads and writes;
 - decodes and encodes strict UTF-8 and rejects NUL bytes;
-- writes a temporary file in the verified parent directory, preserves the
-  original mode, fsyncs it, and uses `renameat` relative to the same directory
-  descriptor; a failed write removes the temporary file;
+- opens the target once for verification, reads its content and mode from
+  that descriptor, and writes a random-named temporary file in the verified
+  parent directory; the temporary file stays mode 0600 until writing completes,
+  then inherits the verified mode, is fsynced, and is renamed with `renameat`
+  relative to the same directory descriptor; failed writes remove it;
 - serializes saves with follow-up attempts through a per-task workspace lock;
-- enumerates a directory through `fdopendir` on a duplicated verified descriptor and limits the listing to 500 entries without recursive walking.
+- enumerates a directory through `fdopendir` on an independently opened verified
+  descriptor and rejects more than 501 raw directory entries before filtering,
+  limiting the visible listing to 500 entries without recursive walking.
 
 The web UI adds a manual file-tree load, directory navigation, a text editor, a
 save action, dirty state, and a conflict message. It keeps the editor content on

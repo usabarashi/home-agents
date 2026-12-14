@@ -8,6 +8,9 @@ module InnerLoop.Workspace
   , WorkspaceFile (..)
   , WorkspaceError (..)
   , maxWorkspaceFileBytes
+  , maxWorkspaceEntries
+  , maxWorkspacePathBytes
+  , maxWorkspacePathComponents
   , listWorkspace
   , listWorkspaceFd
   , readWorkspaceFile
@@ -17,7 +20,7 @@ module InnerLoop.Workspace
   ) where
 
 import Control.Exception (IOException, bracket, mask, onException, try)
-import Control.Monad (forM)
+import Control.Monad (forM, void)
 import qualified Data.ByteString as BS
 import Data.Bits ((.&.))
 import Data.List (sortOn)
@@ -25,14 +28,16 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Error (Errno (..), eLOOP, eNOENT, eNOTDIR, throwErrnoIfMinus1_)
 import Foreign.C.String (CString, withCString)
 import Foreign.C.Types (CChar, CInt (..), CSize (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
+import GHC.IO.Exception (ioe_errno)
 import System.FilePath (isAbsolute, splitDirectories, (</>))
-import System.IO (Handle, hClose, hFlush)
+import System.IO (IOMode (ReadMode), withBinaryFile)
+import System.IO.Error (isEOFError)
 import System.Posix.Files (FileStatus, fileMode, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount, setFdMode)
 import System.Posix.IO
   ( OpenFileFlags (..)
@@ -40,10 +45,10 @@ import System.Posix.IO
   , closeFd
   , defaultFileFlags
   , dup
-  , fdToHandle
   , openFd
   , openFdAt
   )
+import qualified System.Posix.IO.ByteString as PIO
 import System.Posix.Process (getProcessID)
 import System.Posix.Types (Fd)
 
@@ -52,6 +57,12 @@ maxWorkspaceFileBytes = 96 * 1024
 
 maxWorkspaceEntries :: Int
 maxWorkspaceEntries = 500
+
+maxWorkspacePathBytes :: Int
+maxWorkspacePathBytes = 4096
+
+maxWorkspacePathComponents :: Int
+maxWorkspacePathComponents = 64
 
 data WorkspaceEntryKind = WorkspaceFileEntry | WorkspaceDirectoryEntry
   deriving stock (Eq, Show)
@@ -105,11 +116,12 @@ listWorkspaceFd :: Fd -> Text -> IO (Either WorkspaceError [WorkspaceEntry])
 listWorkspaceFd rootFd rawPath =
   case validatePath rawPath of
     Left err -> pure (Left err)
-    Right components -> do
-        walked <- openDirectory rootFd components
-        case walked of
-          Left err -> pure (Left err)
-          Right directoryFd -> bracket (pure directoryFd) closeFd $ \fd -> do
+    Right components -> mask $ \restore -> do
+      walked <- openDirectory rootFd components
+      case walked of
+        Left err -> pure (Left err)
+        Right directoryFd ->
+          bracket (pure directoryFd) closeFd $ \fd -> restore $ do
             result <- try (listEntries fd components) :: IO (Either IOException (Either WorkspaceError [WorkspaceEntry]))
             pure $ case result of
               Left exception -> Left (WorkspaceIO (show exception))
@@ -123,11 +135,12 @@ readWorkspaceFileFd :: Fd -> Text -> IO (Either WorkspaceError WorkspaceFile)
 readWorkspaceFileFd rootFd rawPath =
   case validatePathAndFile rawPath of
     Left err -> pure (Left err)
-    Right pathComponents -> do
-        opened <- openParent rootFd pathComponents
-        case opened of
-          Left err -> pure (Left err)
-          Right (parentFd, name) -> bracket (pure parentFd) closeFd $ \fd -> do
+    Right pathComponents -> mask $ \restore -> do
+      opened <- openParent rootFd pathComponents
+      case opened of
+        Left err -> pure (Left err)
+        Right (parentFd, name) ->
+          bracket (pure parentFd) closeFd $ \fd -> restore $ do
             result <- try (readFileAt fd name rawPath) :: IO (Either IOException (Either WorkspaceError WorkspaceFile))
             pure $ case result of
               Left exception -> Left (WorkspaceIO (show exception))
@@ -146,7 +159,7 @@ saveWorkspaceFileFd :: Fd -> Text -> Text -> Text -> IO (Either WorkspaceError W
 saveWorkspaceFileFd rootFd rawPath expected content =
   case validatePath rawPath >>= \components -> validateFile components >> Right components of
     Left err -> pure (Left err)
-    Right pathComponents -> do
+    Right pathComponents -> mask $ \restore -> do
       let bytes = TE.encodeUtf8 content
           expectedBytes = TE.encodeUtf8 expected
       if BS.length bytes > maxWorkspaceFileBytes
@@ -158,19 +171,20 @@ saveWorkspaceFileFd rootFd rawPath expected content =
               opened <- openParent rootFd pathComponents
               case opened of
                 Left err -> pure (Left err)
-                Right (parentFd, name) -> bracket (pure parentFd) closeFd $ \fd -> do
-                  result <- try (saveFileAt fd name rawPath expectedBytes bytes) :: IO (Either IOException (Either WorkspaceError WorkspaceFile))
-                  pure $ case result of
-                    Left exception -> Left (WorkspaceIO (show exception))
-                    Right value -> value
+                Right (parentFd, name) ->
+                  bracket (pure parentFd) closeFd $ \fd -> restore $ do
+                    result <- try (saveFileAt fd name rawPath expectedBytes bytes) :: IO (Either IOException (Either WorkspaceError WorkspaceFile))
+                    pure $ case result of
+                      Left exception -> Left (WorkspaceIO (show exception))
+                      Right value -> value
 
 validatePath :: Text -> Either WorkspaceError [FilePath]
 validatePath raw
   | T.null raw = Right []
-  | T.any (== '\NUL') raw || isAbsolute (T.unpack raw) = Left WorkspaceInvalidPath
+  | T.any (== '\NUL') raw || isAbsolute (T.unpack raw) || BS.length (TE.encodeUtf8 raw) > maxWorkspacePathBytes = Left WorkspaceInvalidPath
   | otherwise =
       let components = splitPath raw
-       in if any invalidComponent components || any isGitDirectory components
+       in if length components > maxWorkspacePathComponents || any invalidComponent components || any isGitDirectory components
             then Left WorkspaceInvalidPath
             else Right components
 
@@ -185,40 +199,45 @@ splitPath raw = filter (not . null) (splitDirectories (T.unpack raw))
 
 invalidComponent :: FilePath -> Bool
 invalidComponent component =
-  null component || component == "." || component == ".." || any (== '\NUL') component || length component > 255
+  null component || component == "." || component == ".." || any (== '\NUL') component || BS.length (TE.encodeUtf8 (T.pack component)) > 255
 
 isGitDirectory :: FilePath -> Bool
 isGitDirectory component = T.toLower (T.pack component) == ".git"
 
-withRoot :: FilePath -> (Fd -> IO a) -> IO a
+withRoot :: FilePath -> (Fd -> IO (Either WorkspaceError a)) -> IO (Either WorkspaceError a)
 withRoot root action =
-  bracket
-    (openFd root ReadOnly defaultFileFlags {directory = True})
-    closeFd
-    action
+  mask $ \restore -> do
+    opened <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+    case opened of
+      Left err -> pure (Left (openError err))
+      Right fd -> bracket (pure fd) closeFd (restore . action)
 
 openDirectory :: Fd -> [FilePath] -> IO (Either WorkspaceError Fd)
-openDirectory rootFd [] = Right <$> dup rootFd
 openDirectory rootFd components = do
-  opened <- walk rootFd components
-  case opened of
+  walked <- walk rootFd components
+  case walked of
     Left err -> pure (Left err)
     Right fd -> do
-      status <- getFdStatus fd
-      if isDirectory status then pure (Right fd) else closeFd fd >> pure (Left WorkspaceNotRegular)
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left err -> closeFd fd >> pure (Left (ioFailure err))
+        Right status ->
+          if isDirectory status
+            then pure (Right fd)
+            else closeFd fd >> pure (Left WorkspaceNotRegular)
   where
-    walk parent [] = pure (Right parent)
-    walk parent (component : rest) = do
-      next <- try (openFdAt (Just parent) component ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+    walk parent [] = tryOpenDirectoryAt parent "."
+    walk parent (component : rest) = mask $ \restore -> do
+      next <- tryOpenDirectoryAt parent component
       case next of
-        Left _ -> pure (Left WorkspaceMissing)
+        Left err -> pure (Left err)
         Right fd ->
           if null rest
             then pure (Right fd)
             else do
-              walked <- walk fd rest
+              nested <- restore (walk fd rest) `onException` closeFd fd
               closeFd fd
-              pure walked
+              pure nested
 
 openParent :: Fd -> [FilePath] -> IO (Either WorkspaceError (Fd, FilePath))
 openParent rootFd components =
@@ -227,89 +246,134 @@ openParent rootFd components =
     name : reversedParents -> walk rootFd (reverse reversedParents) name
   where
     walk parent [] name = do
-      duplicated <- dup parent
-      pure (Right (duplicated, name))
-    walk parent (component : rest) name = do
-      next <- try (openFdAt (Just parent) component ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+      duplicated <- try (dup parent) :: IO (Either IOException Fd)
+      pure $ case duplicated of
+        Left err -> Left (ioFailure err)
+        Right fd -> Right (fd, name)
+    walk parent (component : rest) name = mask $ \restore -> do
+      next <- tryOpenDirectoryAt parent component
       case next of
-        Left _ -> pure (Left WorkspaceMissing)
+        Left err -> pure (Left err)
         Right fd -> do
-          walked <- walk fd rest name
+          result <- restore (walk fd rest name) `onException` closeFd fd
           closeFd fd
-          pure walked
+          pure result
+
+tryOpenDirectoryAt :: Fd -> FilePath -> IO (Either WorkspaceError Fd)
+tryOpenDirectoryAt parent name = do
+  opened <- try (openFdAt (Just parent) name ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+  pure (either (Left . openError) Right opened)
+
+openError :: IOException -> WorkspaceError
+openError err
+  | isMissingErrno err = WorkspaceMissing
+  | otherwise = ioFailure err
+
+isMissingErrno :: IOException -> Bool
+isMissingErrno err =
+  case ioe_errno err of
+    Nothing -> False
+    Just code -> code == unErrno eNOENT || code == unErrno eNOTDIR || code == unErrno eLOOP
+
+unErrno :: Errno -> CInt
+unErrno (Errno code) = code
+
+ioFailure :: IOException -> WorkspaceError
+ioFailure = WorkspaceIO . show
 
 readFileAt :: Fd -> FilePath -> Text -> IO (Either WorkspaceError WorkspaceFile)
-readFileAt parent name rawPath = do
-  opened <- try (openFdAt (Just parent) name ReadOnly defaultFileFlags {nofollow = True, nonBlock = True}) :: IO (Either IOException Fd)
-  case opened of
-    Left _ -> pure (Left WorkspaceMissing)
-    Right fd -> do
-      status <- getFdStatus fd
-      if not (isRegularFile status) || linkCount status /= 1
-        then closeFd fd >> pure (Left WorkspaceNotRegular)
-        else
-          if fileSize status > fromIntegral maxWorkspaceFileBytes
-            then closeFd fd >> pure (Left WorkspaceTooLarge)
-            else bracket (fdToHandle fd) hClose $ \handle -> do
-              bytes <- readBounded handle (maxWorkspaceFileBytes + 1)
-              if BS.length bytes > maxWorkspaceFileBytes
-                then pure (Left WorkspaceTooLarge)
-                else case TE.decodeUtf8' bytes of
-                  Left _ -> pure (Left WorkspaceNotText)
-                  Right content
-                    | T.any (== '\NUL') content -> pure (Left WorkspaceNotText)
-                    | otherwise -> pure (Right (WorkspaceFile rawPath content (BS.length bytes)))
+readFileAt parent name rawPath =
+  fmap (fmap fst) (readFileAtWithStatus parent name rawPath)
+
+readFileAtWithStatus :: Fd -> FilePath -> Text -> IO (Either WorkspaceError (WorkspaceFile, FileStatus))
+readFileAtWithStatus parent name rawPath =
+  mask $ \restore -> do
+    opened <- try (openFdAt (Just parent) name ReadOnly defaultFileFlags {nofollow = True, nonBlock = True}) :: IO (Either IOException Fd)
+    case opened of
+      Left err -> pure (Left (openError err))
+      Right fd ->
+        bracket (pure fd) closeFd $ \fd' -> restore $ do
+          statusResult <- try (getFdStatus fd') :: IO (Either IOException FileStatus)
+          case statusResult of
+            Left err -> pure (Left (ioFailure err))
+            Right status
+              | not (isRegularFile status) || linkCount status /= 1 -> pure (Left WorkspaceNotRegular)
+              | fileSize status > fromIntegral maxWorkspaceFileBytes -> pure (Left WorkspaceTooLarge)
+              | otherwise -> do
+                  bytesResult <- try (readBoundedFd fd' (maxWorkspaceFileBytes + 1)) :: IO (Either IOException BS.ByteString)
+                  case bytesResult of
+                    Left err -> pure (Left (ioFailure err))
+                    Right bytes
+                      | BS.length bytes > maxWorkspaceFileBytes -> pure (Left WorkspaceTooLarge)
+                      | otherwise -> case TE.decodeUtf8' bytes of
+                          Left _ -> pure (Left WorkspaceNotText)
+                          Right content
+                            | T.any (== '\NUL') content -> pure (Left WorkspaceNotText)
+                            | otherwise -> pure (Right (WorkspaceFile rawPath content (BS.length bytes), status))
 
 
-readBounded :: Handle -> Int -> IO BS.ByteString
-readBounded handle limit = go 0 []
+readBoundedFd :: Fd -> Int -> IO BS.ByteString
+readBoundedFd fd limit = go 0 []
   where
     go total chunks
       | total >= limit = pure (BS.concat (reverse chunks))
       | otherwise = do
-          chunk <- BS.hGet handle (limit - total)
-          if BS.null chunk
-            then pure (BS.concat (reverse chunks))
-            else go (total + BS.length chunk) (chunk : chunks)
+          chunkResult <- try (PIO.fdRead fd (fromIntegral (limit - total))) :: IO (Either IOException BS.ByteString)
+          case chunkResult of
+            Left err
+              | isEOFError err -> pure (BS.concat (reverse chunks))
+              | otherwise -> ioError err
+            Right chunk
+              | BS.null chunk -> pure (BS.concat (reverse chunks))
+              | otherwise -> go (total + BS.length chunk) (chunk : chunks)
 
 saveFileAt :: Fd -> FilePath -> Text -> BS.ByteString -> BS.ByteString -> IO (Either WorkspaceError WorkspaceFile)
 saveFileAt parent name rawPath expected bytes = do
-  current <- readFileAt parent name rawPath
+  current <- readFileAtWithStatus parent name rawPath
   case current of
     Left err -> pure (Left err)
-    Right file
+    Right (file, status)
       | TE.encodeUtf8 (workspaceFileContent file) /= expected -> pure (Left WorkspaceConflict)
-      | otherwise -> do
-          statusResult <- try (openFdAt (Just parent) name ReadOnly defaultFileFlags {nofollow = True, nonBlock = True}) :: IO (Either IOException Fd)
-          case statusResult of
-            Left _ -> pure (Left WorkspaceMissing)
-            Right fd -> do
-              status <- getFdStatus fd
-              closeFd fd
-              tempPath <- tempFileName
-              created <- try (openFdAt (Just parent) tempPath WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, trunc = True}) :: IO (Either IOException Fd)
-              case created of
-                Left _ -> pure (Left (WorkspaceIO "cannot create temporary file"))
-                Right tempFd -> mask $ \restore -> do
-                  let cleanup = unlinkAt parent tempPath
-                  written <- try (restore (writeAll tempFd status bytes) `onException` cleanup) :: IO (Either IOException ())
-                  case written of
-                    Left _ -> cleanup >> pure (Left (WorkspaceIO "cannot write temporary file"))
-                    Right () -> do
-                      renamed <- try (restore (renameAt parent tempPath name)) :: IO (Either IOException ())
-                      case renamed of
-                        Left _ -> cleanup >> pure (Left (WorkspaceIO "cannot replace workspace file"))
-                        Right () -> do
-                          _ <- try (syncFd parent) :: IO (Either IOException ())
-                          pure (Right (WorkspaceFile rawPath (either (const "") id (TE.decodeUtf8' bytes)) (BS.length bytes)))
+      | otherwise ->
+          mask $ \restore -> do
+            created <- createTempFile parent
+            case created of
+              Left err -> pure (Left err)
+              Right (tempPath, tempFd) -> do
+                let cleanup = do
+                      _ <- try (closeFd tempFd) :: IO (Either IOException ())
+                      removeTemp parent tempPath
+                written <- (try (restore (writeAllFd tempFd status bytes)) :: IO (Either IOException ())) `onException` cleanup
+                case written of
+                  Left _ -> cleanup >> pure (Left (WorkspaceIO "cannot write temporary file"))
+                  Right () -> do
+                    closed <- try (closeFd tempFd) :: IO (Either IOException ())
+                    case closed of
+                      Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot close temporary file"))
+                      Right () -> do
+                        renamed <- (try (restore (renameAt parent tempPath name)) :: IO (Either IOException ())) `onException` removeTemp parent tempPath
+                        case renamed of
+                          Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot replace workspace file"))
+                          Right () -> do
+                            synced <- try (restore (syncFd parent)) :: IO (Either IOException ())
+                            case synced of
+                              Left _ -> pure (Left (WorkspaceIO "cannot sync workspace directory"))
+                              Right () -> pure (Right (WorkspaceFile rawPath (either (const "") id (TE.decodeUtf8' bytes)) (BS.length bytes)))
 
-writeAll :: Fd -> FileStatus -> BS.ByteString -> IO ()
-writeAll fd status bytes = do
+writeAllFd :: Fd -> FileStatus -> BS.ByteString -> IO ()
+writeAllFd fd status bytes = do
+  writeBytesFd fd bytes
   setFdMode fd (fileMode status .&. 0o777)
-  bracket (fdToHandle fd) hClose $ \handle -> do
-    BS.hPut handle bytes
-    hFlush handle
-    throwErrnoIfMinus1_ "fsync" (c_fsync (fromIntegral fd))
+  throwErrnoIfMinus1_ "fsync" (c_fsync (fromIntegral fd))
+
+writeBytesFd :: Fd -> BS.ByteString -> IO ()
+writeBytesFd fd bytes
+  | BS.null bytes = pure ()
+  | otherwise = do
+      written <- PIO.fdWrite fd bytes
+      if written <= 0
+        then ioError (userError "short write")
+        else writeBytesFd fd (BS.drop (fromIntegral written) bytes)
 
 renameAt :: Fd -> FilePath -> FilePath -> IO ()
 renameAt parent from to =
@@ -322,29 +386,60 @@ unlinkAt parent path =
   withCString path $ \pathC ->
     throwErrnoIfMinus1_ "unlinkat" (c_unlinkat (fromIntegral parent) pathC 0)
 
+removeTemp :: Fd -> FilePath -> IO ()
+removeTemp parent path = void (try (unlinkAt parent path) :: IO (Either IOException ()))
+
 syncFd :: Fd -> IO ()
 syncFd fd = throwErrnoIfMinus1_ "fsync" (c_fsync (fromIntegral fd))
 
-tempFileName :: IO FilePath
+createTempFile :: Fd -> IO (Either WorkspaceError (FilePath, Fd))
+createTempFile parent = attempt 3
+  where
+    attempt remaining
+      | remaining <= 0 = pure (Left (WorkspaceIO "cannot create temporary file"))
+      | otherwise = do
+          tempPathResult <- tempFileName
+          case tempPathResult of
+            Left err -> pure (Left err)
+            Right tempPath -> do
+              created <- try (openFdAt (Just parent) tempPath WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, trunc = True}) :: IO (Either IOException Fd)
+              case created of
+                Left _ -> attempt (remaining - 1)
+                Right fd -> pure (Right (tempPath, fd))
+
+tempFileName :: IO (Either WorkspaceError FilePath)
 tempFileName = do
-  pid <- getProcessID
-  now <- getPOSIXTime
-  pure (".inner-loop-save-" <> show pid <> "-" <> show (floor (now * 1000000) :: Integer))
+  randomResult <- try (withBinaryFile "/dev/urandom" ReadMode (\handle -> BS.hGet handle 8)) :: IO (Either IOException BS.ByteString)
+  case randomResult of
+    Right bytes
+      | BS.length bytes == 8 -> do
+          pid <- getProcessID
+          now <- getPOSIXTime
+          pure (Right (".inner-loop-save-" <> hexBytes bytes <> "-" <> show pid <> "-" <> show (floor (now * 1000000) :: Integer)))
+    _ -> pure (Left (WorkspaceIO "cannot generate temporary file name"))
+
+hexBytes :: BS.ByteString -> String
+hexBytes = concatMap byteHex . BS.unpack
+  where
+    byteHex byte =
+      let (high, low) = byte `divMod` 16
+       in [hexDigit high, hexDigit low]
+    hexDigit value
+      | value < 10 = toEnum (fromEnum '0' + fromIntegral value)
+      | otherwise = toEnum (fromEnum 'a' + fromIntegral value - 10)
 
 listEntries :: Fd -> [FilePath] -> IO (Either WorkspaceError [WorkspaceEntry])
-listEntries fd parentPath = do
+listEntries fd parentPath = mask $ \restore -> do
   copied <- dup fd
   namesResult <- alloca $ \lengthPtr ->
     alloca $ \overflowPtr -> do
       pointer <- c_list_dir (fromIntegral copied) lengthPtr (fromIntegral (maxWorkspaceEntries + 1)) overflowPtr
       if pointer == nullPtr
         then pure (Left (WorkspaceIO "cannot list workspace directory"))
-        else do
+        else bracket (pure pointer) c_list_dir_free $ \ptr -> restore $ do
           lengthValue <- peek lengthPtr
           overflowed <- peek overflowPtr
-          let releasePointer = c_list_dir_free pointer
-          bytes <- BS.packCStringLen (pointer, fromIntegral lengthValue) `onException` releasePointer
-          releasePointer
+          bytes <- BS.packCStringLen (ptr, fromIntegral lengthValue)
           if overflowed /= 0
             then pure (Left WorkspaceListingTooLarge)
             else pure (Right (filter (not . BS.null) (BS.split 0 bytes)))
@@ -360,19 +455,20 @@ listEntries fd parentPath = do
             entry <- try (openFdAt (Just fd) name ReadOnly defaultFileFlags {nofollow = True, nonBlock = True}) :: IO (Either IOException Fd)
             case entry of
               Left _ -> pure []
-              Right entryFd -> bracket (pure entryFd) closeFd $ \entryFd' -> do
-                status <- getFdStatus entryFd'
-                let relative = T.pack (joinPath (parentPath <> [name]))
-                if isDirectory status
-                  then pure [WorkspaceEntry nameText relative WorkspaceDirectoryEntry Nothing]
-                  else if isRegularFile status && linkCount status == 1
-                    then pure [WorkspaceEntry nameText relative WorkspaceFileEntry (Just (fromIntegral (fileSize status)))]
-                    else pure []
+              Right entryFd -> bracket (pure entryFd) closeFd $ \entryFd' -> restore $ do
+                statusResult <- try (getFdStatus entryFd') :: IO (Either IOException FileStatus)
+                case statusResult of
+                  Left _ -> pure []
+                  Right status -> do
+                    let relative = T.pack (joinPath (parentPath <> [name]))
+                    if isDirectory status
+                      then pure [WorkspaceEntry nameText relative WorkspaceDirectoryEntry Nothing]
+                      else if isRegularFile status && linkCount status == 1
+                        then pure [WorkspaceEntry nameText relative WorkspaceFileEntry (Just (fromIntegral (fileSize status)))]
+                        else pure []
       if length entries > maxWorkspaceEntries
         then pure (Left WorkspaceListingTooLarge)
         else pure (Right (sortOn (T.toLower . workspaceEntryName) entries))
-
-
 
 joinPath :: [FilePath] -> FilePath
 joinPath [] = ""

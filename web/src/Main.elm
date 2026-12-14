@@ -101,8 +101,8 @@ type ChatEntry
 
 
 type ConversationItem
-    = ConversationUser String String
-    | ConversationResume String
+    = ConversationUser Int String String
+    | ConversationResume Int String
     | ConversationChat ChatItem
     | ConversationRun Int Api.Attempt Bool
 
@@ -347,11 +347,14 @@ applyRoute url model =
                 RouteTask taskId ->
                     selectedTaskId model == Just taskId
 
-                _ ->
+                RouteHome ->
                     selectedTaskId model == Nothing
 
+                RouteInvalid _ ->
+                    False
+
         mustProtect =
-            fileDirty model || model.createStatus == CreatePending || instructionInFlight model
+            navigationBlocked model
     in
     if mustProtect && not sameTask then
         ( model, restoreUrl model )
@@ -370,16 +373,11 @@ applyRoute url model =
                     ( { loaded | currentPath = url.path }, command )
 
             RouteInvalid rawId ->
-                ( { model
-                    | status = Failed Api.InvalidTaskId
-                    , input = rawId
-                    , createOpen = False
-                    , recentOpen = False
-                    , lookupOpen = False
-                    , currentPath = url.path
-                  }
-                , Cmd.none
-                )
+                let
+                    invalid =
+                        invalidTaskIdModel model rawId
+                in
+                ( { invalid | currentPath = url.path }, Cmd.none )
 
             RouteHome ->
                 let
@@ -409,6 +407,26 @@ routeFromUrl url =
 
         _ ->
             RouteHome
+
+
+navigationBlocked : Model -> Bool
+navigationBlocked model =
+    fileDirty model || model.createStatus == CreatePending || instructionInFlight model
+
+
+invalidTaskIdModel : Model -> String -> Model
+invalidTaskIdModel model rawId =
+    let
+        cleared =
+            clearTaskView model
+    in
+    { cleared
+        | status = Failed Api.InvalidTaskId
+        , input = rawId
+        , createOpen = False
+        , recentOpen = False
+        , lookupOpen = False
+    }
 
 
 clearTaskView : Model -> Model
@@ -490,7 +508,7 @@ taskPath taskId =
 
 openTask : Model -> String -> ( Model, Cmd Msg )
 openTask model taskId =
-    if instructionInFlight model then
+    if navigationBlocked model then
         ( model, Cmd.none )
 
     else
@@ -632,7 +650,10 @@ update msg model =
                 )
 
         ReviewCreate ->
-            if createRequestValid model then
+            if model.createStatus == CreatePending || not model.createOpen then
+                ( model, Cmd.none )
+
+            else if createRequestValid model then
                 ( { model | createStatus = CreateReview, createOpen = True }, Cmd.none )
 
             else
@@ -686,7 +707,7 @@ update msg model =
                             ( { model | createStatus = CreateFailed error }, Cmd.none )
 
         Load ->
-            if model.createStatus == CreatePending || instructionInFlight model then
+            if navigationBlocked model then
                 ( model, Cmd.none )
 
             else
@@ -695,7 +716,7 @@ update msg model =
                         String.trim model.input
                 in
                 if not (Api.isValidTaskId taskId) then
-                    ( { model | status = Failed Api.InvalidTaskId }, Cmd.none )
+                    ( invalidTaskIdModel model taskId, Cmd.none )
 
                 else
                     let
@@ -779,24 +800,27 @@ update msg model =
             )
 
         LoadMoreSessions ->
-            case model.nextCursor of
-                Nothing ->
-                    ( model, Cmd.none )
+            if sessionsLoading model.sessionsStatus then
+                ( model, Cmd.none )
 
-                Just cursor ->
-                    let
-                        requestId =
-                            model.sessionsRequest + 1
-                    in
-                    ( { model
-                        | sessionsStatus = SessionsLoading True
-                        , sessionsRequest = requestId
-                        , pollRequest = model.pollRequest + 1
-                        , pollInFlight = False
-                      }
-                    , Api.fetchSessions (Just cursor) (GotSessions requestId True)
-                    )
+            else
+                case model.nextCursor of
+                    Nothing ->
+                        ( model, Cmd.none )
 
+                    Just cursor ->
+                        let
+                            requestId =
+                                model.sessionsRequest + 1
+                        in
+                        ( { model
+                            | sessionsStatus = SessionsLoading True
+                            , sessionsRequest = requestId
+                            , pollRequest = model.pollRequest + 1
+                            , pollInFlight = False
+                          }
+                        , Api.fetchSessions (Just cursor) (GotSessions requestId True)
+                        )
         GotSessions requestId append result ->
             if requestId /= model.sessionsRequest then
                 ( model, Cmd.none )
@@ -838,11 +862,31 @@ update msg model =
             else
                 case result of
                     Ok page ->
+                        let
+                            currentIds =
+                                Dict.fromList (List.map (\row -> ( row.taskId, () )) model.sessions)
+
+                            emptyPage =
+                                List.isEmpty page.items
+
+                            disjoint =
+                                not emptyPage
+                                    && not (List.isEmpty model.sessions)
+                                    && not (List.any (\row -> Dict.get row.taskId currentIds /= Nothing) page.items)
+
+                            replaceList =
+                                emptyPage || disjoint || page.nextCursor == Nothing
+                        in
                         ( { model
-                            | sessions = mergePolledSessions model.sessions page.items
+                            | sessions =
+                                if replaceList then
+                                    page.items
+
+                                else
+                                    mergePolledSessions model.sessions page.items
                             , sessionsStatus = SessionsReady
                             , nextCursor =
-                                if List.isEmpty model.sessions then
+                                if List.isEmpty model.sessions || replaceList then
                                     page.nextCursor
 
                                 else
@@ -1106,7 +1150,7 @@ update msg model =
                 case Dict.get taskId model.resumeStatuses of
                     Just (ResumePending baseline) ->
                         let
-                            status =
+                            rawStatus =
                                 case result of
                                     Ok response ->
                                         if response.taskId == taskId then
@@ -1117,6 +1161,18 @@ update msg model =
 
                                     Err error ->
                                         resumeErrorStatus baseline error
+
+                            status =
+                                case model.status of
+                                    Loaded detail ->
+                                        if detail.session.taskId == taskId && needsResumeReconciliation rawStatus then
+                                            reconcileResume detail rawStatus
+
+                                        else
+                                            rawStatus
+
+                                    _ ->
+                                        rawStatus
 
                             updatedModel =
                                 { model
@@ -1169,7 +1225,12 @@ update msg model =
                         ( model, Cmd.none )
 
         InstructionChanged value ->
-            ( { model | instructionDraft = value }, Cmd.none )
+            case model.instructionStatus of
+                InstructionPending _ ->
+                    ( model, Cmd.none )
+
+                _ ->
+                    ( { model | instructionDraft = value }, Cmd.none )
 
         InstructionModelChanged value ->
             ( { model | instructionModel = value }, Cmd.none )
@@ -1270,7 +1331,7 @@ update msg model =
                 case model.instructionStatus of
                     InstructionPending baseline ->
                         let
-                            status =
+                            rawStatus =
                                 case result of
                                     Ok response ->
                                         if response.taskId == taskId then
@@ -1281,6 +1342,18 @@ update msg model =
 
                                     Err error ->
                                         instructionErrorStatus baseline error
+
+                            status =
+                                case model.status of
+                                    Loaded detail ->
+                                        if detail.session.taskId == taskId then
+                                            reconcileInstruction detail rawStatus
+
+                                        else
+                                            rawStatus
+
+                                    _ ->
+                                        rawStatus
 
                             updatedModel =
                                 { model | instructionStatus = status }
@@ -1448,26 +1521,44 @@ update msg model =
 
             else
                 case model.status of
-                Loaded detail ->
-                    let
-                        taskId =
-                            detail.session.taskId
+                    Loaded detail ->
+                        let
+                            taskId =
+                                detail.session.taskId
+                        in
+                        if model.workspaceTaskId /= Just taskId then
+                            ( model, Cmd.none )
 
-                        requestId =
-                            model.fileRequest + 1
-                    in
-                    ( { model
-                        | fileRequest = requestId
-                        , selectedFilePath = Just path
-                        , fileContent = ""
-                        , fileBaseline = ""
-                        , fileStatus = FileLoading path
-                      }
-                    , Api.fetchWorkspaceFile taskId path (GotWorkspaceFile requestId taskId path)
-                    )
+                        else
+                            let
+                                requestId =
+                                    model.fileRequest + 1
 
-                _ ->
-                    ( model, Cmd.none )
+                                keepDraft =
+                                    fileDirty model
+                            in
+                            ( { model
+                                | fileRequest = requestId
+                                , selectedFilePath = Just path
+                                , fileContent =
+                                    if keepDraft then
+                                        model.fileContent
+
+                                    else
+                                        ""
+                                , fileBaseline =
+                                    if keepDraft then
+                                        model.fileBaseline
+
+                                    else
+                                        ""
+                                , fileStatus = FileLoading path
+                              }
+                            , Api.fetchWorkspaceFile taskId path (GotWorkspaceFile requestId taskId path)
+                            )
+
+                    _ ->
+                        ( model, Cmd.none )
 
         GotWorkspaceFile requestId taskId path result ->
             if model.fileRequest /= requestId || model.selectedFilePath /= Just path || model.workspaceTaskId /= Just taskId then
@@ -1519,7 +1610,7 @@ update msg model =
         SaveFile ->
             case ( model.status, model.selectedFilePath ) of
                 ( Loaded detail, Just path ) ->
-                    if fileDirty model && model.workspaceStatus == WorkspaceReady && model.workspaceTaskId == Just detail.session.taskId && not (fileSaving model) && detail.session.repository /= Nothing then
+                    if fileDirty model && fileEditable model && model.workspaceStatus == WorkspaceReady && model.workspaceTaskId == Just detail.session.taskId && not (fileSaving model) && detail.session.repository /= Nothing then
                         let
                             taskId =
                                 detail.session.taskId
@@ -1568,16 +1659,25 @@ update msg model =
 
                                         editedDuringSave =
                                             model.fileContent /= snapshot
+
+                                        updated =
+                                            { model
+                                                | fileBaseline = savedContent
+                                                , fileContent =
+                                                    if editedDuringSave then
+                                                        model.fileContent
+
+                                                    else
+                                                        savedContent
+                                              }
                                     in
-                                    ( { model
-                                        | fileBaseline = savedContent
-                                        , fileContent =
-                                            if editedDuringSave then
-                                                model.fileContent
+                                    ( { updated
+                                        | fileStatus =
+                                            if fileDirty updated then
+                                                FileReady
 
                                             else
-                                                savedContent
-                                        , fileStatus = FileSaved
+                                                FileSaved
                                       }
                                     , Cmd.none
                                     )
@@ -1708,7 +1808,7 @@ update msg model =
                         ( { model | refreshing = False }, Cmd.none )
 
         SelectProject filter ->
-            if model.createStatus == CreatePending || fileDirty model then
+            if navigationBlocked model then
                 ( model, Cmd.none )
 
             else
@@ -1984,7 +2084,7 @@ fileDirty model =
                 False
 
             else if hasMixedLineEndings model.fileBaseline then
-                True
+                normalizeNewlines model.fileContent /= normalizeNewlines model.fileBaseline
 
             else
                 encodeDraftForSave model.fileBaseline model.fileContent /= model.fileBaseline
@@ -2053,7 +2153,26 @@ resetAttemptScopedState model =
             fileDirty model
     in
     { model
-        | cancelStatus = CancelIdle
+        | resumeStatuses =
+            case selectedTaskId model of
+                Just taskId ->
+                    case Dict.get taskId model.resumeStatuses of
+                        Just (ResumePending _) ->
+                            Dict.insert taskId ResumeIdle model.resumeStatuses
+
+                        _ ->
+                            model.resumeStatuses
+
+                Nothing ->
+                    model.resumeStatuses
+        , resumeTokens =
+            case selectedTaskId model of
+                Just taskId ->
+                    Dict.remove taskId model.resumeTokens
+
+                Nothing ->
+                    model.resumeTokens
+        , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
         , forceLogScroll = False
         , workspaceStatus = WorkspaceIdle
@@ -2248,6 +2367,19 @@ normalizeTimestamp value =
 
             _ ->
                 Nothing
+
+
+needsResumeReconciliation : ResumeStatus -> Bool
+needsResumeReconciliation status =
+    case status of
+        ResumeRequested _ ->
+            True
+
+        ResumeUnknown _ ->
+            True
+
+        _ ->
+            False
 
 
 reconcileResume : Api.SessionDetail -> ResumeStatus -> ResumeStatus
@@ -3652,11 +3784,11 @@ viewResumeUnknown =
 
 viewFiles : Model -> Api.SessionDetail -> Html Msg
 viewFiles model detail =
-    if detail.session.repository == Nothing then
-        p [ class "hint" ] [ text "Direct editing is available only for tasks with a repository workspace." ]
-
-    else if fileDirty model && (not (resumable detail.session.state) || model.workspaceStatus /= WorkspaceReady || not (fileEditable model)) then
+    if fileDirty model && (detail.session.repository == Nothing || not (resumable detail.session.state) || model.workspaceStatus /= WorkspaceReady || not (fileEditable model)) then
         viewDraftRecovery model detail
+
+    else if detail.session.repository == Nothing then
+        p [ class "hint" ] [ text "Direct editing is available only for tasks with a repository workspace." ]
 
     else if not (resumable detail.session.state) then
         p [ class "hint" ] [ text "Files can be edited after the task finishes." ]
@@ -3703,6 +3835,18 @@ viewDraftRecovery model detail =
     let
         terminal =
             resumable detail.session.state
+
+        canReload =
+            terminal && detail.session.repository /= Nothing
+
+        loading =
+            model.workspaceStatus == WorkspaceLoading || (case model.fileStatus of
+                FileLoading _ ->
+                    True
+
+                _ ->
+                    False
+            )
     in
     div [ class "file-editor draft-recovery" ]
         [ div [ class "file-editor-heading" ]
@@ -3711,11 +3855,24 @@ viewDraftRecovery model detail =
             ]
         , p [ class "hint" ]
             [ text
-                (if terminal then
-                    "The workspace listing is unavailable. Your draft is preserved; copy it or load the files again."
+                (if loading then
+                    "Loading the workspace. Your draft is preserved; copy it or discard it."
 
                  else
-                    "The task is not editable right now. Your draft is preserved; copy it or discard it."
+                    case model.workspaceStatus of
+                        WorkspaceFailed _ ->
+                            if canReload then
+                                "The workspace listing is unavailable. Your draft is preserved; copy it or load the files again."
+
+                            else
+                                "The workspace listing is unavailable. Your draft is preserved; copy it or discard it."
+
+                        _ ->
+                            if not terminal then
+                                "The task is not editable right now. Your draft is preserved; copy it or discard it."
+
+                            else
+                                "The file is not editable right now. Your draft is preserved; copy it or discard it."
                 )
             ]
         , case model.workspaceStatus of
@@ -3736,8 +3893,8 @@ viewDraftRecovery model detail =
             ]
             []
         , div [ class "actions" ]
-            [ if terminal then
-                button [ class "secondary", onClick LoadWorkspace ] [ text "Load files" ]
+            [ if canReload then
+                button [ class "secondary", onClick LoadWorkspace, disabled loading ] [ text "Load files" ]
 
               else
                 text ""
@@ -3778,11 +3935,46 @@ viewFileEditor model =
             let
                 editable =
                     fileEditable model
+
+                loading =
+                    case model.fileStatus of
+                        FileLoading _ ->
+                            True
+
+                        _ ->
+                            False
+
+                statusLabel =
+                    case model.fileStatus of
+                        FileSaving _ ->
+                            "saving"
+
+                        FileSaveFailed _ ->
+                            "save failed"
+
+                        FileLoading _ ->
+                            "loading"
+
+                        FileLoadFailed _ ->
+                            "load failed"
+
+                        FileReady ->
+                            if fileDirty model then
+                                "unsaved changes; save or reload before switching"
+
+                            else
+                                "saved"
+
+                        FileSaved ->
+                            "saved"
+
+                        FileIdle ->
+                            "not loaded"
             in
             div [ class "file-editor" ]
                 [ div [ class "file-editor-heading" ]
                     [ strong [] [ text path ]
-                    , span [ class "file-dirty" ] [ text (if fileDirty model then "unsaved changes; save or reload before switching" else "saved") ]
+                    , span [ class "file-dirty" ] [ text statusLabel ]
                     ]
                 , case model.fileStatus of
                     FileLoading _ ->
@@ -3792,7 +3984,6 @@ viewFileEditor model =
                         div [ class "error", attributeRole "alert" ]
                             [ strong [] [ text "Cannot load file" ]
                             , p [] [ text (Api.errorMessage error) ]
-                            , button [ class "secondary", onClick (LoadWorkspaceFile path) ] [ text "Reload file" ]
                             ]
 
                     FileSaveFailed error ->
@@ -3823,7 +4014,7 @@ viewFileEditor model =
                     text ""
                 , div [ class "actions" ]
                     [ button [ onClick SaveFile, disabled (not editable || not (fileDirty model) || fileSaving model) ] [ text (if fileSaving model then "Saving..." else "Save file") ]
-                    , button [ class "secondary", onClick (LoadWorkspaceFile path), disabled (fileSaving model) ] [ text (if fileDirty model then "Reload (discard changes)" else "Reload") ]
+                    , button [ class "secondary", onClick (LoadWorkspaceFile path), disabled (fileSaving model || loading) ] [ text (if fileDirty model then "Reload (discard changes)" else "Reload") ]
                     , if fileDirty model then
                         button [ class "secondary", onClick DiscardFileDraft, disabled (fileSaving model) ] [ text "Discard draft" ]
 
@@ -4003,9 +4194,9 @@ viewModelMenu model =
 
 promptShortcut : Decode.Decoder ( Msg, Bool )
 promptShortcut =
-    Decode.map5
-        (\key meta ctrl composing repeated ->
-            if not composing && not repeated && key == "Enter" && (meta || ctrl) then
+    Decode.map6
+        (\key meta ctrl composing keyCode repeated ->
+            if not composing && keyCode /= 229 && not repeated && key == "Enter" && (meta || ctrl) then
                 ( SendInstruction, True )
 
             else
@@ -4015,6 +4206,7 @@ promptShortcut =
         (booleanField "metaKey")
         (booleanField "ctrlKey")
         (booleanField "isComposing")
+        (intField "keyCode")
         (booleanField "repeat")
 
 
@@ -4023,11 +4215,16 @@ booleanField name =
     Decode.oneOf [ Decode.field name Decode.bool, Decode.succeed False ]
 
 
+intField : String -> Decode.Decoder Int
+intField name =
+    Decode.oneOf [ Decode.field name Decode.int, Decode.succeed 0 ]
+
+
 modelInputKey : Decode.Decoder Msg
 modelInputKey =
-    Decode.map2
-        (\key composing ->
-            if composing then
+    Decode.map4
+        (\key composing keyCode repeated ->
+            if composing || keyCode == 229 || repeated then
                 NoOp
 
             else if key == "Enter" then
@@ -4040,7 +4237,9 @@ modelInputKey =
                 NoOp
         )
         (Decode.field "key" Decode.string)
-        (Decode.oneOf [ Decode.field "isComposing" Decode.bool, Decode.succeed False ])
+        (booleanField "isComposing")
+        (intField "keyCode")
+        (booleanField "repeat")
 
 
 modelDisplayName : Model -> String
@@ -4269,10 +4468,22 @@ toolEndDecoder =
 
 toolResultDecoder : Decode.Decoder String
 toolResultDecoder =
+    let
+        structured =
+            Decode.field "structuredContent" (Decode.field "output" Decode.string)
+    in
     Decode.oneOf
         [ Decode.field "content" (Decode.list (Decode.maybe chatTextPartDecoder))
             |> Decode.map (String.join "\n" << List.filterMap identity)
-        , Decode.field "structuredContent" (Decode.field "output" Decode.string)
+            |> Decode.andThen
+                (\contentText ->
+                    if String.trim contentText == "" then
+                        structured
+
+                    else
+                        Decode.succeed contentText
+                )
+        , structured
         , Decode.succeed ""
         ]
 
@@ -4314,25 +4525,78 @@ conversationItems detail logs =
                 |> List.concat
 
         keyed =
-            List.map (\item -> ( conversationSortKey item, item )) (chat ++ attempts)
+            List.map (\item -> ( conversationSortKey detail item, item )) (chat ++ attempts)
     in
     List.map Tuple.second (List.sortBy Tuple.first keyed)
 
 
-conversationSortKey : ConversationItem -> ( String, Int, Int )
-conversationSortKey item =
+conversationSortKey : Api.SessionDetail -> ConversationItem -> ( String, Int, Int )
+conversationSortKey detail item =
     case item of
         ConversationChat chatItem ->
-            ( normalizeSortTimestamp chatItem.chatTimestamp, 1, chatItem.chatSeq )
+            ( normalizeSortTimestamp chatItem.chatTimestamp
+            , chatAttemptNumber detail chatItem.chatTimestamp * 4 + 1
+            , chatItem.chatSeq
+            )
 
-        ConversationUser timestamp _ ->
-            ( normalizeSortTimestamp timestamp, 0, 0 )
+        ConversationUser number timestamp _ ->
+            ( normalizeSortTimestamp timestamp, number * 4, 0 )
 
-        ConversationResume timestamp ->
-            ( normalizeSortTimestamp timestamp, 0, 0 )
+        ConversationResume number timestamp ->
+            ( normalizeSortTimestamp timestamp, number * 4, 0 )
 
-        ConversationRun _ attempt _ ->
-            ( normalizeSortTimestamp (Maybe.withDefault "9999-12-31T23:59:59Z" attempt.finishedAt), 2, 0 )
+        ConversationRun number attempt _ ->
+            ( normalizeSortTimestamp (Maybe.withDefault "9999-12-31T23:59:59Z" attempt.finishedAt), number * 4 + 2, 0 )
+
+
+chatAttemptNumber : Api.SessionDetail -> String -> Int
+chatAttemptNumber detail timestamp =
+    let
+        normalized =
+            normalizeSortTimestamp timestamp
+
+        starts =
+            List.indexedMap
+                (\index attempt ->
+                    ( index + 1
+                    , normalizeSortTimestamp (attemptStartTimestamp detail index attempt)
+                    )
+                )
+                detail.attempts
+    in
+    starts
+        |> List.filter (\( _, startTs ) -> startTs <= normalized)
+        |> List.reverse
+        |> List.head
+        |> Maybe.map Tuple.first
+        |> Maybe.withDefault 0
+
+
+attemptStartTimestamp : Api.SessionDetail -> Int -> Api.Attempt -> String
+attemptStartTimestamp detail index attempt =
+    if index == 0 then
+        detail.session.createdAt
+
+    else
+        case attempt.startedAt of
+            Just timestamp ->
+                timestamp
+
+            Nothing ->
+                detail.attempts
+                    |> List.take index
+                    |> List.reverse
+                    |> List.filterMap
+                        (\previous ->
+                            case previous.finishedAt of
+                                Just timestamp ->
+                                    Just timestamp
+
+                                Nothing ->
+                                    previous.startedAt
+                        )
+                    |> List.head
+                    |> Maybe.withDefault detail.session.createdAt
 
 
 conversationAttempt : Api.SessionDetail -> Int -> Api.Attempt -> List ConversationItem
@@ -4342,11 +4606,7 @@ conversationAttempt detail index attempt =
             index + 1
 
         promptTs =
-            if index == 0 then
-                detail.session.createdAt
-
-            else
-                Maybe.withDefault detail.session.createdAt attempt.startedAt
+            attemptStartTimestamp detail index attempt
 
         promptText =
             if index == 0 then
@@ -4360,15 +4620,13 @@ conversationAttempt detail index attempt =
 
         userItems =
             if isResume then
-                [ ConversationResume promptTs ]
+                [ ConversationResume number promptTs ]
 
             else
-                [ ConversationUser promptTs promptText ]
+                [ ConversationUser number promptTs promptText ]
     in
     userItems
         ++ [ ConversationRun number attempt (index == List.length detail.attempts - 1) ]
-
-
 normalizeSortTimestamp : String -> String
 normalizeSortTimestamp timestamp =
     Maybe.withDefault timestamp (normalizeTimestamp timestamp)
@@ -4383,13 +4641,13 @@ viewConversation detail logs =
 viewConversationItem : Api.SessionDetail -> ConversationItem -> Html Msg
 viewConversationItem detail item =
     case item of
-        ConversationUser timestamp body ->
+        ConversationUser _ timestamp body ->
             div [ class "chat-message user-message" ]
                 [ span [ class "chat-message-label" ] [ text ("You · " ++ displayTimestamp timestamp) ]
                 , div [ class "chat-message-body" ] [ text body ]
                 ]
 
-        ConversationResume timestamp ->
+        ConversationResume _ timestamp ->
             div [ class "timeline-event" ]
                 [ span [ class "timeline-label" ] [ text ("Resume · " ++ displayTimestamp timestamp) ]
                 , span [] [ text "Continuation requested for this task." ]

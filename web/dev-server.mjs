@@ -102,8 +102,7 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
   if (request.method === "PUT") {
     const fileMatch = taskFileRoute.exec(request.url);
     if (fileMatch === null) {
-      response.writeHead(405, { "content-type": "application/json; charset=utf-8", "allow": "GET" });
-      response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows PUT for file saves" } }));
+      sendMethodNotAllowed(response, request.url, "method not allowed");
       return;
     }
     proxyJsonRequest(request, response, apiBase, "PUT", `/v1/tasks/${fileMatch[1]}/file`, createTimeoutMillis, maxWorkspaceBodyBytes);
@@ -122,11 +121,7 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
       return;
     }
     if (cancelMatch === null && resumeMatch === null) {
-      response.writeHead(405, {
-        "content-type": "application/json; charset=utf-8",
-        "allow": "GET",
-      });
-      response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows GET except for cancellation and resume" } }));
+      sendMethodNotAllowed(response, request.url, "method not allowed");
       return;
     }
     if (!isSameOrigin(request)) {
@@ -147,11 +142,11 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
     return;
   }
   if (request.method !== "GET") {
-    response.writeHead(405, {
-      "content-type": "application/json; charset=utf-8",
-      "allow": "GET",
-    });
-    response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows GET" } }));
+    sendMethodNotAllowed(response, request.url, "method not allowed");
+    return;
+  }
+  if (!allowedMethods(request.url).includes("GET")) {
+    sendMethodNotAllowed(response, request.url, "method not allowed");
     return;
   }
 
@@ -203,6 +198,37 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
   request.pipe(upstream);
 }
 
+function sendMethodNotAllowed(response, rawUrl, message) {
+  const methods = allowedMethods(rawUrl);
+  if (methods.length === 0) {
+    sendJson(response, 404, { error: { code: "not_found", message: "not found" } });
+    return;
+  }
+  response.writeHead(405, {
+    "content-type": "application/json; charset=utf-8",
+    allow: methods.join(", "),
+  });
+  response.end(JSON.stringify({ error: { code: "read_only", message } }));
+}
+
+function allowedMethods(rawUrl) {
+  if (rawUrl === taskCreatePath) return ["POST"];
+  if ([taskMessageRoute, taskCancelRoute, taskResumeRoute].some((route) => route.test(rawUrl))) {
+    return ["POST"];
+  }
+  if (taskFileRoute.test(rawUrl)) return ["GET", "PUT"];
+  if (
+    sessionRoute.test(rawUrl) ||
+    sessionListPath(rawUrl) !== null ||
+    taskLogsPath(rawUrl) !== null ||
+    taskFilesPath(rawUrl) !== null ||
+    taskFilePath(rawUrl) !== null
+  ) {
+    return ["GET"];
+  }
+  return [];
+}
+
 function isSameOrigin(request) {
   const origin = request.headers.origin;
   const host = request.headers.host;
@@ -217,18 +243,18 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
   }
   const contentType = request.headers["content-type"];
   if (typeof contentType !== "string" || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(contentType)) {
-    sendJson(response, 415, { error: { code: "invalid_content_type", message: "task creation requires application/json" } });
+    sendJson(response, 415, { error: { code: "invalid_content_type", message: "request requires application/json" } });
     request.resume();
     return;
   }
   const contentLength = request.headers["content-length"];
   if (request.headers["transfer-encoding"] !== undefined || contentLength === undefined || !/^[1-9][0-9]*$/.test(contentLength)) {
-    sendJson(response, 400, { error: { code: "invalid_request", message: "task creation requires a declared JSON body" } });
+    sendJson(response, 400, { error: { code: "invalid_request", message: "request requires a declared JSON body" } });
     request.resume();
     return;
   }
   if (Number(contentLength) > maxBodyBytes) {
-    sendJson(response, 413, { error: { code: "body_too_large", message: "task creation body is too large" } });
+    sendJson(response, 413, { error: { code: "body_too_large", message: "request body is too large" } });
     request.resume();
     return;
   }
@@ -247,29 +273,29 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
     if (settled) return;
     received += chunk.length;
     if (received > maxBodyBytes) {
-      reject(413, "body_too_large", "task creation body is too large");
+      reject(413, "body_too_large", "request body is too large");
       return;
     }
     chunks.push(chunk);
   });
   request.on("aborted", () => {
-    reject(400, "invalid_request", "the task creation request was incomplete");
+    reject(400, "invalid_request", "the request was incomplete");
   });
   request.on("error", () => {
-    reject(400, "invalid_request", "the task creation request was incomplete");
+    reject(400, "invalid_request", "the request was incomplete");
   });
   request.on("end", () => {
     if (settled) return;
     const body = Buffer.concat(chunks);
     if (body.length === 0 || body.length !== Number(contentLength)) {
-      reject(400, "invalid_request", "the task creation request was incomplete");
+      reject(400, "invalid_request", "the request was incomplete");
       return;
     }
     try {
       const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
       JSON.parse(text);
     } catch {
-      reject(400, "invalid_request", "task creation requires valid UTF-8 JSON");
+      reject(400, "invalid_request", "request requires valid UTF-8 JSON");
       return;
     }
     settled = true;
@@ -303,7 +329,7 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
     );
 
     const deadline = setTimeout(() => {
-      upstream.destroy(new Error("task creation deadline exceeded"));
+      upstream.destroy(new Error("request deadline exceeded"));
     }, createTimeoutMillis);
     upstream.on("error", () => {
       clearTimeout(deadline);

@@ -445,9 +445,10 @@ test("rejects cancellation paths with queries or other methods", async () => {
     method: "POST",
     headers: { origin: inspectorBase },
   });
-  assert.equal(queried.status, 405);
+  assert.equal(queried.status, 404);
   const getCancel = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`);
-  assert.equal(getCancel.status, 404);
+  assert.equal(getCancel.status, 405);
+  assert.equal(getCancel.headers.get("allow"), "POST");
   assert.equal(upstreamRequests.length, before);
 });
 
@@ -577,6 +578,7 @@ test("rejects an oversized task creation body", async () => {
   });
 
   assert.equal(response.status, 413);
+  assert.equal((await response.json()).error.message, "request body is too large");
   assert.equal(upstreamRequests.length, before);
 });
 
@@ -674,7 +676,7 @@ test("rejects task creation paths with queries", async () => {
     body: JSON.stringify({ prompt: "do work" }),
   });
 
-  assert.equal(response.status, 405);
+  assert.equal(response.status, 404);
   assert.equal(upstreamRequests.length, before);
 });
 
@@ -806,6 +808,26 @@ test("rejects an oversized workspace file save body", async () => {
   assert.equal(upstreamRequests.length, before);
 });
 
+test("reports method-specific Allow headers on 405 responses", async () => {
+  const before = upstreamRequests.length;
+  const putMessages = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/messages`, {
+    method: "PUT",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(putMessages.status, 405);
+  assert.equal(putMessages.headers.get("allow"), "POST");
+
+  const postSession = await fetch(`${inspectorBase}/api/v1/sessions/task-ok`, { method: "POST" });
+  assert.equal(postSession.status, 405);
+  assert.equal(postSession.headers.get("allow"), "GET");
+
+  const unmatched = await fetch(`${inspectorBase}/api/v1/unknown-task-route`, { method: "POST" });
+  assert.equal(unmatched.status, 404);
+  assert.equal(unmatched.headers.get("allow"), null);
+  assert.equal(upstreamRequests.length, before);
+});
+
 test("rejects a workspace file save without a matching loopback Origin", async () => {
   const before = upstreamRequests.length;
   const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
@@ -888,9 +910,10 @@ test("rejects resume paths with queries or other methods", async () => {
     method: "POST",
     headers: { origin: inspectorBase },
   });
-  assert.equal(queried.status, 405);
+  assert.equal(queried.status, 404);
   const getResume = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/resume`);
-  assert.equal(getResume.status, 404);
+  assert.equal(getResume.status, 405);
+  assert.equal(getResume.headers.get("allow"), "POST");
   assert.equal(upstreamRequests.length, before);
 });
 

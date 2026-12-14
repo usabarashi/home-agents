@@ -346,6 +346,71 @@ suite =
                             , \_ -> Expect.equal (Just "next") updated.nextCursor
                             ]
                             ()
+                , test "ignores load more while a session refresh is in flight" <|
+                    \_ ->
+                        let
+                            loading =
+                                { modelForPoll | sessionsStatus = Main.SessionsLoading False }
+
+                            ( loaded, _ ) =
+                                Main.update Main.LoadMoreSessions loading
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal (Main.SessionsLoading False) loaded.sessionsStatus
+                            , \_ -> Expect.equal loading.sessionsRequest loaded.sessionsRequest
+                            ]
+                            ()
+                , test "clears the cursor when a poll returns an overlapping terminal page" <|
+                    \_ ->
+                        let
+                            page =
+                                { items = [ pollSummary "task-a" "2026-01-01T00:03:00Z" "running" ]
+                                , nextCursor = Nothing
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal Nothing updated.nextCursor
+                            ]
+                            ()
+                , test "clears loaded sessions when the first poll page is empty" <|
+                    \_ ->
+                        let
+                            page =
+                                { items = []
+                                , nextCursor = Nothing
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [] updated.sessions
+                            , \_ -> Expect.equal Nothing updated.nextCursor
+                            ]
+                            ()
+                , test "resets pagination when a poll page is disjoint from loaded sessions" <|
+                    \_ ->
+                        let
+                            page =
+                                { items =
+                                    [ pollSummary "task-new-a" "2026-01-01T00:03:00Z" "queued"
+                                    , pollSummary "task-new-b" "2026-01-01T00:02:00Z" "running"
+                                    ]
+                                , nextCursor = Just "poll-next"
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-new-a", "task-new-b" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal (Just "poll-next") updated.nextCursor
+                            ]
+                            ()
                 , test "manual page loading invalidates an in-flight poll" <|
         \_ ->
             let
@@ -644,6 +709,106 @@ suite =
                             Main.update (Main.GotInstruction pending.instructionRequest "task-example" (Ok resumeAcknowledgement)) pending
                     in
                     Expect.equal (Main.InstructionRequested "attempt-three") accepted.instructionStatus
+            , test "resolves an instruction acknowledgement when polling already saw the attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith resumedThree
+
+                        pending =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionRequest = 1
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotInstruction 1 "task-example" (Ok resumeAcknowledgement)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.InstructionIdle accepted.instructionStatus
+                        , \_ -> Expect.equal "next" accepted.instructionDraft
+                        , \_ ->
+                            case accepted.status of
+                                Main.Loaded detail ->
+                                    Expect.equal (Just "attempt-three") (Api.currentAttempt detail |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        ]
+                        ()
+            , test "resolves a late instruction acknowledgement after a further attempt" <|
+                \_ ->
+                    let
+                        thirdBase =
+                            sampleAttempt "attempt-three"
+
+                        third =
+                            { thirdBase
+                                | state = "succeeded"
+                                , prompt = Just "next"
+                                , finishedAt = Just "2026-01-01T00:01:00Z"
+                            }
+
+                        fourth =
+                            { attemptId = "attempt-four"
+                            , state = "running"
+                            , step = Nothing
+                            , prompt = Nothing
+                            , startedAt = Just "2026-01-01T00:02:00Z"
+                            , finishedAt = Nothing
+                            }
+
+                        detail =
+                            { sampleDetail
+                                | session = { sampleSession | state = "running" }
+                                , attempts = [ sampleAttempt "attempt-one", sampleAttempt "attempt-two", third, fourth ]
+                            }
+
+                        base =
+                            modelWith detail
+
+                        pending =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionRequest = 1
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotInstruction 1 "task-example" (Ok resumeAcknowledgement)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.InstructionIdle accepted.instructionStatus
+                        , \_ -> Expect.equal "next" accepted.instructionDraft
+                        , \_ ->
+                            case accepted.status of
+                                Main.Loaded current ->
+                                    Expect.equal (Just "attempt-four") (Api.currentAttempt current |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        ]
+                        ()
+            , test "ignores draft edits while an instruction is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base
+                                | instructionDraft = "sent"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( edited, _ ) =
+                            Main.update (Main.InstructionChanged "later") pending
+                    in
+                    Expect.equal "sent" edited.instructionDraft
             , test "blocks task switching while an instruction is pending" <|
                 \_ ->
                     let
@@ -929,6 +1094,7 @@ suite =
                                 , selectedFilePath = Just "README.md"
                                 , fileContent = "next"
                                 , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
                             }
 
                         ( pending, _ ) =
@@ -962,6 +1128,7 @@ suite =
                                 , selectedFilePath = Just "README.md"
                                 , fileContent = "next"
                                 , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
                             }
 
                         ( pending, _ ) =
@@ -973,6 +1140,72 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal "next" failed.fileContent
                         , \_ -> Expect.equal (Main.FileSaveFailed Api.FileConflict) failed.fileStatus
+                        ]
+                        ()
+            , test "keeps a draft when reloading the same file fails" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( loading, _ ) =
+                            Main.update (Main.LoadWorkspaceFile "README.md") model
+
+                        ( failed, _ ) =
+                            Main.update
+                                (Main.GotWorkspaceFile loading.fileRequest "task-example" "README.md" (Err Api.BackendUnavailable))
+                                loading
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "draft" loading.fileContent
+                        , \_ -> Expect.equal "old" loading.fileBaseline
+                        , \_ -> Expect.equal "draft" failed.fileContent
+                        , \_ -> Expect.equal "old" failed.fileBaseline
+                        , \_ -> Expect.equal (Main.FileLoadFailed Api.BackendUnavailable) failed.fileStatus
+                        , \_ ->
+                            Query.fromHtml (Main.view failed)
+                                |> Query.find [ Selector.id "file-draft-recovery" ]
+                                |> Query.has [ Selector.attribute (Attributes.value "draft") ]
+                        ]
+                        ()
+            , test "does not save while a file reload is in flight" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileLoading "README.md"
+                            }
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal model.fileRequest afterSave.fileRequest
+                        , \_ -> Expect.equal model.fileStatus afterSave.fileStatus
                         ]
                         ()
             , test "preserves CRLF when saving a uniformly CRLF file" <|
@@ -1010,6 +1243,29 @@ suite =
                         , \_ -> Expect.equal Main.FileReady afterSave.fileStatus
                         ]
                         ()
+            , test "treats reverted mixed-ending content as clean" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "a\nb\n"
+                                , fileBaseline = "a\r\nb\n"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile model
+                    in
+                    Expect.equal model.fileRequest afterSave.fileRequest
             , test "marks mixed-ending files explicitly when saving" <|
                 \_ ->
                     let
@@ -1138,6 +1394,38 @@ suite =
                         , \_ -> page |> Query.has [ Selector.id "topbar-sidebar-toggle" ]
                         ]
                         ()
+            , test "orders a later prompt after the previous run when started_at is missing" <|
+                \_ ->
+                    let
+                        firstBase =
+                            sampleAttempt "attempt-one"
+
+                        first =
+                            { firstBase | finishedAt = Just "2026-01-01T00:00:30Z" }
+
+                        second =
+                            { attemptId = "attempt-two"
+                            , state = "succeeded"
+                            , step = Nothing
+                            , prompt = Just "next"
+                            , startedAt = Nothing
+                            , finishedAt = Just "2026-01-01T00:01:00Z"
+                            }
+
+                        detail =
+                            { sampleDetail | attempts = [ first, second ] }
+
+                        children =
+                            Query.fromHtml (Main.view (modelWith detail))
+                                |> Query.find [ Selector.class "conversation-thread" ]
+                                |> Query.children []
+                    in
+                    Expect.all
+                        [ \_ -> children |> Query.index 1 |> Query.has [ Selector.text "Run #1" ]
+                        , \_ -> children |> Query.index 2 |> Query.has [ Selector.text "next" ]
+                        , \_ -> children |> Query.index 3 |> Query.has [ Selector.text "Run #2" ]
+                        ]
+                        ()
             , test "shows the initial prompt once and run cards for attempts" <|
                 \_ ->
                     let
@@ -1263,6 +1551,38 @@ suite =
                         , \_ -> page |> Query.has [ Selector.text "git status --short" ]
                         ]
                         ()
+            , test "falls back to structured tool output when content has no text" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_start","toolCallId":"call-1","toolName":"read","args":{"path":"README.md"}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:02Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_end","toolCallId":"call-1","toolName":"read","isError":false,"result":{"content":[],"structuredContent":{"output":"structured value"}}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page |> Query.has [ Selector.text "structured value" ]
             , test "ignores tool_execution_update records when building tool cards" <|
                 \_ ->
                     let
@@ -1392,6 +1712,28 @@ suite =
                                 )
                             )
                         |> Event.expect Main.SendInstruction
+            , test "does not send on an IME-confirming Enter key" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        page =
+                            Query.fromHtml (Main.view base)
+                    in
+                    page
+                        |> Query.find [ Selector.id "additional-instruction" ]
+                        |> Event.simulate
+                            (Event.custom "keydown"
+                                (Encode.object
+                                    [ ( "key", Encode.string "Enter" )
+                                    , ( "metaKey", Encode.bool True )
+                                    , ( "isComposing", Encode.bool False )
+                                    , ( "keyCode", Encode.int 229 )
+                                    ]
+                                )
+                            )
+                        |> Event.expect Main.NoOp
             , test "does not send the prompt with plain Enter" <|
                 \_ ->
                     let
@@ -2074,7 +2416,7 @@ suite =
                 \_ ->
                     let
                         base =
-                            modelWith sampleDetail
+                            modelForCreate ""
 
                         ( failed, _ ) =
                             Main.update Main.ReviewCreate base
@@ -2083,6 +2425,31 @@ suite =
                         [ \_ -> Expect.equal (Main.CreateFailed Api.InvalidTaskRequest) failed.createStatus
                         , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot create task" ]
                         , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "The task request was rejected. Check the prompt, repository, model, and resources." ]
+                        ]
+                        ()
+            , test "ignores ReviewCreate while a create request is pending or closed" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base | createStatus = Main.CreatePending }
+
+                        closed =
+                            { base | createOpen = False }
+
+                        ( afterPending, _ ) =
+                            Main.update Main.ReviewCreate pending
+
+                        ( afterClosed, _ ) =
+                            Main.update Main.ReviewCreate closed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CreatePending) afterPending.createStatus
+                        , \_ -> Expect.equal True afterPending.createOpen
+                        , \_ -> Expect.equal Main.CreateIdle afterClosed.createStatus
+                        , \_ -> Expect.equal False afterClosed.createOpen
                         ]
                         ()
             , test "shows the timeout override and states unapplied resource limits" <|
@@ -2502,7 +2869,33 @@ suite =
 
                                 _ ->
                                     Expect.fail "the newer detail was lost"
-                        , \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor acknowledged "task-example")
+                        , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor acknowledged "task-example")
+                        ]
+                        ()
+            , test "resolves an unknown resume when polling already shows a newer attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith resumedThree
+
+                        model =
+                            { base
+                                | resumeTokens = Dict.fromList [ ( "task-example", 1 ) ]
+                                , resumeStatuses = Dict.fromList [ ( "task-example", Main.ResumePending "attempt-two" ) ]
+                            }
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err Api.BackendUnavailable)) model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor unknown "task-example")
+                        , \_ ->
+                            case unknown.status of
+                                Main.Loaded detail ->
+                                    Expect.equal (Just "attempt-three") (Api.currentAttempt detail |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
                         ]
                         ()
             , test "does not reset a newer attempt's workspace on a late resume acknowledgement" <|
@@ -2558,6 +2951,27 @@ suite =
                             Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) model
                     in
                     Expect.equal (Main.InstructionUnknown "attempt-two") refreshed.instructionStatus
+            , test "clears a pending resume when another attempt replaces the displayed one" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | refreshRequest = 1
+                                , resumeTokens = Dict.fromList [ ( "task-example", 1 ) ]
+                                , resumeStatuses = Dict.fromList [ ( "task-example", Main.ResumePending "attempt-two" ) ]
+                            }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor refreshed "task-example")
+                        , \_ -> Expect.equal Nothing (Dict.get "task-example" refreshed.resumeTokens)
+                        ]
+                        ()
             , test "resets cancellation tracking when resume adds an attempt" <|
                 \_ ->
                     let
@@ -3662,6 +4076,47 @@ suite =
 
                         Nothing ->
                             Expect.fail "could not build the invalid task URL"
+            , test "clears the previous task state on an invalid task URL" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        loaded =
+                            { start
+                                | status = Main.Loaded sampleDetail
+                                , currentPath = "/tasks/task-example"
+                                , logs = [ sampleLog 1 "old" ]
+                                , logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsReady
+                                , workspaceStatus = Main.WorkspaceReady
+                                , workspaceTaskId = Just "task-example"
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "saved"
+                                , fileBaseline = "saved"
+                                , instructionDraft = "next"
+                            }
+
+                        url =
+                            Url.fromString "http://localhost/tasks/bad%21id"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) loaded)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal (Main.Failed Api.InvalidTaskId) model.status
+                                , \_ -> Expect.equal [] model.logs
+                                , \_ -> Expect.equal Nothing model.selectedFilePath
+                                , \_ -> Expect.equal "" model.fileContent
+                                , \_ -> Expect.equal "" model.instructionDraft
+                                , \_ -> Expect.equal Main.WorkspaceIdle model.workspaceStatus
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the invalid task URL"
             , test "protects a dirty file from browser navigation" <|
                 \_ ->
                     let
@@ -3694,6 +4149,32 @@ suite =
 
                         Nothing ->
                             Expect.fail "could not build the root URL"
+            , test "protects a pending creation from an invalid task URL" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        pending =
+                            { start | createStatus = Main.CreatePending, createOpen = True }
+
+                        url =
+                            Url.fromString "http://localhost/tasks/bad%21id"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) pending)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal Main.CreatePending model.createStatus
+                                , \_ -> Expect.equal True model.createOpen
+                                , \_ -> Expect.equal Main.Idle model.status
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the invalid task URL"
             , test "protects a pending creation from browser navigation" <|
                 \_ ->
                     let

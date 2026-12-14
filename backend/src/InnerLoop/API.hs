@@ -37,7 +37,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
-import Control.Exception (IOException, SomeException, bracket, finally, mask, onException, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, finally, fromException, mask, onException, throwIO, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -64,7 +64,7 @@ import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status40
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestMethod, responseLBS, setRequestBodyChunks)
 import Servant
 import System.FilePath ((</>), takeExtension)
-import System.Posix.Files (getFdStatus, isDirectory)
+import System.Posix.Files (FileStatus, getFdStatus, isDirectory)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
@@ -406,7 +406,7 @@ bodyLimitGuard app requestValue sendResponse =
           app requestWithBody sendResponse
   where
     limit =
-      if requestMethod requestValue == "PUT"
+      if requestMethod requestValue == "PUT" && isWorkspaceSavePath (pathInfo requestValue)
         then maxWorkspaceRequestBodyBytes
         else maxRequestBodyBytes
     reject =
@@ -415,6 +415,12 @@ bodyLimitGuard app requestValue sendResponse =
           status413
           [(hContentType, "application/json")]
           (encode (ErrorResponse "payload_too_large" "request body is too large" (object [])))
+
+isWorkspaceSavePath :: [Text] -> Bool
+isWorkspaceSavePath segments =
+  case segments of
+    ["v1", "tasks", _, "file"] -> True
+    _ -> False
 
 readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)
 readRequestBody limit requestValue = go 0 []
@@ -496,22 +502,26 @@ withTaskWorkspaceLock env tid action = mask $ \restore -> do
 
 
 withTaskRoot :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
-withTaskRoot env tid action = do
-  let root = envWorkspaceRoot env
-  openedRoot <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
-  case openedRoot of
-    Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
-    Right rootFd ->
-      bracket (pure rootFd) closeFd $ \fd -> do
-        openedTask <- try (openFdAt (Just fd) (T.unpack (taskIdText tid)) ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
-        case openedTask of
-          Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
-          Right taskFd ->
-            bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
-              status <- getFdStatus taskDirectoryFd
-              if isDirectory status
-                then action taskDirectoryFd
-                else pure (Left (status404, "workspace_missing", "task workspace is missing"))
+withTaskRoot env tid action =
+  mask $ \restore -> do
+    let root = envWorkspaceRoot env
+    openedRoot <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+    case openedRoot of
+      Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
+      Right rootFd ->
+        bracket (pure rootFd) closeFd $ \fd -> do
+          openedTask <- try (openFdAt (Just fd) (T.unpack (taskIdText tid)) ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+          case openedTask of
+            Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
+            Right taskFd ->
+              bracket (pure taskFd) closeFd $ \taskDirectoryFd -> restore $ do
+                statusResult <- try (getFdStatus taskDirectoryFd) :: IO (Either IOException FileStatus)
+                case statusResult of
+                  Left _ -> pure (Left (status500, "internal_error", "workspace status unavailable"))
+                  Right status ->
+                    if isDirectory status
+                      then action taskDirectoryFd
+                      else pure (Left (status404, "workspace_missing", "task workspace is missing"))
 
 
 withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
@@ -874,10 +884,14 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start = mas
       current = currentAttempt task
   preflight <- restore (status tid)
   case preflight of
+    Left code -> do
+      let (responseStatus, message) = helperError code
+      pure (Left (responseStatus, message, "resume status unavailable"))
+    Right Nothing -> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
     Right (Just expected)
       | not (nspawnPromptFits tid aid expected prompt) ->
           pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
-    _ -> do
+      | otherwise -> do
       appended <- restore (applyResumeTransition env now tid (attemptId current) aid prompt) `onException` cleanup
       case appended of
         Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
@@ -898,38 +912,43 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start = mas
                   let (status, message) = helperError code
                   cleanup >> pure (Left (status, message, "resume status unavailable"))
                 Right Nothing -> cleanup >> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
-                Right (Just expected) ->
-                  if not (nspawnPromptFits tid aid expected prompt)
-                    then cleanup >> pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
-                    else do
-                      claimed <- restore (claim tid aid expected) `onException` releaseSlot
-                      case claimed of
-                        Left code
-                          | isDefiniteClaimCode code -> do
-                              let (status, message) = helperError code
-                              cleanup >> pure (Left (status, message, "resume claim rejected"))
-                          | otherwise -> releaseSlot >> pure (Left (status409, "resume_claim_unknown", "resume claim outcome is unknown"))
-                        Right _ -> do
-                          started <- restore (start tid aid expected prompt) `onException` releaseSlot
-                          case started of
-                            Left code
-                              | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
-                                  let (status, message) = helperError code
-                                  cleanup >> pure (Left (status, message, "resume start rejected"))
-                              | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
-                            Right target -> do
-                              adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = prompt }) target) :: IO (Either SomeException (Either RunnerError ()))
-                              case adopted of
-                                Left _ -> pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
-                                Right (Right ()) -> do
-                                  writeIORef slotOwned False
-                                  pure (Right (ResumeTaskResponse tid aid Queued))
-                                Right (Left (RunnerAdoptionStopped _)) -> do
-                                  releaseSlot
-                                  pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
-                                Right (Left _) -> do
-                                  cleanup
-                                  pure (Left (status500, "internal_error", "internal server error"))
+                Right (Just observed) ->
+                  if observed /= expected
+                    then cleanup >> pure (Left (status409, "generation_mismatch", "resume generation changed"))
+                    else if not (nspawnPromptFits tid aid observed prompt)
+                      then cleanup >> pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
+                      else do
+                        claimed <- restore (claim tid aid observed) `onException` releaseSlot
+                        case claimed of
+                          Left code
+                            | isDefiniteClaimCode code -> do
+                                let (status, message) = helperError code
+                                cleanup >> pure (Left (status, message, "resume claim rejected"))
+                            | otherwise -> releaseSlot >> pure (Left (status409, "resume_claim_unknown", "resume claim outcome is unknown"))
+                          Right _ -> do
+                            started <- restore (start tid aid observed prompt) `onException` releaseSlot
+                            case started of
+                              Left code
+                                | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
+                                    let (status, message) = helperError code
+                                    cleanup >> pure (Left (status, message, "resume start rejected"))
+                                | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
+                              Right target -> do
+                                adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = prompt }) target) :: IO (Either SomeException (Either RunnerError ()))
+                                case adopted of
+                                  Left exception ->
+                                    case (fromException exception :: Maybe SomeAsyncException) of
+                                      Just async -> releaseSlot >> throwIO async
+                                      Nothing -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
+                                  Right (Right ()) -> do
+                                    writeIORef slotOwned False
+                                    pure (Right (ResumeTaskResponse tid aid Queued))
+                                  Right (Left (RunnerAdoptionStopped _)) -> do
+                                    releaseSlot
+                                    pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
+                                  Right (Left _) -> do
+                                    cleanup
+                                    pure (Left (status500, "internal_error", "internal server error"))
 
 isDefiniteClaimCode :: String -> Bool
 isDefiniteClaimCode code = code `elem`

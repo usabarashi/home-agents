@@ -48,7 +48,7 @@ import qualified System.Posix.Env as Posix
 import System.FilePath ((</>), takeDirectory)
 import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.IO (createPipe, fdToHandle)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, createPipe, defaultFileFlags, fdToHandle, openFd)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
 import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
 import System.Posix.Process (getProcessGroupIDOf)
@@ -168,6 +168,30 @@ runTests = hspec $ do
         readWorkspaceFile root "link" `shouldReturn` Left WorkspaceMissing
         readWorkspaceFile root "pipe" `shouldReturn` Left WorkspaceNotRegular
         readWorkspaceFile root "hard" `shouldReturn` Left WorkspaceNotRegular
+
+    it "can list through the same root descriptor more than once" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        writeFile (root </> "one.txt") "one"
+        writeFile (root </> "two.txt") "two"
+        rootFd <- openFd root ReadOnly defaultFileFlags {directory = True}
+        first <- listWorkspaceFd rootFd ""
+        second <- listWorkspaceFd rootFd ""
+        closeFd rootFd
+        (fmap (map workspaceEntryName) first, fmap (map workspaceEntryName) second)
+          `shouldBe` (Right ["one.txt", "two.txt"], Right ["one.txt", "two.txt"])
+
+    it "rejects a symlinked workspace root" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        createDirectoryIfMissing True (root </> "real")
+        writeFile (root </> "real" </> "note.txt") "text"
+        createDirectoryLink (root </> "real") (root </> "link")
+        listWorkspace (root </> "link") "" `shouldReturn` Left WorkspaceMissing
+
+    it "rejects paths that exceed the component or byte limits" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        readWorkspaceFile root (T.intercalate "/" (replicate (maxWorkspacePathComponents + 1) "x")) `shouldReturn` Left WorkspaceInvalidPath
+        readWorkspaceFile root (T.replicate (maxWorkspacePathBytes + 1) "x") `shouldReturn` Left WorkspaceInvalidPath
+        readWorkspaceFile root (T.replicate 86 "あ") `shouldReturn` Left WorkspaceInvalidPath
 
     it "rejects a listing over the entry limit" $
       withSystemTempDirectory "inner-loop-workspace" $ \root -> do

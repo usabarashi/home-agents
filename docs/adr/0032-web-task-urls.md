@@ -54,6 +54,9 @@ Use `Browser.application` with the single route `/tasks/<task-id>`.
 - Task detail pages can be bookmarked, reloaded, and opened in new tabs.
 - The page title includes the task ID.
 - Client routing now has a route parser and URL-feedback loop to test.
+- When an unload guard rejects a browser history navigation, the client restores
+  the current task URL with `replaceUrl`; because `Browser.application` does not
+  expose history travel direction, that rejected history entry is replaced.
 - Production nginx requires the existing `try_files` fallback; no new server
   change is needed.
 
