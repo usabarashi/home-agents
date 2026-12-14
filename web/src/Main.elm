@@ -2613,10 +2613,27 @@ viewSessions model =
     let
         visible =
             filteredSessions model
+
+        heading =
+            if model.projectFilter == AllProjects then
+                "Recent tasks"
+
+            else
+                projectLabel model.projectFilter
+
+        countLabel =
+            if List.length visible == 1 then
+                "1 task"
+
+            else
+                String.fromInt (List.length visible) ++ " tasks"
     in
     section [ class "sessions" ]
-        [ div [ class "section-heading" ]
-            [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text (if model.projectFilter == AllProjects then "Recent tasks" else projectLabel model.projectFilter) ]
+        [ div [ class "sessions-header" ]
+            [ div [ class "sessions-title" ]
+                [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text heading ]
+                , p [ class "sessions-subtitle" ] [ text countLabel ]
+                ]
             , button
                 [ class "secondary"
                 , onClick RefreshSessions
@@ -2641,7 +2658,7 @@ viewSessions model =
         , case model.nextCursor of
             Just _ ->
                 button
-                    [ class "secondary"
+                    [ class "secondary load-more"
                     , onClick LoadMoreSessions
                     , disabled (sessionsLoading model.sessionsStatus)
                     ]
@@ -2676,25 +2693,75 @@ viewSessionSummary model summary =
             , type_ "button"
             , onClick (SelectSession summary.taskId)
             , disabled (model.createStatus == CreatePending || fileDirty model)
+            , Html.Attributes.title summary.updatedAt
             ]
-            [ span [ class "session-id" ] [ text summary.taskId ]
-            , span [ class "state" ] [ text summary.state ]
-            , span [ class "session-prompt" ] [ text summary.promptExcerpt ]
-            , span [ class "session-meta" ]
-                [ text
-                    (summary.client.label
-                        ++ (case summary.repository of
-                                Just repository ->
-                                    " / " ++ repository
+            [ span [ class "task-row-main" ]
+                [ span [ class "session-prompt task-prompt" ] [ text summary.promptExcerpt ]
+                , span [ class "session-meta task-meta" ]
+                    [ span [ class "state task-state" ]
+                        [ span [ class ("task-state-dot " ++ stateClass summary.state) ] []
+                        , text (stateLabel summary.state)
+                        ]
+                    , if summary.client.label == "unknown" then
+                        text ""
 
-                                Nothing ->
-                                    ""
-                           )
-                        ++ " / " ++ summary.updatedAt
-                    )
+                      else
+                        span [ class "task-client" ] [ text summary.client.label ]
+                    , case summary.repository of
+                        Just repository ->
+                            span [ class "task-repository" ] [ text repository ]
+
+                        Nothing ->
+                            text ""
+                    , span [ class "session-id task-id" ] [ text summary.taskId ]
+                    ]
                 ]
+            , span [ class "task-time" ] [ text (displayTimestamp summary.updatedAt) ]
             ]
         ]
+
+
+stateLabel : String -> String
+stateLabel state =
+    case state of
+        "succeeded" ->
+            "Succeeded"
+
+        "failed" ->
+            "Failed"
+
+        "running" ->
+            "Running"
+
+        "queued" ->
+            "Queued"
+
+        "cancelling" ->
+            "Cancelling"
+
+        "cancelled" ->
+            "Cancelled"
+
+        "interrupted" ->
+            "Interrupted"
+
+        other ->
+            other
+
+
+stateClass : String -> String
+stateClass state =
+    "state-" ++ state
+
+
+displayTimestamp : String -> String
+displayTimestamp value =
+    case String.split "T" value of
+        [ date, time ] ->
+            date ++ " " ++ String.left 5 time
+
+        _ ->
+            value
 
 
 viewStatus : Model -> Html Msg

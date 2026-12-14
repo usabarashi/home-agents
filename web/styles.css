@@ -2098,3 +2098,224 @@ details summary::marker {
     font-size: 0.7rem;
   }
 }
+
+/* Recent task list */
+.detail-body {
+  padding-right: 0;
+  padding-left: 0;
+}
+
+.detail-body > .create,
+.detail-body > .sessions {
+  width: 100%;
+  max-width: 50rem;
+  box-sizing: border-box;
+  margin-right: auto;
+  margin-left: auto;
+  padding-right: 2rem;
+  padding-left: 2rem;
+}
+
+.detail-body > .lookup-pane {
+  width: 100%;
+  max-width: 36rem;
+  box-sizing: border-box;
+  margin-right: auto;
+  margin-left: auto;
+  padding-right: 2rem;
+  padding-left: 2rem;
+}
+
+.sessions {
+  max-width: 50rem;
+  padding-top: 0.25rem;
+}
+
+.sessions-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.sessions-title h2 {
+  margin: 0;
+  font-size: 1.35rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.sessions-title h2:focus {
+  outline: none;
+}
+
+.sessions-subtitle {
+  margin: 0.2rem 0 0;
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
+.session-list {
+  max-width: none;
+  margin: 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  padding: 0;
+}
+
+.session-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 1rem;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.85rem 0.35rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-link:hover {
+  background: var(--panel-muted);
+}
+
+.session-link:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline-offset: -2px;
+}
+
+.task-row-main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.session-prompt.task-prompt {
+  display: -webkit-box;
+  overflow: hidden;
+  grid-column: auto;
+  color: var(--text);
+  font-size: 0.92rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.session-meta.task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: auto;
+  gap: 0.35rem 0.7rem;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.task-state {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 0.7rem;
+  font-weight: 500;
+  text-transform: capitalize;
+}
+
+.task-state-dot {
+  width: 0.4rem;
+  height: 0.4rem;
+  flex: none;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.task-state-dot.state-succeeded {
+  background: #5fa77b;
+}
+
+.task-state-dot.state-failed {
+  background: var(--accent);
+}
+
+.task-state-dot.state-running {
+  background: #c99a4a;
+}
+
+.task-state-dot.state-queued,
+.task-state-dot.state-cancelled,
+.task-state-dot.state-interrupted {
+  background: var(--muted);
+}
+
+.session-id.task-id {
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.66rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+.task-client,
+.task-repository {
+  color: var(--muted);
+}
+
+.task-time {
+  align-self: start;
+  color: var(--muted);
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
+.sessions .load-more {
+  margin-top: 0.85rem;
+}
+
+@media (max-width: 900px) {
+  .detail-body > .create,
+  .detail-body > .sessions,
+  .detail-body > .lookup-pane {
+    padding-right: 1rem;
+    padding-left: 1rem;
+  }
+
+  .session-link {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.35rem;
+  }
+
+  .task-time {
+    justify-self: start;
+  }
+}
+
+.detail-body > .hint,
+.detail-body > .error,
+.detail-body > .notice,
+.detail-body > #task-error {
+  width: 100%;
+  max-width: 50rem;
+  box-sizing: border-box;
+  margin-right: auto;
+  margin-left: auto;
+  padding-right: 2rem;
+  padding-left: 2rem;
+}
+
+@media (max-width: 900px) {
+  .detail-body > .hint,
+  .detail-body > .error,
+  .detail-body > .notice,
+  .detail-body > #task-error {
+    padding-right: 1rem;
+    padding-left: 1rem;
+  }
+}

@@ -3152,8 +3152,8 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal [ "succeeded" ] (List.map .state refreshed.sessions)
-                        , \_ -> listRow |> Query.has [ Selector.text "succeeded" ]
-                        , \_ -> listRow |> Query.has [ Selector.text "2026-01-01T00:05:00Z" ]
+                        , \_ -> listRow |> Query.has [ Selector.text "Succeeded" ]
+                        , \_ -> listRow |> Query.has [ Selector.text "2026-01-01 00:05" ]
                         ]
                         ()
             , test "orders fractional list timestamps against detail timestamps" <|
@@ -3377,7 +3377,7 @@ suite =
                     Expect.all
                         [ \_ -> list |> Query.has [ Selector.text "task-summary" ]
                         , \_ -> list |> Query.has [ Selector.text "summary prompt" ]
-                        , \_ -> list |> Query.has [ Selector.text "succeeded" ]
+                        , \_ -> list |> Query.has [ Selector.text "Succeeded" ]
                         ]
                         ()
             , test "selecting a summary starts loading that task" <|
