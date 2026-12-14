@@ -116,15 +116,52 @@ channel.
 
 ## 5. Terminal state
 
-This build has no supported command that transitions a retained pending-resume
-attempt to `failed`. Do not edit the SQLite metadata directly, do not delete the
-pending journal, and do not rewrite the JSONL log to fake a terminal state.
-Those actions bypass the store transition and can leave a live writer with a
-failed task record.
+After the old writer is proven gone, use the local reconcile command. Without
+`--apply` it only verifies that the attempt is still the retained
+`queued`/`resume_launch` attempt:
 
-Keep the task quarantined and escalate it to the repository owner until a
-supported reconciliation command exists. The task ID remains reserved, and the
-workspace, session, retention record, and audit stream remain in place.
+```sh
+: "${TASK:?Set TASK to the verified task ID}"
+: "${ATTEMPT:?Set ATTEMPT to the verified attempt ID}"
+: "${DATABASE:?Set DATABASE to the metadata database}"
+
+inner-loop-reconcile \
+  --database "$DATABASE" \
+  --log-root /var/lib/inner-loop \
+  --task "$TASK" \
+  --attempt "$ATTEMPT" \
+  --reason "verified old unit inactive"
+```
+
+Apply the transition with the same verified values:
+
+```sh
+inner-loop-reconcile \
+  --database "$DATABASE" \
+  --log-root /var/lib/inner-loop \
+  --task "$TASK" \
+  --attempt "$ATTEMPT" \
+  --reason "verified old unit inactive" \
+  --apply \
+  --confirm "$TASK"
+```
+
+The command re-checks the attempt under the metadata lock, transitions it to
+`failed`, clears the `resume_launch` step, and appends the reason to the task
+log. It does not stop units or verify that the old writer is gone; that remains
+the operator's prerequisite. Run it only with the API stopped and never run two
+reconcile commands concurrently; the metadata store is single-writer.
+
+If the state transition succeeds but the task-log write fails, the command exits
+non-zero with `task transitioned to failed but log write failed`. The attempt is
+already failed and cannot be reconciled again; record the reason manually in the
+incident record and inspect the log path before restarting the API.
+
+If the command refuses because the attempt changed or is no longer pending, do
+not edit the SQLite metadata directly, do not delete the pending journal, and
+do not rewrite the JSONL log. Keep the task quarantined and restart the
+investigation. The task ID remains reserved, and the workspace, session,
+retention record, and audit stream remain in place.
 
 ## 6. Re-execution
 

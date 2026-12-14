@@ -33,6 +33,7 @@ import InnerLoop.Container.Resume
 import qualified InnerLoop.Container.State as State
 import InnerLoop.Container.Unit
 import qualified InnerLoop.Retention as Retention
+import InnerLoop.Reconcile (reconcilePreflight)
 import InnerLoop.Persistence (PendingResumeDisposition (..), closePersistence, loadPersistedStore, openPersistence, persistTask, reconcilePendingResumesWith, reconcileStartup, setJournalSyncFailure, withMetadata)
 import InnerLoop.Runner
 import InnerLoop.StateMachine
@@ -153,6 +154,26 @@ runTests = hspec $ do
       parseModel "default" Nothing `shouldBe` Right "default"
       parseModel "default" (Just "test/model") `shouldBe` Right "test/model"
       parseModel "default" (Just "") `shouldSatisfy` isLeft
+
+  describe "manual reconciliation" $ do
+    it "accepts a queued attempt at the resume launch step" $ do
+      let task = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
+          store = rightOrFail (insertTask task emptyStore)
+          pending = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) store)
+      reconcilePreflight sampleTaskId sampleAttemptId pending `shouldBe` Right ()
+
+    it "rejects a non-current attempt" $ do
+      let task = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
+          store = rightOrFail (insertTask task emptyStore)
+          pending = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) store)
+      reconcilePreflight sampleTaskId (rightOrFail (mkAttemptId "attempt-other")) pending
+        `shouldBe` Left (StoreAttemptNotCurrent sampleTaskId (rightOrFail (mkAttemptId "attempt-other")))
+
+    it "rejects an attempt without the resume launch step" $ do
+      let task = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec
+          store = rightOrFail (insertTask task emptyStore)
+      reconcilePreflight sampleTaskId sampleAttemptId store
+        `shouldBe` Left (StoreReconcileNotPending sampleTaskId sampleAttemptId)
 
   describe "state machine" $ do
     it "starts queued" $

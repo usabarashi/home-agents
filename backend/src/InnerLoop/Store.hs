@@ -76,6 +76,7 @@ data StoreError
   | StoreTaskNotQueued TaskState
   | StoreTerminalAttempt TaskState
   | StoreAttemptAlreadyExists AttemptId
+  | StoreReconcileNotPending TaskId AttemptId
   | StoreLogOrderError TaskId
   | StoreLogWriteError FilePath String
   | StoreLogParseError FilePath Int String
@@ -93,6 +94,8 @@ storeErrorText err = case err of
   StoreTaskNotQueued state -> "task is not queued: " <> stateToText state
   StoreTerminalAttempt taskState -> "cannot update terminal attempt: " <> stateToText taskState
   StoreAttemptAlreadyExists aid -> "attempt already exists: " <> attemptIdText aid
+  StoreReconcileNotPending tid aid ->
+    "attempt is not a retained pending resume: " <> taskIdText tid <> " " <> attemptIdText aid
   StoreLogOrderError tid -> "log sequence is not strictly increasing for task: " <> taskIdText tid
   StoreLogWriteError path message -> "cannot write " <> T.pack path <> ": " <> T.pack message
   StoreLogParseError path lineNo message ->

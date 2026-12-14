@@ -1,0 +1,144 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Data.Time.Clock (UTCTime (..))
+import Data.Time.Calendar (fromGregorian)
+import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask)
+import InnerLoop.Store (emptyStore, getTask, insertTask, resumeLaunchStep, setAttemptStep, taskLogPath)
+import InnerLoop.Types (AttemptId, TaskId, TaskSpec (..), TaskState (..), attemptState, attemptStep, currentAttempt, mkAttemptId, mkClientLabel, mkTaskId, newTask)
+import System.Directory (createDirectory, doesDirectoryExist, doesFileExist)
+import System.Environment (getEnvironment)
+import System.Exit (ExitCode (..))
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Process (CreateProcess (env), readCreateProcessWithExitCode, readProcessWithExitCode, proc)
+import Test.Hspec
+
+main :: IO ()
+main = hspec $ do
+  describe "manual reconciliation command" $ do
+    it "fails a retained pending-resume attempt and records the reason" $
+      withSystemTempDirectory "inner-loop-reconcile" $ \root -> do
+        let database = root </> "metadata.db"
+            logRoot = root </> "logs"
+            taskId = either (error . show) id (mkTaskId "task-1")
+            attemptId = either (error . show) id (mkAttemptId "attempt-1")
+            wrongEnv = [("INNER_LOOP_DATABASE", root </> "wrong.db"), ("INNER_LOOP_LOG_ROOT", root </> "wrong-logs")]
+        opened <- openPersistence database
+        persistence <- either (error . show) pure opened
+        let task = newTask taskId attemptId (either (error . show) id (mkClientLabel "test")) testNow (TaskSpec "prompt" Nothing Nothing Nothing Nothing)
+        let pendingStore = either (error . show) id (setAttemptStep testNow taskId (Just resumeLaunchStep) (either (error . show) id (insertTask task emptyStore)))
+        seeded <- persistTask persistence (either (error . show) id (getTask taskId pendingStore))
+        seeded `shouldBe` Right ()
+        (preflightCode, preflightOut, preflightErr) <-
+          runWithEnv wrongEnv ["--database", database, "--log-root", logRoot, "--task", "task-1", "--attempt", "attempt-1"]
+        preflightCode `shouldBe` ExitSuccess
+        preflightErr `shouldBe` ""
+        preflightOut `shouldContain` "state=ready"
+        (code, out, err) <-
+          runWithEnv wrongEnv
+            [ "--database", database
+            , "--log-root", logRoot
+            , "--task", "task-1"
+            , "--attempt", "attempt-1"
+            , "--reason", "verified old unit inactive"
+            , "--apply"
+            , "--confirm", "task-1"
+            ]
+        code `shouldBe` ExitSuccess
+        err `shouldBe` ""
+        out `shouldContain` "state=failed"
+        loaded <- either (error . show) pure =<< loadPersistedStore persistence
+        case getTask taskId loaded of
+          Left errValue -> expectationFailure (show errValue)
+          Right taskValue -> do
+            attemptState (currentAttempt taskValue) `shouldBe` Failed
+            attemptStep (currentAttempt taskValue) `shouldBe` Nothing
+        let logFile = taskLogPath logRoot taskId
+        exists <- doesFileExist logFile
+        exists `shouldBe` True
+        logBytes <- readFile logFile
+        logBytes `shouldContain` "manual reconciliation: verified old unit inactive"
+        doesDirectoryExist (root </> "wrong-logs") `shouldReturn` False
+        (againCode, _, againErr) <-
+          run
+            [ "--database", database
+            , "--log-root", logRoot
+            , "--task", "task-1"
+            , "--attempt", "attempt-1"
+            , "--reason", "retry"
+            , "--apply"
+            , "--confirm", "task-1"
+            ]
+        againCode `shouldBe` ExitFailure 1
+        againErr `shouldContain` "not a retained pending resume"
+        closePersistence persistence
+
+    it "reports a log write failure after the transition" $
+      withSystemTempDirectory "inner-loop-reconcile-log-failure" $ \root -> do
+        let database = root </> "metadata.db"
+            badLogRoot = root </> "bad-logs"
+            taskId = either (error . show) id (mkTaskId "task-1")
+            attemptId = either (error . show) id (mkAttemptId "attempt-1")
+        seeded <- seedPending database taskId attemptId
+        seeded `shouldBe` Right ()
+        createDirectory badLogRoot
+        writeFile (badLogRoot </> "tasks") "not a directory"
+        (code, _, err) <-
+          run
+            [ "--database", database
+            , "--log-root", badLogRoot
+            , "--task", "task-1"
+            , "--attempt", "attempt-1"
+            , "--reason", "verified old unit inactive"
+            , "--apply"
+            , "--confirm", "task-1"
+            ]
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "task transitioned to failed but log write failed"
+        reopened <- either (error . show) pure =<< openPersistence database
+        loaded <- either (error . show) pure =<< loadPersistedStore reopened
+        case getTask taskId loaded of
+          Left errValue -> expectationFailure (show errValue)
+          Right taskValue -> attemptState (currentAttempt taskValue) `shouldBe` Failed
+        closePersistence reopened
+        (againCode, _, againErr) <-
+          run
+            [ "--database", database
+            , "--log-root", badLogRoot
+            , "--task", "task-1"
+            , "--attempt", "attempt-1"
+            , "--reason", "retry"
+            , "--apply"
+            , "--confirm", "task-1"
+            ]
+        againCode `shouldBe` ExitFailure 1
+        againErr `shouldContain` "not a retained pending resume"
+
+
+seedPending :: FilePath -> TaskId -> AttemptId -> IO (Either String ())
+seedPending database taskId attemptId = do
+  opened <- openPersistence database
+  case opened of
+    Left err -> pure (Left (show err))
+    Right persistence -> do
+      let task = newTask taskId attemptId (either (error . show) id (mkClientLabel "test")) testNow (TaskSpec "prompt" Nothing Nothing Nothing Nothing)
+          pending = either (error . show) id (setAttemptStep testNow taskId (Just resumeLaunchStep) (either (error . show) id (insertTask task emptyStore)))
+          pendingTask = either (error . show) id (getTask taskId pending)
+      result <- persistTask persistence pendingTask
+      closePersistence persistence
+      pure (either (Left . show) (const (Right ())) result)
+
+run :: [String] -> IO (ExitCode, String, String)
+run args = readProcessWithExitCode "inner-loop-reconcile" args ""
+
+runWithEnv :: [(String, String)] -> [String] -> IO (ExitCode, String, String)
+runWithEnv values args = do
+  base <- getEnvironment
+  let cleaned = filter (\(name, _) -> name `notElem` map fst values) base
+      command = (proc "inner-loop-reconcile" args) {env = Just (values <> cleaned)}
+  readCreateProcessWithExitCode command ""
+
+testNow :: UTCTime
+testNow = UTCTime (fromGregorian 2026 12 13) 0
