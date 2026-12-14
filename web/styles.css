@@ -30,13 +30,21 @@ body {
 
 .page {
   display: grid;
-  grid-template-columns: 3.5rem minmax(0, 1fr);
+  grid-template-columns: 20rem minmax(0, 1fr);
   min-height: 0;
   height: 100%;
 }
 
 .page.sidebar-expanded {
   grid-template-columns: 20rem minmax(0, 1fr);
+}
+
+.page.sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.page.sidebar-collapsed .sidebar {
+  display: none;
 }
 
 .sidebar {
@@ -93,7 +101,7 @@ body {
   min-height: 0;
   height: 100%;
   overflow-y: auto;
-  padding: 1.25rem 2rem 4rem;
+  padding: 0;
 }
 
 .detail-nav {
@@ -205,7 +213,7 @@ body {
 
   .page,
   .page.sidebar-expanded {
-    grid-template-columns: 3.5rem minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .sidebar-backdrop {
@@ -225,7 +233,7 @@ body {
   }
 
   .page.sidebar-expanded .detail {
-    grid-column: 2;
+    grid-column: 1;
   }
 
   .sidebar {
@@ -239,7 +247,7 @@ body {
   .detail {
     height: auto;
     overflow: visible;
-    padding: 1rem 1rem 3rem;
+    padding: 0;
   }
 }
 
@@ -747,4 +755,318 @@ dd {
   font-size: 0.9rem;
   line-height: 1.4;
   resize: vertical;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 3.5rem;
+  box-sizing: border-box;
+  padding: 0.45rem 1rem;
+  border-bottom: 1px solid #d3d0c8;
+  background: rgba(245, 245, 242, 0.96);
+  backdrop-filter: blur(0.5rem);
+}
+
+.topbar-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+  margin-left: 0.35rem;
+}
+
+.topbar-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-badge {
+  color: #b03a2e;
+  font-size: 1.1rem;
+  line-height: 1;
+}
+
+.topbar-actions {
+  margin-left: auto;
+}
+
+.topbar-action {
+  padding: 0.4rem 0.7rem;
+  border-color: #d3d0c8;
+  background: transparent;
+  color: inherit;
+  font-size: 0.9rem;
+}
+
+.conversation-view {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 62rem;
+  min-height: calc(100dvh - 3.5rem);
+  margin: 0 auto;
+  padding: 0 2rem;
+  box-sizing: border-box;
+}
+
+.conversation-scroll {
+  flex: 1;
+  padding: 1.5rem 0 8rem;
+}
+
+.project-header {
+  padding: 2rem 0 1.75rem;
+  text-align: center;
+}
+
+.project-mark {
+  color: #b03a2e;
+  font-size: 2.5rem;
+  line-height: 1;
+}
+
+.project-header h2 {
+  margin: 0.5rem 0 0.25rem;
+  font-size: 1.5rem;
+  font-weight: 500;
+}
+
+.project-description {
+  max-width: 42rem;
+  margin: 0.5rem auto;
+  color: #5c5c57;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.project-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+  margin-top: 0.85rem;
+  color: #5c5c57;
+  font-size: 0.85rem;
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  text-decoration: underline;
+}
+
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  max-width: 46rem;
+  margin: 0 auto;
+}
+
+.timeline-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.message-label,
+.timeline-label {
+  color: #5c5c57;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.user-message p {
+  margin: 0.2rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 1.02rem;
+}
+
+.timeline-event {
+  display: flex;
+  gap: 0.6rem;
+  align-items: baseline;
+  color: #5c5c57;
+  font-size: 0.9rem;
+}
+
+.run-card {
+  border: 1px solid #d3d0c8;
+  border-radius: 0.4rem;
+  padding: 0.65rem 0.8rem;
+  background: #fff;
+}
+
+.run-heading {
+  display: flex;
+  gap: 0.6rem;
+  align-items: baseline;
+}
+
+.run-files {
+  margin: 0.5rem 0 0;
+  padding-left: 1.1rem;
+  color: #5c5c57;
+  font-size: 0.9rem;
+}
+
+.run-details {
+  margin-top: 0.5rem;
+  color: #5c5c57;
+  font-size: 0.9rem;
+}
+
+.run-details summary,
+.task-details summary {
+  cursor: pointer;
+}
+
+.task-actions {
+  max-width: 46rem;
+  margin: 0.5rem auto 0;
+}
+
+.task-details {
+  max-width: 46rem;
+  margin: 1rem auto;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid #d3d0c8;
+  border-radius: 0.4rem;
+  background: #fff;
+}
+
+.composer-shell {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: auto;
+  padding: 0.75rem 0 1rem;
+  background: #f5f5f2;
+}
+
+.composer {
+  max-width: 50rem;
+  margin: 0 auto;
+  box-sizing: border-box;
+  padding: 0.45rem 0.55rem;
+  border: 1px solid #aaa79f;
+  border-radius: 1.6rem;
+  background: #fff;
+  box-shadow: 0 0.5rem 1.5rem rgba(0, 0, 0, 0.06);
+}
+
+.composer-row {
+  display: flex;
+  flex-direction: row;
+  width: 100%;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.composer-row.additional-instructions {
+  align-items: center;
+}
+
+#task-detail-heading:focus {
+  outline: none;
+}
+
+.composer-plus {
+  flex: none;
+  width: 1.8rem;
+  height: 1.8rem;
+  border: 1px solid #d3d0c8;
+  border-radius: 999px;
+  color: #5c5c57;
+  text-align: center;
+  line-height: 1.7rem;
+}
+
+.composer input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.45rem 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+}
+
+.send-button {
+  flex: none;
+  width: 2.1rem;
+  height: 2.1rem;
+  padding: 0;
+  border-radius: 999px;
+  font-size: 1.1rem;
+}
+
+.composer .hint,
+.composer .error,
+.composer .notice {
+  margin: 0.35rem 0.4rem 0;
+  font-size: 0.82rem;
+}
+
+@media (max-width: 900px) {
+  .topbar {
+    position: static;
+  }
+
+  .conversation-view {
+    min-height: auto;
+    padding: 0 1rem;
+  }
+
+  .conversation-scroll {
+    padding-top: 1rem;
+  }
+
+  .composer-shell {
+    position: sticky;
+    bottom: 0;
+    padding-bottom: 0.6rem;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .topbar,
+  .composer-shell {
+    background: #1b1b19;
+  }
+
+  .run-card,
+  .task-details,
+  .composer {
+    background: #22221f;
+    border-color: #514d45;
+  }
+}
+
+.project-item {
+  display: block;
+  width: 100%;
+  margin: 0.15rem 0;
+  padding: 0.4rem 0.5rem;
+  border-color: transparent;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.project-item:hover,
+.project-item:focus-visible,
+.project-item.active {
+  border-color: #aaa79f;
 }

@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
 
 import Api
 import Browser
@@ -6,7 +6,7 @@ import Browser.Dom
 import Browser.Events
 import Dict
 import Json.Decode as Decode
-import Html exposing (Html, aside, button, div, h1, h2, h3, input, label, li, main_, nav, p, section, span, strong, text, textarea, ul)
+import Html exposing (Html, article, aside, button, details, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
@@ -61,6 +61,12 @@ type ResumeStatus
     | ResumeUnknown String
 
 
+type ProjectFilter
+    = AllProjects
+    | GeneralProject
+    | RepositoryProject String
+
+
 type WorkspaceStatus
     = WorkspaceIdle
     | WorkspaceLoading
@@ -90,6 +96,7 @@ type alias Model =
     , status : Status
     , nextRequest : Int
     , sessions : List Api.SessionSummary
+    , projectFilter : ProjectFilter
     , nextCursor : Maybe String
     , sessionsStatus : SessionsStatus
     , sessionsRequest : Int
@@ -189,6 +196,7 @@ type Msg
     | RefreshSession
     | GotRefresh Int String (Result Api.Error Api.SessionDetail)
     | SelectSession String
+    | SelectProject ProjectFilter
 
 
 init : () -> ( Model, Cmd Msg )
@@ -197,6 +205,7 @@ init _ =
       , status = Idle
       , nextRequest = 0
       , sessions = []
+      , projectFilter = AllProjects
       , nextCursor = Nothing
       , sessionsStatus = SessionsLoading False
       , sessionsRequest = 1
@@ -319,7 +328,7 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                ( { model | createOpen = False, recentOpen = True, lookupOpen = False, createStatus = CreateIdle }
+                ( { model | createOpen = False, recentOpen = True, lookupOpen = False, createStatus = CreateIdle, projectFilter = AllProjects }
                 , Cmd.batch [ resetDetailScroll, focusRecentTasks ]
                 )
 
@@ -448,6 +457,13 @@ update msg model =
 
                                     Err _ ->
                                         model.resumeStatuses
+                            , projectFilter =
+                                case result of
+                                    Ok detail ->
+                                        filterForRepository detail.session.repository
+
+                                    Err _ ->
+                                        model.projectFilter
                           }
                         , case result of
                             Ok _ ->
@@ -1279,6 +1295,48 @@ update msg model =
                     _ ->
                         ( { model | refreshing = False }, Cmd.none )
 
+        SelectProject filter ->
+            if model.createStatus == CreatePending || fileDirty model then
+                ( model, Cmd.none )
+
+            else
+                case filter of
+                    AllProjects ->
+                        ( { model
+                            | projectFilter = AllProjects
+                            , createOpen = False
+                            , recentOpen = True
+                            , lookupOpen = False
+                            , createStatus = CreateIdle
+                          }
+                        , Cmd.batch [ resetDetailScroll, focusRecentTasks ]
+                        )
+
+                    _ ->
+                        case latestSessionFor filter model.sessions of
+                            Just summary ->
+                                let
+                                    ( loaded, command ) =
+                                        loadSession
+                                            { model
+                                                | projectFilter = filter
+                                                , createStatus = CreateIdle
+                                            }
+                                            summary.taskId
+                                in
+                                ( loaded, Cmd.batch [ selectionFocus model, command ] )
+
+                            Nothing ->
+                                ( { model
+                                    | projectFilter = filter
+                                    , createOpen = False
+                                    , recentOpen = True
+                                    , lookupOpen = False
+                                    , createStatus = CreateIdle
+                                  }
+                                , Cmd.batch [ resetDetailScroll, focusRecentTasks ]
+                                )
+
         SelectSession taskId ->
             if model.createStatus == CreatePending then
                 ( model, Cmd.none )
@@ -1342,6 +1400,11 @@ currentAttemptId detail =
     Maybe.map .attemptId (Api.currentAttempt detail)
 
 
+resumePromptText : String
+resumePromptText =
+    "Continue the previous task from where it stopped."
+
+
 resumable : String -> Bool
 resumable state =
     state == "succeeded" || state == "failed" || state == "cancelled"
@@ -1392,6 +1455,77 @@ instructionPending model taskId =
 
         _ ->
             False
+
+
+sessionMatchesFilter : ProjectFilter -> Api.SessionSummary -> Bool
+sessionMatchesFilter filter summary =
+    case ( filter, summary.repository ) of
+        ( AllProjects, _ ) ->
+            True
+
+        ( GeneralProject, Nothing ) ->
+            True
+
+        ( RepositoryProject repository, Just candidate ) ->
+            repository == candidate
+
+        _ ->
+            False
+
+
+filteredSessions : Model -> List Api.SessionSummary
+filteredSessions model =
+    List.filter (sessionMatchesFilter model.projectFilter) model.sessions
+
+
+latestSessionFor : ProjectFilter -> List Api.SessionSummary -> Maybe Api.SessionSummary
+latestSessionFor filter sessions =
+    List.head (List.filter (sessionMatchesFilter filter) sessions)
+
+
+filterForRepository : Maybe String -> ProjectFilter
+filterForRepository repository =
+    case repository of
+        Nothing ->
+            GeneralProject
+
+        Just name ->
+            RepositoryProject name
+
+
+projectLabel : ProjectFilter -> String
+projectLabel filter =
+    case filter of
+        AllProjects ->
+            "All tasks"
+
+        GeneralProject ->
+            "General"
+
+        RepositoryProject repository ->
+            repository
+
+
+projectFilters : List Api.SessionSummary -> List ProjectFilter
+projectFilters sessions =
+    let
+        addFilter summary existing =
+            let
+                filter =
+                    case summary.repository of
+                        Nothing ->
+                            GeneralProject
+
+                        Just repository ->
+                            RepositoryProject repository
+            in
+            if List.member filter existing then
+                existing
+
+            else
+                existing ++ [ filter ]
+    in
+    List.sortBy (String.toLower << projectLabel) (List.foldl addFilter [] sessions)
 
 
 fileDirty : Model -> Bool
@@ -1771,7 +1905,7 @@ sessionsLoading status =
 
 focusSidebarToggle : Cmd Msg
 focusSidebarToggle =
-    Browser.Dom.focus "sidebar-toggle" |> Task.attempt (\_ -> NoOp)
+    Browser.Dom.focus "topbar-sidebar-toggle" |> Task.attempt (\_ -> NoOp)
 
 
 focusTaskDetail : Cmd Msg
@@ -1900,7 +2034,8 @@ view model =
                             []
                        )
                 )
-                (viewAcceptedNotice model
+                (viewTopbar model
+                    :: viewAcceptedNotice model
                     ++ [ if model.createOpen then
                             viewCreate model
 
@@ -1914,6 +2049,84 @@ view model =
                             viewStatus model
                        ]
                 )
+            ]
+        ]
+
+
+viewTopbar : Model -> Html Msg
+viewTopbar model =
+    let
+        sidebarOpen =
+            if model.isMobile then
+                model.mobileSidebarOpen
+
+            else
+                not model.sidebarCollapsed
+
+        title =
+            case model.status of
+                Loaded detail ->
+                    Maybe.withDefault "General" detail.session.repository
+
+                _ ->
+                    case model.projectFilter of
+                        AllProjects ->
+                            "inner-loop"
+
+                        filter ->
+                            projectLabel filter
+    in
+    header [ class "topbar" ]
+        [ button
+            [ id "topbar-sidebar-toggle"
+            , class "icon-button"
+            , type_ "button"
+            , onClick ToggleSidebar
+            , attribute "aria-controls" "task-sidebar"
+            , attribute "aria-expanded"
+                (if sidebarOpen then
+                    "true"
+
+                 else
+                    "false"
+                )
+            , attribute "aria-label"
+                (if sidebarOpen then
+                    "Hide sidebar"
+
+                 else
+                    "Show sidebar"
+                )
+            , Html.Attributes.title
+                (if sidebarOpen then
+                    "Hide sidebar"
+
+                 else
+                    "Show sidebar"
+                )
+            ]
+            [ span [ attribute "aria-hidden" "true" ] [ text "☰" ] ]
+        , button
+            [ class "icon-button"
+            , type_ "button"
+            , onClick ShowLookup
+            , disabled (fileDirty model)
+            , attribute "aria-label" "Task ID lookup"
+            , Html.Attributes.title "Task ID lookup"
+            ]
+            [ span [ attribute "aria-hidden" "true" ] [ text "⌕" ] ]
+        , div [ class "topbar-title" ]
+            [ span [ class "project-badge", attribute "aria-hidden" "true" ] [ text "◆" ]
+            , strong [] [ text title ]
+            ]
+        , div [ class "topbar-actions" ]
+            [ button
+                [ class "topbar-action"
+                , type_ "button"
+                , onClick OpenCreate
+                , disabled (model.createStatus == CreatePending || fileDirty model)
+                ]
+                [ text "New task" ]
             ]
         ]
 
@@ -1949,13 +2162,46 @@ navItem model elementId icon label active msg =
 
 viewSidebarPreview : Model -> Html Msg
 viewSidebarPreview model =
+    let
+        visible =
+            filteredSessions model
+
+        projects =
+            projectFilters model.sessions
+    in
     section [ class "sidebar-preview" ]
-        [ h2 [] [ text "Recent" ]
-        , if List.isEmpty model.sessions then
+        [ h2 [] [ text "Projects" ]
+        , if List.isEmpty projects then
+            p [ class "hint" ] [ text "No projects yet." ]
+
+          else
+            ul [ class "preview-list" ]
+                (List.map
+                    (\filter ->
+                        li []
+                            [ button
+                                [ class
+                                    (if model.projectFilter == filter then
+                                        "project-item active"
+
+                                     else
+                                        "project-item"
+                                    )
+                                , type_ "button"
+                                , onClick (SelectProject filter)
+                                , disabled (fileDirty model)
+                                ]
+                                [ span [ class "preview-title" ] [ text (projectLabel filter) ] ]
+                            ]
+                    )
+                    projects
+                )
+        , h2 [] [ text "Recent" ]
+        , if List.isEmpty visible then
             p [ class "hint" ] [ text "No tasks yet." ]
 
           else
-            ul [ class "preview-list" ] (List.map (viewPreviewItem model) (List.take 4 model.sessions))
+            ul [ class "preview-list" ] (List.map (viewPreviewItem model) (List.take 4 visible))
         , button [ class "secondary", onClick ShowRecentTasks ] [ text "View all tasks" ]
         ]
 
@@ -2271,9 +2517,13 @@ viewCreateReview model =
 
 viewSessions : Model -> Html Msg
 viewSessions model =
+    let
+        visible =
+            filteredSessions model
+    in
     section [ class "sessions" ]
         [ div [ class "section-heading" ]
-            [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text "Recent tasks" ]
+            [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text (if model.projectFilter == AllProjects then "Recent tasks" else projectLabel model.projectFilter) ]
             , button
                 [ class "secondary"
                 , onClick RefreshSessions
@@ -2290,11 +2540,11 @@ viewSessions model =
 
             _ ->
                 text ""
-        , if List.isEmpty model.sessions then
+        , if List.isEmpty visible then
             viewEmptySessions model
 
           else
-            ul [ class "session-list" ] (List.map (viewSessionSummary model) model.sessions)
+            ul [ class "session-list" ] (List.map (viewSessionSummary model) visible)
         , case model.nextCursor of
             Just _ ->
                 button
@@ -2375,59 +2625,152 @@ viewStatus model =
 
 viewSession : Model -> Api.SessionDetail -> Html Msg
 viewSession model detail =
-    section [ class "session" ]
-        [ div [ class "detail-nav" ]
-            [ button
-                [ class "secondary"
-                , onClick ShowRecentTasks
-                ]
-                [ text "Recent tasks" ]
-            ]
-        , h2 [ id "task-detail-heading", attribute "tabindex" "-1" ] [ text detail.session.taskId ]
-        , div [ class "state-row" ]
-            [ span [ class "state" ] [ text detail.session.state ]
-            , span [ class "client" ] [ text ("client: " ++ detail.session.client.label) ]
-            , button
-                [ class "secondary"
-                , onClick RefreshSession
-                , disabled (model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId || instructionPending model detail.session.taskId)
-                ]
-                [ text (if model.refreshing then "Refreshing..." else "Refresh") ]
-            ]
-        , case model.refreshError of
-            Just error ->
-                div [ class "error", attributeRole "alert" ]
-                    [ strong [] [ text "Cannot refresh task" ]
-                    , p [] [ text (Api.errorMessage error) ]
+    section [ class "conversation-view" ]
+        [ div [ class "conversation-scroll" ]
+            [ div [ class "project-header" ]
+                [ div [ class "project-mark", attribute "aria-hidden" "true" ] [ text "◆" ]
+                , h2 [ id "task-detail-heading", attribute "tabindex" "-1" ]
+                    [ text (Maybe.withDefault "General" detail.session.repository) ]
+                , p [ class "project-description" ] [ text detail.session.prompt ]
+                , div [ class "state-row project-meta" ]
+                    [ span [ class "state" ] [ text detail.session.state ]
+                    , span [] [ text detail.session.taskId ]
+                    , span [] [ text ("client: " ++ detail.session.client.label) ]
+                    , button
+                        [ class "link-button"
+                        , onClick RefreshSession
+                        , disabled (model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId || instructionPending model detail.session.taskId)
+                        ]
+                        [ text (if model.refreshing then "Refreshing..." else "Refresh") ]
                     ]
+                ]
+            , case model.refreshError of
+                Just error ->
+                    div [ class "error", attributeRole "alert" ]
+                        [ strong [] [ text "Cannot refresh task" ]
+                        , p [] [ text (Api.errorMessage error) ]
+                        ]
 
-            Nothing ->
-                text ""
-        , viewCancel model detail
-        , viewResume model detail
-        , Html.node "dl" []
-            [ definition "Created" detail.session.createdAt
-            , definition "Updated" detail.session.updatedAt
-            , definition "Repository" (Maybe.withDefault "none" detail.session.repository)
+                Nothing ->
+                    text ""
+            , viewTimeline model detail
+            , viewTaskActions model detail
+            , details [ class "task-details" ]
+                [ summary [] [ text "Task details" ]
+                , Html.node "dl" []
+                    [ definition "Created" detail.session.createdAt
+                    , definition "Updated" detail.session.updatedAt
+                    , definition "Repository" (Maybe.withDefault "none" detail.session.repository)
+                    ]
+                , h3 [] [ text "Changed files" ]
+                , if List.isEmpty detail.changedFiles then
+                    p [ class "hint" ] [ text "No changed files." ]
+
+                  else
+                    ul [ class "files" ] (List.map (\file -> li [] [ text file ]) detail.changedFiles)
+                , p [ class "cursor" ] [ text ("Log cursor: " ++ detail.logCursor) ]
+                , h3 [] [ text "Logs" ]
+                , viewLogs model detail.session.taskId
+                ]
+            , h3 [] [ text "Workspace" ]
+            , viewFiles model detail
             ]
-        , h3 [] [ text "Prompt" ]
-        , p [ class "prompt" ] [ text detail.session.prompt ]
-        , h3 [] [ text "Files" ]
-        , viewFiles model detail
-        , h3 [] [ text "Additional instructions" ]
-        , viewInstructions model detail
-        , h3 [] [ text "Attempts" ]
-        , viewAttempts detail.attempts
-        , h3 [] [ text "Changed files" ]
-        , if List.isEmpty detail.changedFiles then
-            p [ class "hint" ] [ text "No changed files." ]
+        , viewComposer model detail
+        ]
+
+
+viewTimeline : Model -> Api.SessionDetail -> Html Msg
+viewTimeline model detail =
+    let
+        attempts =
+            detail.attempts
+
+        lastIndex =
+            List.length attempts - 1
+    in
+    if List.isEmpty attempts then
+        p [ class "hint" ] [ text "No attempts recorded." ]
+
+    else
+        div [ class "timeline" ]
+            (List.indexedMap (viewTimelineItem model detail lastIndex) attempts)
+
+
+viewTimelineItem : Model -> Api.SessionDetail -> Int -> Int -> Api.Attempt -> Html Msg
+viewTimelineItem model detail lastIndex index attempt =
+    let
+        prompt =
+            Maybe.withDefault "Instruction not recorded" attempt.prompt
+
+        isResume =
+            attempt.prompt == Just resumePromptText
+    in
+    div [ class "timeline-item" ]
+        ((if index == 0 then
+            []
+
+         else if isResume then
+            [ div [ class "timeline-event" ]
+                [ span [ class "timeline-label" ] [ text "Resume" ]
+                , span [] [ text "Continuation requested for this task." ]
+                ]
+            ]
+
+         else
+            [ div [ class "message user-message" ]
+                [ span [ class "message-label" ] [ text "You" ]
+                , p [] [ text prompt ]
+                ]
+            ]
+         )
+            ++ [ viewRunCard model detail (index == lastIndex) (index + 1) attempt ]
+        )
+
+
+viewRunCard : Model -> Api.SessionDetail -> Bool -> Int -> Api.Attempt -> Html Msg
+viewRunCard model detail current number attempt =
+    article [ class ("attempt run-card" ++ (if current then " current" else "")) ]
+        [ div [ class "run-heading" ]
+            [ strong [] [ text ("Run #" ++ String.fromInt number) ]
+            , span [ class "state" ] [ text attempt.state ]
+            , if current then
+                span [ class "current-badge" ] [ text "current" ]
+
+              else
+                text ""
+            ]
+        , if current && not (List.isEmpty detail.changedFiles) then
+            ul [ class "run-files" ] (List.map (\file -> li [] [ text file ]) detail.changedFiles)
 
           else
-            ul [ class "files" ] (List.map (\file -> li [] [ text file ]) detail.changedFiles)
-        , p [ class "cursor" ] [ text ("Log cursor: " ++ detail.logCursor) ]
-        , h3 [] [ text "Logs" ]
-        , viewLogs model detail.session.taskId
+            text ""
+        , details [ class "run-details" ]
+            [ summary [] [ text "Execution details" ]
+            , p [] [ text ("Attempt: " ++ attempt.attemptId) ]
+            , p [ class "attempt-step" ] [ text ("step: " ++ Maybe.withDefault "not reported" attempt.step) ]
+            , p [ class "attempt-times" ]
+                [ text ("started: " ++ Maybe.withDefault "not started" attempt.startedAt)
+                , text " / finished: "
+                , text (Maybe.withDefault "not finished" attempt.finishedAt)
+                ]
+            , button [ class "secondary", onClick LoadLogs ] [ text "Load logs" ]
+            ]
         ]
+
+
+viewTaskActions : Model -> Api.SessionDetail -> Html Msg
+viewTaskActions model detail =
+    div [ class "task-actions" ]
+        [ viewCancel model detail
+        , viewResume model detail
+        ]
+
+
+viewComposer : Model -> Api.SessionDetail -> Html Msg
+viewComposer model detail =
+    div [ class "composer-shell" ]
+        [ viewInstructions model detail ]
+
 
 
 viewCancel : Model -> Api.SessionDetail -> Html Msg
@@ -2699,57 +3042,79 @@ viewInstructions model detail =
                 && not (resumePending model taskId)
                 && model.cancelStatus /= CancelPending
                 && not model.refreshing
+                && not (fileDirty model)
     in
-    if not (resumable detail.session.state) then
-        p [ class "hint" ]
-            [ text "Additional instructions are available after the task finishes." ]
+    div [ class "composer" ]
+        ([ div [ class "composer-row additional-instructions" ]
+            [ span [ class "composer-plus", attribute "aria-hidden" "true" ] [ text "+" ]
+            , input
+                [ id "additional-instruction"
+                , type_ "text"
+                , attribute "aria-describedby" "additional-instruction-reason"
+                , value model.instructionDraft
+                , onInput InstructionChanged
+                , disabled (pending || model.refreshing || not (resumable detail.session.state))
+                , placeholder
+                    (if resumable detail.session.state then
+                        "Send follow-up"
 
-    else
-        div []
-            [ label [ for "additional-instruction" ] [ text "Instruction" ]
-            , div [ class "additional-instructions" ]
-                [ textarea
-                    [ id "additional-instruction"
-                    , attribute "aria-describedby" "additional-instruction-reason"
-                    , rows 3
-                    , value model.instructionDraft
-                    , onInput InstructionChanged
-                    , disabled (pending || model.refreshing)
-                    , placeholder "Describe the next change"
-                    ]
-                    []
-                , button
-                    [ type_ "button"
-                    , onClick SendInstruction
-                    , disabled (not sendable)
-                    ]
-                    [ text (if pending then "Sending..." else "Send instruction") ]
+                     else
+                        "Task is still running"
+                    )
                 ]
-            , p [ id "additional-instruction-reason", class "hint" ]
-                [ text "The task continues in the same workspace and Pi session as a new attempt." ]
-            , case instructionStatusFor model taskId of
-                InstructionPending _ ->
-                    p [ class "hint" ] [ text "Starting a new attempt..." ]
-
-                InstructionFailed error ->
-                    div [ class "error", attributeRole "alert" ]
-                        [ strong [] [ text "Cannot send instruction" ]
-                        , p [] [ text (Api.errorMessage error) ]
-                        ]
-
-                InstructionRequested attemptId ->
-                    p [ class "notice" ] [ text ("Instruction accepted for " ++ attemptId ++ ".") ]
-
-                InstructionUnknown _ ->
-                    div [ class "error", attributeRole "alert" ]
-                        [ strong [] [ text "Instruction outcome unknown" ]
-                        , p [] [ text "The request may have succeeded. Refresh the task before trying again." ]
-                        , button [ class "secondary", onClick RefreshSession ] [ text "Refresh task" ]
-                        ]
-
-                InstructionIdle ->
-                    text ""
+                []
+            , button
+                [ class "send-button"
+                , type_ "button"
+                , onClick SendInstruction
+                , disabled (not sendable)
+                , attribute "aria-label" "Send follow-up"
+                ]
+                [ text "↑" ]
             ]
+         , p [ id "additional-instruction-reason", class "hint" ]
+            [ text
+                (if not (resumable detail.session.state) then
+                    "Additional instructions are available after the task finishes."
+
+                 else if fileDirty model then
+                    "Save or reload the edited file before sending an instruction."
+
+                 else
+                    "The task continues in the same workspace and Pi session as a new attempt."
+                )
+            ]
+         ]
+            ++ statusMessages model taskId
+        )
+
+
+statusMessages : Model -> String -> List (Html Msg)
+statusMessages model taskId =
+    case instructionStatusFor model taskId of
+        InstructionPending _ ->
+            [ p [ class "hint" ] [ text "Starting a new attempt..." ] ]
+
+        InstructionFailed error ->
+            [ div [ class "error", attributeRole "alert" ]
+                [ strong [] [ text "Cannot send instruction" ]
+                , p [] [ text (Api.errorMessage error) ]
+                ]
+            ]
+
+        InstructionRequested attemptId ->
+            [ p [ class "notice" ] [ text ("Instruction accepted for " ++ attemptId ++ ".") ] ]
+
+        InstructionUnknown _ ->
+            [ div [ class "error", attributeRole "alert" ]
+                [ strong [] [ text "Instruction outcome unknown" ]
+                , p [] [ text "The request may have succeeded. Refresh the task before trying again." ]
+                , button [ class "secondary", onClick RefreshSession ] [ text "Refresh task" ]
+                ]
+            ]
+
+        InstructionIdle ->
+            []
 
 
 viewLogs : Model -> String -> Html Msg

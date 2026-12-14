@@ -1,39 +1,35 @@
 # inner-loop task inspector
 
-Development-only Elm client for persisted tasks. It uses a two-pane layout: a
-task navigation sidebar and a detail pane. The sidebar collapses to an icon rail:
-New task, Recent tasks, and Task ID lookup remain clickable, while the detail pane
-shows the corresponding form or list. Expanded, the sidebar adds labels and a
-short preview of recent tasks; selecting a preview opens that task in the detail
-pane. New task opens the create form, Recent tasks opens the paginated task
-list, and selecting a task switches to its detail. A toggle at the top-left of the sidebar collapses it into a 56px icon rail; on narrow screens the sidebar starts as the collapsed icon rail and expands
-as an overlay; Escape or the backdrop closes it. It lists recent tasks from `GET /v1/sessions`, loads
-more with the API cursor, and shows a selected task's current state, attempt
-history (state, step, timestamps), changed files, and log cursor from
-`GET /v1/sessions/{task_id}`. The task list and selected task are refreshed
-by polling every five seconds; log loading remains manual. A task can be created from a
-prompt with an optional repository allowlist ID, model, and timeout override;
-a blank timeout uses the server default. The form rejects values outside
-1-86400 seconds as a UI guardrail; the HTTP API has no such upper bound. CPU and
-memory overrides are not applied by the runner, so the form does not expose
-them. Logs are loaded on demand from `GET /v1/tasks/{task_id}/logs`. A queued,
-starting, or running task can be cancelled, and a terminal non-interrupted task
-can be resumed, each after a separate confirmation. A terminal non-interrupted
-task also accepts an additional instruction through
-`POST /v1/tasks/{task_id}/messages`; this starts one new attempt with the
-supplied prompt in the same workspace and Pi session. The attempt list shows the
-recorded prompt for each attempt. Creation, cancellation, resume, and follow-up
-instructions are the only writes; creation is development-only, and resume and
-follow-ups support both local and nspawn runners. For a terminal repository task,
-a Files section lists the workspace, opens a UTF-8 text file, and saves it with
-optimistic concurrency. Files are limited to 96 KiB; symlinks, hardlinks, `.git`,
-and the shared workspace are not editable.
+Development-only Elm client for persisted tasks and repository workspaces. The
+shell is full-width; the conversation column is centered and width-limited. The
+sidebar groups loaded sessions by repository allowlist ID (or `General`), lists
+recent tasks, and also provides New task, Recent tasks, and Task ID lookup. On
+desktop it collapses completely and is restored from the top bar; on narrow
+screens it is an overlay drawer. It lists recent tasks from `GET /v1/sessions`,
+loads more with the API cursor, and reads a selected task from
+`GET /v1/sessions/{task_id}`.
+
+The selected task shows the initial prompt once, a timeline of additional
+instructions and run cards, collapsible execution details and logs, and a
+Workspace section. The timeline is an instruction/run history, not an assistant
+transcript. The fixed resume prompt is shown as a resume event. A sticky bottom
+composer sends the next instruction through
+`POST /v1/tasks/{task_id}/messages`; it is visible while the task runs but
+disabled with an explanation. Creation, cancellation, resume, follow-up
+instructions, and file saves are the only writes; creation is development-only,
+and resume and follow-ups support both local and nspawn runners.
+
+For a terminal repository task, the Workspace section lists the workspace, opens
+a UTF-8 text file, and saves it with optimistic concurrency. Files are limited to
+96 KiB; symlinks, hardlinks, `.git`, and the shared workspace are not editable.
+Unsaved edits block task switching, project switching, directory navigation, and
+follow-up submission.
 
 UI labels use Task terminology; the read routes retain the historical `sessions` name (`session_id` equals `task_id`, per ADR-0012).
 
 The page is deliberately not a production listener. It has no authentication or
 log streaming. A follow-up instruction is a new attempt, not live steering of a
-running task; the instruction field appears only after the task finishes. Log
+running task; the composer is visible but disabled until the task finishes. Log
 streaming and production hosting remain M6 work. Run it on loopback while the API is running:
 
 ```sh

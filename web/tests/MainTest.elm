@@ -217,12 +217,25 @@ modelForPoll =
 
 
 
+projectSummary : String -> String -> String -> Api.SessionSummary
+projectSummary taskId repository state =
+    { taskId = taskId
+    , createdAt = "2026-01-01T00:00:00Z"
+    , updatedAt = "2026-01-01T00:01:00Z"
+    , state = state
+    , promptExcerpt = taskId
+    , repository = if repository == "" then Nothing else Just repository
+    , client = { label = "web" }
+    }
+
+
 modelWith : Api.SessionDetail -> Main.Model
 modelWith detail =
     { input = detail.session.taskId
     , status = Main.Loaded detail
     , nextRequest = 0
     , sessions = []
+    , projectFilter = Main.AllProjects
     , nextCursor = Nothing
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
@@ -562,7 +575,7 @@ suite =
                                     ]
                         ]
                         ()
-            , test "hides the instruction field while the task runs" <|
+            , test "keeps the composer visible but disabled while the task runs" <|
                 \_ ->
                     let
                         page =
@@ -571,7 +584,12 @@ suite =
                     Expect.all
                         [ \_ ->
                             page
-                                |> Query.hasNot [ Selector.id "additional-instruction" ]
+                                |> Query.find [ Selector.id "additional-instruction" ]
+                                |> Query.has [ Selector.disabled True ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "send-button" ]
+                                |> Query.has [ Selector.disabled True ]
                         , \_ ->
                             page
                                 |> Query.has
@@ -755,6 +773,102 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal "next" failed.fileContent
                         , \_ -> Expect.equal (Main.FileFailed Api.FileConflict) failed.fileStatus
+                        ]
+                        ()
+            ]
+
+        , describe "conversation layout"
+            [ test "hides the desktop sidebar and exposes the topbar toggle" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        page =
+                            Query.fromHtml (Main.view { base | sidebarCollapsed = True })
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.class "sidebar-collapsed" ]
+                        , \_ -> page |> Query.has [ Selector.id "topbar-sidebar-toggle" ]
+                        ]
+                        ()
+            , test "shows the initial prompt once and run cards for attempts" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.findAll [ Selector.text "do the work" ] |> Query.count (Expect.equal 1)
+                        , \_ -> page |> Query.findAll [ Selector.class "attempt" ] |> Query.count (Expect.equal 2)
+                        ]
+                        ()
+            , test "labels a fixed resume prompt as a resume event" <|
+                \_ ->
+                    let
+                        resumeAttempt =
+                            sampleAttempt "attempt-two"
+
+                        resumed =
+                            { sampleDetail
+                                | attempts =
+                                    [ sampleAttempt "attempt-one"
+                                    , { resumeAttempt | prompt = Just "Continue the previous task from where it stopped." }
+                                    ]
+                            }
+
+                        page =
+                            Query.fromHtml (Main.view (modelWith resumed))
+                    in
+                    page |> Query.has [ Selector.text "Resume" ]
+            , test "selects the latest task in a project" <|
+                \_ ->
+                    let
+                        demo =
+                            projectSummary "task-demo" "demo" "succeeded"
+
+                        general =
+                            projectSummary "task-general" "" "succeeded"
+
+                        base =
+                            modelWith sampleDetail
+
+                        ( selected, _ ) =
+                            Main.update
+                                (Main.SelectProject (Main.RepositoryProject "demo"))
+                                { base | sessions = [ demo, general ] }
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.RepositoryProject "demo") selected.projectFilter
+                        , \_ ->
+                            case selected.status of
+                                Main.Loading taskId _ ->
+                                    Expect.equal "task-demo" taskId
+
+                                _ ->
+                                    Expect.fail "the project did not select its latest task"
+                        ]
+                        ()
+            , test "disables the composer while a file is dirty" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | instructionDraft = "next"
+                                        , selectedFilePath = Just "README.md"
+                                        , fileContent = "new"
+                                        , fileBaseline = "old"
+                                    }
+                                )
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "send-button" ] |> Query.has [ Selector.disabled True ]
+                        , \_ -> page |> Query.has [ Selector.text "Save or reload the edited file before sending an instruction." ]
                         ]
                         ()
             ]

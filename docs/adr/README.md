@@ -48,6 +48,7 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0027](./0027-security-first-scope.md) | Security-first scope decisions | Accepted | Cross-phase |
 | [0028](./0028-web-follow-up-instructions.md) | Web follow-up instructions | Accepted | (f) |
 | [0029](./0029-web-workspace-editing.md) | Web workspace editing | Accepted | (f) |
+| [0030](./0030-web-conversation-layout.md) | Web conversation layout | Accepted | (f) |
 
 ADR-0027 records the security-first scope review. Accepted entries are the current operating contract within that scope. ADR-0007 and ADR-0008 remain Proposed because infrastructure-owned ingress authentication and egress enforcement cannot be verified in the current environment.
 
