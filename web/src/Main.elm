@@ -3,9 +3,10 @@ module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model,
 import Api
 import Browser
 import Browser.Dom
+import Browser.Events
 import Dict
-import Html exposing (Html, aside, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, textarea, ul)
-import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
+import Html exposing (Html, aside, button, div, h1, h2, h3, header, input, label, li, main_, p, section, span, strong, text, textarea, ul)
+import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, hidden, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
 import Task
@@ -85,6 +86,9 @@ type alias Model =
     , createTimeout : String
     , createStatus : CreateStatus
     , createOpen : Bool
+    , sidebarCollapsed : Bool
+    , mobileSidebarOpen : Bool
+    , isMobile : Bool
     , createRequest : Int
     , refreshRequest : Int
     , refreshing : Bool
@@ -100,6 +104,9 @@ type Msg
     | CreateTimeoutChanged String
     | OpenCreate
     | CloseCreate
+    | ToggleSidebar
+    | CloseMobileSidebar
+    | GotViewport Int
     | NoOp
     | ReviewCreate
     | EditCreate
@@ -155,12 +162,18 @@ init _ =
       , createTimeout = ""
       , createStatus = CreateIdle
       , createOpen = False
+      , sidebarCollapsed = False
+      , mobileSidebarOpen = False
+      , isMobile = False
       , createRequest = 0
       , refreshRequest = 0
       , refreshing = False
       , refreshError = Nothing
       }
-    , Api.fetchSessions Nothing (GotSessions 1 False)
+    , Cmd.batch
+        [ Api.fetchSessions Nothing (GotSessions 1 False)
+        , Browser.Dom.getViewport |> Task.perform (\viewport -> GotViewport (round viewport.viewport.width))
+        ]
     )
 
 
@@ -187,9 +200,36 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                ( { model | createOpen = True }
+                ( { model | createOpen = True, mobileSidebarOpen = False }
                 , Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp)
                 )
+
+        ToggleSidebar ->
+            if model.isMobile then
+                ( { model | mobileSidebarOpen = not model.mobileSidebarOpen }, Cmd.none )
+
+            else
+                ( { model | sidebarCollapsed = not model.sidebarCollapsed }, Cmd.none )
+
+        CloseMobileSidebar ->
+            ( { model | mobileSidebarOpen = False }, Cmd.none )
+
+        GotViewport width ->
+            let
+                mobile =
+                    width <= 900
+            in
+            ( { model
+                | isMobile = mobile
+                , mobileSidebarOpen =
+                    if mobile then
+                        model.mobileSidebarOpen
+
+                    else
+                        False
+              }
+            , Cmd.none
+            )
 
         NoOp ->
             ( model, Cmd.none )
@@ -199,8 +239,16 @@ update msg model =
                 ( model, Cmd.none )
 
             else
+                let
+                    focusTarget =
+                        if model.isMobile || model.sidebarCollapsed then
+                            "sidebar-toggle"
+
+                        else
+                            "new-session"
+                in
                 ( { model | createOpen = False, createStatus = CreateIdle }
-                , Browser.Dom.focus "new-session" |> Task.attempt (\_ -> NoOp)
+                , Browser.Dom.focus focusTarget |> Task.attempt (\_ -> NoOp)
                 )
 
         ReviewCreate ->
@@ -270,7 +318,11 @@ update msg model =
                     ( { model | status = Failed Api.InvalidTaskId }, Cmd.none )
 
                 else
-                    loadSession { model | createStatus = CreateIdle } taskId
+                    let
+                        ( loaded, command ) =
+                            loadSession { model | createStatus = CreateIdle, mobileSidebarOpen = False } taskId
+                    in
+                    ( loaded, Cmd.batch [ mobileCloseCommand model, command ] )
 
         GotSession requestId taskId result ->
             case model.status of
@@ -758,7 +810,11 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                loadSession { model | input = taskId, createStatus = CreateIdle } taskId
+                let
+                    ( loaded, command ) =
+                        loadSession { model | input = taskId, createStatus = CreateIdle, mobileSidebarOpen = False } taskId
+                in
+                ( loaded, Cmd.batch [ mobileCloseCommand model, command ] )
 
 
 loadSession : Model -> String -> ( Model, Cmd Msg )
@@ -1138,23 +1194,94 @@ sessionsLoading status =
             False
 
 
+focusSidebarToggle : Cmd Msg
+focusSidebarToggle =
+    Browser.Dom.focus "sidebar-toggle" |> Task.attempt (\_ -> NoOp)
+
+
+mobileCloseCommand : Model -> Cmd Msg
+mobileCloseCommand model =
+    if model.isMobile && model.mobileSidebarOpen then
+        focusSidebarToggle
+
+    else
+        Cmd.none
+
+
 view : Model -> Html Msg
 view model =
-    div
-        [ class
-            (if model.createOpen then
-                "page creating"
+    let
+        sidebarOpen =
+            if model.isMobile then
+                model.mobileSidebarOpen
 
-             else
-                "page"
-            )
-        ]
-        [ aside [ class "sidebar" ]
-            [ h1 [] [ text "inner-loop task inspector" ]
-            , p [ class "lede" ]
-                [ text "Create tasks, inspect persisted sessions, and explicitly request cancellation or resume." ]
-            , button
-                [ id "new-session"
+            else
+                not model.sidebarCollapsed
+
+        pageClass =
+            String.join " "
+                ([ "page" ]
+                    ++ (if model.createOpen then
+                            [ "creating" ]
+
+                        else
+                            []
+                       )
+                    ++ (if model.sidebarCollapsed && not model.isMobile then
+                            [ "sidebar-collapsed" ]
+
+                        else
+                            []
+                       )
+                    ++ (if model.mobileSidebarOpen then
+                            [ "mobile-sidebar-open" ]
+
+                        else
+                            []
+                       )
+                )
+    in
+    div [ class "app-shell" ]
+        [ header [ class "app-header" ]
+            [ button
+                [ id "sidebar-toggle"
+                , class "icon-button"
+                , type_ "button"
+                , onClick ToggleSidebar
+                , attribute "aria-controls" "session-sidebar"
+                , attribute "aria-expanded"
+                    (if sidebarOpen then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , attribute "aria-label"
+                    (if sidebarOpen then
+                        "Close sidebar"
+
+                     else
+                        "Open sidebar"
+                    )
+                , Html.Attributes.title
+                    (if sidebarOpen then
+                        "Close sidebar"
+
+                     else
+                        "Open sidebar"
+                    )
+                ]
+                [ span [ attribute "aria-hidden" "true" ] [ text "☰" ] ]
+            , div [ class "brand" ]
+                [ h1 [] [ text "inner-loop task inspector" ]
+                , p [ class "lede" ]
+                    [ text "Create tasks, inspect persisted sessions, and explicitly request cancellation or resume." ]
+                ]
+            ]
+        , div [ class pageClass ]
+            [ aside [ id "session-sidebar", class "sidebar", hidden (not sidebarOpen) ]
+                [ button
+                    [ id "new-session"
                 , class
                     (if model.createOpen then
                         "new-session active"
@@ -1189,15 +1316,16 @@ view model =
                     ]
                 ]
             ]
-        , main_ [ class "detail" ]
-            (viewAcceptedNotice model
-                ++ [ if model.createOpen then
-                        viewCreate model
+            , main_ [ class "detail" ]
+                (viewAcceptedNotice model
+                    ++ [ if model.createOpen then
+                            viewCreate model
 
-                     else
-                        viewStatus model
-                   ]
-            )
+                         else
+                            viewStatus model
+                       ]
+                )
+            ]
         ]
 
 
@@ -1891,5 +2019,9 @@ main =
         { init = init
         , update = update
         , view = view
-        , subscriptions = \_ -> Time.every 5000 (\_ -> Poll)
+        , subscriptions = \_ ->
+            Sub.batch
+                [ Time.every 5000 (\_ -> Poll)
+                , Browser.Events.onResize (\width _ -> GotViewport width)
+                ]
         }

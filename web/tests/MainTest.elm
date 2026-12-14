@@ -235,6 +235,9 @@ modelWith detail =
     , createTimeout = ""
     , createStatus = Main.CreateIdle
     , createOpen = False
+    , sidebarCollapsed = False
+    , mobileSidebarOpen = False
+    , isMobile = False
     , createRequest = 0
     , refreshRequest = 0
     , refreshing = False
@@ -545,6 +548,131 @@ suite =
                                     [ Selector.text
                                         "This interface cannot send additional instructions: ADR-0002 does not define an endpoint."
                                     ]
+                        ]
+                        ()
+            ]
+        , describe "sidebar toggle"
+            [ test "toggles the desktop sidebar without touching task state" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( closed, _ ) =
+                            Main.update Main.ToggleSidebar base
+
+                        ( opened, _ ) =
+                            Main.update Main.ToggleSidebar closed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True closed.sidebarCollapsed
+                        , \_ -> Expect.equal False opened.sidebarCollapsed
+                        , \_ -> Expect.equal base.status opened.status
+                        , \_ -> Expect.equal base.sessions opened.sessions
+                        , \_ -> Expect.equal base.input opened.input
+                        ]
+                        ()
+            , test "toggling while a create request is pending preserves the form state" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base
+                                | createStatus = Main.CreatePending
+                                , createRequest = 7
+                            }
+
+                        ( toggled, _ ) =
+                            Main.update Main.ToggleSidebar pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True toggled.sidebarCollapsed
+                        , \_ -> Expect.equal base.createPrompt toggled.createPrompt
+                        , \_ -> Expect.equal base.createOpen toggled.createOpen
+                        , \_ -> Expect.equal 7 toggled.createRequest
+                        , \_ -> Expect.equal Main.CreatePending toggled.createStatus
+                        ]
+                        ()
+            , test "shows the toggle expanded state for the open sidebar" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+
+                        ( closed, _ ) =
+                            Main.update Main.ToggleSidebar (modelWith sampleDetail)
+
+                        closedPage =
+                            Query.fromHtml (Main.view closed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "true") ]
+                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-controls" "session-sidebar") ]
+                        , \_ -> closedPage |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "false") ]
+                        , \_ -> closedPage |> Query.find [ Selector.id "session-sidebar" ] |> Query.has [ Selector.attribute (Attributes.hidden True) ]
+                        ]
+                        ()
+            , test "opens the mobile sidebar independently of desktop state" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True }
+
+                        ( opened, _ ) =
+                            Main.update Main.ToggleSidebar mobile
+
+                        ( closed, _ ) =
+                            Main.update Main.ToggleSidebar opened
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False mobile.mobileSidebarOpen
+                        , \_ -> Expect.equal True opened.mobileSidebarOpen
+                        , \_ -> Expect.equal False closed.mobileSidebarOpen
+                        , \_ -> Expect.equal False closed.sidebarCollapsed
+                        ]
+                        ()
+            , test "New session closes the mobile sidebar and opens the form" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = True }
+
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate mobile
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False opened.mobileSidebarOpen
+                        , \_ -> Expect.equal True opened.createOpen
+                        ]
+                        ()
+            , test "viewport changes do not overwrite the desktop preference" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        closed =
+                            { base | sidebarCollapsed = True }
+
+                        ( mobile, _ ) =
+                            Main.update (Main.GotViewport 500) closed
+
+                        ( desktop, _ ) =
+                            Main.update (Main.GotViewport 1200) mobile
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True mobile.isMobile
+                        , \_ -> Expect.equal False mobile.mobileSidebarOpen
+                        , \_ -> Expect.equal True desktop.sidebarCollapsed
+                        , \_ -> Expect.equal False desktop.isMobile
                         ]
                         ()
             ]

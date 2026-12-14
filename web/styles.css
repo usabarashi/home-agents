@@ -10,14 +10,56 @@ body {
   color: #1c1c1a;
 }
 
-.page {
+.app-shell {
   max-width: 96rem;
   margin: 0 auto;
-  padding: 2rem 1.25rem 4rem;
+  padding: 1rem 1.25rem 4rem;
+}
+
+.app-header {
+  display: flex;
+  gap: 0.85rem;
+  align-items: flex-start;
+  margin-bottom: 1.5rem;
+}
+
+.brand {
+  min-width: 0;
+}
+
+.brand h1 {
+  margin-top: 0.25rem;
+}
+
+.icon-button {
+  flex: none;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border-color: #aaa79f;
+  background: transparent;
+  color: inherit;
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.page {
   display: grid;
   grid-template-columns: minmax(18rem, 24rem) minmax(0, 1fr);
   gap: 2rem;
   align-items: start;
+}
+
+.page.sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.page.sidebar-collapsed .sidebar {
+  display: none;
+}
+
+.sidebar[hidden] {
+  display: none !important;
 }
 
 .sidebar {
@@ -51,15 +93,15 @@ body {
   }
 
   .sidebar {
+    display: none;
     position: static;
     max-height: none;
     overflow: visible;
     padding-right: 0;
   }
 
-  .page.creating .sidebar .sessions,
-  .page.creating .sidebar .lookup {
-    display: none;
+  .page.mobile-sidebar-open .sidebar {
+    display: block;
   }
 }
 
