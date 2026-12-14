@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), init, main, nextLogsRequest, confirmCreate, resumeStatusFor, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), confirmCreate, init, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
 
 import Api
 import Browser
@@ -110,7 +110,6 @@ type Msg
     | ShowRecentTasks
     | ShowLookup
     | ToggleSidebar
-    | CloseMobileSidebar
     | GotViewport Int
     | NoOp
     | ReviewCreate
@@ -219,9 +218,6 @@ update msg model =
             else
                 ( { model | sidebarCollapsed = not model.sidebarCollapsed }, Cmd.none )
 
-        CloseMobileSidebar ->
-            ( { model | mobileSidebarOpen = False }, Cmd.none )
-
         GotViewport width ->
             let
                 mobile =
@@ -252,9 +248,13 @@ update msg model =
                 )
 
         ShowLookup ->
-            ( { model | createOpen = False, recentOpen = False, lookupOpen = True }
-            , Cmd.batch [ resetDetailScroll, focusLookup ]
-            )
+            if model.createStatus == CreatePending then
+                ( model, Cmd.none )
+
+            else
+                ( { model | createOpen = False, recentOpen = False, lookupOpen = True }
+                , Cmd.batch [ resetDetailScroll, focusLookup ]
+                )
 
         CloseCreate ->
             if model.createStatus == CreatePending then
@@ -375,18 +375,18 @@ update msg model =
                           }
                         , case result of
                             Ok _ ->
-                                if model.createOpen || model.recentOpen then
-                                    Cmd.none
-
-                                else
+                                if shouldFocusTaskDetail model then
                                     focusTaskDetail
 
-                            Err _ ->
-                                if model.createOpen || model.recentOpen then
+                                else
                                     Cmd.none
 
-                                else
+                            Err _ ->
+                                if shouldFocusTaskDetail model then
                                     focusTaskError
+
+                                else
+                                    Cmd.none
                         )
 
                     else
@@ -1254,6 +1254,11 @@ focusLookup =
 focusTaskError : Cmd Msg
 focusTaskError =
     Browser.Dom.focus "task-error" |> Task.attempt (\_ -> NoOp)
+
+
+shouldFocusTaskDetail : Model -> Bool
+shouldFocusTaskDetail model =
+    not (model.createOpen || model.recentOpen || model.lookupOpen)
 
 
 resetDetailScroll : Cmd Msg

@@ -837,6 +837,58 @@ suite =
                         , \_ -> page |> Query.find [ Selector.id "task-lookup" ] |> Event.simulate Event.click |> Event.expect Main.ShowLookup
                         ]
                         ()
+            , test "Task ID lookup is ignored while a create request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base | createStatus = Main.CreatePending }
+
+                        ( afterLookup, _ ) =
+                            Main.update Main.ShowLookup pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False afterLookup.lookupOpen
+                        , \_ -> Expect.equal Main.CreatePending afterLookup.createStatus
+                        ]
+                        ()
+            , test "a delayed detail response does not leave the lookup pane" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial
+                                | status = Main.Loading "task-example" 1
+                                , lookupOpen = True
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotSession 1 "task-example" (Ok sampleDetail)) base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True loaded.lookupOpen
+                        , \_ -> case loaded.status of
+                                    Main.Loaded _ -> Expect.pass
+                                    _ -> Expect.fail "detail response was not applied"
+                        ]
+                        ()
+            , test "detail focus is limited to the detail pane" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True (Main.shouldFocusTaskDetail base)
+                        , \_ -> Expect.equal False (Main.shouldFocusTaskDetail { base | createOpen = True })
+                        , \_ -> Expect.equal False (Main.shouldFocusTaskDetail { base | recentOpen = True })
+                        , \_ -> Expect.equal False (Main.shouldFocusTaskDetail { base | lookupOpen = True })
+                        ]
+                        ()
             , test "preview selection emits SelectSession" <|
                 \_ ->
                     let
