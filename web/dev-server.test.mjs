@@ -756,6 +756,19 @@ test("forwards a workspace file listing query", async () => {
   });
 });
 
+test("accepts workspace paths up to the backend byte limit", async () => {
+  const before = upstreamRequests.length;
+  const longPath = "a".repeat(2049);
+  const accepted = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/files?path=${longPath}`);
+  assert.equal(accepted.status, 200);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.equal(upstreamRequests[before].url, `/v1/tasks/task-ok/files?path=${longPath}`);
+
+  const tooLong = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file?path=${"b".repeat(4097)}`);
+  assert.equal(tooLong.status, 404);
+  assert.equal(upstreamRequests.length, before + 1);
+});
+
 test("forwards a same-origin workspace file save", async () => {
   const before = upstreamRequests.length;
   const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {

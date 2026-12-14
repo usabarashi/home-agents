@@ -470,7 +470,7 @@ function taskWorkspacePath(rawUrl, route, suffix) {
     seen.add(key);
   }
   const path = params.get("path");
-  if (path !== null && (path.length > 2048 || path.includes("\u0000"))) return null;
+  if (path !== null && (Buffer.byteLength(path, "utf8") > 4096 || path.includes("\u0000"))) return null;
 
   const query = new URLSearchParams();
   if (path !== null) query.set("path", path);

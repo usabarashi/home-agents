@@ -209,6 +209,7 @@ type Error
     | InvalidTaskId
     | TaskNotCancellable
     | TaskNotResumable
+    | ResumeOutcomeUnknown
     | ResumeUnavailable
     | InvalidTaskRequest
     | InstructionRejected String
@@ -221,6 +222,7 @@ type Error
     | WorkspaceNotEditable
     | FileConflict
     | FileTooLarge
+    | ListingTooLarge
     | FileNotText
     | WorkspaceUnavailable
 
@@ -455,8 +457,41 @@ handleCancelResponse =
 
 
 handleResumeResponse : Http.Response String -> Result Error ResumeTask
-handleResumeResponse =
-    responseResult errorForResumeStatus decodeResumeTask
+handleResumeResponse response =
+    case response of
+        Http.BadUrl_ _ ->
+            Err InvalidResponse
+
+        Http.Timeout_ ->
+            Err BackendUnavailable
+
+        Http.NetworkError_ ->
+            Err BackendUnavailable
+
+        Http.BadStatus_ metadata body ->
+            Err (resumeErrorForStatus metadata.statusCode body)
+
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString decodeResumeTask body
+                |> Result.mapError (always InvalidResponse)
+
+
+resumeErrorForStatus : Int -> String -> Error
+resumeErrorForStatus status body =
+    let
+        code =
+            errorFieldFromBody "code" body
+    in
+    if status == 409 && isUnknownResumeCode code then
+        ResumeOutcomeUnknown
+
+    else
+        errorForResumeStatus status
+
+
+isUnknownResumeCode : String -> Bool
+isUnknownResumeCode code =
+    code == "resume_claim_unknown" || code == "resume_launch_unknown"
 
 
 handleInstructionResponse : Http.Response String -> Result Error ResumeTask
@@ -488,7 +523,10 @@ instructionErrorForStatus status body =
         detail =
             errorFieldFromBody "message" body
     in
-    if status == 409 && code == "model_override_unavailable" then
+    if status == 409 && isUnknownResumeCode code then
+        ResumeOutcomeUnknown
+
+    else if status == 409 && code == "model_override_unavailable" then
         ModelOverrideUnavailable
 
     else if status == 400 && code == "invalid_request" then
@@ -578,6 +616,9 @@ workspaceErrorForStatus status body =
 
     else if status == 409 then
         WorkspaceNotEditable
+
+    else if status == 413 && code == "listing_too_large" then
+        ListingTooLarge
 
     else if status == 413 then
         FileTooLarge
@@ -869,6 +910,9 @@ errorMessage error =
         TaskNotResumable ->
             "The task cannot be resumed. Refresh the task or check its workspace and session."
 
+        ResumeOutcomeUnknown ->
+            "The follow-up or resume outcome is unknown. Refresh the task before trying again."
+
         ResumeUnavailable ->
             "The current runner does not support resume."
 
@@ -904,6 +948,9 @@ errorMessage error =
 
         FileTooLarge ->
             "The file is too large to edit here."
+
+        ListingTooLarge ->
+            "The directory has too many entries to display."
 
         FileNotText ->
             "Only regular UTF-8 text files can be edited."

@@ -308,6 +308,33 @@ resumeSuite =
                 Api.handleResumeResponse (Http.BadStatus_ (metadata 501) "{}")
                     |> isResumeUnavailable
                     |> Expect.equal True
+        , test "maps an unknown resume launch outcome distinctly" <|
+            \_ ->
+                Api.handleResumeResponse
+                    (Http.BadStatus_
+                        (metadata 409)
+                        "{\"error\":{\"code\":\"resume_claim_unknown\",\"message\":\"resume claim outcome is unknown\"}}"
+                    )
+                    |> isResumeOutcomeUnknown
+                    |> Expect.equal True
+        , test "maps an unknown instruction launch outcome distinctly" <|
+            \_ ->
+                Api.handleInstructionResponse
+                    (Http.BadStatus_
+                        (metadata 409)
+                        "{\"error\":{\"code\":\"resume_launch_unknown\",\"message\":\"resume launch outcome is unknown\"}}"
+                    )
+                    |> isResumeOutcomeUnknown
+                    |> Expect.equal True
+        , test "keeps a normal task_not_resumable rejection distinct" <|
+            \_ ->
+                Api.handleInstructionResponse
+                    (Http.BadStatus_
+                        (metadata 409)
+                        "{\"error\":{\"code\":\"task_not_resumable\",\"message\":\"task is not resumable\"}}"
+                    )
+                    |> isTaskNotResumable
+                    |> Expect.equal True
         , test "maps a model override rejection to a default-model error" <|
             \_ ->
                 Api.handleInstructionResponse
@@ -495,6 +522,26 @@ isResumeUnavailable result =
             False
 
 
+isResumeOutcomeUnknown : Result Api.Error a -> Bool
+isResumeOutcomeUnknown result =
+    case result of
+        Err Api.ResumeOutcomeUnknown ->
+            True
+
+        _ ->
+            False
+
+
+isListingTooLarge : Result Api.Error a -> Bool
+isListingTooLarge result =
+    case result of
+        Err Api.ListingTooLarge ->
+            True
+
+        _ ->
+            False
+
+
 isModelOverrideUnavailable : Result Api.Error a -> Bool
 isModelOverrideUnavailable result =
     case result of
@@ -673,6 +720,12 @@ workspaceSuite =
             \_ ->
                 Api.handleWorkspaceFileResponse (Http.BadStatus_ (metadata 413) "{}")
                     |> isFileTooLarge
+                    |> Expect.equal True
+        , test "maps a directory limit separately from a large file" <|
+            \_ ->
+                Api.handleWorkspaceResponse
+                    (Http.BadStatus_ (metadata 413) "{\"error\":{\"code\":\"listing_too_large\",\"message\":\"directory has too many entries\"}}")
+                    |> isListingTooLarge
                     |> Expect.equal True
         ]
 

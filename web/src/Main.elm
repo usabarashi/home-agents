@@ -880,7 +880,7 @@ update msg model =
                         ( { model
                             | sessions =
                                 if replaceList then
-                                    page.items
+                                    mergeRows model.sessions page.items
 
                                 else
                                     mergePolledSessions model.sessions page.items
@@ -1376,12 +1376,7 @@ update msg model =
                                             { updatedModel
                                                 | status = Loaded updated
                                                 , sessions = syncSummary updated model.sessions
-                                                , instructionDraft =
-                                                    if attemptChanged then
-                                                        ""
-
-                                                    else
-                                                        model.instructionDraft
+                                                , instructionDraft = ""
                                             }
                                     in
                                     startRefresh
@@ -1763,12 +1758,6 @@ update msg model =
                                         base =
                                             { model
                                                 | status = Loaded retainedDetail
-                                                , forceLogScroll =
-                                                    if becameTerminal then
-                                                        True
-
-                                                    else
-                                                        model.forceLogScroll
                                                 , resumeStatuses =
                                                     Dict.update taskId (Maybe.map (reconcileResume retainedDetail)) model.resumeStatuses
                                                 , instructionStatus =
@@ -1778,12 +1767,19 @@ update msg model =
                                                 , sessions = syncSummary retainedDetail model.sessions
                                             }
 
-                                        updatedModel =
+                                        afterReset =
                                             if resetCancel then
                                                 resetAttemptScopedState base
 
                                             else
                                                 base
+
+                                        updatedModel =
+                                            if becameTerminal then
+                                                { afterReset | forceLogScroll = True }
+
+                                            else
+                                                afterReset
                                     in
                                     ( updatedModel
                                     , if becameTerminal then
@@ -2438,6 +2434,9 @@ resumeErrorStatus baseline error =
             else
                 ResumeFailed error
 
+        Api.ResumeOutcomeUnknown ->
+            ResumeUnknown baseline
+
         _ ->
             ResumeFailed error
 
@@ -2474,6 +2473,9 @@ instructionErrorStatus baseline error =
 
             else
                 InstructionFailed error
+
+        Api.ResumeOutcomeUnknown ->
+            InstructionUnknown baseline
 
         _ ->
             InstructionFailed error
@@ -2608,6 +2610,9 @@ logsPollable status =
     case status of
         LogsReady ->
             True
+
+        LogsFailed Api.LogCursorExpired ->
+            False
 
         LogsFailed _ ->
             True
@@ -3530,6 +3535,16 @@ viewSession model detail =
                 , div [ class "conversation-section" ]
                     [ h3 [] [ text "Conversation" ]
                     , Lazy.lazy2 viewConversation detail model.logs
+                    , case model.logsStatus of
+                        LogsFailed error ->
+                            div [ class "conversation-error error", attributeRole "alert" ]
+                                [ strong [] [ text "Cannot load conversation" ]
+                                , p [] [ text (Api.errorMessage error) ]
+                                , button [ class "secondary", onClick LoadLogs ] [ text "Reload conversation" ]
+                                ]
+
+                        _ ->
+                            text ""
                     ]
                 , viewCancel model detail
                 , details [ class "task-details" ]
@@ -4517,25 +4532,39 @@ truncateChat limit text =
 conversationItems : Api.SessionDetail -> List Api.LogEntry -> List ConversationItem
 conversationItems detail logs =
     let
+        boundaries =
+            attemptBoundaries detail
+
         chat =
             List.map ConversationChat (chatEntries logs)
 
         attempts =
-            List.indexedMap (conversationAttempt detail) detail.attempts
+            List.indexedMap (conversationAttempt detail boundaries) detail.attempts
                 |> List.concat
 
         keyed =
-            List.map (\item -> ( conversationSortKey detail item, item )) (chat ++ attempts)
+            List.map (\item -> ( conversationSortKey boundaries item, item )) (chat ++ attempts)
     in
     List.map Tuple.second (List.sortBy Tuple.first keyed)
 
 
-conversationSortKey : Api.SessionDetail -> ConversationItem -> ( String, Int, Int )
-conversationSortKey detail item =
+attemptBoundaries : Api.SessionDetail -> List ( Int, String )
+attemptBoundaries detail =
+    List.indexedMap
+        (\index attempt ->
+            ( index + 1
+            , normalizeSortTimestamp (attemptStartTimestamp detail index attempt)
+            )
+        )
+        detail.attempts
+
+
+conversationSortKey : List ( Int, String ) -> ConversationItem -> ( String, Int, Int )
+conversationSortKey boundaries item =
     case item of
         ConversationChat chatItem ->
             ( normalizeSortTimestamp chatItem.chatTimestamp
-            , chatAttemptNumber detail chatItem.chatTimestamp * 4 + 1
+            , chatAttemptNumber boundaries chatItem.chatTimestamp * 4 + 1
             , chatItem.chatSeq
             )
 
@@ -4549,27 +4578,22 @@ conversationSortKey detail item =
             ( normalizeSortTimestamp (Maybe.withDefault "9999-12-31T23:59:59Z" attempt.finishedAt), number * 4 + 2, 0 )
 
 
-chatAttemptNumber : Api.SessionDetail -> String -> Int
-chatAttemptNumber detail timestamp =
+chatAttemptNumber : List ( Int, String ) -> String -> Int
+chatAttemptNumber boundaries timestamp =
     let
         normalized =
             normalizeSortTimestamp timestamp
-
-        starts =
-            List.indexedMap
-                (\index attempt ->
-                    ( index + 1
-                    , normalizeSortTimestamp (attemptStartTimestamp detail index attempt)
-                    )
-                )
-                detail.attempts
     in
-    starts
-        |> List.filter (\( _, startTs ) -> startTs <= normalized)
-        |> List.reverse
-        |> List.head
-        |> Maybe.map Tuple.first
-        |> Maybe.withDefault 0
+    List.foldl
+        (\(number, startTs) best ->
+            if startTs <= normalized && number > best then
+                number
+
+            else
+                best
+        )
+        0
+        boundaries
 
 
 attemptStartTimestamp : Api.SessionDetail -> Int -> Api.Attempt -> String
@@ -4599,14 +4623,19 @@ attemptStartTimestamp detail index attempt =
                     |> Maybe.withDefault detail.session.createdAt
 
 
-conversationAttempt : Api.SessionDetail -> Int -> Api.Attempt -> List ConversationItem
-conversationAttempt detail index attempt =
+conversationAttempt : Api.SessionDetail -> List ( Int, String ) -> Int -> Api.Attempt -> List ConversationItem
+conversationAttempt detail boundaries index attempt =
     let
         number =
             index + 1
 
         promptTs =
-            attemptStartTimestamp detail index attempt
+            case List.head (List.drop index boundaries) of
+                Just ( _, timestamp ) ->
+                    timestamp
+
+                Nothing ->
+                    detail.session.createdAt
 
         promptText =
             if index == 0 then

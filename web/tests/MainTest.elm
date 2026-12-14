@@ -376,6 +376,30 @@ suite =
                             , \_ -> Expect.equal Nothing updated.nextCursor
                             ]
                             ()
+                , test "keeps newer matching row data when a terminal poll replaces the list" <|
+                    \_ ->
+                        let
+                            current =
+                                pollSummary "task-a" "2026-01-01T00:05:00Z" "succeeded"
+
+                            page =
+                                { items = [ pollSummary "task-a" "2026-01-01T00:03:00Z" "running" ]
+                                , nextCursor = Nothing
+                                }
+
+                            model =
+                                { modelForPoll | sessions = [ current ] }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) model
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal [ "succeeded" ] (List.map .state updated.sessions)
+                            , \_ -> Expect.equal [ "2026-01-01T00:05:00Z" ] (List.map .updatedAt updated.sessions)
+                            , \_ -> Expect.equal Nothing updated.nextCursor
+                            ]
+                            ()
                 , test "clears loaded sessions when the first poll page is empty" <|
                     \_ ->
                         let
@@ -728,7 +752,7 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal Main.InstructionIdle accepted.instructionStatus
-                        , \_ -> Expect.equal "next" accepted.instructionDraft
+                        , \_ -> Expect.equal "" accepted.instructionDraft
                         , \_ ->
                             case accepted.status of
                                 Main.Loaded detail ->
@@ -782,7 +806,7 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal Main.InstructionIdle accepted.instructionStatus
-                        , \_ -> Expect.equal "next" accepted.instructionDraft
+                        , \_ -> Expect.equal "" accepted.instructionDraft
                         , \_ ->
                             case accepted.status of
                                 Main.Loaded current ->
@@ -3869,7 +3893,76 @@ suite =
                         ()
             ]
         , describe "logs"
-            [ test "loads and appends log pages" <|
+            [ test "keeps the completion scroll flag after an attempt change" <|
+                \_ ->
+                    let
+                        completed =
+                            { sampleDetail
+                                | session = { sampleSession | state = "succeeded" }
+                                , attempts = [ sampleAttempt "attempt-one", sampleAttempt "attempt-two" ]
+                            }
+
+                        base =
+                            modelWith runningDetail
+
+                        model =
+                            { base | refreshRequest = 1 }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok completed)) model
+                    in
+                    Expect.equal True refreshed.forceLogScroll
+            , test "does not retry an expired log cursor during polling" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsFailed Api.LogCursorExpired
+                                , logsAutoRemaining = 0
+                                , logsRequest = 4
+                                , logCursor = "1"
+                            }
+
+                        ( polled, _ ) =
+                            Main.update Main.Poll model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 4 polled.logsRequest
+                        , \_ -> Expect.equal (Main.LogsFailed Api.LogCursorExpired) polled.logsStatus
+                        , \_ ->
+                            Query.fromHtml (Main.view polled)
+                                |> Query.has [ Selector.text "Reload conversation" ]
+                        ]
+                        ()
+            , test "retries a transient log polling failure with the same cursor" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsFailed Api.BackendUnavailable
+                                , logsAutoRemaining = 0
+                                , logsRequest = 4
+                                , logCursor = "7"
+                            }
+
+                        ( polled, _ ) =
+                            Main.update Main.Poll model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 5 polled.logsRequest
+                        , \_ -> Expect.equal (Main.LogsLoading True) polled.logsStatus
+                        , \_ -> Expect.equal "7" polled.logCursor
+                        ]
+                        ()
+            , test "loads and appends log pages" <|
                 \_ ->
                     let
                         base =
