@@ -609,9 +609,9 @@ suite =
                     in
                     Expect.all
                         [ \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "true") ]
-                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-controls" "session-sidebar") ]
+                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-controls" "task-sidebar") ]
                         , \_ -> closedPage |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "false") ]
-                        , \_ -> closedPage |> Query.find [ Selector.id "session-sidebar" ] |> Query.has [ Selector.attribute (Attributes.hidden True) ]
+                        , \_ -> closedPage |> Query.find [ Selector.id "task-sidebar" ] |> Query.has [ Selector.attribute (Attributes.hidden True) ]
                         ]
                         ()
             , test "opens the mobile sidebar independently of desktop state" <|
@@ -636,7 +636,7 @@ suite =
                         , \_ -> Expect.equal False closed.sidebarCollapsed
                         ]
                         ()
-            , test "New session closes the mobile sidebar and opens the form" <|
+            , test "New task closes the mobile sidebar and opens the form" <|
                 \_ ->
                     let
                         base =
@@ -676,15 +676,15 @@ suite =
                         ]
                         ()
             ]
-        , describe "new session layout"
-            [ test "shows a New session button instead of the form by default" <|
+        , describe "new task layout"
+            [ test "shows a New task button instead of the form by default" <|
                 \_ ->
                     let
                         page =
                             Query.fromHtml (Main.view (modelWith sampleDetail))
                     in
                     Expect.all
-                        [ \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.has [ Selector.text "New session" ]
+                        [ \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.has [ Selector.text "New task" ]
                         , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.id "create-prompt" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
                         ]
@@ -739,7 +739,7 @@ suite =
                             Main.update (Main.SelectSession "task-other") accepted
                     in
                     Expect.equal Main.CreateIdle selected.createStatus
-            , test "ignores New session while a create request is pending" <|
+            , test "ignores New task while a create request is pending" <|
                 \_ ->
                     let
                         base =

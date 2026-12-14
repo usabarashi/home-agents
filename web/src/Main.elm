@@ -245,7 +245,7 @@ update msg model =
                             "sidebar-toggle"
 
                         else
-                            "new-session"
+                            "new-task"
                 in
                 ( { model | createOpen = False, createStatus = CreateIdle }
                 , Browser.Dom.focus focusTarget |> Task.attempt (\_ -> NoOp)
@@ -1248,7 +1248,7 @@ view model =
                 , class "icon-button"
                 , type_ "button"
                 , onClick ToggleSidebar
-                , attribute "aria-controls" "session-sidebar"
+                , attribute "aria-controls" "task-sidebar"
                 , attribute "aria-expanded"
                     (if sidebarOpen then
                         "true"
@@ -1275,25 +1275,25 @@ view model =
             , div [ class "brand" ]
                 [ h1 [] [ text "inner-loop task inspector" ]
                 , p [ class "lede" ]
-                    [ text "Create tasks, inspect persisted sessions, and explicitly request cancellation or resume." ]
+                    [ text "Create tasks, inspect persisted tasks, and explicitly request cancellation or resume." ]
                 ]
             ]
         , div [ class pageClass ]
-            [ aside [ id "session-sidebar", class "sidebar", hidden (not sidebarOpen) ]
+            [ aside [ id "task-sidebar", class "sidebar", hidden (not sidebarOpen) ]
                 [ button
-                    [ id "new-session"
+                    [ id "new-task"
                 , class
                     (if model.createOpen then
-                        "new-session active"
+                        "new-task active"
 
                      else
-                        "new-session"
+                        "new-task"
                     )
                 , type_ "button"
                 , onClick OpenCreate
                 , disabled (model.createStatus == CreatePending)
                 ]
-                [ text "New session" ]
+                [ text "New task" ]
             , viewSessions model
             , section [ class "lookup" ]
                 [ label [ for "task-id" ] [ text "Task ID" ]
@@ -1498,8 +1498,8 @@ viewCreate model =
             CreateUnknown ->
                 div [ class "error", attributeRole "alert" ]
                     [ strong [] [ text "Task acceptance unknown" ]
-                    , p [] [ text "The request may have succeeded. Check the session list; do not resend it automatically." ]
-                    , button [ class "secondary", onClick RefreshSessions ] [ text "Refresh sessions" ]
+                    , p [] [ text "The request may have succeeded. Check the task list; do not resend it automatically." ]
+                    , button [ class "secondary", onClick RefreshSessions ] [ text "Refresh tasks" ]
                     ]
 
             _ ->
@@ -1603,7 +1603,7 @@ viewSessions : Model -> Html Msg
 viewSessions model =
     section [ class "sessions" ]
         [ div [ class "section-heading" ]
-            [ h2 [] [ text "Recent sessions" ]
+            [ h2 [] [ text "Recent tasks" ]
             , button
                 [ class "secondary"
                 , onClick RefreshSessions
@@ -1614,7 +1614,7 @@ viewSessions model =
         , case model.sessionsStatus of
             SessionsFailed error ->
                 div [ class "error", attributeRole "alert" ]
-                    [ strong [] [ text "Cannot load sessions" ]
+                    [ strong [] [ text "Cannot load tasks" ]
                     , p [] [ text (Api.errorMessage error) ]
                     ]
 
@@ -1643,13 +1643,13 @@ viewEmptySessions : SessionsStatus -> Html Msg
 viewEmptySessions status =
     case status of
         SessionsLoading _ ->
-            p [ class "hint" ] [ text "Loading sessions..." ]
+            p [ class "hint" ] [ text "Loading tasks..." ]
 
         SessionsFailed _ ->
-            p [ class "hint" ] [ text "No sessions available." ]
+            p [ class "hint" ] [ text "No tasks available." ]
 
         SessionsReady ->
-            p [ class "hint" ] [ text "No sessions recorded." ]
+            p [ class "hint" ] [ text "No tasks recorded." ]
 
 
 viewSessionSummary : Model -> Api.SessionSummary -> Html Msg

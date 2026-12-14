@@ -1,14 +1,14 @@
 # inner-loop task inspector
 
 Development-only Elm client for persisted tasks. It uses a two-pane layout: a
-session sidebar with a New session button, pagination, and task-ID lookup, and
+task sidebar with a New task button, pagination, and task-ID lookup, and
 a detail pane for the selected task. The create form opens in the detail pane
 instead of occupying the sidebar. A persistent header button collapses the
 desktop sidebar; on narrow screens the sidebar starts closed and opens in place
-without taking over the page. It lists recent sessions from `GET /v1/sessions`, loads
+without taking over the page. It lists recent tasks from `GET /v1/sessions`, loads
 more with the API cursor, and shows a selected task's current state, attempt
 history (state, step, timestamps), changed files, and log cursor from
-`GET /v1/sessions/{task_id}`. The session list and selected task are refreshed
+`GET /v1/sessions/{task_id}`. The task list and selected task are refreshed
 by polling every five seconds; log loading remains manual. A task can be created from a
 prompt with an optional repository allowlist ID, model, and timeout override;
 a blank timeout uses the server default. The form rejects values outside
@@ -19,6 +19,8 @@ starting, or running task can be cancelled, and a terminal non-interrupted task
 can be resumed, each after a separate confirmation. Creation, cancellation, and
 resume are the only writes; creation is development-only, and resume supports
 both local and nspawn runners.
+
+UI labels use Task terminology; the read routes retain the historical `sessions` name (`session_id` equals `task_id`, per ADR-0012).
 
 The page is deliberately not a production listener. It has no authentication or
 log streaming. The additional-instruction control is shown disabled because
@@ -32,7 +34,7 @@ cd web
 node dev-server.mjs
 ```
 
-Open `http://127.0.0.1:8081/` and select a session or paste a task ID. The dev
+Open `http://127.0.0.1:8081/` and select a task or paste a task ID. The dev
 server serves the static files and proxies the validated routes listed below to
 `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`). Configure it with:
 
