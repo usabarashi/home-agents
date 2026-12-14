@@ -32,7 +32,26 @@ before(async () => {
   await new Promise((resolve) => redirectTarget.listen(0, "127.0.0.1", resolve));
 
   upstream = http.createServer((request, response) => {
-    if (request.method === "POST" && request.url === "/v1/tasks") {
+    if (request.method === "PUT" && request.url === "/v1/tasks/task-ok/file") {
+      const chunks = [];
+      request.on("data", (chunk) => chunks.push(chunk));
+      request.on("end", () => {
+        upstreamRequests.push({
+          method: request.method,
+          url: request.url,
+          host: request.headers.host,
+          contentLength: request.headers["content-length"],
+          contentType: request.headers["content-type"],
+          client: request.headers["x-inner-loop-client"],
+          origin: request.headers.origin,
+          body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+        });
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ path: "src/Main.elm", size: 12 }));
+      });
+      return;
+    }
+    if (request.method === "POST" && (request.url === "/v1/tasks" || request.url === "/v1/tasks/task-ok/messages")) {
       const chunks = [];
       request.on("data", (chunk) => chunks.push(chunk));
       request.on("end", () => {
@@ -47,7 +66,7 @@ before(async () => {
           body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
         });
         response.writeHead(202, { "content-type": "application/json" });
-        response.end(JSON.stringify({ task_id: "task-new" }));
+        response.end(JSON.stringify(request.url === "/v1/tasks" ? { task_id: "task-new" } : { task_id: "task-ok", attempt_id: "attempt-three", state: "queued" }));
       });
       return;
     }
@@ -283,6 +302,24 @@ test("rejects malformed static targets and remains available", async () => {
   assert.equal(response.status, 200);
 });
 
+test("serves the SPA shell for a task URL", async () => {
+  const response = await fetch(`${inspectorBase}/tasks/task-ok`);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /<div id="app"><\/div>/);
+});
+
+test("serves the SPA shell for an invalid task path so the client can report it", async () => {
+  const response = await fetch(`${inspectorBase}/tasks/bad%21id`);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /<div id="app"><\/div>/);
+});
+
+test("does not hide missing static files with the SPA shell", async () => {
+  const response = await fetch(`${inspectorBase}/dist/missing.js`);
+  assert.equal(response.status, 404);
+});
+
+
 test("rejects a non-loopback development listener", () => {
   assert.throws(
     () => readConfig({ INNER_LOOP_WEB_HOST: "0.0.0.0" }),
@@ -408,9 +445,10 @@ test("rejects cancellation paths with queries or other methods", async () => {
     method: "POST",
     headers: { origin: inspectorBase },
   });
-  assert.equal(queried.status, 405);
+  assert.equal(queried.status, 404);
   const getCancel = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/cancel`);
-  assert.equal(getCancel.status, 404);
+  assert.equal(getCancel.status, 405);
+  assert.equal(getCancel.headers.get("allow"), "POST");
   assert.equal(upstreamRequests.length, before);
 });
 
@@ -540,6 +578,7 @@ test("rejects an oversized task creation body", async () => {
   });
 
   assert.equal(response.status, 413);
+  assert.equal((await response.json()).error.message, "request body is too large");
   assert.equal(upstreamRequests.length, before);
 });
 
@@ -637,7 +676,7 @@ test("rejects task creation paths with queries", async () => {
     body: JSON.stringify({ prompt: "do work" }),
   });
 
-  assert.equal(response.status, 405);
+  assert.equal(response.status, 404);
   assert.equal(upstreamRequests.length, before);
 });
 
@@ -663,6 +702,155 @@ test("forwards only a same-origin resume request with the development label", as
     client: "web-dev",
     origin: undefined,
   });
+});
+
+test("forwards only a same-origin instruction request with the development label", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/messages`, {
+    method: "POST",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "next change" }),
+  });
+
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), {
+    task_id: "task-ok",
+    attempt_id: "attempt-three",
+    state: "queued",
+  });
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.deepEqual(upstreamRequests[before], {
+    method: "POST",
+    url: "/v1/tasks/task-ok/messages",
+    host: `127.0.0.1:${upstream.address().port}`,
+    contentLength: "24",
+    contentType: "application/json",
+    client: "web-dev",
+    origin: undefined,
+    body: { prompt: "next change" },
+  });
+});
+
+test("rejects an instruction without a matching loopback Origin", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "next change" }),
+  });
+
+  assert.equal(response.status, 403);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("forwards a workspace file listing query", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/files?path=src`);
+
+  assert.equal(response.status, 200);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.deepEqual(upstreamRequests[before], {
+    method: "GET",
+    url: "/v1/tasks/task-ok/files?path=src",
+    host: `127.0.0.1:${upstream.address().port}`,
+  });
+});
+
+test("accepts workspace paths up to the backend byte limit", async () => {
+  const before = upstreamRequests.length;
+  const longPath = "a".repeat(2049);
+  const accepted = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/files?path=${longPath}`);
+  assert.equal(accepted.status, 200);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.equal(upstreamRequests[before].url, `/v1/tasks/task-ok/files?path=${longPath}`);
+
+  const tooLong = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file?path=${"b".repeat(4097)}`);
+  assert.equal(tooLong.status, 404);
+  assert.equal(upstreamRequests.length, before + 1);
+});
+
+test("forwards a same-origin workspace file save", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
+    method: "PUT",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify({ path: "src/Main.elm", content: "hello", expected_content: "old" }),
+  });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { path: "src/Main.elm", size: 12 });
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.deepEqual(upstreamRequests[before], {
+    method: "PUT",
+    url: "/v1/tasks/task-ok/file",
+    host: `127.0.0.1:${upstream.address().port}`,
+    contentLength: String(Buffer.byteLength(JSON.stringify({ path: "src/Main.elm", content: "hello", expected_content: "old" }))),
+    contentType: "application/json",
+    client: "web-dev",
+    origin: undefined,
+    body: { path: "src/Main.elm", content: "hello", expected_content: "old" },
+  });
+});
+
+test("forwards a bounded workspace file save whose escaped JSON exceeds 256 KiB", async () => {
+  const before = upstreamRequests.length;
+  const content = "\\".repeat(90 * 1024);
+  const expected = "\\".repeat(90 * 1024);
+  const body = JSON.stringify({ path: "src/Main.elm", content, expected_content: expected });
+  assert.ok(Buffer.byteLength(body) > 256 * 1024);
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
+    method: "PUT",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body,
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(upstreamRequests.length, before + 1);
+  assert.equal(upstreamRequests[before].body.content.length, 90 * 1024);
+});
+
+test("rejects an oversized workspace file save body", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
+    method: "PUT",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: JSON.stringify({ path: "src/Main.elm", content: "x".repeat(2 * 1024 * 1024), expected_content: "" }),
+  });
+
+  assert.equal(response.status, 413);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("reports method-specific Allow headers on 405 responses", async () => {
+  const before = upstreamRequests.length;
+  const putMessages = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/messages`, {
+    method: "PUT",
+    headers: { origin: inspectorBase, "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(putMessages.status, 405);
+  assert.equal(putMessages.headers.get("allow"), "POST");
+
+  const postSession = await fetch(`${inspectorBase}/api/v1/sessions/task-ok`, { method: "POST" });
+  assert.equal(postSession.status, 405);
+  assert.equal(postSession.headers.get("allow"), "GET");
+
+  const unmatched = await fetch(`${inspectorBase}/api/v1/unknown-task-route`, { method: "POST" });
+  assert.equal(unmatched.status, 404);
+  assert.equal(unmatched.headers.get("allow"), null);
+  assert.equal(upstreamRequests.length, before);
+});
+
+test("rejects a workspace file save without a matching loopback Origin", async () => {
+  const before = upstreamRequests.length;
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/file`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ path: "src/Main.elm", content: "hello", expected_content: "old" }),
+  });
+
+  assert.equal(response.status, 403);
+  assert.equal(upstreamRequests.length, before);
 });
 
 test("rejects resume without a matching loopback Origin", async () => {
@@ -735,9 +923,10 @@ test("rejects resume paths with queries or other methods", async () => {
     method: "POST",
     headers: { origin: inspectorBase },
   });
-  assert.equal(queried.status, 405);
+  assert.equal(queried.status, 404);
   const getResume = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/resume`);
-  assert.equal(getResume.status, 404);
+  assert.equal(getResume.status, 405);
+  assert.equal(getResume.headers.get("allow"), "POST");
   assert.equal(upstreamRequests.length, before);
 });
 

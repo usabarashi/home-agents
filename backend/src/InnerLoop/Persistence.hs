@@ -126,6 +126,7 @@ ensureSchema connection =
       \ ordinal INTEGER NOT NULL,\
       \ state TEXT NOT NULL,\
       \ step TEXT,\
+      \ prompt TEXT,\
       \ created_at TEXT NOT NULL,\
       \ updated_at TEXT NOT NULL,\
       \ started_at TEXT,\
@@ -140,10 +141,13 @@ ensureSchema connection =
       "CREATE INDEX IF NOT EXISTS attempts_task_idx ON attempts(task_id, ordinal)"
     SQLite.execute_
       connection
-      "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1')"
+      "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '2')"
     versions <- SQLite.query_ connection "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     case versions of
-      [SQLite.Only version] | version == ("1" :: Text) -> pure ()
+      [SQLite.Only version] | version == ("1" :: Text) -> do
+        SQLite.execute_ connection "ALTER TABLE attempts ADD COLUMN prompt TEXT"
+        SQLite.execute_ connection "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'"
+      [SQLite.Only version] | version == ("2" :: Text) -> pure ()
       _ -> fail "unsupported database schema version"
 
 loadPersistedStore :: Persistence -> IO (Either PersistenceError Store)
@@ -195,7 +199,7 @@ selectTasks =
 
 selectAttempts :: SQLite.Query
 selectAttempts =
-  "SELECT task_id, attempt_id, ordinal, state, step, created_at, updated_at, \
+  "SELECT task_id, attempt_id, ordinal, state, step, prompt, created_at, updated_at, \
   \started_at, finished_at, reason, exit_code, changed_files_json \
   \FROM attempts ORDER BY task_id, ordinal"
 
@@ -206,7 +210,7 @@ selectTaskById =
 
 selectAttemptsByTask :: SQLite.Query
 selectAttemptsByTask =
-  "SELECT task_id, attempt_id, ordinal, state, step, created_at, updated_at, \
+  "SELECT task_id, attempt_id, ordinal, state, step, prompt, created_at, updated_at, \
   \started_at, finished_at, reason, exit_code, changed_files_json \
   \FROM attempts WHERE task_id = ? ORDER BY ordinal"
 
@@ -237,6 +241,7 @@ data AttemptRow = AttemptRow
   , rowOrdinal :: Int
   , rowState :: Text
   , rowStep :: Maybe Text
+  , rowAttemptPrompt :: Maybe Text
   , rowAttemptCreatedAt :: Text
   , rowAttemptUpdatedAt :: Text
   , rowAttemptStartedAt :: Maybe Text
@@ -250,6 +255,7 @@ instance FromRow AttemptRow where
   fromRow =
     AttemptRow
       <$> field
+      <*> field
       <*> field
       <*> field
       <*> field
@@ -309,6 +315,7 @@ decodeAttempt row = do
       { attemptId = attemptIdValue
       , attemptState = state
       , attemptStep = rowStep row
+      , attemptPrompt = rowAttemptPrompt row
       , attemptCreatedAt = created
       , attemptUpdatedAt = updated
       , attemptStartedAt = started
@@ -660,6 +667,7 @@ data AttemptWrite = AttemptWrite
   , writeOrdinal :: Int
   , writeState :: Text
   , writeStep :: Maybe Text
+  , writePrompt :: Maybe Text
   , writeCreatedAt :: Text
   , writeUpdatedAt :: Text
   , writeStartedAt :: Maybe Text
@@ -676,6 +684,7 @@ instance SQLite.ToRow AttemptWrite where
     , toField (writeOrdinal row)
     , toField (writeState row)
     , toField (writeStep row)
+    , toField (writePrompt row)
     , toField (writeCreatedAt row)
     , toField (writeUpdatedAt row)
     , toField (writeStartedAt row)
@@ -690,15 +699,16 @@ insertAttempt persistence tid (ordinal, attempt) =
   SQLite.execute
     (persistenceConnection persistence)
     "INSERT INTO attempts(\
-    \task_id, attempt_id, ordinal, state, step, created_at, updated_at, started_at, finished_at, \
+    \task_id, attempt_id, ordinal, state, step, prompt, created_at, updated_at, started_at, finished_at, \
     \reason, exit_code, changed_files_json) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ( AttemptWrite
         { writeTaskId = taskIdText tid
         , writeAttemptId = attemptIdText (attemptId attempt)
         , writeOrdinal = ordinal
         , writeState = stateToText (attemptState attempt)
         , writeStep = attemptStep attempt
+        , writePrompt = attemptPrompt attempt
         , writeCreatedAt = encodeTime (attemptCreatedAt attempt)
         , writeUpdatedAt = encodeTime (attemptUpdatedAt attempt)
         , writeStartedAt = fmap encodeTime (attemptStartedAt attempt)

@@ -4,10 +4,13 @@ import Api
 import Dict
 import Expect
 import Html.Attributes as Attributes
+import Json.Encode as Encode
 import Main
 import Test exposing (Test, describe, test)
+import Test.Html.Event as Event
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
+import Url
 
 
 sampleSession : Api.SessionInfo
@@ -27,6 +30,7 @@ sampleAttempt attemptId =
     { attemptId = attemptId
     , state = "succeeded"
     , step = Nothing
+    , prompt = Nothing
     , startedAt = Just "2026-01-01T00:00:00Z"
     , finishedAt = Just "2026-01-01T00:00:30Z"
     }
@@ -64,6 +68,7 @@ runningDetail =
             [ { attemptId = "attempt-one"
               , state = "running"
               , step = Just "running tests"
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Nothing
               }
@@ -79,6 +84,7 @@ completedRunningAttempt =
             [ { attemptId = "attempt-one"
               , state = "succeeded"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:00:30Z"
               }
@@ -94,6 +100,7 @@ cancelledAttemptDetail =
             [ { attemptId = "attempt-one"
               , state = "cancelled"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
               }
@@ -119,6 +126,7 @@ resumedThree =
             , { attemptId = "attempt-three"
               , state = "running"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -133,12 +141,14 @@ resumedAttempt =
             [ { attemptId = "attempt-one"
               , state = "cancelled"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
               }
             , { attemptId = "attempt-two"
               , state = "running"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -154,6 +164,7 @@ stepDetail =
             , { attemptId = "attempt-two"
               , state = "running"
               , step = Just "running tests"
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -178,34 +189,107 @@ sampleDetail =
     }
 
 
+pollSummary : String -> String -> String -> Api.SessionSummary
+pollSummary taskId updatedAt state =
+    { taskId = taskId
+    , createdAt = "2026-01-01T00:00:00Z"
+    , updatedAt = updatedAt
+    , state = state
+    , promptExcerpt = taskId
+    , repository = Nothing
+    , client = { label = "web" }
+    }
+
+
+modelForPoll : Main.Model
+modelForPoll =
+    let
+        base =
+            modelWith sampleDetail
+    in
+    { base
+        | sessions =
+            [ pollSummary "task-a" "2026-01-01T00:00:00Z" "queued"
+            , pollSummary "task-b" "2026-01-01T00:00:00Z" "queued"
+            ]
+        , nextCursor = Just "next"
+        , pollRequest = 3
+        , pollInFlight = False
+    }
+
+
+
+projectSummary : String -> String -> String -> Api.SessionSummary
+projectSummary taskId repository state =
+    { taskId = taskId
+    , createdAt = "2026-01-01T00:00:00Z"
+    , updatedAt = "2026-01-01T00:01:00Z"
+    , state = state
+    , promptExcerpt = taskId
+    , repository = if repository == "" then Nothing else Just repository
+    , client = { label = "web" }
+    }
+
+
 modelWith : Api.SessionDetail -> Main.Model
 modelWith detail =
     { input = detail.session.taskId
     , status = Main.Loaded detail
     , nextRequest = 0
     , sessions = []
+    , projectFilter = Main.AllProjects
     , nextCursor = Nothing
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
+    , pollRequest = 0
+    , pollInFlight = False
     , logs = []
     , logCursor = ""
     , logsStatus = Main.LogsIdle
     , logsRequest = 0
     , logsTaskId = Nothing
+    , logsAutoRemaining = 0
+    , forceLogScroll = False
     , cancelStatus = Main.CancelIdle
     , cancelRequest = 0
     , resumeStatuses = Dict.empty
     , resumeRequest = 0
     , resumeTokens = Dict.empty
+    , instructionDraft = ""
+    , instructionModel = ""
+    , modelMenuOpen = False
+    , modelDraft = ""
+    , instructionStatus = Main.InstructionIdle
+    , instructionRequest = 0
+    , instructionTaskId = Nothing
+    , workspaceEntries = []
+    , workspaceStatus = Main.WorkspaceIdle
+    , workspaceRequest = 0
+    , workspaceTaskId = Nothing
+    , workspaceDir = ""
+    , selectedFilePath = Nothing
+    , fileContent = ""
+    , fileBaseline = ""
+    , fileStatus = Main.FileIdle
+    , fileRequest = 0
     , createPrompt = ""
     , createRepository = ""
     , createModel = ""
     , createTimeout = ""
     , createStatus = Main.CreateIdle
+    , createOpen = False
+    , recentOpen = False
+    , lookupOpen = False
+    , createReturnRecent = False
+    , sidebarCollapsed = False
+    , mobileSidebarOpen = False
+    , isMobile = False
     , createRequest = 0
     , refreshRequest = 0
     , refreshing = False
     , refreshError = Nothing
+    , navKey = Nothing
+    , currentPath = "/"
     }
 
 
@@ -215,7 +299,7 @@ modelForCreate prompt =
         base =
             modelWith sampleDetail
     in
-    { base | createPrompt = prompt }
+    { base | createPrompt = prompt, createOpen = True }
 
 
 modelForCreateWithModel : String -> String -> Main.Model
@@ -242,7 +326,206 @@ sampleSummary =
 suite : Test
 suite =
     describe "task inspector"
-        [ describe "request ordering"
+        [ describe "session polling"
+                [ test "merges polled sessions without dropping loaded pages" <|
+                    \_ ->
+                        let
+                            page =
+                                { items =
+                                    [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running"
+                                    , pollSummary "task-c" "2026-01-01T00:02:00Z" "queued"
+                                    ]
+                                , nextCursor = Just "newer"
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-a", "task-c", "task-b" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal (Just "next") updated.nextCursor
+                            ]
+                            ()
+                , test "ignores load more while a session refresh is in flight" <|
+                    \_ ->
+                        let
+                            loading =
+                                { modelForPoll | sessionsStatus = Main.SessionsLoading False }
+
+                            ( loaded, _ ) =
+                                Main.update Main.LoadMoreSessions loading
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal (Main.SessionsLoading False) loaded.sessionsStatus
+                            , \_ -> Expect.equal loading.sessionsRequest loaded.sessionsRequest
+                            ]
+                            ()
+                , test "clears the cursor when a poll returns an overlapping terminal page" <|
+                    \_ ->
+                        let
+                            page =
+                                { items = [ pollSummary "task-a" "2026-01-01T00:03:00Z" "running" ]
+                                , nextCursor = Nothing
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal Nothing updated.nextCursor
+                            ]
+                            ()
+                , test "keeps newer matching row data when a terminal poll replaces the list" <|
+                    \_ ->
+                        let
+                            current =
+                                pollSummary "task-a" "2026-01-01T00:05:00Z" "succeeded"
+
+                            page =
+                                { items = [ pollSummary "task-a" "2026-01-01T00:03:00Z" "running" ]
+                                , nextCursor = Nothing
+                                }
+
+                            model =
+                                { modelForPoll | sessions = [ current ] }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) model
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal [ "succeeded" ] (List.map .state updated.sessions)
+                            , \_ -> Expect.equal [ "2026-01-01T00:05:00Z" ] (List.map .updatedAt updated.sessions)
+                            , \_ -> Expect.equal Nothing updated.nextCursor
+                            ]
+                            ()
+                , test "clears loaded sessions when the first poll page is empty" <|
+                    \_ ->
+                        let
+                            page =
+                                { items = []
+                                , nextCursor = Nothing
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [] updated.sessions
+                            , \_ -> Expect.equal Nothing updated.nextCursor
+                            ]
+                            ()
+                , test "resets pagination when a poll page is disjoint from loaded sessions" <|
+                    \_ ->
+                        let
+                            page =
+                                { items =
+                                    [ pollSummary "task-new-a" "2026-01-01T00:03:00Z" "queued"
+                                    , pollSummary "task-new-b" "2026-01-01T00:02:00Z" "running"
+                                    ]
+                                , nextCursor = Just "poll-next"
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-new-a", "task-new-b" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal (Just "poll-next") updated.nextCursor
+                            ]
+                            ()
+                , test "manual page loading invalidates an in-flight poll" <|
+        \_ ->
+            let
+                ( loading, _ ) =
+                    Main.update Main.LoadMoreSessions { modelForPoll | pollInFlight = True, pollRequest = 3 }
+
+                page =
+                    { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
+                    , nextCursor = Just "polled"
+                    }
+
+                ( afterStalePoll, _ ) =
+                    Main.update (Main.GotPollSessions 3 (Ok page)) loading
+            in
+            Expect.all
+                [ \_ -> Expect.equal 4 afterStalePoll.pollRequest
+                , \_ -> Expect.equal False afterStalePoll.pollInFlight
+                , \_ -> Expect.equal (Main.SessionsLoading True) afterStalePoll.sessionsStatus
+                ]
+                ()
+    , test "adopts a cursor when an empty initial list becomes populated" <|
+        \_ ->
+            let
+                empty =
+                    { modelForPoll
+                        | sessions = []
+                        , nextCursor = Nothing
+                        , sessionsStatus = Main.SessionsReady
+                    }
+
+                page =
+                    { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "queued" ]
+                    , nextCursor = Just "populated"
+                    }
+
+                ( updated, _ ) =
+                    Main.update (Main.GotPollSessions 3 (Ok page)) empty
+            in
+            Expect.all
+                [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                , \_ -> Expect.equal (Just "populated") updated.nextCursor
+                ]
+                ()
+    , test "adopts a recovered cursor after an initial list failure" <|
+        \_ ->
+            let
+                failed =
+                    { modelForPoll
+                        | sessions = []
+                        , nextCursor = Nothing
+                        , sessionsStatus = Main.SessionsFailed Api.BackendUnavailable
+                    }
+
+                page =
+                    { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "queued" ]
+                    , nextCursor = Just "recovered"
+                    }
+
+                ( updated, _ ) =
+                    Main.update (Main.GotPollSessions 3 (Ok page)) failed
+            in
+            Expect.all
+                [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                , \_ -> Expect.equal (Just "recovered") updated.nextCursor
+                ]
+                ()
+    , test "does not start overlapping polls" <|
+        \_ ->
+            let
+                ( updated, _ ) =
+                    Main.update Main.Poll { modelForPoll | pollInFlight = True, pollRequest = 3 }
+            in
+            Expect.all
+                [ \_ -> Expect.equal 3 updated.pollRequest
+                , \_ -> Expect.equal True updated.pollInFlight
+                ]
+                ()
+    , test "ignores a stale poll response" <|
+                    \_ ->
+                        let
+                            page =
+                                { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
+                                , nextCursor = Nothing
+                                }
+
+                            ( updated, _ ) =
+                                Main.update (Main.GotPollSessions 2 (Ok page)) modelForPoll
+                        in
+                        Expect.equal modelForPoll.sessions updated.sessions
+                ]
+        , describe "request ordering"
             [ test "ignores an older same-ID error while a newer request is pending" <|
                 \_ ->
                     let
@@ -364,11 +647,46 @@ suite =
                         |> Query.has [ Selector.text "step: not reported" ]
             ]
         , describe "additional instructions"
-            [ test "shows a disabled control and explains the missing API" <|
+            [ test "offers an instruction field for a finished task" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        page =
+                            Query.fromHtml (Main.view base)
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.find [ Selector.id "additional-instruction" ]
+                                |> Query.has [ Selector.disabled False ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "send-button" ]
+                                |> Query.has [ Selector.disabled False ]
+                        ]
+                        ()
+            , test "keeps the composer enabled during a background refresh" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        page =
+                            Query.fromHtml (Main.view { base | refreshing = True })
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "additional-instruction" ] |> Query.has [ Selector.disabled False ]
+                        , \_ -> page |> Query.find [ Selector.class "model-trigger" ] |> Query.has [ Selector.disabled False ]
+                        ]
+                        ()
+
+            , test "keeps the composer visible but disabled while the task runs" <|
                 \_ ->
                     let
                         page =
-                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                            Query.fromHtml (Main.view (modelWith runningDetail))
                     in
                     Expect.all
                         [ \_ ->
@@ -377,28 +695,1743 @@ suite =
                                 |> Query.has [ Selector.disabled True ]
                         , \_ ->
                             page
-                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
+                                |> Query.find [ Selector.class "send-button" ]
                                 |> Query.has [ Selector.disabled True ]
-                        , \_ ->
-                            page
-                                |> Query.find [ Selector.id "additional-instruction" ]
-                                |> Query.has
-                                    [ Selector.attribute
-                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
-                                    ]
-                        , \_ ->
-                            page
-                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
-                                |> Query.has
-                                    [ Selector.attribute
-                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
-                                    ]
                         , \_ ->
                             page
                                 |> Query.has
                                     [ Selector.text
-                                        "This interface cannot send additional instructions: ADR-0002 does not define an endpoint."
+                                        "Additional instructions are available after the task finishes."
                                     ]
+                        ]
+                        ()
+            , test "records a pending instruction against the current attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        ( pending, _ ) =
+                            Main.update Main.SendInstruction base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.InstructionPending "attempt-two") pending.instructionStatus
+                        , \_ -> Expect.equal (Just "task-example") pending.instructionTaskId
+                        , \_ -> Expect.equal "next" pending.instructionDraft
+                        ]
+                        ()
+            , test "accepts a new instruction attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        ( pending, _ ) =
+                            Main.update Main.SendInstruction base
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotInstruction pending.instructionRequest "task-example" (Ok resumeAcknowledgement)) pending
+                    in
+                    Expect.equal (Main.InstructionRequested "attempt-three") accepted.instructionStatus
+            , test "resolves an instruction acknowledgement when polling already saw the attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith resumedThree
+
+                        pending =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionRequest = 1
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotInstruction 1 "task-example" (Ok resumeAcknowledgement)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.InstructionIdle accepted.instructionStatus
+                        , \_ -> Expect.equal "" accepted.instructionDraft
+                        , \_ ->
+                            case accepted.status of
+                                Main.Loaded detail ->
+                                    Expect.equal (Just "attempt-three") (Api.currentAttempt detail |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        ]
+                        ()
+            , test "resolves a late instruction acknowledgement after a further attempt" <|
+                \_ ->
+                    let
+                        thirdBase =
+                            sampleAttempt "attempt-three"
+
+                        third =
+                            { thirdBase
+                                | state = "succeeded"
+                                , prompt = Just "next"
+                                , finishedAt = Just "2026-01-01T00:01:00Z"
+                            }
+
+                        fourth =
+                            { attemptId = "attempt-four"
+                            , state = "running"
+                            , step = Nothing
+                            , prompt = Nothing
+                            , startedAt = Just "2026-01-01T00:02:00Z"
+                            , finishedAt = Nothing
+                            }
+
+                        detail =
+                            { sampleDetail
+                                | session = { sampleSession | state = "running" }
+                                , attempts = [ sampleAttempt "attempt-one", sampleAttempt "attempt-two", third, fourth ]
+                            }
+
+                        base =
+                            modelWith detail
+
+                        pending =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionRequest = 1
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotInstruction 1 "task-example" (Ok resumeAcknowledgement)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.InstructionIdle accepted.instructionStatus
+                        , \_ -> Expect.equal "" accepted.instructionDraft
+                        , \_ ->
+                            case accepted.status of
+                                Main.Loaded current ->
+                                    Expect.equal (Just "attempt-four") (Api.currentAttempt current |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        ]
+                        ()
+            , test "ignores draft edits while an instruction is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base
+                                | instructionDraft = "sent"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( edited, _ ) =
+                            Main.update (Main.InstructionChanged "later") pending
+                    in
+                    Expect.equal "sent" edited.instructionDraft
+            , test "blocks task switching while an instruction is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        ( pending, _ ) =
+                            Main.update Main.SendInstruction base
+
+                        ( switched, _ ) =
+                            Main.update (Main.SelectSession "task-other") pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.InstructionPending "attempt-two") switched.instructionStatus
+                        , \_ -> Expect.equal (Just "task-example") switched.instructionTaskId
+                        , \_ -> Expect.equal "next" switched.instructionDraft
+                        ]
+                        ()
+            ]
+        , describe "workspace editing"
+            [ test "shows a repository file tree and editor" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceReady
+                                , workspaceEntries =
+                                    [ { name = "src", path = "src", kind = Api.WorkspaceDirectoryEntry, size = Nothing }
+                                    , { name = "README.md", path = "README.md", kind = Api.WorkspaceFileEntry, size = Just 12 }
+                                    ]
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "# hello"
+                                , fileBaseline = "# hello"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        page =
+                            Query.fromHtml (Main.view model)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.text "src" ]
+                        , \_ -> page |> Query.has [ Selector.text "README.md" ]
+                        , \_ -> page |> Query.find [ Selector.id "file-editor" ] |> Query.has [ Selector.attribute (Attributes.value "# hello") ]
+                        ]
+                        ()
+            , test "blocks task and file switching while a file is dirty" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceReady
+                                , workspaceEntries = [ { name = "README.md", path = "README.md", kind = Api.WorkspaceFileEntry, size = Just 2 } ]
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                            }
+
+                        ( afterTask, _ ) =
+                            Main.update (Main.SelectSession "task-other") model
+
+                        ( afterFile, _ ) =
+                            Main.update (Main.LoadWorkspaceFile "other.txt") model
+
+                        ( afterDirectory, _ ) =
+                            Main.update (Main.OpenWorkspaceDirectory "src") model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Just "README.md") afterTask.selectedFilePath
+                        , \_ -> Expect.equal (Just "README.md") afterFile.selectedFilePath
+                        , \_ -> Expect.equal "" afterDirectory.workspaceDir
+                        ]
+                        ()
+
+            , test "preserves a dirty draft when the attempt changes" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        dirty =
+                            { base
+                                | refreshRequest = 1
+                                , workspaceStatus = Main.WorkspaceReady
+                                , workspaceEntries = []
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "original"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) dirty
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile refreshed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "draft" refreshed.fileContent
+                        , \_ -> Expect.equal "original" refreshed.fileBaseline
+                        , \_ -> Expect.equal (Just "README.md") refreshed.selectedFilePath
+                        , \_ -> Expect.equal Main.FileIdle refreshed.fileStatus
+                        , \_ -> Expect.equal Main.WorkspaceIdle refreshed.workspaceStatus
+                        , \_ -> Expect.equal refreshed.fileRequest afterSave.fileRequest
+                        , \_ -> Expect.equal Main.FileIdle afterSave.fileStatus
+                        ]
+                        ()
+            , test "does not dismiss a pending instruction as unknown" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base
+                                | instructionStatus = Main.InstructionPending "attempt-two"
+                                , instructionTaskId = Just "task-example"
+                            }
+
+                        ( dismissed, _ ) =
+                            Main.update Main.DismissInstructionUnknown pending
+                    in
+                    Expect.equal (Main.InstructionPending "attempt-two") dismissed.instructionStatus
+
+            , test "keeps a pending instruction guard across lookup and an invalid task ID" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionPending "attempt-two"
+                            }
+
+                        ( looked, _ ) =
+                            Main.update Main.ShowLookup pending
+
+                        ( typed, _ ) =
+                            Main.update (Main.InputChanged "//invalid") looked
+
+                        ( loaded, _ ) =
+                            Main.update Main.Load typed
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") loaded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False looked.lookupOpen
+                        , \_ ->
+                            case loaded.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "the invalid load replaced the task detail"
+                        , \_ -> Expect.equal (Main.InstructionPending "attempt-two") loaded.instructionStatus
+                        , \_ -> Expect.equal "next" loaded.instructionDraft
+                        , \_ ->
+                            case selected.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "task switching was not blocked"
+                        ]
+                        ()
+            , test "keeps an unknown instruction guard across lookup and an invalid task ID" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        unknown =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionUnknown "attempt-two"
+                            }
+
+                        ( looked, _ ) =
+                            Main.update Main.ShowLookup unknown
+
+                        ( typed, _ ) =
+                            Main.update (Main.InputChanged "//invalid") looked
+
+                        ( loaded, _ ) =
+                            Main.update Main.Load typed
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") loaded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False looked.lookupOpen
+                        , \_ ->
+                            case loaded.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "the invalid load replaced the task detail"
+                        , \_ -> Expect.equal (Main.InstructionUnknown "attempt-two") loaded.instructionStatus
+                        , \_ -> Expect.equal "next" loaded.instructionDraft
+                        , \_ ->
+                            case selected.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "task switching was not blocked"
+                        , \_ -> Expect.equal (Main.InstructionUnknown "attempt-two") selected.instructionStatus
+                        ]
+                        ()
+            , test "does not clear a saving state when a workspace listing arrives" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        saving =
+                            { base
+                                | workspaceRequest = 0
+                                , workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceLoading
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileSaving "next"
+                            }
+
+                        ( updated, _ ) =
+                            Main.update (Main.GotWorkspace 0 "task-example" (Ok { entries = [] })) saving
+                    in
+                    Expect.equal (Main.FileSaving "next") updated.fileStatus
+            , test "lets the operator dismiss an unknown instruction outcome" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        unknown =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionUnknown "attempt-two"
+                            }
+
+                        ( dismissed, _ ) =
+                            Main.update Main.DismissInstructionUnknown unknown
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.InstructionIdle dismissed.instructionStatus
+                        , \_ -> Expect.equal "next" dismissed.instructionDraft
+                        ]
+                        ()
+
+            , test "tracks save state without clearing later edits" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( pending, _ ) =
+                            Main.update Main.SaveFile model
+
+                        ( edited, _ ) =
+                            Main.update (Main.FileContentChanged "later") pending
+
+                        ( saved, _ ) =
+                            Main.update (Main.GotSaveFile pending.fileRequest "task-example" (Ok { path = "README.md", size = 4 })) edited
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.FileSaving "next") pending.fileStatus
+                        , \_ -> Expect.equal "next" saved.fileBaseline
+                        , \_ -> Expect.equal "later" saved.fileContent
+                        ]
+                        ()
+            , test "keeps the editor content after a conflict" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( pending, _ ) =
+                            Main.update Main.SaveFile model
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotSaveFile pending.fileRequest "task-example" (Err Api.FileConflict)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "next" failed.fileContent
+                        , \_ -> Expect.equal (Main.FileSaveFailed Api.FileConflict) failed.fileStatus
+                        ]
+                        ()
+            , test "keeps a draft when reloading the same file fails" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( loading, _ ) =
+                            Main.update (Main.LoadWorkspaceFile "README.md") model
+
+                        ( failed, _ ) =
+                            Main.update
+                                (Main.GotWorkspaceFile loading.fileRequest "task-example" "README.md" (Err Api.BackendUnavailable))
+                                loading
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "draft" loading.fileContent
+                        , \_ -> Expect.equal "old" loading.fileBaseline
+                        , \_ -> Expect.equal "draft" failed.fileContent
+                        , \_ -> Expect.equal "old" failed.fileBaseline
+                        , \_ -> Expect.equal (Main.FileLoadFailed Api.BackendUnavailable) failed.fileStatus
+                        , \_ ->
+                            Query.fromHtml (Main.view failed)
+                                |> Query.find [ Selector.id "file-draft-recovery" ]
+                                |> Query.has [ Selector.attribute (Attributes.value "draft") ]
+                        ]
+                        ()
+            , test "does not save while a file reload is in flight" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileLoading "README.md"
+                            }
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal model.fileRequest afterSave.fileRequest
+                        , \_ -> Expect.equal model.fileStatus afterSave.fileStatus
+                        ]
+                        ()
+            , test "preserves CRLF when saving a uniformly CRLF file" <|
+                \_ ->
+                    Expect.all
+                        [ \_ -> Expect.equal "A\r\nb\r\n" (Main.encodeDraftForSave "a\r\nb\r\n" "A\nb\n")
+                        , \_ -> Expect.equal "A\nb\n" (Main.encodeDraftForSave "a\nb\n" "A\nb\n")
+                        , \_ -> Expect.equal "A\nb\n" (Main.encodeDraftForSave "a\r\nb\n" "A\nb\n")
+                        ]
+                        ()
+            , test "does not mark an unchanged CRLF file dirty" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "a\r\nb\r\n"
+                                , fileBaseline = "a\r\nb\r\n"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal model.fileRequest afterSave.fileRequest
+                        , \_ -> Expect.equal Main.FileReady afterSave.fileStatus
+                        ]
+                        ()
+            , test "treats reverted mixed-ending content as clean" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "a\nb\n"
+                                , fileBaseline = "a\r\nb\n"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( afterSave, _ ) =
+                            Main.update Main.SaveFile model
+                    in
+                    Expect.equal model.fileRequest afterSave.fileRequest
+            , test "marks mixed-ending files explicitly when saving" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "A\nb\n"
+                                , fileBaseline = "a\r\nb\n"
+                                , fileStatus = Main.FileReady
+                            }
+                    in
+                    Query.fromHtml (Main.view model)
+                        |> Query.has [ Selector.text "This file has mixed line endings. Saving normalizes them to LF." ]
+            , test "shows a retained draft when the workspace listing is unavailable" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceFailed Api.BackendUnavailable
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileIdle
+                            }
+
+                        page =
+                            Query.fromHtml (Main.view model)
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.find [ Selector.id "file-draft-recovery" ]
+                                |> Query.has [ Selector.attribute (Attributes.value "draft") ]
+                        , \_ -> page |> Query.has [ Selector.text "Discard draft" ]
+                        ]
+                        ()
+            , test "shows a retained draft when the task is interrupted" <|
+                \_ ->
+                    let
+                        interruptedAttempt =
+                            sampleAttempt "attempt-one"
+
+                        detail =
+                            { sampleDetail
+                                | session = { sampleSession | state = "interrupted", repository = Just "demo" }
+                                , attempts = [ { interruptedAttempt | state = "interrupted" } ]
+                            }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileIdle
+                            }
+                    in
+                    Query.fromHtml (Main.view model)
+                        |> Query.find [ Selector.id "file-draft-recovery" ]
+                        |> Query.has [ Selector.attribute (Attributes.value "draft") ]
+            , test "discards a retained draft and allows navigation" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceFailed Api.BackendUnavailable
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileIdle
+                            }
+
+                        ( discarded, _ ) =
+                            Main.update Main.DiscardFileDraft model
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") discarded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Nothing discarded.selectedFilePath
+                        , \_ -> Expect.equal "" discarded.fileContent
+                        , \_ ->
+                            case selected.status of
+                                Main.Loading "task-other" _ ->
+                                    Expect.pass
+
+                                _ ->
+                                    Expect.fail "navigation stayed blocked"
+                        ]
+                        ()
+            ]
+
+        , describe "conversation layout"
+            [ test "hides the desktop sidebar and exposes the topbar toggle" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        page =
+                            Query.fromHtml (Main.view { base | sidebarCollapsed = True })
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.class "sidebar-collapsed" ]
+                        , \_ -> page |> Query.has [ Selector.id "topbar-sidebar-toggle" ]
+                        ]
+                        ()
+            , test "orders a later prompt after the previous run when started_at is missing" <|
+                \_ ->
+                    let
+                        firstBase =
+                            sampleAttempt "attempt-one"
+
+                        first =
+                            { firstBase | finishedAt = Just "2026-01-01T00:00:30Z" }
+
+                        second =
+                            { attemptId = "attempt-two"
+                            , state = "succeeded"
+                            , step = Nothing
+                            , prompt = Just "next"
+                            , startedAt = Nothing
+                            , finishedAt = Just "2026-01-01T00:01:00Z"
+                            }
+
+                        detail =
+                            { sampleDetail | attempts = [ first, second ] }
+
+                        children =
+                            Query.fromHtml (Main.view (modelWith detail))
+                                |> Query.find [ Selector.class "conversation-thread" ]
+                                |> Query.children []
+                    in
+                    Expect.all
+                        [ \_ -> children |> Query.index 1 |> Query.has [ Selector.text "Run #1" ]
+                        , \_ -> children |> Query.index 2 |> Query.has [ Selector.text "next" ]
+                        , \_ -> children |> Query.index 3 |> Query.has [ Selector.text "Run #2" ]
+                        ]
+                        ()
+            , test "shows the initial prompt once and run cards for attempts" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.findAll [ Selector.text "do the work" ] |> Query.count (Expect.equal 1)
+                        , \_ -> page |> Query.findAll [ Selector.class "attempt" ] |> Query.count (Expect.equal 2)
+                        ]
+                        ()
+            , test "labels a fixed resume prompt as a resume event" <|
+                \_ ->
+                    let
+                        resumeAttempt =
+                            sampleAttempt "attempt-two"
+
+                        resumed =
+                            { sampleDetail
+                                | attempts =
+                                    [ sampleAttempt "attempt-one"
+                                    , { resumeAttempt | prompt = Just "Continue the previous task from where it stopped." }
+                                    ]
+                            }
+
+                        page =
+                            Query.fromHtml (Main.view (modelWith resumed))
+                    in
+                    page |> Query.has [ Selector.text "Resume" ]
+            , test "selects the latest task in a project" <|
+                \_ ->
+                    let
+                        demo =
+                            projectSummary "task-demo" "demo" "succeeded"
+
+                        general =
+                            projectSummary "task-general" "" "succeeded"
+
+                        base =
+                            modelWith sampleDetail
+
+                        ( selected, _ ) =
+                            Main.update
+                                (Main.SelectProject (Main.RepositoryProject "demo"))
+                                { base | sessions = [ demo, general ] }
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.RepositoryProject "demo") selected.projectFilter
+                        , \_ ->
+                            case selected.status of
+                                Main.Loading taskId _ ->
+                                    Expect.equal "task-demo" taskId
+
+                                _ ->
+                                    Expect.fail "the project did not select its latest task"
+                        ]
+                        ()
+            , test "disables the composer while a file is dirty" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | instructionDraft = "next"
+                                        , selectedFilePath = Just "README.md"
+                                        , fileContent = "new"
+                                        , fileBaseline = "old"
+                                    }
+                                )
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "send-button" ] |> Query.has [ Selector.disabled True ]
+                        , \_ -> page |> Query.has [ Selector.text "Save or reload the edited file before sending an instruction." ]
+                        ]
+                        ()
+            ]
+
+        , describe "chat log rendering"
+            [ test "renders assistant text and tool cards from logs" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Checking the workspace."}]}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_start","toolCallId":"call-1","toolName":"bash","args":{"command":"git status --short"}}"""
+                              }
+                            , { seq = 3
+                              , ts = "2026-01-01T00:00:02Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":" M src/Main.elm"}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.text "Checking the workspace." ]
+                        , \_ -> page |> Query.has [ Selector.text "bash" ]
+                        , \_ -> page |> Query.has [ Selector.text "git status --short" ]
+                        ]
+                        ()
+            , test "falls back to structured tool output when content has no text" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_start","toolCallId":"call-1","toolName":"read","args":{"path":"README.md"}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:02Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_end","toolCallId":"call-1","toolName":"read","isError":false,"result":{"content":[],"structuredContent":{"output":"structured value"}}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page |> Query.has [ Selector.text "structured value" ]
+            , test "ignores tool_execution_update records when building tool cards" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_start","toolCallId":"call-1","toolName":"bash","args":{"command":"git status"}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:02Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_update","toolCallId":"call-1","toolName":"bash","args":{"command":"git status"}}"""
+                              }
+                            , { seq = 3
+                              , ts = "2026-01-01T00:00:03Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":"clean"}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.findAll [ Selector.class "chat-tool" ]
+                        |> Query.count (Expect.equal 1)
+            , test "does not duplicate a turn_end copy of an assistant message" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.findAll [ Selector.class "chat-message-body", Selector.text "Same answer." ]
+                        |> Query.count (Expect.equal 1)
+            , test "keeps identical text from distinct message_end events" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.findAll [ Selector.class "chat-message-body", Selector.text "Same answer." ]
+                        |> Query.count (Expect.equal 2)
+
+            , test "sends the prompt with Command+Enter" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        page =
+                            Query.fromHtml (Main.view base)
+                    in
+                    page
+                        |> Query.find [ Selector.id "additional-instruction" ]
+                        |> Event.simulate
+                            (Event.custom "keydown"
+                                (Encode.object
+                                    [ ( "key", Encode.string "Enter" )
+                                    , ( "metaKey", Encode.bool True )
+                                    ]
+                                )
+                            )
+                        |> Event.expect Main.SendInstruction
+            , test "does not send on an IME-confirming Enter key" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        page =
+                            Query.fromHtml (Main.view base)
+                    in
+                    page
+                        |> Query.find [ Selector.id "additional-instruction" ]
+                        |> Event.simulate
+                            (Event.custom "keydown"
+                                (Encode.object
+                                    [ ( "key", Encode.string "Enter" )
+                                    , ( "metaKey", Encode.bool True )
+                                    , ( "isComposing", Encode.bool False )
+                                    , ( "keyCode", Encode.int 229 )
+                                    ]
+                                )
+                            )
+                        |> Event.expect Main.NoOp
+            , test "does not send the prompt with plain Enter" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        page =
+                            Query.fromHtml (Main.view base)
+                    in
+                    page
+                        |> Query.find [ Selector.id "additional-instruction" ]
+                        |> Event.simulate
+                            (Event.custom "keydown"
+                                (Encode.object
+                                    [ ( "key", Encode.string "Enter" )
+                                    , ( "metaKey", Encode.bool False )
+                                    ]
+                                )
+                            )
+                        |> Event.expect Main.NoOp
+
+            , test "opens a model picker and applies a custom model" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( opened, _ ) =
+                            Main.update Main.ToggleModelMenu base
+
+                        page =
+                            Query.fromHtml (Main.view opened)
+
+                        ( typed, _ ) =
+                            Main.update (Main.ModelDraftChanged "test/selected") opened
+
+                        ( applied, _ ) =
+                            Main.update Main.ApplyModel typed
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.id "model-menu" ]
+                        , \_ -> page |> Query.has [ Selector.id "model-draft" ]
+                        , \_ -> Expect.equal "test/selected" applied.instructionModel
+                        , \_ -> Expect.equal False applied.modelMenuOpen
+                        ]
+                        ()
+            ]
+
+        , describe "sidebar toggle"
+            [ test "toggles the desktop sidebar without touching task state" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( closed, _ ) =
+                            Main.update Main.ToggleSidebar base
+
+                        ( opened, _ ) =
+                            Main.update Main.ToggleSidebar closed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True closed.sidebarCollapsed
+                        , \_ -> Expect.equal False opened.sidebarCollapsed
+                        , \_ -> Expect.equal base.status opened.status
+                        , \_ -> Expect.equal base.sessions opened.sessions
+                        , \_ -> Expect.equal base.input opened.input
+                        ]
+                        ()
+            , test "toggling while a create request is pending preserves the form state" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base
+                                | createStatus = Main.CreatePending
+                                , createRequest = 7
+                            }
+
+                        ( toggled, _ ) =
+                            Main.update Main.ToggleSidebar pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True toggled.sidebarCollapsed
+                        , \_ -> Expect.equal base.createPrompt toggled.createPrompt
+                        , \_ -> Expect.equal base.createOpen toggled.createOpen
+                        , \_ -> Expect.equal 7 toggled.createRequest
+                        , \_ -> Expect.equal Main.CreatePending toggled.createStatus
+                        ]
+                        ()
+            , test "shows the toggle expanded state for the open sidebar" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+
+                        ( closed, _ ) =
+                            Main.update Main.ToggleSidebar (modelWith sampleDetail)
+
+                        closedPage =
+                            Query.fromHtml (Main.view closed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "true") ]
+                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-controls" "task-sidebar") ]
+                        , \_ -> closedPage |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "false") ]
+                        ]
+                        ()
+            , test "opens the mobile sidebar independently of desktop state" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True }
+
+                        ( opened, _ ) =
+                            Main.update Main.ToggleSidebar mobile
+
+                        ( closed, _ ) =
+                            Main.update Main.ToggleSidebar opened
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False mobile.mobileSidebarOpen
+                        , \_ -> Expect.equal True opened.mobileSidebarOpen
+                        , \_ -> Expect.equal False closed.mobileSidebarOpen
+                        , \_ -> Expect.equal False closed.sidebarCollapsed
+                        ]
+                        ()
+            , test "New task keeps the mobile sidebar state and opens the form" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = True }
+
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate mobile
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True opened.mobileSidebarOpen
+                        , \_ -> Expect.equal True opened.createOpen
+                        ]
+                        ()
+            , test "viewport changes do not overwrite the desktop preference" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        closed =
+                            { base | sidebarCollapsed = True }
+
+                        ( mobile, _ ) =
+                            Main.update (Main.GotViewport 500) closed
+
+                        ( desktop, _ ) =
+                            Main.update (Main.GotViewport 1200) mobile
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True mobile.isMobile
+                        , \_ -> Expect.equal False mobile.mobileSidebarOpen
+                        , \_ -> Expect.equal True desktop.sidebarCollapsed
+                        , \_ -> Expect.equal False desktop.isMobile
+                        ]
+                        ()
+            ]
+        , describe "sidebar navigation"
+            [ test "Recent tasks closes the create form and is active" <|
+                \_ ->
+                    let
+                        form =
+                            modelForCreate "do work"
+
+                        base =
+                            { form | sessions = [ sampleSummary ] }
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks base
+
+                        page =
+                            Query.fromHtml (Main.view recent)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False recent.createOpen
+                        , \_ -> Expect.equal True recent.recentOpen
+                        , \_ -> Expect.equal Main.CreateIdle recent.createStatus
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "page") ]
+                        , \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.hasNot [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.class "session-list" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        ]
+                        ()
+            , test "sidebar owns the toggle and there is no top header" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.hasNot [ Selector.class "app-header" ]
+                        , \_ -> page |> Query.find [ Selector.id "task-sidebar" ] |> Query.find [ Selector.class "sidebar-controls" ] |> Query.has [ Selector.id "sidebar-toggle" ]
+                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-controls" "task-sidebar") ]
+                        ]
+                        ()
+            , test "collapsed rail keeps navigation available" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "page" ] |> Query.has [ Selector.class "sidebar-collapsed" ]
+                        , \_ -> page |> Query.has [ Selector.id "new-task" ]
+                        , \_ -> page |> Query.has [ Selector.id "recent-tasks" ]
+                        , \_ -> page |> Query.has [ Selector.id "task-lookup" ]
+                        ]
+                        ()
+            , test "collapsed rail switches content without expanding" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        ( creating, _ ) =
+                            Main.update Main.OpenCreate collapsed
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks collapsed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True creating.sidebarCollapsed
+                        , \_ -> Expect.equal True creating.createOpen
+                        , \_ -> Expect.equal True recent.sidebarCollapsed
+                        , \_ -> Expect.equal True recent.recentOpen
+                        , \_ -> Query.fromHtml (Main.view creating) |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
+                        , \_ -> Query.fromHtml (Main.view recent) |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.class "sessions" ]
+                        ]
+                        ()
+            , test "expanded nav switches content without collapsing" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks base
+
+                        ( creating, _ ) =
+                            Main.update Main.OpenCreate recent
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False recent.sidebarCollapsed
+                        , \_ -> Expect.equal False creating.sidebarCollapsed
+                        , \_ -> Expect.equal True creating.createOpen
+                        ]
+                        ()
+            , test "preview selection opens the task detail without changing sidebar state" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        withPreview =
+                            { base
+                                | sessions = [ pollSummary "task-preview" "2026-01-01T00:00:00Z" "queued" ]
+                            }
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-preview") withPreview
+                    in
+                    case selected.status of
+                        Main.Loading "task-preview" _ ->
+                            Expect.equal withPreview.sidebarCollapsed selected.sidebarCollapsed
+                        _ ->
+                            Expect.fail "preview selection did not load the task"
+            , test "collapsed rail keeps accessible names for icon-only controls" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    page
+                        |> Query.find [ Selector.id "recent-tasks" ]
+                        |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Recent tasks") ]
+            , test "Escape and the backdrop close the mobile drawer" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = True }
+
+                        ( escaped, _ ) =
+                            Main.update (Main.KeyDown "Escape") mobile
+
+                        ( clicked, _ ) =
+                            Main.update Main.CloseMobileSidebar mobile
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False escaped.mobileSidebarOpen
+                        , \_ -> Expect.equal False clicked.mobileSidebarOpen
+                        ]
+                        ()
+            , test "mobile expanded drawer covers and inerts the detail pane" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = True }
+
+                        page =
+                            Query.fromHtml (Main.view mobile)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.class "sidebar-backdrop" ]
+                        , \_ -> page |> Query.find [ Selector.id "detail-pane" ] |> Query.has [ Selector.attribute (Attributes.attribute "inert" "") ]
+                        ]
+                        ()
+            , test "mobile rail is present while collapsed" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = False }
+
+                        page =
+                            Query.fromHtml (Main.view mobile)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "page" ] |> Query.has [ Selector.class "sidebar-collapsed" ]
+                        , \_ -> page |> Query.has [ Selector.id "new-task" ]
+                        , \_ -> page |> Query.has [ Selector.id "recent-tasks" ]
+                        ]
+                        ()
+            , test "navigation buttons emit their selection messages" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Event.simulate Event.click |> Event.expect Main.OpenCreate
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Event.simulate Event.click |> Event.expect Main.ShowRecentTasks
+                        , \_ -> page |> Query.find [ Selector.id "task-lookup" ] |> Event.simulate Event.click |> Event.expect Main.ShowLookup
+                        ]
+                        ()
+            , test "Task ID lookup is ignored while a create request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base | createStatus = Main.CreatePending }
+
+                        ( afterLookup, _ ) =
+                            Main.update Main.ShowLookup pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False afterLookup.lookupOpen
+                        , \_ -> Expect.equal Main.CreatePending afterLookup.createStatus
+                        ]
+                        ()
+            , test "a delayed detail response does not leave the lookup pane" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial
+                                | status = Main.Loading "task-example" 1
+                                , lookupOpen = True
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotSession 1 "task-example" (Ok sampleDetail)) base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True loaded.lookupOpen
+                        , \_ -> case loaded.status of
+                                    Main.Loaded _ -> Expect.pass
+                                    _ -> Expect.fail "detail response was not applied"
+                        ]
+                        ()
+            , test "detail focus is limited to the detail pane" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True (Main.shouldFocusTaskDetail base)
+                        , \_ -> Expect.equal False (Main.shouldFocusTaskDetail { base | createOpen = True })
+                        , \_ -> Expect.equal False (Main.shouldFocusTaskDetail { base | recentOpen = True })
+                        , \_ -> Expect.equal False (Main.shouldFocusTaskDetail { base | lookupOpen = True })
+                        ]
+                        ()
+            , test "preview selection emits SelectSession" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        withPreview =
+                            { base
+                                | sessions = [ pollSummary "task-preview" "2026-01-01T00:00:00Z" "queued" ]
+                            }
+                    in
+                    Query.fromHtml (Main.view withPreview)
+                        |> Query.find [ Selector.class "preview-item" ]
+                        |> Event.simulate Event.click
+                        |> Event.expect (Main.SelectSession "task-preview")
+            , test "icon-only navigation keeps accessible names" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "New task") ]
+                        , \_ -> page |> Query.find [ Selector.id "task-lookup" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Task ID lookup") ]
+                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Expand sidebar") ]
+                        ]
+                        ()
+            , test "expanded sidebar previews at most four tasks" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        previews =
+                            List.map (\n -> pollSummary ("task-" ++ String.fromInt n) "2026-01-01T00:00:00Z" "queued") (List.range 1 6)
+
+                        page =
+                            Query.fromHtml (Main.view { base | sessions = previews })
+                    in
+                    page
+                        |> Query.find [ Selector.class "sidebar-preview" ]
+                        |> Query.findAll [ Selector.class "preview-item" ]
+                        |> Query.count (Expect.equal 4)
+            , test "Task ID lookup opens in the detail pane" <|
+                \_ ->
+                    let
+                        ( opened, _ ) =
+                            Main.update Main.ShowLookup (modelWith sampleDetail)
+
+                        page =
+                            Query.fromHtml (Main.view opened)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True opened.lookupOpen
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "task-id" ]
+                        ]
+                        ()
+            , test "detail view has no current navigation item" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "false") ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "false") ]
+                        ]
+                        ()
+            , test "Recent tasks preserves the pagination cursor" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial | nextCursor = Just "next-page", recentOpen = False }
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks base
+                    in
+                    Expect.equal (Just "next-page") recent.nextCursor
+            , test "repeated New task clicks keep the Recent tasks return target" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial | recentOpen = True }
+
+                        ( once, _ ) =
+                            Main.update Main.OpenCreate base
+
+                        ( twice, _ ) =
+                            Main.update Main.OpenCreate once
+
+                        ( closed, _ ) =
+                            Main.update Main.CloseCreate twice
+                    in
+                    Expect.equal True closed.recentOpen
+            , test "empty Recent tasks offers a New task action" <|
+                \_ ->
+                    let
+                        initial =
+                            modelWith sampleDetail
+
+                        base =
+                            { initial | sessions = [], sessionsStatus = Main.SessionsReady, recentOpen = True }
+
+                        page =
+                            Query.fromHtml (Main.view base)
+
+                        detail =
+                            page |> Query.find [ Selector.class "detail" ]
+                    in
+                    Expect.all
+                        [ \_ -> detail |> Query.has [ Selector.text "No tasks recorded." ]
+                        , \_ -> detail |> Query.has [ Selector.text "New task" ]
+                        ]
+                        ()
+            , test "New task marks the navigation item active" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate base
+
+                        page =
+                            Query.fromHtml (Main.view opened)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "page") ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.hasNot [ Selector.class "active" ]
+                        , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.class "session-list" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
+                        ]
+                        ()
+            ]
+        , describe "new task layout"
+            [ test "shows a New task button instead of the form by default" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.has [ Selector.text "New task" ]
+                        , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        ]
+                        ()
+            , test "opens the create form in the detail pane" <|
+                \_ ->
+                    let
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate (modelWith sampleDetail)
+
+                        page =
+                            Query.fromHtml (Main.view opened)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True opened.createOpen
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.text "Cancel" ]
+                        ]
+                        ()
+            , test "ignores session selection while a create request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base | createStatus = Main.CreatePending }
+
+                        ( afterSelect, _ ) =
+                            Main.update (Main.SelectSession "task-other") pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True afterSelect.createOpen
+                        , \_ -> Expect.equal Main.CreatePending afterSelect.createStatus
+                        , \_ -> Expect.equal pending.status afterSelect.status
+                        ]
+                        ()
+            , test "clears an accepted notice when another session is selected" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        accepted =
+                            { base
+                                | createStatus = Main.CreateAccepted "task-new"
+                                , createOpen = False
+                            }
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") accepted
+                    in
+                    Expect.equal Main.CreateIdle selected.createStatus
+            , test "ignores New task while a create request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base | createStatus = Main.CreatePending, createOpen = False }
+
+                        ( afterOpen, _ ) =
+                            Main.update Main.OpenCreate pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False afterOpen.createOpen
+                        , \_ -> Expect.equal Main.CreatePending afterOpen.createStatus
+                        ]
+                        ()
+            , test "closes the create form back to the task detail" <|
+                \_ ->
+                    let
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate (modelWith sampleDetail)
+
+                        ( closed, _ ) =
+                            Main.update Main.CloseCreate opened
+
+                        page =
+                            Query.fromHtml (Main.view closed)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False closed.createOpen
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.text "Load logs" ]
                         ]
                         ()
             ]
@@ -407,7 +2440,7 @@ suite =
                 \_ ->
                     let
                         base =
-                            modelWith sampleDetail
+                            modelForCreate ""
 
                         ( failed, _ ) =
                             Main.update Main.ReviewCreate base
@@ -418,11 +2451,39 @@ suite =
                         , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "The task request was rejected. Check the prompt, repository, model, and resources." ]
                         ]
                         ()
+            , test "ignores ReviewCreate while a create request is pending or closed" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base | createStatus = Main.CreatePending }
+
+                        closed =
+                            { base | createOpen = False }
+
+                        ( afterPending, _ ) =
+                            Main.update Main.ReviewCreate pending
+
+                        ( afterClosed, _ ) =
+                            Main.update Main.ReviewCreate closed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CreatePending) afterPending.createStatus
+                        , \_ -> Expect.equal True afterPending.createOpen
+                        , \_ -> Expect.equal Main.CreateIdle afterClosed.createStatus
+                        , \_ -> Expect.equal False afterClosed.createOpen
+                        ]
+                        ()
             , test "shows the timeout override and states unapplied resource limits" <|
                 \_ ->
                     let
+                        base =
+                            modelWith sampleDetail
+
                         page =
-                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                            Query.fromHtml (Main.view { base | createOpen = True })
                     in
                     Expect.all
                         [ \_ -> page |> Query.has [ Selector.id "create-timeout" ]
@@ -832,7 +2893,107 @@ suite =
 
                                 _ ->
                                     Expect.fail "the newer detail was lost"
-                        , \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor acknowledged "task-example")
+                        , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor acknowledged "task-example")
+                        ]
+                        ()
+            , test "resolves an unknown resume when polling already shows a newer attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith resumedThree
+
+                        model =
+                            { base
+                                | resumeTokens = Dict.fromList [ ( "task-example", 1 ) ]
+                                , resumeStatuses = Dict.fromList [ ( "task-example", Main.ResumePending "attempt-two" ) ]
+                            }
+
+                        ( unknown, _ ) =
+                            Main.update (Main.GotResume 1 "task-example" (Err Api.BackendUnavailable)) model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor unknown "task-example")
+                        , \_ ->
+                            case unknown.status of
+                                Main.Loaded detail ->
+                                    Expect.equal (Just "attempt-three") (Api.currentAttempt detail |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        ]
+                        ()
+            , test "does not reset a newer attempt's workspace on a late resume acknowledgement" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith resumedThree
+
+                        model =
+                            { base
+                                | resumeTokens = Dict.fromList [ ( "task-example", 1 ) ]
+                                , resumeStatuses = Dict.fromList [ ( "task-example", Main.ResumePending "attempt-two" ) ]
+                                , workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "edited"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( acknowledged, _ ) =
+                            Main.update
+                                (Main.GotResume 1 "task-example" (Ok { resumeAcknowledgement | attemptId = "attempt-two" }))
+                                model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.WorkspaceReady acknowledged.workspaceStatus
+                        , \_ -> Expect.equal "edited" acknowledged.fileContent
+                        , \_ -> Expect.equal Main.FileReady acknowledged.fileStatus
+                        , \_ ->
+                            case acknowledged.status of
+                                Main.Loaded detail ->
+                                    Expect.equal (Just "attempt-three") (Api.currentAttempt detail |> Maybe.map .attemptId)
+
+                                _ ->
+                                    Expect.fail "the newer detail was lost"
+                        ]
+                        ()
+            , test "keeps the instruction unknown warning when another attempt appears" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | refreshRequest = 1
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionUnknown "attempt-two"
+                            }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) model
+                    in
+                    Expect.equal (Main.InstructionUnknown "attempt-two") refreshed.instructionStatus
+            , test "clears a pending resume when another attempt replaces the displayed one" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | refreshRequest = 1
+                                , resumeTokens = Dict.fromList [ ( "task-example", 1 ) ]
+                                , resumeStatuses = Dict.fromList [ ( "task-example", Main.ResumePending "attempt-two" ) ]
+                            }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor refreshed "task-example")
+                        , \_ -> Expect.equal Nothing (Dict.get "task-example" refreshed.resumeTokens)
                         ]
                         ()
             , test "resets cancellation tracking when resume adds an attempt" <|
@@ -884,8 +3045,8 @@ suite =
                             modelWith { sampleDetail | session = { sampleSession | state = "interrupted" } }
                     in
                     Expect.all
-                        [ \_ -> Query.fromHtml (Main.view running) |> Query.hasNot [ Selector.text "Start a new attempt" ]
-                        , \_ -> Query.fromHtml (Main.view interrupted) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        [ \_ -> Query.fromHtml (Main.view running) |> Query.hasNot [ Selector.text "Resume task" ]
+                        , \_ -> Query.fromHtml (Main.view interrupted) |> Query.hasNot [ Selector.text "Resume task" ]
                         , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor (Tuple.first (Main.update Main.ResumeTask interrupted)) "task-example")
                         ]
                         ()
@@ -900,8 +3061,8 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal Main.ResumeConfirming (Main.resumeStatusFor confirming "task-example")
-                        , \_ -> Query.fromHtml (Main.view base) |> Query.has [ Selector.text "Start a new attempt" ]
-                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Start attempt" ]
+                        , \_ -> Query.fromHtml (Main.view base) |> Query.has [ Selector.text "Resume task" ]
+                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Resume" ]
                         , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Keep finished" ]
                         ]
                         ()
@@ -966,7 +3127,7 @@ suite =
                         , \_ -> Query.fromHtml (Main.view acknowledged) |> Query.has [ Selector.text "Resume accepted for attempt-three" ]
                         , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor refreshed "task-example")
                         , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Resume accepted" ]
-                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "keeps the resume guard when a refresh still shows the old attempt" <|
@@ -990,7 +3151,7 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor refreshed "task-example")
                         , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Resume accepted for attempt-three" ]
-                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "maps a 501 to a permanent runner error without a retry" <|
@@ -1044,7 +3205,7 @@ suite =
                         , \_ -> Expect.equal (Main.ResumeRetryable Api.TaskNotResumable) (Main.resumeStatusFor refreshed "task-example")
                         , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Try again" ]
                         , \_ -> Expect.equal Main.ResumeConfirming (Main.resumeStatusFor retrying "task-example")
-                        , \_ -> Query.fromHtml (Main.view retrying) |> Query.has [ Selector.text "Start attempt" ]
+                        , \_ -> Query.fromHtml (Main.view retrying) |> Query.has [ Selector.text "Resume" ]
                         ]
                         ()
             , test "does not re-enable retry when the conflict refetch fails" <|
@@ -1156,7 +3317,7 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor unknown "task-example")
                         , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Resume outcome unknown" ]
-                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "turns a lost response into an unknown outcome with only refresh" <|
@@ -1190,7 +3351,7 @@ suite =
                         [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor unknown "task-example")
                         , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Resume outcome unknown" ]
                         , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Refresh task" ]
-                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Resume task" ]
                         , \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor stillUnknown "task-example")
                         , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor recovered "task-example")
                         ]
@@ -1292,7 +3453,7 @@ suite =
 
                                 _ ->
                                     Expect.fail "the stale refresh changed the task"
-                        , \_ -> Query.fromHtml (Main.view afterOld) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view afterOld) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "does not let a pre-resume refresh hide the pending guard" <|
@@ -1732,7 +3893,76 @@ suite =
                         ()
             ]
         , describe "logs"
-            [ test "loads and appends log pages" <|
+            [ test "keeps the completion scroll flag after an attempt change" <|
+                \_ ->
+                    let
+                        completed =
+                            { sampleDetail
+                                | session = { sampleSession | state = "succeeded" }
+                                , attempts = [ sampleAttempt "attempt-one", sampleAttempt "attempt-two" ]
+                            }
+
+                        base =
+                            modelWith runningDetail
+
+                        model =
+                            { base | refreshRequest = 1 }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok completed)) model
+                    in
+                    Expect.equal True refreshed.forceLogScroll
+            , test "does not retry an expired log cursor during polling" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsFailed Api.LogCursorExpired
+                                , logsAutoRemaining = 0
+                                , logsRequest = 4
+                                , logCursor = "1"
+                            }
+
+                        ( polled, _ ) =
+                            Main.update Main.Poll model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 4 polled.logsRequest
+                        , \_ -> Expect.equal (Main.LogsFailed Api.LogCursorExpired) polled.logsStatus
+                        , \_ ->
+                            Query.fromHtml (Main.view polled)
+                                |> Query.has [ Selector.text "Reload conversation" ]
+                        ]
+                        ()
+            , test "retries a transient log polling failure with the same cursor" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsFailed Api.BackendUnavailable
+                                , logsAutoRemaining = 0
+                                , logsRequest = 4
+                                , logCursor = "7"
+                            }
+
+                        ( polled, _ ) =
+                            Main.update Main.Poll model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 5 polled.logsRequest
+                        , \_ -> Expect.equal (Main.LogsLoading True) polled.logsStatus
+                        , \_ -> Expect.equal "7" polled.logCursor
+                        ]
+                        ()
+            , test "loads and appends log pages" <|
                 \_ ->
                     let
                         base =
@@ -1756,6 +3986,26 @@ suite =
                         , \_ -> Expect.equal Main.LogsReady loadedMore.logsStatus
                         ]
                         ()
+            , test "consumes the forced scroll flag after one nonempty log page" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logs = [ sampleLog 1 "first" ]
+                                , logCursor = "1"
+                                , logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsReady
+                                , forceLogScroll = True
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" True (Ok (sampleLogsPage [ sampleLog 2 "second" ] "2"))) model
+                    in
+                    Expect.equal False loaded.forceLogScroll
             , test "keeps newer-log loading available after an empty page" <|
                 \_ ->
                     let
@@ -1872,11 +4122,205 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal [] afterOld.logs
-                        , \_ -> Expect.equal Nothing afterOld.logsTaskId
-                        , \_ -> Expect.equal Main.LogsIdle afterOld.logsStatus
+                        , \_ -> Expect.equal (Just "task-other") afterOld.logsTaskId
+                        , \_ -> Expect.equal (Main.LogsLoading False) afterOld.logsStatus
                         ]
                         ()
             ]
+        , describe "task URL routing"
+            [ test "loads a task from /tasks/<task-id>" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        url =
+                            Url.fromString "http://localhost/tasks/task-request"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) start)) url
+                    in
+                    case routed of
+                        Just model ->
+                            case model.status of
+                                Main.Loading taskId _ ->
+                                    Expect.equal "task-request" taskId
+
+                                _ ->
+                                    Expect.fail "the task URL did not start loading the task"
+
+                        Nothing ->
+                            Expect.fail "could not build the task URL"
+            , test "shows an error for an invalid task URL" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        url =
+                            Url.fromString "http://localhost/tasks/bad%21id"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) start)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.equal (Main.Failed Api.InvalidTaskId) model.status
+
+                        Nothing ->
+                            Expect.fail "could not build the invalid task URL"
+            , test "clears the previous task state on an invalid task URL" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        loaded =
+                            { start
+                                | status = Main.Loaded sampleDetail
+                                , currentPath = "/tasks/task-example"
+                                , logs = [ sampleLog 1 "old" ]
+                                , logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsReady
+                                , workspaceStatus = Main.WorkspaceReady
+                                , workspaceTaskId = Just "task-example"
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "saved"
+                                , fileBaseline = "saved"
+                                , instructionDraft = "next"
+                            }
+
+                        url =
+                            Url.fromString "http://localhost/tasks/bad%21id"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) loaded)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal (Main.Failed Api.InvalidTaskId) model.status
+                                , \_ -> Expect.equal [] model.logs
+                                , \_ -> Expect.equal Nothing model.selectedFilePath
+                                , \_ -> Expect.equal "" model.fileContent
+                                , \_ -> Expect.equal "" model.instructionDraft
+                                , \_ -> Expect.equal Main.WorkspaceIdle model.workspaceStatus
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the invalid task URL"
+            , test "protects a dirty file from browser navigation" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        loaded =
+                            { start
+                                | status = Main.Loaded sampleDetail
+                                , currentPath = "/tasks/task-example"
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "new"
+                                , fileBaseline = "old"
+                            }
+
+                        url =
+                            Url.fromString "http://localhost/"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) loaded)) url
+                    in
+                    case routed of
+                        Just model ->
+                            case model.status of
+                                Main.Loaded detail ->
+                                    Expect.equal "task-example" detail.session.taskId
+
+                                _ ->
+                                    Expect.fail "the dirty task was replaced"
+
+                        Nothing ->
+                            Expect.fail "could not build the root URL"
+            , test "protects a pending creation from an invalid task URL" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        pending =
+                            { start | createStatus = Main.CreatePending, createOpen = True }
+
+                        url =
+                            Url.fromString "http://localhost/tasks/bad%21id"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) pending)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal Main.CreatePending model.createStatus
+                                , \_ -> Expect.equal True model.createOpen
+                                , \_ -> Expect.equal Main.Idle model.status
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the invalid task URL"
+            , test "protects a pending creation from browser navigation" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        pending =
+                            { start | createStatus = Main.CreatePending, createOpen = True }
+
+                        url =
+                            Url.fromString "http://localhost/tasks/task-other"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) pending)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal Main.CreatePending model.createStatus
+                                , \_ -> Expect.equal True model.createOpen
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the task URL"
+
+            , test "returns to the task list at /" <|
+                \_ ->
+                    let
+                        start =
+                            Tuple.first (Main.init ())
+
+                        loaded =
+                            { start | status = Main.Loaded sampleDetail, recentOpen = False }
+
+                        url =
+                            Url.fromString "http://localhost/"
+
+                        routed =
+                            Maybe.map (\value -> Tuple.first (Main.update (Main.UrlChanged value) loaded)) url
+                    in
+                    case routed of
+                        Just model ->
+                            Expect.all
+                                [ \_ -> Expect.equal Main.Idle model.status
+                                , \_ -> Expect.equal True model.recentOpen
+                                ]
+                                ()
+
+                        Nothing ->
+                            Expect.fail "could not build the root URL"
+            ]
+
         , describe "session list"
             [ test "appends the next page and updates the cursor" <|
                 \_ ->
@@ -1985,13 +4429,13 @@ suite =
                             Main.update (Main.GotRefresh 1 "task-example" (Ok refreshedDetail)) refreshing
 
                         listRow =
-                            Query.fromHtml (Main.view refreshed)
+                            Query.fromHtml (Main.view { refreshed | recentOpen = True })
                                 |> Query.find [ Selector.class "session-list" ]
                     in
                     Expect.all
                         [ \_ -> Expect.equal [ "succeeded" ] (List.map .state refreshed.sessions)
-                        , \_ -> listRow |> Query.has [ Selector.text "succeeded" ]
-                        , \_ -> listRow |> Query.has [ Selector.text "2026-01-01T00:05:00Z" ]
+                        , \_ -> listRow |> Query.has [ Selector.text "Succeeded" ]
+                        , \_ -> listRow |> Query.has [ Selector.text "2026-01-01 00:05" ]
                         ]
                         ()
             , test "orders fractional list timestamps against detail timestamps" <|
@@ -2206,7 +4650,7 @@ suite =
                             modelWith sampleDetail
 
                         model =
-                            { base | sessions = [ sampleSummary ] }
+                            { base | sessions = [ sampleSummary ], recentOpen = True }
 
                         list =
                             Query.fromHtml (Main.view model)
@@ -2215,7 +4659,7 @@ suite =
                     Expect.all
                         [ \_ -> list |> Query.has [ Selector.text "task-summary" ]
                         , \_ -> list |> Query.has [ Selector.text "summary prompt" ]
-                        , \_ -> list |> Query.has [ Selector.text "succeeded" ]
+                        , \_ -> list |> Query.has [ Selector.text "Succeeded" ]
                         ]
                         ()
             , test "selecting a summary starts loading that task" <|

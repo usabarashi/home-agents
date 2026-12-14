@@ -60,12 +60,12 @@ Everything below is a proposal, not a decision.
 | `GET` | `/v1/tasks/{task_id}/logs` | `get_logs` | (a) API allowed; MCP exposure unconfirmed |
 | `GET` | `/v1/sessions` | `list_sessions` | (e) |
 | `GET` | `/v1/sessions/{session_id}` | `get_session` | (e) |
-| `POST` | `/v1/tasks/{task_id}/messages` | Additional instruction (undefined) | (f) proposal only |
+| `POST` | `/v1/tasks/{task_id}/messages` | Additional instruction (terminal-task follow-up) | (f) accepted by ADR-0028; MCP exposure unconfirmed |
 | `GET` | `/v1/tasks/{task_id}/events` | Log stream (SSE proposal) | (f) proposal only |
 | `GET` | `/healthz` | Liveness | (a) minimal operational endpoint |
 
 - `healthz` is an implementation detail for deployment and monitoring, not a new requirement.
-- `messages` and `events` are not defined in the source memo. If implemented, mark them as unconfirmed proposals.
+- `messages` is defined by ADR-0028 as a terminal-task follow-up. `events` remains an unconfirmed proposal.
 - The cancel endpoint's optional `attempt_id` query parameter is proposed; see section 6.
 
 ### 4. `start_task` (`POST /v1/tasks`)
@@ -341,17 +341,15 @@ Response (draft):
 - Transport is Streamable HTTP over HTTPS. Authentication is handled behind infrastructure-owned ingress. Do not add another auth mechanism to the adapter unilaterally.
 - The adapter is a thin layer and holds no state or logs. It can restart and re-read everything from the API.
 
-### 11. Additional instructions (undefined)
+### 11. Additional instructions
+
+ADR-0028 accepts a terminal-task follow-up at `POST /v1/tasks/{task_id}/messages` with `{ "prompt": "..." }`. It starts a new attempt in the existing session; it does not steer a running task. The mid-run RPC/stdin proposal below remains unimplemented.
 
 The first web UI includes a field for sending an additional instruction while a task runs. The source memo defines no API or MCP tool for it.
 
-Proposal (do not implement, or mark clearly if the UI is built first):
+Historical mid-run proposal (not implemented; superseded for terminal tasks by ADR-0028):
 
-- `POST /v1/tasks/{task_id}/messages`
-  ```json
-  { "message": "Get the tests passing first" }
-  ```
-  Response: `202 Accepted`. Delivery uses Pi RPC (`steer` / `follow_up`) or stdin. Not confirmed.
+- `POST /v1/tasks/{task_id}/messages` with `{ "message": "..." }`, delivered to a running task through Pi RPC (`steer` / `follow_up`) or stdin. Not implemented; ADR-0028 uses `prompt` and starts a new attempt after the task finishes.
 - Whether to add an MCP tool is undecided. If added, its name and arguments require user confirmation.
 
 ### 12. Log streaming (SSE proposal)
@@ -419,11 +417,11 @@ Proposal (do not implement, or mark clearly if the UI is built first):
 6. What is the `since` format (cursor or timestamp), and what pagination is used?
 7. Is the session ID identical to `task_id`? How much does `get_session` return?
 8. How is the requesting client recorded (header, tool argument, or both)? What are the label limits?
-9. Should there be an API or MCP tool for additional instructions? If so, what name and delivery method?
+9. Should an MCP tool expose the ADR-0028 follow-up? The HTTP path is accepted; the MCP name and arguments are undecided.
 10. Should log streaming use SSE? If so, what event format?
 11. What is the full set of error `code` values and the shape of `details`?
 12. Keep the TypeScript adapter, or switch to native Haskell MCP after phase (a)?
-13. Should `resume_task` accept an additional instruction for the new attempt instead of the fixed continuation message?
+13. Should `resume_task` accept an additional instruction for the new attempt instead of the fixed continuation message? ADR-0028 leaves this open; the web client uses `messages` for a custom prompt.
 
 ## References
 

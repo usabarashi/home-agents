@@ -6,6 +6,7 @@ build-type: Simple
 
 library
   hs-source-dirs: src
+  c-sources: cbits/workspace.c
   exposed-modules:
       InnerLoop.Types
       InnerLoop.Audit
@@ -27,6 +28,7 @@ library
       InnerLoop.SafeDelete
       InnerLoop.Persistence
       InnerLoop.Reconcile
+      InnerLoop.Workspace
       InnerLoop.Runner
       InnerLoop.API
       InnerLoop.Cleanup

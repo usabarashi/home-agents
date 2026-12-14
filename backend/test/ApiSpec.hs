@@ -3,9 +3,9 @@
 module Main (main) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
-import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
-import Control.Monad (void, when)
+import Control.Monad (forM_, void, when)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
 import Data.Aeson (FromJSON (..), Value (Object, String), eitherDecode, encode, object, (.=))
@@ -16,7 +16,7 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (isRight)
-import Data.List (isInfixOf, sort)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Text (Text)
 import qualified Data.List.NonEmpty as NE
 import GHC.Clock (getMonotonicTime)
@@ -30,12 +30,13 @@ import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.Persistence (loadPersistedStore, openPersistence)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner
-import InnerLoop.Store (appendLogMessage, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
+import InnerLoop.StateMachine (TaskEvent (..))
+import InnerLoop.Store (appendLogMessage, applyTaskEvent, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, notFound404, ok200, hHost, status413, status500, status501, status503, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status413, status500, status501, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createNamedPipe, setFileMode)
@@ -280,6 +281,128 @@ spec = describe "HTTP API" $ do
     doesFileExist (sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl") `shouldReturn` True
     doesFileExist (envWorkspaceRoot env </> ".session-marker-seen") `shouldReturn` True
 
+  it "accepts an additional instruction in the same Pi session" $ withResumeApi $ \env sessionRoot argsPath releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Improve the tests" :: Text)])
+    simpleStatus sent `shouldBe` accepted202
+    ResumeTaskResponse sentTask sentAttempt state <- decodeBody sent
+    sentTask `shouldBe` tid
+    state `shouldBe` Queued
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    args <- lines <$> readFile argsPath
+    let expectedSession = "--session " <> sessionRoot </> T.unpack (taskIdText tid) </> "session.jsonl"
+        sentArgs = last args
+    sentArgs `shouldSatisfy` isInfixOf expectedSession
+    sentArgs `shouldSatisfy` isInfixOf "Improve the tests"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        attemptPrompt (currentAttempt task) `shouldBe` Just "Improve the tests"
+        findAttempt sentAttempt task `shouldSatisfy` maybe False (\attempt -> attemptPrompt attempt == Just "Improve the tests")
+
+
+  it "uses the selected model for an additional instruction" $ withResumeApi $ \env _ argsPath releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Improve the tests" :: Text), "model" .= ("test/selected" :: Text)])
+    simpleStatus sent `shouldBe` accepted202
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    args <- lines <$> readFile argsPath
+    last args `shouldSatisfy` isInfixOf "--model test/selected"
+
+  it "rejects a model override for an nspawn resume" $ withNspawnResumeApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("next" :: Text), "model" .= ("test/selected" :: Text)])
+    simpleStatus sent `shouldBe` conflict409
+    errorBody <- decodeBody sent
+    errorCode errorBody `shouldBe` "model_override_unavailable"
+
+
+  it "rejects an nspawn follow-up that exceeds the helper line limit before appending an attempt" $ withNspawnResumeApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    let tooLarge = T.replicate 70000 "x"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= tooLarge])
+    simpleStatus sent `shouldBe` badRequest400
+    errorBody <- decodeBody sent
+    errorCode errorBody `shouldBe` "prompt_too_large"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
+
+  it "checks the actual nspawn generation before appending an oversized follow-up" $
+    withNspawnResumeApiWithGeneration True (10 ^ 1000) $ \env -> do
+      response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+      StartTaskResponse tid <- decodeBody response
+      waitForTerminal env tid `shouldReturn` "succeeded"
+      let nearLimit = T.replicate 65000 "x"
+      sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= nearLimit])
+      simpleStatus sent `shouldBe` badRequest400
+      errorBody <- decodeBody sent
+      errorCode errorBody `shouldBe` "prompt_too_large"
+      stored <- readTVarIO (envStore env)
+      case getTask tid stored of
+        Left err -> expectationFailure (show err)
+        Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
+      waitForTerminal env tid `shouldReturn` "succeeded"
+
+  it "rejects nspawn resume when the stopped generation changes before the claim" $
+    withNspawnResumeStatusSequenceApi True [Right (Just 1), Right (Just 2)] $ \env -> do
+      response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+      StartTaskResponse tid <- decodeBody response
+      waitForTerminal env tid `shouldReturn` "succeeded"
+      sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+      simpleStatus sent `shouldBe` conflict409
+      errorBody <- decodeBody sent
+      errorCode errorBody `shouldBe` "generation_mismatch"
+      stored <- readTVarIO (envStore env)
+      case getTask tid stored of
+        Left err -> expectationFailure (show err)
+        Right task -> do
+          length (NE.toList (taskAttempts task)) `shouldBe` 2
+          attemptState (currentAttempt task) `shouldBe` Failed
+
+  it "does not append an attempt when nspawn preflight cannot confirm a stopped generation" $ do
+    forM_
+      [ (Left "resume_state_unreadable", "resume_state_unreadable")
+      , (Right Nothing, "resume_not_stopped")
+      ]
+      $ \(statusResult, expectedCode) ->
+        withNspawnResumeStatusApi True statusResult $ \env -> do
+          response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+          StartTaskResponse tid <- decodeBody response
+          waitForTerminal env tid `shouldReturn` "succeeded"
+          sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+          simpleStatus sent `shouldBe` conflict409
+          errorBody <- decodeBody sent
+          errorCode errorBody `shouldBe` expectedCode
+          stored <- readTVarIO (envStore env)
+          case getTask tid stored of
+            Left err -> expectationFailure (show err)
+            Right task -> do
+              length (NE.toList (taskAttempts task)) `shouldBe` 1
+              attemptPrompt (currentAttempt task) `shouldBe` Just "fix"
+          waitForTerminal env tid `shouldReturn` "succeeded"
+
+  it "rejects an empty additional instruction" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("  " :: Text)])
+    simpleStatus sent `shouldBe` badRequest400
+    errorBody <- decodeBody sent
+    errorCode errorBody `shouldBe` "invalid_request"
+
   it "resumes an nspawn task through helper hooks" $ withNspawnResumeApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -287,6 +410,39 @@ spec = describe "HTTP API" $ do
     resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
     simpleStatus resumed `shouldBe` accepted202
     waitForTerminal env tid `shouldReturn` "succeeded"
+
+  it "passes an additional instruction to an nspawn resume" $ withNspawnMessageApi $ \env startedPrompt -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Improve nspawn tests" :: Text)])
+    simpleStatus sent `shouldBe` accepted202
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    readIORef startedPrompt `shouldReturn` Just "Improve nspawn tests"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> attemptPrompt (currentAttempt task) `shouldBe` Just "Improve nspawn tests"
+
+  it "allows only one of resume and an additional instruction to start an attempt" $ withResumeApi $ \env _ _ releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    first <- newEmptyMVar
+    second <- newEmptyMVar
+    _ <- forkIO (postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object []) >>= putMVar first)
+    _ <- forkIO (postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Continue next" :: Text)]) >>= putMVar second)
+    firstResponse <- timeout 5000000 (takeMVar first)
+    secondResponse <- timeout 5000000 (takeMVar second)
+    writeFile releasePath ""
+    case (firstResponse, secondResponse) of
+      (Just one, Just two) -> sort (map simpleStatus [one, two]) `shouldBe` [accepted202, conflict409]
+      _ -> expectationFailure "the concurrent requests did not both complete"
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 2
 
   it "reserves a runner slot before starting an nspawn resume" $ withNspawnResumeSlotApi $ \env starts readyPath slotWait -> do
     first <- startTask env (object ["prompt" .= ("fix" :: Text)])
@@ -653,6 +809,131 @@ spec = describe "HTTP API" $ do
     simpleStatus unknownSession `shouldBe` notFound404
     unknownBody <- decodeBody unknownSession
     errorCode unknownBody `shouldBe` "session_not_found"
+
+
+  it "lists, reads, and saves a repository workspace file" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-files")
+        taskPath = "/v1/tasks/task-files"
+        workspace = envWorkspaceRoot env </> "task-files"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True (workspace </> "src")
+    writeFile (workspace </> "src" </> "Main.hs") "hello workspace\n"
+    listing <- getPathQuery env (taskPath <> "/files") []
+    simpleStatus listing `shouldBe` ok200
+    BL.toStrict (simpleBody listing) `shouldSatisfy` BS.isInfixOf "\"src\""
+    file <- getPathQuery env (taskPath <> "/file") [("path", Just "src/Main.hs")]
+    simpleStatus file `shouldBe` ok200
+    BL.toStrict (simpleBody file) `shouldSatisfy` BS.isInfixOf "hello workspace"
+    saved <- putPath env (taskPath <> "/file") (object ["path" .= ("src/Main.hs" :: Text), "content" .= ("hello changed\n" :: Text), "expected_content" .= ("hello workspace\n" :: Text)])
+    simpleStatus saved `shouldBe` ok200
+    readFile (workspace </> "src" </> "Main.hs") `shouldReturn` "hello changed\n"
+
+
+  it "accepts a bounded file save whose JSON body exceeds 256 KiB" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-large-edit")
+        workspace = envWorkspaceRoot env </> "task-large-edit"
+        original = T.replicate (90 * 1024) "\\"
+        changed = T.replicate (90 * 1024 - 1) "\\" <> "x"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True workspace
+    writeFile (workspace </> "large.txt") (T.unpack original)
+    saved <- putPath env "/v1/tasks/task-large-edit/file" (object ["path" .= ("large.txt" :: Text), "content" .= changed, "expected_content" .= original])
+    simpleStatus saved `shouldBe` ok200
+    readFile (workspace </> "large.txt") `shouldReturn` T.unpack changed
+
+  it "serializes concurrent saves and rejects the stale expected content" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-concurrent-save")
+        workspace = envWorkspaceRoot env </> "task-concurrent-save"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True workspace
+    writeFile (workspace </> "race.txt") "original"
+    first <- newEmptyMVar
+    second <- newEmptyMVar
+    _ <- forkIO (putPath env "/v1/tasks/task-concurrent-save/file" (object ["path" .= ("race.txt" :: Text), "content" .= ("first" :: Text), "expected_content" .= ("original" :: Text)]) >>= putMVar first)
+    _ <- forkIO (putPath env "/v1/tasks/task-concurrent-save/file" (object ["path" .= ("race.txt" :: Text), "content" .= ("second" :: Text), "expected_content" .= ("original" :: Text)]) >>= putMVar second)
+    one <- timeout 5000000 (takeMVar first)
+    two <- timeout 5000000 (takeMVar second)
+    case (one, two) of
+      (Just firstResponse, Just secondResponse) -> sort (map simpleStatus [firstResponse, secondResponse]) `shouldBe` [ok200, conflict409]
+      _ -> expectationFailure "the concurrent saves did not both complete"
+    wrote <- try (readFile (workspace </> "race.txt")) :: IO (Either IOException String)
+    case wrote of
+      Left err -> expectationFailure (show err)
+      Right content -> content `shouldSatisfy` (\value -> value == "first" || value == "second")
+    entries <- listDirectory workspace
+    filter (isPrefixOf ".inner-loop-save-") entries `shouldBe` []
+
+  it "keeps a human save in the workspace used by the next instruction" $ withResumeApi $ \env sessionRoot _ _ -> do
+    let tid = either (error . show) id (mkTaskId "task-repo")
+        workspace = envWorkspaceRoot env </> "task-repo"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True workspace
+    writeFile (workspace </> "app.txt") "old\n"
+    cwd <- canonicalizePath workspace
+    createDirectoryIfMissing True (sessionRoot </> "task-repo")
+    BL.writeFile
+      (sessionRoot </> "task-repo" </> "session.jsonl")
+      (encode (object ["type" .= ("session" :: Text), "id" .= ("task-repo" :: Text), "cwd" .= cwd]) <> "\n")
+    saved <- putPath env "/v1/tasks/task-repo/file" (object ["path" .= ("app.txt" :: Text), "content" .= ("human edit\n" :: Text), "expected_content" .= ("old\n" :: Text)])
+    simpleStatus saved `shouldBe` ok200
+    sent <- postPath env "/v1/tasks/task-repo/messages" (object ["prompt" .= ("continue from the human edit" :: Text)])
+    if simpleStatus sent /= accepted202 then do
+      sentError <- decodeBody sent
+      expectationFailure ("message rejected: " <> T.unpack (errorCode sentError) <> " / " <> T.unpack (errorMessage sentError))
+    else pure ()
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    readFile (workspace </> "app.txt") `shouldReturn` "human edit\n"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        attemptPrompt (currentAttempt task) `shouldBe` Just "continue from the human edit"
+        length (NE.toList (taskAttempts task)) `shouldBe` 2
+
+
+  it "rejects editing an interrupted task workspace" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-interrupted")
+    seedTerminalTask env tid (Just "demo")
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        let interrupted = (currentAttempt task) { attemptState = Interrupted }
+            updated = task { taskAttempts = NE.fromList [interrupted] }
+        atomically $ modifyTVar' (envStore env) (publishTask updated)
+    response <- getPathQuery env "/v1/tasks/task-interrupted/files" []
+    simpleStatus response `shouldBe` conflict409
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_editable"
+
+  it "rejects a task workspace whose directory was replaced with a symlink" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-symlink")
+        workspace = envWorkspaceRoot env </> "task-symlink"
+        target = envWorkspaceRoot env </> "other-workspace"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True target
+    writeFile (target </> "note.txt") "outside"
+    createDirectoryIfMissing True workspace
+    removeDirectory workspace
+    createDirectoryLink target workspace
+    response <- getPathQuery env "/v1/tasks/task-symlink/files" []
+    simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "workspace_missing"
+
+  it "rejects editing the shared workspace and a running task" $ withApi $ \env -> do
+    let sharedId = either (error . show) id (mkTaskId "task-shared")
+        runningId = either (error . show) id (mkTaskId "task-running")
+    seedTerminalTask env sharedId Nothing
+    shared <- getPathQuery env "/v1/tasks/task-shared/files" []
+    simpleStatus shared `shouldBe` conflict409
+    sharedBody <- decodeBody shared
+    errorCode sharedBody `shouldBe` "workspace_not_editable"
+    seedRunningTask env runningId
+    running <- getPathQuery env "/v1/tasks/task-running/files" []
+    simpleStatus running `shouldBe` conflict409
+    runningBody <- decodeBody running
+    errorCode runningBody `shouldBe` "task_not_editable"
 
   it "fails the task when the client log cannot be written" $ withApiAtLogRoot $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -1022,7 +1303,18 @@ withNspawnResumeApi :: (AppEnv -> IO a) -> IO a
 withNspawnResumeApi = withNspawnResumeApiWith True
 
 withNspawnResumeApiWith :: Bool -> (AppEnv -> IO a) -> IO a
-withNspawnResumeApiWith supported action =
+withNspawnResumeApiWith supported = withNspawnResumeApiWithGeneration supported 1
+
+withNspawnResumeApiWithGeneration :: Bool -> Integer -> (AppEnv -> IO a) -> IO a
+withNspawnResumeApiWithGeneration supported generation =
+  withNspawnResumeStatusApi supported (Right (Just generation))
+
+withNspawnResumeStatusApi :: Bool -> Either String (Maybe Integer) -> (AppEnv -> IO a) -> IO a
+withNspawnResumeStatusApi supported statusResult =
+  withNspawnResumeStatusSequenceApi supported [statusResult]
+
+withNspawnResumeStatusSequenceApi :: Bool -> [Either String (Maybe Integer)] -> (AppEnv -> IO a) -> IO a
+withNspawnResumeStatusSequenceApi supported statuses action =
   withSystemTempDirectory "inner-loop-api-nspawn-resume" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
@@ -1030,20 +1322,53 @@ withNspawnResumeApiWith supported action =
     writeFile piPath "#!/bin/sh\nexit 0\n"
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
-    let target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
+    statusRef <- newIORef statuses
+    let nextStatus = do
+          current <- readIORef statusRef
+          case current of
+            (first : rest) -> do
+              if null rest then pure () else writeIORef statusRef rest
+              pure first
+            [] -> ioError (userError "empty nspawn status sequence")
+        target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
         config =
           (defaultRunnerConfig piPath workspace)
             { runnerLogRoot = directory </> "logs"
             , runnerMaxConcurrency = 1
             , runnerStop = \_ _ -> pure ()
             , runnerResumeSupported = supported
-            , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+            , runnerResumeStatus = Just (\_ -> nextStatus)
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Right target))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
     action env
+
+withNspawnMessageApi :: (AppEnv -> IORef (Maybe Text) -> IO a) -> IO a
+withNspawnMessageApi action =
+  withSystemTempDirectory "inner-loop-api-nspawn-message" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+    createDirectoryIfMissing True workspace
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    startedPrompt <- newIORef Nothing
+    let target = RunnerTarget "container-1" (pure ExitSuccess) (ContainerProcess "container-1")
+        config =
+          (defaultRunnerConfig piPath workspace)
+            { runnerLogRoot = directory </> "logs"
+            , runnerMaxConcurrency = 1
+            , runnerStop = \_ _ -> pure ()
+            , runnerResumeSupported = True
+            , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
+            , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
+            , runnerResumeStart = Just (\_ _ _ prompt -> writeIORef startedPrompt (Just prompt) >> pure (Right target))
+            }
+    runner <- newRunner config store
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    action env startedPrompt
 
 withResumeApi :: (AppEnv -> FilePath -> FilePath -> FilePath -> IO a) -> IO a
 withResumeApi action =
@@ -1197,6 +1522,59 @@ getPath env path =
     (request defaultRequest {requestMethod = methodGet, rawPathInfo = path, pathInfo = pathInfoOf path, requestHeaders = [(hHost, testHost)]})
     (apiApp env)
 
+seedRunningTask :: AppEnv -> TaskId -> IO ()
+seedRunningTask env tid = do
+  now <- getCurrentTime
+  let aid = either (error . show) id (mkAttemptId ("attempt-" <> taskIdText tid))
+      spec = TaskSpec "workspace test" (Just "demo") Nothing Nothing Nothing
+      task = newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec
+      store0 = rightOrFail (insertTask task emptyStore)
+      store1 = rightOrFail (applyTaskEvent now tid Dispatch store0)
+      store2 = rightOrFail (applyTaskEvent now tid AgentReady store1)
+  atomically $ modifyTVar' (envStore env) (publishTask (rightOrFail (getTask tid store2)))
+
+seedTerminalTask :: AppEnv -> TaskId -> Maybe Text -> IO ()
+seedTerminalTask env tid repository = do
+  now <- getCurrentTime
+  let aid = either (error . show) id (mkAttemptId ("attempt-" <> taskIdText tid))
+      spec = TaskSpec "workspace test" repository Nothing Nothing Nothing
+      task = newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec
+      store0 = rightOrFail (insertTask task emptyStore)
+      store1 = rightOrFail (applyTaskEvent now tid Dispatch store0)
+      store2 = rightOrFail (applyTaskEvent now tid AgentReady store1)
+      store3 = rightOrFail (applyTaskEvent now tid Complete store2)
+  atomically $ modifyTVar' (envStore env) (publishTask (rightOrFail (getTask tid store3)))
+
+getPathQuery :: AppEnv -> Text -> [(BS.ByteString, Maybe BS.ByteString)] -> IO SResponse
+getPathQuery env path query =
+  runSession
+    ( request
+        defaultRequest
+          { requestMethod = methodGet
+          , rawPathInfo = TE.encodeUtf8 path
+          , pathInfo = pathInfoOf (TE.encodeUtf8 path)
+          , queryString = query
+          , requestHeaders = [(hHost, testHost)]
+          }
+    )
+    (apiApp env)
+
+putPath :: AppEnv -> Text -> Value -> IO SResponse
+putPath env path body =
+  runSession
+    ( srequest
+        ( SRequest
+            defaultRequest
+              { requestMethod = methodPut
+              , rawPathInfo = TE.encodeUtf8 path
+              , pathInfo = pathInfoOf (TE.encodeUtf8 path)
+              , requestHeaders = [(hHost, testHost), (hContentType, "application/json")]
+              }
+            (encode body)
+        )
+    )
+    (apiApp env)
+
 postPath :: AppEnv -> Text -> Value -> IO SResponse
 postPath env path body =
   runSession
@@ -1212,6 +1590,9 @@ postPath env path body =
         )
     )
     (apiApp env)
+
+rightOrFail :: Show a => Either a b -> b
+rightOrFail = either (error . show) id
 
 pathInfoOf :: BS.ByteString -> [Text]
 pathInfoOf = T.splitOn "/" . TE.decodeUtf8 . BS.drop 1

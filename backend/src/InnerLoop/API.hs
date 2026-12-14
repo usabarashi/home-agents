@@ -13,6 +13,11 @@ module InnerLoop.API
   , apiApp
   , StartTaskRequest (..)
   , StartTaskResponse (..)
+  , MessageTaskRequest (..)
+  , WorkspaceListing (..)
+  , WorkspaceFileResponse (..)
+  , SaveFileRequest (..)
+  , SaveFileResponse (..)
   , CancelTaskResponse (..)
   , ResumeTaskResponse (..)
   , LogsResponse (..)
@@ -24,7 +29,7 @@ module InnerLoop.API
   ) where
 
 import Control.Concurrent (ThreadId, killThread, myThreadId, threadDelay)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, registerDelay, retry, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -32,7 +37,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
-import Control.Exception (IOException, SomeException, finally, mask, onException, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, finally, fromException, mask, onException, throwIO, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -44,6 +49,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import InnerLoop.Container (ContainerRequest (..), encodeContainerRequest)
 import InnerLoop.Container.Resume (ClaimPhase)
 import InnerLoop.Persistence
 import InnerLoop.PiSession
@@ -52,16 +58,23 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store
 import InnerLoop.Types
+import InnerLoop.Workspace
 import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory, removeDirectoryRecursive)
 import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, status501, status503, statusCode, statusMessage)
-import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
+import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestMethod, responseLBS, setRequestBodyChunks)
 import Servant
 import System.FilePath ((</>), takeExtension)
+import System.Posix.Files (FileStatus, getFdStatus, isDirectory)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
+import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
 import Text.Read (readMaybe)
 
 maxRequestBodyBytes :: Int
 maxRequestBodyBytes = 256 * 1024
+
+maxWorkspaceRequestBodyBytes :: Int
+maxWorkspaceRequestBodyBytes = 2 * 1024 * 1024
 
 maxLogLimit :: Int
 maxLogLimit = 1000
@@ -86,6 +99,10 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> Get '[JSON] TaskStatus
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "resume" :> Header "X-Inner-Loop-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "messages" :> ReqBody '[JSON] MessageTaskRequest :> Header "X-Inner-Loop-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "files" :> QueryParam "path" Text :> Get '[JSON] WorkspaceListing
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> QueryParam "path" Text :> Get '[JSON] WorkspaceFileResponse
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> ReqBody '[JSON] SaveFileRequest :> Put '[JSON] SaveFileResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
     :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
     :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
@@ -107,6 +124,82 @@ instance FromJSON StartTaskRequest where
       <*> objectValue .:? "research_repository"
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
+
+data MessageTaskRequest = MessageTaskRequest
+  { messagePrompt :: Text
+  , messageModel :: Maybe Text
+  }
+  deriving stock (Eq, Show)
+
+instance FromJSON MessageTaskRequest where
+  parseJSON = withObject "MessageTaskRequest" $ \objectValue ->
+    MessageTaskRequest
+      <$> objectValue .: "prompt"
+      <*> objectValue .:? "model"
+
+newtype WorkspaceListing = WorkspaceListing
+  { listingEntries :: [WorkspaceEntry]
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON WorkspaceListing where
+  toJSON listing = object ["entries" .= map entryJSON (listingEntries listing)]
+
+entryJSON :: WorkspaceEntry -> Value
+entryJSON entry =
+  object
+    [ "name" .= workspaceEntryName entry
+    , "path" .= workspaceEntryPath entry
+    , "kind" .= entryKindJSON (workspaceEntryKind entry)
+    , "size" .= workspaceEntrySize entry
+    ]
+
+entryKindJSON :: WorkspaceEntryKind -> Text
+entryKindJSON kind = case kind of
+  WorkspaceFileEntry -> "file"
+  WorkspaceDirectoryEntry -> "directory"
+
+data WorkspaceFileResponse = WorkspaceFileResponse
+  { responseFilePath :: Text
+  , responseFileContent :: Text
+  , responseFileSize :: Int
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON WorkspaceFileResponse where
+  toJSON response =
+    object
+      [ "path" .= responseFilePath response
+      , "content" .= responseFileContent response
+      , "size" .= responseFileSize response
+      ]
+
+data SaveFileRequest = SaveFileRequest
+  { saveFilePath :: Text
+  , saveFileContent :: Text
+  , saveFileExpectedContent :: Text
+  }
+  deriving stock (Eq, Show)
+
+instance FromJSON SaveFileRequest where
+  parseJSON = withObject "SaveFileRequest" $ \objectValue ->
+    SaveFileRequest
+      <$> objectValue .: "path"
+      <*> objectValue .: "content"
+      <*> objectValue .: "expected_content"
+
+data SaveFileResponse = SaveFileResponse
+  { savedFilePath :: Text
+  , savedFileSize :: Int
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON SaveFileResponse where
+  toJSON response =
+    object
+      [ "path" .= savedFilePath response
+      , "size" .= savedFileSize response
+      ]
 
 newtype StartTaskResponse = StartTaskResponse
   { startedTaskId :: TaskId
@@ -245,6 +338,7 @@ data AppEnv = AppEnv
   , envIdCounter :: IORef Int
   , envRepositorySlots :: TVar Bool
   , envCheckouts :: TVar (Map (TaskId, Int) (ThreadId, MVar ()))
+  , envWorkspaceLocks :: MVar (Map TaskId (MVar ()))
   , envBeforeLaunch :: TaskId -> IO ()
   }
 
@@ -257,7 +351,8 @@ newAppEnvWithPersistence persistence store runner workspaceRoot config = do
   accepting <- newTVarIO True
   repositorySlots <- newTVarIO True
   checkouts <- newTVarIO Map.empty
-  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts (\_ -> pure ()))
+  workspaceLocks <- newMVar Map.empty
+  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()))
 
 apiApp :: AppEnv -> Application
 apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
@@ -292,9 +387,9 @@ bodyLimitGuard :: Application -> Application
 bodyLimitGuard app requestValue sendResponse =
   case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode of
     Just lengthValue
-      | lengthValue > maxRequestBodyBytes -> reject
+      | lengthValue > limit -> reject
     _ -> do
-      body <- readRequestBody maxRequestBodyBytes requestValue
+      body <- readRequestBody limit requestValue
       case body of
         Left () -> reject
         Right bytes -> do
@@ -310,12 +405,22 @@ bodyLimitGuard app requestValue sendResponse =
                   }
           app requestWithBody sendResponse
   where
+    limit =
+      if requestMethod requestValue == "PUT" && isWorkspaceSavePath (pathInfo requestValue)
+        then maxWorkspaceRequestBodyBytes
+        else maxRequestBodyBytes
     reject =
       sendResponse $
         responseLBS
           status413
           [(hContentType, "application/json")]
           (encode (ErrorResponse "payload_too_large" "request body is too large" (object [])))
+
+isWorkspaceSavePath :: [Text] -> Bool
+isWorkspaceSavePath segments =
+  case segments of
+    ["v1", "tasks", _, "file"] -> True
+    _ -> False
 
 readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)
 readRequestBody limit requestValue = go 0 []
@@ -337,6 +442,10 @@ apiServer env =
     :<|> statusHandler env
     :<|> cancelHandler env
     :<|> resumeHandler env
+    :<|> messageHandler env
+    :<|> filesHandler env
+    :<|> fileHandler env
+    :<|> saveFileHandler env
     :<|> logsHandler env
     :<|> sessionsHandler env
     :<|> sessionHandler env
@@ -379,6 +488,73 @@ withCheckout env tid action = mask $ \restore -> do
     else Just <$> restore action `finally` do
       atomically $ modifyTVar' (envCheckouts env) (Map.delete requestKey)
       putMVar done ()
+
+
+withTaskWorkspaceLock :: AppEnv -> TaskId -> IO a -> IO a
+withTaskWorkspaceLock env tid action = mask $ \restore -> do
+  lock <- modifyMVar (envWorkspaceLocks env) $ \locks ->
+    case Map.lookup tid locks of
+      Just existing -> pure (locks, existing)
+      Nothing -> do
+        created <- newMVar ()
+        pure (Map.insert tid created locks, created)
+  restore (withMVar lock (\_ -> action))
+
+
+withTaskRoot :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
+withTaskRoot env tid action =
+  mask $ \restore -> do
+    let root = envWorkspaceRoot env
+    openedRoot <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+    case openedRoot of
+      Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
+      Right rootFd ->
+        bracket (pure rootFd) closeFd $ \fd -> do
+          openedTask <- try (openFdAt (Just fd) (T.unpack (taskIdText tid)) ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+          case openedTask of
+            Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
+            Right taskFd ->
+              bracket (pure taskFd) closeFd $ \taskDirectoryFd -> restore $ do
+                statusResult <- try (getFdStatus taskDirectoryFd) :: IO (Either IOException FileStatus)
+                case statusResult of
+                  Left _ -> pure (Left (status500, "internal_error", "workspace status unavailable"))
+                  Right status ->
+                    if isDirectory status
+                      then action taskDirectoryFd
+                      else pure (Left (status404, "workspace_missing", "task workspace is missing"))
+
+
+withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
+withEditableWorkspace env tid action =
+  withTaskWorkspaceLock env tid $ do
+    store <- readTVarIO (envStore env)
+    case getTask tid store of
+      Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+      Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+      Right task -> case taskRepository (taskSpec task) of
+        Nothing -> pure (Left (status409, "workspace_not_editable", "the shared workspace is not editable"))
+        Just _ ->
+          if attemptState (currentAttempt task) == Interrupted
+            then pure (Left (status409, "task_not_editable", "interrupted task requires verified cleanup before its workspace can be edited"))
+            else if not (isTerminal (attemptState (currentAttempt task)))
+              then pure (Left (status409, "task_not_editable", "task must finish before its workspace can be edited"))
+              else do
+                live <- runnerHasLiveTask (envRunner env) tid
+                if live
+                  then pure (Left (status409, "task_not_editable", "task still has a live runner"))
+                  else withTaskRoot env tid action
+
+
+workspaceFailure :: WorkspaceError -> (Status, Text, Text)
+workspaceFailure err = case err of
+  WorkspaceInvalidPath -> (status400, "invalid_path", "invalid workspace path")
+  WorkspaceMissing -> (status404, "file_not_found", "file not found")
+  WorkspaceNotRegular -> (status400, "file_not_regular", "only regular single-link files are editable")
+  WorkspaceTooLarge -> (status413, "file_too_large", "file is too large")
+  WorkspaceListingTooLarge -> (status413, "listing_too_large", "directory has too many entries")
+  WorkspaceNotText -> (status400, "file_not_text", "file is not valid UTF-8 text")
+  WorkspaceConflict -> (status409, "file_conflict", "file changed since it was loaded")
+  WorkspaceIO _ -> (status500, "internal_error", "workspace operation failed")
 
 
 isPersistenceFailure :: StoreError -> Bool
@@ -539,14 +715,102 @@ resumeHandler env rawTaskId clientHeader = do
     throwApiError status501 "resume_unavailable" "resume is not supported by this runner"
   now <- liftIO getCurrentTime
   aid <- liftIO (newAttemptId env)
-  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now)
+  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now resumePromptText Nothing)
   case result of
     Nothing -> throwApiError status503 "unavailable" "server is shutting down"
     Just (Left (status, code, message)) -> throwApiError status code message
     Just (Right response) -> pure response
 
-resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePrepared env tid aid client now = do
+messageHandler :: AppEnv -> Text -> MessageTaskRequest -> Maybe Text -> Handler ResumeTaskResponse
+messageHandler env rawTaskId request clientHeader = do
+  tid <- parseTaskId rawTaskId
+  client <- parseClientHeader clientHeader
+  let prompt = messagePrompt request
+  when (T.null (T.strip prompt)) $
+    throwApiError status400 "invalid_request" "prompt must not be empty"
+  when (BS.length (TE.encodeUtf8 prompt) > maxPromptBytes) $
+    throwApiError status400 "invalid_request" "prompt is too large"
+  case messageModel request of
+    Nothing -> pure ()
+    Just model
+      | not (validModel model) -> throwApiError status400 "invalid_request" "invalid model"
+      | helperResumeConfigured (runnerConfig (envRunner env)) -> throwApiError status409 "model_override_unavailable" "model override is not supported by this runner"
+      | otherwise -> pure ()
+  unless (runnerResumeSupported (runnerConfig (envRunner env))) $
+    throwApiError status501 "resume_unavailable" "additional instructions are not supported by this runner"
+  now <- liftIO getCurrentTime
+  aid <- liftIO (newAttemptId env)
+  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now prompt (messageModel request))
+  case result of
+    Nothing -> throwApiError status503 "unavailable" "server is shutting down"
+    Just (Left (status, code, message)) -> throwApiError status code message
+    Just (Right response) -> pure response
+
+filesHandler :: AppEnv -> Text -> Maybe Text -> Handler WorkspaceListing
+filesHandler env rawTaskId rawPath = do
+  tid <- parseTaskId rawTaskId
+  result <- liftIO $ withEditableWorkspace env tid $ \root ->
+    fmap (either (Left . workspaceFailure) (Right . WorkspaceListing)) (listWorkspaceFd root (maybe "" id rawPath))
+  case result of
+    Left (status, code, message) -> throwApiError status code message
+    Right listing -> pure listing
+
+fileHandler :: AppEnv -> Text -> Maybe Text -> Handler WorkspaceFileResponse
+fileHandler env rawTaskId rawPath = do
+  tid <- parseTaskId rawTaskId
+  case rawPath of
+    Nothing -> throwApiError status400 "invalid_path" "path is required"
+    Just path -> do
+      result <- liftIO $ withEditableWorkspace env tid $ \root ->
+        fmap (either (Left . workspaceFailure) (Right . fileResponse)) (readWorkspaceFileFd root path)
+      case result of
+        Left (status, code, message) -> throwApiError status code message
+        Right response -> pure response
+
+saveFileHandler :: AppEnv -> Text -> SaveFileRequest -> Handler SaveFileResponse
+saveFileHandler env rawTaskId request = do
+  tid <- parseTaskId rawTaskId
+  let contentBytes = BS.length (TE.encodeUtf8 (saveFileContent request))
+      expectedBytes = BS.length (TE.encodeUtf8 (saveFileExpectedContent request))
+  when (contentBytes > maxWorkspaceFileBytes || expectedBytes > maxWorkspaceFileBytes) $
+    throwApiError status413 "file_too_large" "file is too large"
+  result <- liftIO $ withEditableWorkspace env tid $ \root ->
+    fmap
+      (either (Left . workspaceFailure) (Right . saveResponse))
+      (saveWorkspaceFileFd root (saveFilePath request) (saveFileExpectedContent request) (saveFileContent request))
+  case result of
+    Left (status, code, message) -> throwApiError status code message
+    Right response -> pure response
+
+fileResponse :: WorkspaceFile -> WorkspaceFileResponse
+fileResponse file =
+  WorkspaceFileResponse
+    { responseFilePath = workspaceFilePath file
+    , responseFileContent = workspaceFileContent file
+    , responseFileSize = workspaceFileSize file
+    }
+
+saveResponse :: WorkspaceFile -> SaveFileResponse
+saveResponse file =
+  SaveFileResponse
+    { savedFilePath = workspaceFilePath file
+    , savedFileSize = workspaceFileSize file
+    }
+
+resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePrepared env tid aid client now prompt model =
+  withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
+
+resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedUnlocked env tid aid client now prompt model = do
+  if helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt)
+    then pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
+    else do
+      resumePreparedWithPrompt env tid aid client now prompt model
+
+
+resumePreparedWithPrompt :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedWithPrompt env tid aid client now prompt model = do
   store <- readTVarIO (envStore env)
   case getTask tid store of
     Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
@@ -569,7 +833,7 @@ resumePrepared env tid aid client now = do
             then pure (Left (status409, "task_not_resumable", "task is not resumable"))
             else if helperResumeConfigured (runnerConfig (envRunner env)) then
               case (runnerResumeStatus (runnerConfig (envRunner env)), runnerResumeClaim (runnerConfig (envRunner env)), runnerResumeStart (runnerConfig (envRunner env))) of
-                (Just status, Just claim, Just start) -> resumeNspawnPrepared env task tid aid client now status claim start
+                (Just status, Just claim, Just start) -> resumeNspawnPrepared env task tid aid client now prompt status claim start
                 _ -> pure (Left (status500, "internal_error", "internal server error"))
             else do
                 let cwd = resumeWorkspace env task
@@ -585,7 +849,7 @@ resumePrepared env tid aid client now = do
                         let cleanup = do
                               isOwned <- readIORef owned
                               unless isOwned (failResumedAttemptBestEffort env tid aid)
-                        appended <- restore (applyResumeTransition env now tid (attemptId current) aid) `onException` cleanup
+                        appended <- restore (applyResumeTransition env now tid (attemptId current) aid prompt) `onException` cleanup
                         case appended of
                           Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
                           Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
@@ -599,7 +863,7 @@ resumePrepared env tid aid client now = do
                                 pure (Left (status500, "internal_error", "internal server error"))
                               Right () -> do
                                 restore (envBeforeLaunch env tid) `onException` cleanup
-                                launched <- launchTask (envRunner env) tid aid cwd (resumeSpec task selectedSession) `onException` cleanup
+                                launched <- launchTask (envRunner env) tid aid cwd (followUpSpec task selectedSession prompt model) `onException` cleanup
                                 case launched of
                                   Right () -> do
                                     writeIORef owned True
@@ -608,8 +872,8 @@ resumePrepared env tid aid client now = do
                                     cleanup
                                     pure (Left (status500, "internal_error", "internal server error"))
 
-resumeNspawnPrepared :: AppEnv -> Task -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> (TaskId -> IO (Either String (Maybe Integer))) -> (TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)) -> (TaskId -> AttemptId -> Integer -> Text -> IO (Either String RunnerTarget)) -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumeNspawnPrepared env task tid aid client now status claim start = mask $ \restore -> do
+resumeNspawnPrepared :: AppEnv -> Task -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> (TaskId -> IO (Either String (Maybe Integer))) -> (TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)) -> (TaskId -> AttemptId -> Integer -> Text -> IO (Either String RunnerTarget)) -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumeNspawnPrepared env task tid aid client now prompt status claim start = mask $ \restore -> do
   slotOwned <- newIORef False
   let releaseSlot = do
         owned <- readIORef slotOwned
@@ -618,55 +882,73 @@ resumeNspawnPrepared env task tid aid client now status claim start = mask $ \re
           releaseRunnerSlot (envRunner env)
       cleanup = releaseSlot >> failResumedAttemptBestEffort env tid aid
       current = currentAttempt task
-  appended <- restore (applyResumeTransition env now tid (attemptId current) aid) `onException` cleanup
-  case appended of
-    Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
-    Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
-    Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
-    Left _ -> pure (Left (status500, "internal_error", "internal server error"))
-    Right () -> do
-      logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
-      case logged of
-        Left _ -> cleanup >> pure (Left (status500, "internal_error", "internal server error"))
+  preflight <- restore (status tid)
+  case preflight of
+    Left code -> do
+      let (responseStatus, message) = helperError code
+      pure (Left (responseStatus, message, "resume status unavailable"))
+    Right Nothing -> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
+    Right (Just expected)
+      | not (nspawnPromptFits tid aid expected prompt) ->
+          pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
+      | otherwise -> do
+      appended <- restore (applyResumeTransition env now tid (attemptId current) aid prompt) `onException` cleanup
+      case appended of
+        Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+        Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
+        Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+        Left _ -> pure (Left (status500, "internal_error", "internal server error"))
         Right () -> do
-          restore (envBeforeLaunch env tid) `onException` cleanup
-          acquireRunnerSlot (envRunner env) `onException` cleanup
-          writeIORef slotOwned True
-          generation <- restore (status tid) `onException` cleanup
-          case generation of
-            Left code -> do
-              let (status, message) = helperError code
-              cleanup >> pure (Left (status, message, "resume status unavailable"))
-            Right Nothing -> cleanup >> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
-            Right (Just expected) -> do
-              claimed <- restore (claim tid aid expected) `onException` releaseSlot
-              case claimed of
-                Left code
-                  | isDefiniteClaimCode code -> do
-                      let (status, message) = helperError code
-                      cleanup >> pure (Left (status, message, "resume claim rejected"))
-                  | otherwise -> releaseSlot >> pure (Left (status409, "resume_claim_unknown", "resume claim outcome is unknown"))
-                Right _ -> do
-                  started <- restore (start tid aid expected resumePromptText) `onException` releaseSlot
-                  case started of
-                    Left code
-                      | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
-                          let (status, message) = helperError code
-                          cleanup >> pure (Left (status, message, "resume start rejected"))
-                      | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
-                    Right target -> do
-                      adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = resumePromptText }) target) :: IO (Either SomeException (Either RunnerError ()))
-                      case adopted of
-                        Left _ -> pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
-                        Right (Right ()) -> do
-                          writeIORef slotOwned False
-                          pure (Right (ResumeTaskResponse tid aid Queued))
-                        Right (Left (RunnerAdoptionStopped _)) -> do
-                          releaseSlot
-                          pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
-                        Right (Left _) -> do
-                          cleanup
-                          pure (Left (status500, "internal_error", "internal server error"))
+          logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
+          case logged of
+            Left _ -> cleanup >> pure (Left (status500, "internal_error", "internal server error"))
+            Right () -> do
+              restore (envBeforeLaunch env tid) `onException` cleanup
+              acquireRunnerSlot (envRunner env) `onException` cleanup
+              writeIORef slotOwned True
+              generation <- restore (status tid) `onException` cleanup
+              case generation of
+                Left code -> do
+                  let (status, message) = helperError code
+                  cleanup >> pure (Left (status, message, "resume status unavailable"))
+                Right Nothing -> cleanup >> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
+                Right (Just observed) ->
+                  if observed /= expected
+                    then cleanup >> pure (Left (status409, "generation_mismatch", "resume generation changed"))
+                    else if not (nspawnPromptFits tid aid observed prompt)
+                      then cleanup >> pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
+                      else do
+                        claimed <- restore (claim tid aid observed) `onException` releaseSlot
+                        case claimed of
+                          Left code
+                            | isDefiniteClaimCode code -> do
+                                let (status, message) = helperError code
+                                cleanup >> pure (Left (status, message, "resume claim rejected"))
+                            | otherwise -> releaseSlot >> pure (Left (status409, "resume_claim_unknown", "resume claim outcome is unknown"))
+                          Right _ -> do
+                            started <- restore (start tid aid observed prompt) `onException` releaseSlot
+                            case started of
+                              Left code
+                                | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
+                                    let (status, message) = helperError code
+                                    cleanup >> pure (Left (status, message, "resume start rejected"))
+                                | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
+                              Right target -> do
+                                adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = prompt }) target) :: IO (Either SomeException (Either RunnerError ()))
+                                case adopted of
+                                  Left exception ->
+                                    case (fromException exception :: Maybe SomeAsyncException) of
+                                      Just async -> releaseSlot >> throwIO async
+                                      Nothing -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
+                                  Right (Right ()) -> do
+                                    writeIORef slotOwned False
+                                    pure (Right (ResumeTaskResponse tid aid Queued))
+                                  Right (Left (RunnerAdoptionStopped _)) -> do
+                                    releaseSlot
+                                    pure (Left (status409, "resume_launch_unknown", "resume adoption outcome is unknown"))
+                                  Right (Left _) -> do
+                                    cleanup
+                                    pure (Left (status500, "internal_error", "internal server error"))
 
 isDefiniteClaimCode :: String -> Bool
 isDefiniteClaimCode code = code `elem`
@@ -688,6 +970,13 @@ isDefiniteClaimCode code = code `elem`
   , "not_ready"
   ]
 
+nspawnPromptFits :: TaskId -> AttemptId -> Integer -> Text -> Bool
+nspawnPromptFits tid aid generation prompt =
+    case encodeContainerRequest (StartResume tid aid generation prompt) of
+      Left _ -> False
+      Right value -> BL.length (encode value) <= 65536
+
+
 helperError :: String -> (Status, Text)
 helperError code
   | not (null code) && length code <= 64 && all valid code = (status409, T.pack code)
@@ -695,8 +984,13 @@ helperError code
   where
     valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 
-resumeSpec :: Task -> FilePath -> TaskSpec
-resumeSpec task sessionFile = (taskSpec task) { taskPrompt = resumePromptText, taskSessionFile = Just sessionFile }
+followUpSpec :: Task -> FilePath -> Text -> Maybe Text -> TaskSpec
+followUpSpec task sessionFile prompt model =
+  (taskSpec task)
+    { taskPrompt = prompt
+    , taskSessionFile = Just sessionFile
+    , taskModel = maybe (taskModel (taskSpec task)) Just model
+    }
 
 resumeWorkspace :: AppEnv -> Task -> FilePath
 resumeWorkspace env task =
@@ -735,9 +1029,9 @@ resumeSessionFile env tid cwd =
         && piSessionHeaderId header == taskIdText tid
         && piSessionHeaderCwd header == expectedCwd
 
-applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> AttemptId -> IO (Either StoreError ())
-applyResumeTransition env now tid predecessor aid =
-  let transition store = (, tid) <$> resumeTaskExpectedPending now tid predecessor aid store
+applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> AttemptId -> Text -> IO (Either StoreError ())
+applyResumeTransition env now tid predecessor aid prompt =
+  let transition store = (, tid) <$> resumeTaskExpectedPendingWithPrompt now tid predecessor prompt aid store
    in case envPersistence env of
         Nothing -> atomically $ do
           store <- readTVar (envStore env)

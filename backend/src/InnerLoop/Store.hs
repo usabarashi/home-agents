@@ -16,8 +16,11 @@ module InnerLoop.Store
   , applyTaskEvent
   , applyTaskEventForAttempt
   , resumeTask
+  , resumeTaskWithPrompt
   , resumeTaskExpected
+  , resumeTaskExpectedWithPrompt
   , resumeTaskExpectedPending
+  , resumeTaskExpectedPendingWithPrompt
   , resumeLaunchStep
   , cancelQueuedTask
   , setAttemptStep
@@ -238,21 +241,32 @@ eventReason event = case event of
   _ -> Nothing
 
 resumeTask :: UTCTime -> TaskId -> AttemptId -> Store -> Either StoreError Store
-resumeTask now tid newAttemptId = resumeTaskFrom now tid Nothing newAttemptId
+resumeTask now tid newAttemptId = resumeTaskFrom now tid Nothing Nothing newAttemptId
+
+resumeTaskWithPrompt :: UTCTime -> TaskId -> Text -> AttemptId -> Store -> Either StoreError Store
+resumeTaskWithPrompt now tid prompt newAttemptId = resumeTaskFrom now tid Nothing (Just prompt) newAttemptId
 
 resumeTaskExpected :: UTCTime -> TaskId -> AttemptId -> AttemptId -> Store -> Either StoreError Store
-resumeTaskExpected now tid expectedAttemptId newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) newAttemptId
+resumeTaskExpected now tid expectedAttemptId newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) Nothing newAttemptId
+
+resumeTaskExpectedWithPrompt :: UTCTime -> TaskId -> AttemptId -> Text -> AttemptId -> Store -> Either StoreError Store
+resumeTaskExpectedWithPrompt now tid expectedAttemptId prompt newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) (Just prompt) newAttemptId
 
 resumeTaskExpectedPending :: UTCTime -> TaskId -> AttemptId -> AttemptId -> Store -> Either StoreError Store
 resumeTaskExpectedPending now tid expectedAttemptId newAttemptId store = do
   resumed <- resumeTaskExpected now tid expectedAttemptId newAttemptId store
   setAttemptStep now tid (Just resumeLaunchStep) resumed
 
+resumeTaskExpectedPendingWithPrompt :: UTCTime -> TaskId -> AttemptId -> Text -> AttemptId -> Store -> Either StoreError Store
+resumeTaskExpectedPendingWithPrompt now tid expectedAttemptId prompt newAttemptId store = do
+  resumed <- resumeTaskExpectedWithPrompt now tid expectedAttemptId prompt newAttemptId store
+  setAttemptStep now tid (Just resumeLaunchStep) resumed
+
 resumeLaunchStep :: Text
 resumeLaunchStep = "resume_launch"
 
-resumeTaskFrom :: UTCTime -> TaskId -> Maybe AttemptId -> AttemptId -> Store -> Either StoreError Store
-resumeTaskFrom now tid expectedAttemptId newAttemptId store = do
+resumeTaskFrom :: UTCTime -> TaskId -> Maybe AttemptId -> Maybe Text -> AttemptId -> Store -> Either StoreError Store
+resumeTaskFrom now tid expectedAttemptId prompt newAttemptId store = do
   task <- getTask tid store
   let current = currentAttempt task
   case expectedAttemptId of
@@ -266,6 +280,7 @@ resumeTaskFrom now tid expectedAttemptId newAttemptId store = do
                   { attemptId = newAttemptId
                   , attemptState = Queued
                   , attemptStep = Nothing
+                  , attemptPrompt = prompt
                   , attemptCreatedAt = now
                   , attemptUpdatedAt = now
                   , attemptStartedAt = Nothing

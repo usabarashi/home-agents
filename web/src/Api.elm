@@ -13,6 +13,11 @@ module Api exposing
     , SessionInfo
     , SessionSummary
     , SessionsPage
+    , WorkspaceEntry
+    , WorkspaceEntryKind(..)
+    , WorkspaceFile
+    , WorkspaceListing
+    , SaveFile
     , cancelTask
     , cancelUrl
     , currentAttempt
@@ -22,23 +27,37 @@ module Api exposing
     , decodeResumeTask
     , decodeSessionDetail
     , decodeSessionsPage
+    , decodeWorkspaceListing
+    , decodeWorkspaceFile
     , encodeTaskRequest
     , errorForStatus
     , errorMessage
     , fetchLogs
     , fetchSession
     , fetchSessions
+    , fetchWorkspace
+    , fetchWorkspaceFile
     , handleCancelResponse
     , handleLogsResponse
     , handleResumeResponse
+    , handleInstructionResponse
     , handleResponse
     , handleStartTaskResponse
     , handleSessionsResponse
+    , handleWorkspaceResponse
+    , handleWorkspaceFileResponse
+    , handleSaveFileResponse
+    , instructionUrl
     , logsUrl
     , sessionsUrl
     , isValidTaskId
     , resumeTask
     , resumeUrl
+    , saveWorkspaceFile
+    , workspaceFilesUrl
+    , workspaceFileSaveUrl
+    , workspaceFileUrl
+    , sendInstruction
     , startTask
     )
 
@@ -67,6 +86,7 @@ type alias Attempt =
     { attemptId : String
     , state : String
     , step : Maybe String
+    , prompt : Maybe String
     , startedAt : Maybe String
     , finishedAt : Maybe String
     }
@@ -133,6 +153,44 @@ type alias Resources =
     }
 
 
+type WorkspaceEntryKind
+    = WorkspaceFileEntry
+    | WorkspaceDirectoryEntry
+
+
+type alias WorkspaceEntry =
+    { name : String
+    , path : String
+    , kind : WorkspaceEntryKind
+    , size : Maybe Int
+    }
+
+
+type alias WorkspaceListing =
+    { entries : List WorkspaceEntry
+    }
+
+
+type alias WorkspaceFile =
+    { path : String
+    , content : String
+    , size : Int
+    }
+
+
+type alias SaveFile =
+    { path : String
+    , size : Int
+    }
+
+
+type alias SaveFileRequest =
+    { path : String
+    , content : String
+    , expectedContent : String
+    }
+
+
 type alias TaskRequest =
     { prompt : String
     , repository : Maybe String
@@ -151,13 +209,22 @@ type Error
     | InvalidTaskId
     | TaskNotCancellable
     | TaskNotResumable
+    | ResumeOutcomeUnknown
     | ResumeUnavailable
     | InvalidTaskRequest
+    | InstructionRejected String
+    | ModelOverrideUnavailable
     | BackendError Int
     | BackendUnavailable
     | InvalidResponse
     | CursorExpired
     | LogCursorExpired
+    | WorkspaceNotEditable
+    | FileConflict
+    | FileTooLarge
+    | ListingTooLarge
+    | FileNotText
+    | WorkspaceUnavailable
 
 
 fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
@@ -200,7 +267,7 @@ fetchLogs taskId since toMsg =
 logsUrl : String -> Maybe String -> String
 logsUrl taskId since =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "logs" ] <|
-        Url.Builder.int "limit" 100
+        Url.Builder.int "limit" 1000
             :: (case since of
                     Nothing ->
                         []
@@ -236,6 +303,82 @@ resumeTask taskId toMsg =
 resumeUrl : String -> String
 resumeUrl taskId =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "resume" ] []
+
+
+sendInstruction : String -> String -> Maybe String -> (Result Error ResumeTask -> msg) -> Cmd msg
+sendInstruction taskId prompt model toMsg =
+    Http.post
+        { url = instructionUrl taskId
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    (( "prompt", Encode.string prompt )
+                        :: optionalField "model" model
+                    )
+                )
+        , expect = Http.expectStringResponse toMsg handleInstructionResponse
+        }
+
+
+instructionUrl : String -> String
+instructionUrl taskId =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "messages" ] []
+
+
+fetchWorkspace : String -> String -> (Result Error WorkspaceListing -> msg) -> Cmd msg
+fetchWorkspace taskId path toMsg =
+    Http.get
+        { url = workspaceFilesUrl taskId path
+        , expect = Http.expectStringResponse toMsg handleWorkspaceResponse
+        }
+
+
+fetchWorkspaceFile : String -> String -> (Result Error WorkspaceFile -> msg) -> Cmd msg
+fetchWorkspaceFile taskId path toMsg =
+    Http.get
+        { url = workspaceFileUrl taskId path
+        , expect = Http.expectStringResponse toMsg handleWorkspaceFileResponse
+        }
+
+
+saveWorkspaceFile : String -> SaveFileRequest -> (Result Error SaveFile -> msg) -> Cmd msg
+saveWorkspaceFile taskId request toMsg =
+    Http.request
+        { method = "PUT"
+        , headers = []
+        , url = workspaceFileSaveUrl taskId
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    [ ( "path", Encode.string request.path )
+                    , ( "content", Encode.string request.content )
+                    , ( "expected_content", Encode.string request.expectedContent )
+                    ]
+                )
+        , expect = Http.expectStringResponse toMsg handleSaveFileResponse
+        , timeout = Just 30000
+        , tracker = Nothing
+        }
+
+
+workspaceFilesUrl : String -> String -> String
+workspaceFilesUrl taskId path =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "files" ] <|
+        if path == "" then
+            []
+
+        else
+            [ Url.Builder.string "path" path ]
+
+
+workspaceFileUrl : String -> String -> String
+workspaceFileUrl taskId path =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "file" ] [ Url.Builder.string "path" path ]
+
+
+workspaceFileSaveUrl : String -> String
+workspaceFileSaveUrl taskId =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "file" ] []
 
 
 startTask : TaskRequest -> (Result Error AcceptedTask -> msg) -> Cmd msg
@@ -314,8 +457,106 @@ handleCancelResponse =
 
 
 handleResumeResponse : Http.Response String -> Result Error ResumeTask
-handleResumeResponse =
-    responseResult errorForResumeStatus decodeResumeTask
+handleResumeResponse response =
+    case response of
+        Http.BadUrl_ _ ->
+            Err InvalidResponse
+
+        Http.Timeout_ ->
+            Err BackendUnavailable
+
+        Http.NetworkError_ ->
+            Err BackendUnavailable
+
+        Http.BadStatus_ metadata body ->
+            Err (resumeErrorForStatus metadata.statusCode body)
+
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString decodeResumeTask body
+                |> Result.mapError (always InvalidResponse)
+
+
+resumeErrorForStatus : Int -> String -> Error
+resumeErrorForStatus status body =
+    let
+        code =
+            errorFieldFromBody "code" body
+    in
+    if status == 409 && isUnknownResumeCode code then
+        ResumeOutcomeUnknown
+
+    else
+        errorForResumeStatus status
+
+
+isUnknownResumeCode : String -> Bool
+isUnknownResumeCode code =
+    code == "resume_claim_unknown" || code == "resume_launch_unknown"
+
+
+handleInstructionResponse : Http.Response String -> Result Error ResumeTask
+handleInstructionResponse response =
+    case response of
+        Http.BadUrl_ _ ->
+            Err InvalidResponse
+
+        Http.Timeout_ ->
+            Err BackendUnavailable
+
+        Http.NetworkError_ ->
+            Err BackendUnavailable
+
+        Http.BadStatus_ metadata body ->
+            Err (instructionErrorForStatus metadata.statusCode body)
+
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString decodeResumeTask body
+                |> Result.mapError (always InvalidResponse)
+
+
+instructionErrorForStatus : Int -> String -> Error
+instructionErrorForStatus status body =
+    let
+        code =
+            errorFieldFromBody "code" body
+
+        detail =
+            errorFieldFromBody "message" body
+    in
+    if status == 409 && isUnknownResumeCode code then
+        ResumeOutcomeUnknown
+
+    else if status == 409 && code == "model_override_unavailable" then
+        ModelOverrideUnavailable
+
+    else if status == 400 && code == "invalid_request" then
+        InstructionRejected
+            (if String.isEmpty detail then
+                "The instruction was rejected."
+
+             else
+                "The instruction was rejected: " ++ detail
+            )
+
+    else if status == 400 && code == "prompt_too_large" then
+        InstructionRejected
+            (if String.isEmpty detail then
+                "The instruction is too large for this runner."
+
+             else
+                "The instruction was rejected: " ++ detail
+            )
+
+    else
+        errorForResumeStatus status
+
+
+errorFieldFromBody : String -> String -> String
+errorFieldFromBody field body =
+    Decode.decodeString
+        (Decode.field "error" (Decode.field field Decode.string))
+        body
+        |> Result.withDefault ""
 
 
 handleSessionsResponse : Http.Response String -> Result Error SessionsPage
@@ -326,6 +567,73 @@ handleSessionsResponse =
 handleLogsResponse : Http.Response String -> Result Error LogsPage
 handleLogsResponse =
     responseResult errorForLogsStatus decodeLogsPage
+
+
+handleWorkspaceResponse : Http.Response String -> Result Error WorkspaceListing
+handleWorkspaceResponse response =
+    workspaceResponse decodeWorkspaceListing response
+
+
+handleWorkspaceFileResponse : Http.Response String -> Result Error WorkspaceFile
+handleWorkspaceFileResponse response =
+    workspaceResponse decodeWorkspaceFile response
+
+
+handleSaveFileResponse : Http.Response String -> Result Error SaveFile
+handleSaveFileResponse response =
+    workspaceResponse decodeSaveFile response
+
+
+workspaceResponse : Decoder a -> Http.Response String -> Result Error a
+workspaceResponse decoder response =
+    case response of
+        Http.BadUrl_ _ ->
+            Err InvalidResponse
+
+        Http.Timeout_ ->
+            Err BackendUnavailable
+
+        Http.NetworkError_ ->
+            Err BackendUnavailable
+
+        Http.BadStatus_ metadata body ->
+            Err (workspaceErrorForStatus metadata.statusCode body)
+
+        Http.GoodStatus_ _ body ->
+            Decode.decodeString decoder body
+                |> Result.mapError (always InvalidResponse)
+
+
+workspaceErrorForStatus : Int -> String -> Error
+workspaceErrorForStatus status body =
+    let
+        code =
+            Decode.decodeString (Decode.field "error" (Decode.field "code" Decode.string)) body
+                |> Result.withDefault ""
+    in
+    if status == 409 && code == "file_conflict" then
+        FileConflict
+
+    else if status == 409 then
+        WorkspaceNotEditable
+
+    else if status == 413 && code == "listing_too_large" then
+        ListingTooLarge
+
+    else if status == 413 then
+        FileTooLarge
+
+    else if status == 400 && (code == "file_not_text" || code == "file_not_regular") then
+        FileNotText
+
+    else if status == 404 then
+        WorkspaceUnavailable
+
+    else if status == 502 || status == 503 then
+        BackendUnavailable
+
+    else
+        BackendError status
 
 
 responseResult : (Int -> Error) -> Decoder a -> Http.Response String -> Result Error a
@@ -478,12 +786,60 @@ decodeClient =
     Decode.map Client (Decode.field "label" Decode.string)
 
 
+decodeWorkspaceListing : Decoder WorkspaceListing
+decodeWorkspaceListing =
+    Decode.map WorkspaceListing
+        (Decode.field "entries" (Decode.list decodeWorkspaceEntry))
+
+
+decodeWorkspaceEntry : Decoder WorkspaceEntry
+decodeWorkspaceEntry =
+    Decode.map4 WorkspaceEntry
+        (Decode.field "name" Decode.string)
+        (Decode.field "path" Decode.string)
+        (Decode.field "kind" decodeWorkspaceEntryKind)
+        (Decode.maybe (Decode.field "size" Decode.int))
+
+
+decodeWorkspaceEntryKind : Decoder WorkspaceEntryKind
+decodeWorkspaceEntryKind =
+    Decode.string
+        |> Decode.andThen
+            (\kind ->
+                case kind of
+                    "file" ->
+                        Decode.succeed WorkspaceFileEntry
+
+                    "directory" ->
+                        Decode.succeed WorkspaceDirectoryEntry
+
+                    _ ->
+                        Decode.fail "unknown workspace entry kind"
+            )
+
+
+decodeWorkspaceFile : Decoder WorkspaceFile
+decodeWorkspaceFile =
+    Decode.map3 WorkspaceFile
+        (Decode.field "path" Decode.string)
+        (Decode.field "content" Decode.string)
+        (Decode.field "size" Decode.int)
+
+
+decodeSaveFile : Decoder SaveFile
+decodeSaveFile =
+    Decode.map2 SaveFile
+        (Decode.field "path" Decode.string)
+        (Decode.field "size" Decode.int)
+
+
 decodeAttempt : Decoder Attempt
 decodeAttempt =
-    Decode.map5 Attempt
+    Decode.map6 Attempt
         (Decode.field "attempt_id" Decode.string)
         (Decode.field "state" Decode.string)
         (Decode.maybe (Decode.field "step" Decode.string))
+        (Decode.maybe (Decode.field "prompt" Decode.string))
         (Decode.maybe (Decode.field "started_at" Decode.string))
         (Decode.maybe (Decode.field "finished_at" Decode.string))
 
@@ -554,11 +910,20 @@ errorMessage error =
         TaskNotResumable ->
             "The task cannot be resumed. Refresh the task or check its workspace and session."
 
+        ResumeOutcomeUnknown ->
+            "The follow-up or resume outcome is unknown. Refresh the task before trying again."
+
         ResumeUnavailable ->
             "The current runner does not support resume."
 
         InvalidTaskRequest ->
             "The task request was rejected. Check the prompt, repository, model, and resources."
+
+        InstructionRejected detail ->
+            detail
+
+        ModelOverrideUnavailable ->
+            "This runner does not support model overrides. Select the default model and try again."
 
         BackendError status ->
             "The API returned HTTP " ++ String.fromInt status ++ "."
@@ -574,3 +939,21 @@ errorMessage error =
 
         LogCursorExpired ->
             "The log cursor is no longer valid. Reload the logs."
+
+        WorkspaceNotEditable ->
+            "This task workspace cannot be edited. Only finished repository tasks are editable."
+
+        FileConflict ->
+            "The file changed since it was loaded. Reload it before saving."
+
+        FileTooLarge ->
+            "The file is too large to edit here."
+
+        ListingTooLarge ->
+            "The directory has too many entries to display."
+
+        FileNotText ->
+            "Only regular UTF-8 text files can be edited."
+
+        WorkspaceUnavailable ->
+            "The workspace or file is unavailable."

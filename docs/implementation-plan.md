@@ -299,7 +299,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 1. Generate Elm types and decoders from the API type with `servant-elm`. Avoid duplicate definitions.
 2. Screen 1: task list and creation (repository, prompt, model, resources).
 3. Screen 2: task detail (state, step, logs, changed files, cancel, additional instructions).
-   - The additional-instruction API is undefined in ADR-0002. If the API is unconfirmed, M6 may show the control disabled or hidden with an explicit note; it must not claim the instruction was sent. A working submission requires the API to be defined first.
+   - ADR-0028 defines a terminal-task follow-up through `POST /v1/tasks/{task_id}/messages`. The web UI must not claim to steer a running attempt.
    - Log updates use SSE as a proposal. If another mechanism is chosen, record the reason in an ADR.
 4. Screen 3: session history and resume.
 5. Serve on a private/LAN path, or define a restricted API route before placing the UI behind public ingress. Do not expose the raw HTTP API through ingress.
@@ -428,7 +428,7 @@ inner-loop/
 | G2 | Before M3 | Public-ingress OAuth compatibility and whether a Bearer fallback is acceptable | Integration result + user | Do not productionize the fallback |
 | G3 | Before M4 | Egress-control implementation and HTTPS credential injection | Infrastructure owner | Record requirements in ADR-0008; do not implement the product here |
 | G4 | Before M5 | Metadata store (SQLite / Firestore), log store (Cloud Logging / GCS), retention | User | Implement behind a replaceable interface |
-| G5 | Before M6 | Whether an additional-instruction API / MCP tool exists | User | If the UI goes first, state it clearly |
+| G5 | Before M6 | Whether an additional-instruction API / MCP tool exists | User | ADR-0028 accepts the HTTP follow-up path; MCP exposure remains unconfirmed |
 | G6 | Before M7 | pi-optchat adoption | User | Keep evaluation results as a proposal |
 
 ### 6.2 Undecided items (from brief section 8.2)
@@ -446,7 +446,7 @@ inner-loop/
 | Container launch method | Undecided | M2 spike. ADR-0006 |
 | `privateNetwork` and egress path | Proposal | M2 / M4. ADR-0006 / 0008 |
 | HTTP / MCP schemas, errors, client attribution | Draft proposed | ADR-0002 (Proposed). Field names and error model are not confirmed |
-| Web UI additional-instruction API | Undefined | Proposal in ADR-0002. G5 |
+| Web UI additional-instruction API | Accepted for terminal tasks | ADR-0028. MCP exposure remains unconfirmed |
 | SSE for log streaming | Proposal | M6. Alternatives allowed with an ADR reason |
 | Metadata store | Undecided | M5. ADR-0009 |
 | Log store, retention, snapshot conditions | Undecided | M5. ADR-0009 |
