@@ -37,7 +37,7 @@ import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
-import Control.Exception (IOException, SomeException, finally, mask, onException, try)
+import Control.Exception (IOException, SomeException, bracket, finally, mask, onException, try)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -49,6 +49,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import InnerLoop.Container (ContainerRequest (..), encodeContainerRequest)
 import InnerLoop.Container.Resume (ClaimPhase)
 import InnerLoop.Persistence
 import InnerLoop.PiSession
@@ -63,6 +64,9 @@ import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status40
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, responseLBS, setRequestBodyChunks)
 import Servant
 import System.FilePath ((</>), takeExtension)
+import System.Posix.Files (getFdStatus, isDirectory)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
+import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
 import Text.Read (readMaybe)
 
@@ -484,7 +488,26 @@ withTaskWorkspaceLock env tid action = mask $ \restore -> do
   restore (withMVar lock (\_ -> action))
 
 
-withEditableWorkspace :: AppEnv -> TaskId -> (FilePath -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
+withTaskRoot :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
+withTaskRoot env tid action = do
+  let root = envWorkspaceRoot env
+  openedRoot <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+  case openedRoot of
+    Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
+    Right rootFd ->
+      bracket (pure rootFd) closeFd $ \fd -> do
+        openedTask <- try (openFdAt (Just fd) (T.unpack (taskIdText tid)) ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+        case openedTask of
+          Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
+          Right taskFd ->
+            bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
+              status <- getFdStatus taskDirectoryFd
+              if isDirectory status
+                then action taskDirectoryFd
+                else pure (Left (status404, "workspace_missing", "task workspace is missing"))
+
+
+withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
 withEditableWorkspace env tid action =
   withTaskWorkspaceLock env tid $ do
     store <- readTVarIO (envStore env)
@@ -494,18 +517,15 @@ withEditableWorkspace env tid action =
       Right task -> case taskRepository (taskSpec task) of
         Nothing -> pure (Left (status409, "workspace_not_editable", "the shared workspace is not editable"))
         Just _ ->
-          if not (isTerminal (attemptState (currentAttempt task)))
-            then pure (Left (status409, "task_not_editable", "task must finish before its workspace can be edited"))
-            else do
-              live <- runnerHasLiveTask (envRunner env) tid
-              if live
-                then pure (Left (status409, "task_not_editable", "task still has a live runner"))
-                else do
-                  let cwd = envWorkspaceRoot env </> T.unpack (taskIdText tid)
-                  exists <- doesDirectoryExist cwd
-                  if exists
-                    then action cwd
-                    else pure (Left (status404, "workspace_missing", "task workspace is missing"))
+          if attemptState (currentAttempt task) == Interrupted
+            then pure (Left (status409, "task_not_editable", "interrupted task requires verified cleanup before its workspace can be edited"))
+            else if not (isTerminal (attemptState (currentAttempt task)))
+              then pure (Left (status409, "task_not_editable", "task must finish before its workspace can be edited"))
+              else do
+                live <- runnerHasLiveTask (envRunner env) tid
+                if live
+                  then pure (Left (status409, "task_not_editable", "task still has a live runner"))
+                  else withTaskRoot env tid action
 
 
 workspaceFailure :: WorkspaceError -> (Status, Text, Text)
@@ -514,6 +534,7 @@ workspaceFailure err = case err of
   WorkspaceMissing -> (status404, "file_not_found", "file not found")
   WorkspaceNotRegular -> (status400, "file_not_regular", "only regular single-link files are editable")
   WorkspaceTooLarge -> (status413, "file_too_large", "file is too large")
+  WorkspaceListingTooLarge -> (status413, "listing_too_large", "directory has too many entries")
   WorkspaceNotText -> (status400, "file_not_text", "file is not valid UTF-8 text")
   WorkspaceConflict -> (status409, "file_conflict", "file changed since it was loaded")
   WorkspaceIO _ -> (status500, "internal_error", "workspace operation failed")
@@ -712,7 +733,7 @@ filesHandler :: AppEnv -> Text -> Maybe Text -> Handler WorkspaceListing
 filesHandler env rawTaskId rawPath = do
   tid <- parseTaskId rawTaskId
   result <- liftIO $ withEditableWorkspace env tid $ \root ->
-    fmap (either (Left . workspaceFailure) (Right . WorkspaceListing)) (listWorkspace root (maybe "" id rawPath))
+    fmap (either (Left . workspaceFailure) (Right . WorkspaceListing)) (listWorkspaceFd root (maybe "" id rawPath))
   case result of
     Left (status, code, message) -> throwApiError status code message
     Right listing -> pure listing
@@ -724,7 +745,7 @@ fileHandler env rawTaskId rawPath = do
     Nothing -> throwApiError status400 "invalid_path" "path is required"
     Just path -> do
       result <- liftIO $ withEditableWorkspace env tid $ \root ->
-        fmap (either (Left . workspaceFailure) (Right . fileResponse)) (readWorkspaceFile root path)
+        fmap (either (Left . workspaceFailure) (Right . fileResponse)) (readWorkspaceFileFd root path)
       case result of
         Left (status, code, message) -> throwApiError status code message
         Right response -> pure response
@@ -739,7 +760,7 @@ saveFileHandler env rawTaskId request = do
   result <- liftIO $ withEditableWorkspace env tid $ \root ->
     fmap
       (either (Left . workspaceFailure) (Right . saveResponse))
-      (saveWorkspaceFile root (saveFilePath request) (saveFileExpectedContent request) (saveFileContent request))
+      (saveWorkspaceFileFd root (saveFilePath request) (saveFileExpectedContent request) (saveFileContent request))
   case result of
     Left (status, code, message) -> throwApiError status code message
     Right response -> pure response
@@ -765,6 +786,14 @@ resumePrepared env tid aid client now prompt model =
 
 resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
 resumePreparedUnlocked env tid aid client now prompt model = do
+  if helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid prompt)
+    then pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
+    else do
+      resumePreparedWithPrompt env tid aid client now prompt model
+
+
+resumePreparedWithPrompt :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedWithPrompt env tid aid client now prompt model = do
   store <- readTVarIO (envStore env)
   case getTask tid store of
     Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
@@ -905,6 +934,13 @@ isDefiniteClaimCode code = code `elem`
   , "invalid_task_id"
   , "not_ready"
   ]
+
+nspawnPromptFits :: TaskId -> AttemptId -> Text -> Bool
+nspawnPromptFits tid aid prompt =
+    case encodeContainerRequest (StartResume tid aid 9223372036854775807 prompt) of
+      Left _ -> False
+      Right value -> BL.length (encode value) <= 65536
+
 
 helperError :: String -> (Status, Text)
 helperError code

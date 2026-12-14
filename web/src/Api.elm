@@ -54,6 +54,7 @@ module Api exposing
     , resumeUrl
     , saveWorkspaceFile
     , workspaceFilesUrl
+    , workspaceFileSaveUrl
     , workspaceFileUrl
     , sendInstruction
     , startTask
@@ -340,7 +341,7 @@ saveWorkspaceFile taskId request toMsg =
     Http.request
         { method = "PUT"
         , headers = []
-        , url = workspaceFileUrl taskId request.path
+        , url = workspaceFileSaveUrl taskId
         , body =
             Http.jsonBody
                 (Encode.object
@@ -368,6 +369,11 @@ workspaceFilesUrl taskId path =
 workspaceFileUrl : String -> String -> String
 workspaceFileUrl taskId path =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "file" ] [ Url.Builder.string "path" path ]
+
+
+workspaceFileSaveUrl : String -> String
+workspaceFileSaveUrl taskId =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "file" ] []
 
 
 startTask : TaskRequest -> (Result Error AcceptedTask -> msg) -> Cmd msg

@@ -36,7 +36,7 @@ import InnerLoop.Types
 import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status413, status500, status501, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createNamedPipe, setFileMode)
@@ -324,6 +324,21 @@ spec = describe "HTTP API" $ do
     simpleStatus sent `shouldBe` conflict409
     errorBody <- decodeBody sent
     errorCode errorBody `shouldBe` "model_override_unavailable"
+
+
+  it "rejects an nspawn follow-up that exceeds the helper line limit before appending an attempt" $ withNspawnResumeApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    let tooLarge = T.replicate 70000 "x"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= tooLarge])
+    simpleStatus sent `shouldBe` badRequest400
+    errorBody <- decodeBody sent
+    errorCode errorBody `shouldBe` "prompt_too_large"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 1
 
   it "rejects an empty additional instruction" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
@@ -784,6 +799,37 @@ spec = describe "HTTP API" $ do
       Right task -> do
         attemptPrompt (currentAttempt task) `shouldBe` Just "continue from the human edit"
         length (NE.toList (taskAttempts task)) `shouldBe` 2
+
+
+  it "rejects editing an interrupted task workspace" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-interrupted")
+    seedTerminalTask env tid (Just "demo")
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        let interrupted = (currentAttempt task) { attemptState = Interrupted }
+            updated = task { taskAttempts = NE.fromList [interrupted] }
+        atomically $ modifyTVar' (envStore env) (publishTask updated)
+    response <- getPathQuery env "/v1/tasks/task-interrupted/files" []
+    simpleStatus response `shouldBe` conflict409
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "task_not_editable"
+
+  it "rejects a task workspace whose directory was replaced with a symlink" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-symlink")
+        workspace = envWorkspaceRoot env </> "task-symlink"
+        target = envWorkspaceRoot env </> "other-workspace"
+    seedTerminalTask env tid (Just "demo")
+    createDirectoryIfMissing True target
+    writeFile (target </> "note.txt") "outside"
+    createDirectoryIfMissing True workspace
+    removeDirectory workspace
+    createDirectoryLink target workspace
+    response <- getPathQuery env "/v1/tasks/task-symlink/files" []
+    simpleStatus response `shouldBe` notFound404
+    errorBody <- decodeBody response
+    errorCode errorBody `shouldBe` "workspace_missing"
 
   it "rejects editing the shared workspace and a running task" $ withApi $ \env -> do
     let sharedId = either (error . show) id (mkTaskId "task-shared")

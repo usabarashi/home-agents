@@ -644,7 +644,7 @@ suite =
                             Main.update (Main.GotInstruction pending.instructionRequest "task-example" (Ok resumeAcknowledgement)) pending
                     in
                     Expect.equal (Main.InstructionRequested "attempt-three") accepted.instructionStatus
-            , test "ignores an instruction response after switching tasks" <|
+            , test "blocks task switching while an instruction is pending" <|
                 \_ ->
                     let
                         base =
@@ -655,13 +655,11 @@ suite =
 
                         ( switched, _ ) =
                             Main.update (Main.SelectSession "task-other") pending
-
-                        ( late, _ ) =
-                            Main.update (Main.GotInstruction pending.instructionRequest "task-example" (Ok resumeAcknowledgement)) switched
                     in
                     Expect.all
-                        [ \_ -> Expect.equal Main.InstructionIdle late.instructionStatus
-                        , \_ -> Expect.equal Nothing late.instructionTaskId
+                        [ \_ -> Expect.equal (Main.InstructionPending "attempt-two") switched.instructionStatus
+                        , \_ -> Expect.equal (Just "task-example") switched.instructionTaskId
+                        , \_ -> Expect.equal "next" switched.instructionDraft
                         ]
                         ()
             ]
@@ -731,6 +729,94 @@ suite =
                         ]
                         ()
 
+            , test "preserves a dirty draft when the attempt changes" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        dirty =
+                            { base
+                                | refreshRequest = 1
+                                , workspaceStatus = Main.WorkspaceReady
+                                , workspaceEntries = []
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "draft"
+                                , fileBaseline = "original"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        ( refreshed, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok resumedThree)) dirty
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "draft" refreshed.fileContent
+                        , \_ -> Expect.equal "original" refreshed.fileBaseline
+                        , \_ -> Expect.equal (Just "README.md") refreshed.selectedFilePath
+                        , \_ -> Expect.equal Main.FileIdle refreshed.fileStatus
+                        , \_ -> Expect.equal Main.WorkspaceIdle refreshed.workspaceStatus
+                        ]
+                        ()
+            , test "does not dismiss a pending instruction as unknown" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        pending =
+                            { base
+                                | instructionStatus = Main.InstructionPending "attempt-two"
+                                , instructionTaskId = Just "task-example"
+                            }
+
+                        ( dismissed, _ ) =
+                            Main.update Main.DismissInstructionUnknown pending
+                    in
+                    Expect.equal (Main.InstructionPending "attempt-two") dismissed.instructionStatus
+
+            , test "does not clear a saving state when a workspace listing arrives" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        saving =
+                            { base
+                                | workspaceRequest = 0
+                                , workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceLoading
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                                , fileStatus = Main.FileSaving "next"
+                            }
+
+                        ( updated, _ ) =
+                            Main.update (Main.GotWorkspace 0 "task-example" (Ok { entries = [] })) saving
+                    in
+                    Expect.equal (Main.FileSaving "next") updated.fileStatus
+            , test "lets the operator dismiss an unknown instruction outcome" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        unknown =
+                            { base
+                                | instructionDraft = "next"
+                                , instructionTaskId = Just "task-example"
+                                , instructionStatus = Main.InstructionUnknown "attempt-two"
+                            }
+
+                        ( dismissed, _ ) =
+                            Main.update Main.DismissInstructionUnknown unknown
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.InstructionIdle dismissed.instructionStatus
+                        , \_ -> Expect.equal "next" dismissed.instructionDraft
+                        ]
+                        ()
+
             , test "tracks save state without clearing later edits" <|
                 \_ ->
                     let
@@ -790,7 +876,7 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal "next" failed.fileContent
-                        , \_ -> Expect.equal (Main.FileFailed Api.FileConflict) failed.fileStatus
+                        , \_ -> Expect.equal (Main.FileSaveFailed Api.FileConflict) failed.fileStatus
                         ]
                         ()
             ]

@@ -9,8 +9,11 @@ module InnerLoop.Workspace
   , WorkspaceError (..)
   , maxWorkspaceFileBytes
   , listWorkspace
+  , listWorkspaceFd
   , readWorkspaceFile
+  , readWorkspaceFileFd
   , saveWorkspaceFile
+  , saveWorkspaceFileFd
   ) where
 
 import Control.Exception (IOException, bracket, mask, onException, try)
@@ -73,6 +76,7 @@ data WorkspaceError
   | WorkspaceMissing
   | WorkspaceNotRegular
   | WorkspaceTooLarge
+  | WorkspaceListingTooLarge
   | WorkspaceNotText
   | WorkspaceConflict
   | WorkspaceIO String
@@ -88,17 +92,20 @@ foreign import ccall unsafe "fsync"
   c_fsync :: CInt -> IO CInt
 
 foreign import ccall unsafe "inner_loop_list_dir"
-  c_list_dir :: CInt -> Ptr CSize -> CSize -> IO (Ptr CChar)
+  c_list_dir :: CInt -> Ptr CSize -> CSize -> Ptr CInt -> IO (Ptr CChar)
 
 foreign import ccall unsafe "inner_loop_free"
   c_list_dir_free :: Ptr CChar -> IO ()
 
 listWorkspace :: FilePath -> Text -> IO (Either WorkspaceError [WorkspaceEntry])
 listWorkspace root rawPath =
+  withRoot root $ \rootFd -> listWorkspaceFd rootFd rawPath
+
+listWorkspaceFd :: Fd -> Text -> IO (Either WorkspaceError [WorkspaceEntry])
+listWorkspaceFd rootFd rawPath =
   case validatePath rawPath of
     Left err -> pure (Left err)
-    Right components ->
-      withRoot root $ \rootFd -> do
+    Right components -> do
         walked <- openDirectory rootFd components
         case walked of
           Left err -> pure (Left err)
@@ -110,10 +117,13 @@ listWorkspace root rawPath =
 
 readWorkspaceFile :: FilePath -> Text -> IO (Either WorkspaceError WorkspaceFile)
 readWorkspaceFile root rawPath =
+  withRoot root $ \rootFd -> readWorkspaceFileFd rootFd rawPath
+
+readWorkspaceFileFd :: Fd -> Text -> IO (Either WorkspaceError WorkspaceFile)
+readWorkspaceFileFd rootFd rawPath =
   case validatePathAndFile rawPath of
     Left err -> pure (Left err)
-    Right pathComponents ->
-      withRoot root $ \rootFd -> do
+    Right pathComponents -> do
         opened <- openParent rootFd pathComponents
         case opened of
           Left err -> pure (Left err)
@@ -130,6 +140,10 @@ readWorkspaceFile root rawPath =
 
 saveWorkspaceFile :: FilePath -> Text -> Text -> Text -> IO (Either WorkspaceError WorkspaceFile)
 saveWorkspaceFile root rawPath expected content =
+  withRoot root $ \rootFd -> saveWorkspaceFileFd rootFd rawPath expected content
+
+saveWorkspaceFileFd :: Fd -> Text -> Text -> Text -> IO (Either WorkspaceError WorkspaceFile)
+saveWorkspaceFileFd rootFd rawPath expected content =
   case validatePath rawPath >>= \components -> validateFile components >> Right components of
     Left err -> pure (Left err)
     Right pathComponents -> do
@@ -140,16 +154,15 @@ saveWorkspaceFile root rawPath expected content =
         else
           if T.any (== '\NUL') content
             then pure (Left WorkspaceNotText)
-            else
-              withRoot root $ \rootFd -> do
-                opened <- openParent rootFd pathComponents
-                case opened of
-                  Left err -> pure (Left err)
-                  Right (parentFd, name) -> bracket (pure parentFd) closeFd $ \fd -> do
-                    result <- try (saveFileAt fd name rawPath expectedBytes bytes) :: IO (Either IOException (Either WorkspaceError WorkspaceFile))
-                    pure $ case result of
-                      Left exception -> Left (WorkspaceIO (show exception))
-                      Right value -> value
+            else do
+              opened <- openParent rootFd pathComponents
+              case opened of
+                Left err -> pure (Left err)
+                Right (parentFd, name) -> bracket (pure parentFd) closeFd $ \fd -> do
+                  result <- try (saveFileAt fd name rawPath expectedBytes bytes) :: IO (Either IOException (Either WorkspaceError WorkspaceFile))
+                  pure $ case result of
+                    Left exception -> Left (WorkspaceIO (show exception))
+                    Right value -> value
 
 validatePath :: Text -> Either WorkspaceError [FilePath]
 validatePath raw
@@ -307,16 +320,20 @@ tempFileName = do
 listEntries :: Fd -> [FilePath] -> IO (Either WorkspaceError [WorkspaceEntry])
 listEntries fd parentPath = do
   copied <- dup fd
-  namesResult <- alloca $ \lengthPtr -> do
-    pointer <- c_list_dir (fromIntegral copied) lengthPtr (fromIntegral (maxWorkspaceEntries + 1))
-    if pointer == nullPtr
-      then pure (Left (WorkspaceIO "cannot list workspace directory"))
-      else do
-        lengthValue <- peek lengthPtr
-        let releasePointer = c_list_dir_free pointer
-        bytes <- BS.packCStringLen (pointer, fromIntegral lengthValue) `onException` releasePointer
-        releasePointer
-        pure (Right (filter (not . BS.null) (BS.split 0 bytes)))
+  namesResult <- alloca $ \lengthPtr ->
+    alloca $ \overflowPtr -> do
+      pointer <- c_list_dir (fromIntegral copied) lengthPtr (fromIntegral (maxWorkspaceEntries + 1)) overflowPtr
+      if pointer == nullPtr
+        then pure (Left (WorkspaceIO "cannot list workspace directory"))
+        else do
+          lengthValue <- peek lengthPtr
+          overflowed <- peek overflowPtr
+          let releasePointer = c_list_dir_free pointer
+          bytes <- BS.packCStringLen (pointer, fromIntegral lengthValue) `onException` releasePointer
+          releasePointer
+          if overflowed /= 0
+            then pure (Left WorkspaceListingTooLarge)
+            else pure (Right (filter (not . BS.null) (BS.split 0 bytes)))
   case namesResult of
     Left err -> pure (Left err)
     Right rawNames -> do

@@ -9,7 +9,10 @@
  * its byte length. The caller owns the buffer. fdopendir/closedir close the
  * duplicated descriptor.
  */
-char *inner_loop_list_dir(int fd, size_t *out_len, size_t max_entries) {
+char *inner_loop_list_dir(int fd, size_t *out_len, size_t max_entries, int *overflow) {
+  if (overflow != NULL) {
+    *overflow = 0;
+  }
   DIR *dir = fdopendir(fd);
   if (dir == NULL) {
     close(fd);
@@ -32,6 +35,9 @@ char *inner_loop_list_dir(int fd, size_t *out_len, size_t max_entries) {
       continue;
     }
     if (count >= max_entries) {
+      if (overflow != NULL) {
+        *overflow = 1;
+      }
       break;
     }
     count++;

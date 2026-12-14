@@ -599,6 +599,7 @@ workspaceSuite =
                 Expect.all
                     [ \_ -> Expect.equal "/api/v1/tasks/task-one/files?path=src" (Api.workspaceFilesUrl "task-one" "src")
                     , \_ -> Expect.equal "/api/v1/tasks/task-one/file?path=README.md" (Api.workspaceFileUrl "task-one" "README.md")
+                    , \_ -> Expect.equal "/api/v1/tasks/task-one/file" (Api.workspaceFileSaveUrl "task-one")
                     ]
                     ()
         , test "decodes a directory listing" <|

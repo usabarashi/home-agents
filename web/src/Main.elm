@@ -89,7 +89,8 @@ type FileEditStatus
     | FileReady
     | FileSaving String
     | FileSaved
-    | FileFailed Api.Error
+    | FileLoadFailed Api.Error
+    | FileSaveFailed Api.Error
 
 
 type ChatEntry
@@ -235,6 +236,7 @@ type Msg
     | SelectDefaultModel
     | CloseModelMenu
     | DismissModelMenu
+    | DismissInstructionUnknown
     | SendInstruction
     | GotInstruction Int String (Result Api.Error Api.ResumeTask)
     | LoadWorkspace
@@ -347,7 +349,7 @@ applyRoute url model =
                     selectedTaskId model == Nothing
 
         mustProtect =
-            fileDirty model || model.createStatus == CreatePending
+            fileDirty model || model.createStatus == CreatePending || instructionInFlight model
     in
     if mustProtect && not sameTask then
         ( model, restoreUrl model )
@@ -486,25 +488,29 @@ taskPath taskId =
 
 openTask : Model -> String -> ( Model, Cmd Msg )
 openTask model taskId =
-    let
-        prepared =
-            { model
-                | input = taskId
-                , createOpen = False
-                , recentOpen = False
-                , lookupOpen = False
-            }
-    in
-    case model.navKey of
-        Just key ->
-            if selectedTaskId model == Just taskId then
-                ( model, Cmd.none )
+    if instructionInFlight model then
+        ( model, Cmd.none )
 
-            else
-                ( prepared, Nav.pushUrl key (taskPath taskId) )
+    else
+        let
+            prepared =
+                { model
+                    | input = taskId
+                    , createOpen = False
+                    , recentOpen = False
+                    , lookupOpen = False
+                }
+        in
+        case model.navKey of
+            Just key ->
+                if selectedTaskId model == Just taskId then
+                    ( model, Cmd.none )
 
-        Nothing ->
-            loadSession prepared taskId
+                else
+                    ( prepared, Nav.pushUrl key (taskPath taskId) )
+
+            Nothing ->
+                loadSession prepared taskId
 
 
 update : Msg -> Model -> ( Model, Cmd Msg )
@@ -540,7 +546,7 @@ update msg model =
             updateCreateField { model | createTimeout = value }
 
         OpenCreate ->
-            if model.createStatus == CreatePending || model.createOpen || fileDirty model then
+            if model.createStatus == CreatePending || model.createOpen || fileDirty model || instructionInFlight model then
                 ( model, Cmd.none )
 
             else
@@ -589,7 +595,7 @@ update msg model =
             ( model, Cmd.none )
 
         ShowRecentTasks ->
-            if model.createStatus == CreatePending || fileDirty model then
+            if model.createStatus == CreatePending || fileDirty model || instructionInFlight model then
                 ( model, Cmd.none )
 
             else
@@ -607,7 +613,7 @@ update msg model =
                 )
 
         CloseCreate ->
-            if model.createStatus == CreatePending then
+            if model.createStatus == CreatePending || instructionInFlight model then
                 ( model, Cmd.none )
 
             else
@@ -1118,24 +1124,19 @@ update msg model =
 
                                             else
                                                 detail
+                                        base =
+                                            { updatedModel
+                                                | status = Loaded updated
+                                                , sessions = syncSummary updated model.sessions
+                                            }
                                     in
                                     startRefresh
-                                        { updatedModel
-                                            | status = Loaded updated
-                                            , sessions = syncSummary updated model.sessions
-                                            , cancelStatus =
-                                                if attemptChanged then
-                                                    CancelIdle
+                                        (if attemptChanged then
+                                            resetAttemptScopedState base
 
-                                                else
-                                                    model.cancelStatus
-                                            , cancelRequest =
-                                                if attemptChanged then
-                                                    model.cancelRequest + 1
-
-                                                else
-                                                    model.cancelRequest
-                                        }
+                                         else
+                                            base
+                                        )
                                         taskId
 
                                 else
@@ -1193,6 +1194,19 @@ update msg model =
             , focusModelTrigger
             )
 
+        DismissInstructionUnknown ->
+            case model.instructionStatus of
+                InstructionUnknown _ ->
+                    ( { model
+                        | instructionStatus = InstructionIdle
+                        , instructionTaskId = Nothing
+                      }
+                    , Cmd.none
+                    )
+
+                _ ->
+                    ( model, Cmd.none )
+
         SendInstruction ->
             case model.status of
                 Loaded detail ->
@@ -1207,7 +1221,7 @@ update msg model =
                         resumable detail.session.state
                             && prompt /= ""
                             && String.length prompt <= 131072
-                            && not (instructionPending model taskId)
+                            && not (instructionBlocking model taskId)
                             && not (resumePending model taskId)
                             && model.cancelStatus /= CancelPending
                             && not (fileDirty model)
@@ -1262,24 +1276,35 @@ update msg model =
                             ( Loaded detail, Ok response ) ->
                                 if detail.session.taskId == taskId && response.taskId == taskId then
                                     let
+                                        attemptChanged =
+                                            currentAttemptId detail == Just baseline
+
                                         updated =
-                                            if currentAttemptId detail == Just baseline then
+                                            if attemptChanged then
                                                 applyResumeResponse detail response
 
                                             else
                                                 detail
+
+                                        base =
+                                            { updatedModel
+                                                | status = Loaded updated
+                                                , sessions = syncSummary updated model.sessions
+                                                , instructionDraft =
+                                                    if attemptChanged then
+                                                        ""
+
+                                                    else
+                                                        model.instructionDraft
+                                            }
                                     in
                                     startRefresh
-                                        { updatedModel
-                                            | status = Loaded updated
-                                            , sessions = syncSummary updated model.sessions
-                                            , instructionDraft =
-                                                if currentAttemptId detail == Just baseline then
-                                                    ""
+                                        (if attemptChanged then
+                                            resetAttemptScopedState base
 
-                                                else
-                                                    model.instructionDraft
-                                        }
+                                         else
+                                            base
+                                        )
                                         taskId
 
                                 else
@@ -1299,11 +1324,7 @@ update msg model =
                         ( model, Cmd.none )
 
         LoadWorkspace ->
-            if fileDirty model then
-                ( model, Cmd.none )
-
-            else
-                case model.status of
+            case model.status of
                 Loaded detail ->
                     case detail.session.repository of
                         Nothing ->
@@ -1316,6 +1337,9 @@ update msg model =
 
                                 requestId =
                                     model.workspaceRequest + 1
+
+                                keepDraft =
+                                    fileDirty model
                             in
                             ( { model
                                 | workspaceRequest = requestId
@@ -1323,9 +1347,24 @@ update msg model =
                                 , workspaceDir = ""
                                 , workspaceEntries = []
                                 , workspaceStatus = WorkspaceLoading
-                                , selectedFilePath = Nothing
-                                , fileContent = ""
-                                , fileBaseline = ""
+                                , selectedFilePath =
+                                    if keepDraft then
+                                        model.selectedFilePath
+
+                                    else
+                                        Nothing
+                                , fileContent =
+                                    if keepDraft then
+                                        model.fileContent
+
+                                    else
+                                        ""
+                                , fileBaseline =
+                                    if keepDraft then
+                                        model.fileBaseline
+
+                                    else
+                                        ""
                                 , fileStatus = FileIdle
                                 , fileRequest = model.fileRequest + 1
                               }
@@ -1345,6 +1384,12 @@ update msg model =
                         ( { model
                             | workspaceEntries = listing.entries
                             , workspaceStatus = WorkspaceReady
+                            , fileStatus =
+                                if model.fileStatus == FileIdle && model.selectedFilePath /= Nothing && fileDirty model then
+                                    FileReady
+
+                                else
+                                    model.fileStatus
                           }
                         , Cmd.none
                         )
@@ -1427,21 +1472,25 @@ update msg model =
                         )
 
                     Err error ->
-                        ( { model | fileStatus = FileFailed error }, Cmd.none )
+                        ( { model | fileStatus = FileLoadFailed error }, Cmd.none )
 
         FileContentChanged value ->
-            ( { model
-                | fileContent = value
-                , fileStatus =
-                    case model.fileStatus of
-                        FileSaving snapshot ->
-                            FileSaving snapshot
+            if not (fileEditable model) then
+                ( model, Cmd.none )
 
-                        _ ->
-                            FileReady
-              }
-            , Cmd.none
-            )
+            else
+                ( { model
+                    | fileContent = value
+                    , fileStatus =
+                        case model.fileStatus of
+                            FileSaving snapshot ->
+                                FileSaving snapshot
+
+                            _ ->
+                                FileReady
+                  }
+                , Cmd.none
+                )
 
         SaveFile ->
             case ( model.status, model.selectedFilePath ) of
@@ -1497,7 +1546,7 @@ update msg model =
                                     )
 
                                 Err error ->
-                                    ( { model | fileStatus = FileFailed error }, Cmd.none )
+                                    ( { model | fileStatus = FileSaveFailed error }, Cmd.none )
 
                     _ ->
                         ( model, Cmd.none )
@@ -1566,82 +1615,33 @@ update msg model =
                                         becameTerminal =
                                             not (resumable detail.session.state) && resumable refreshed.session.state
                                     in
-                                    ( { model
-                                        | status = Loaded refreshed
-                                        , forceLogScroll =
-                                            if becameTerminal then
-                                                True
+                                    let
+                                        base =
+                                            { model
+                                                | status = Loaded refreshed
+                                                , forceLogScroll =
+                                                    if becameTerminal then
+                                                        True
 
-                                            else
-                                                model.forceLogScroll
-                                        , resumeStatuses =
-                                            Dict.update taskId (Maybe.map (reconcileResume refreshed)) model.resumeStatuses
-                                        , instructionStatus =
-                                            reconcileInstruction refreshed model.instructionStatus
-                                        , refreshing = False
-                                        , refreshError = Nothing
-                                        , sessions = syncSummary refreshed model.sessions
-                                        , cancelStatus =
+                                                    else
+                                                        model.forceLogScroll
+                                                , resumeStatuses =
+                                                    Dict.update taskId (Maybe.map (reconcileResume refreshed)) model.resumeStatuses
+                                                , instructionStatus =
+                                                    reconcileInstruction refreshed model.instructionStatus
+                                                , refreshing = False
+                                                , refreshError = Nothing
+                                                , sessions = syncSummary refreshed model.sessions
+                                            }
+
+                                        updatedModel =
                                             if resetCancel then
-                                                CancelIdle
+                                                resetAttemptScopedState base
 
                                             else
-                                                model.cancelStatus
-                                        , cancelRequest =
-                                            if resetCancel then
-                                                model.cancelRequest + 1
-
-                                            else
-                                                model.cancelRequest
-                                        , workspaceStatus =
-                                            if resetCancel then
-                                                WorkspaceIdle
-
-                                            else
-                                                model.workspaceStatus
-                                        , workspaceEntries =
-                                            if resetCancel then
-                                                []
-
-                                            else
-                                                model.workspaceEntries
-                                        , selectedFilePath =
-                                            if resetCancel then
-                                                Nothing
-
-                                            else
-                                                model.selectedFilePath
-                                        , fileContent =
-                                            if resetCancel then
-                                                ""
-
-                                            else
-                                                model.fileContent
-                                        , fileBaseline =
-                                            if resetCancel then
-                                                ""
-
-                                            else
-                                                model.fileBaseline
-                                        , fileStatus =
-                                            if resetCancel then
-                                                FileIdle
-
-                                            else
-                                                model.fileStatus
-                                        , workspaceRequest =
-                                            if resetCancel then
-                                                model.workspaceRequest + 1
-
-                                            else
-                                                model.workspaceRequest
-                                        , fileRequest =
-                                            if resetCancel then
-                                                model.fileRequest + 1
-
-                                            else
-                                                model.fileRequest
-                                      }
+                                                base
+                                    in
+                                    ( updatedModel
                                     , if becameTerminal then
                                         scrollConversation ScrollForce
 
@@ -1835,6 +1835,29 @@ instructionPending model taskId =
             False
 
 
+instructionBlocking : Model -> String -> Bool
+instructionBlocking model taskId =
+    case instructionStatusFor model taskId of
+        InstructionPending _ ->
+            True
+
+        InstructionUnknown _ ->
+            True
+
+        _ ->
+            False
+
+
+instructionInFlight : Model -> Bool
+instructionInFlight model =
+    case selectedTaskId model of
+        Just taskId ->
+            instructionBlocking model taskId
+
+        Nothing ->
+            False
+
+
 sessionMatchesFilter : ProjectFilter -> Api.SessionSummary -> Bool
 sessionMatchesFilter filter summary =
     case ( filter, summary.repository ) of
@@ -1909,6 +1932,61 @@ projectFilters sessions =
 fileDirty : Model -> Bool
 fileDirty model =
     model.selectedFilePath /= Nothing && model.fileContent /= model.fileBaseline
+
+
+resetAttemptScopedState : Model -> Model
+resetAttemptScopedState model =
+    let
+        keepDraft =
+            fileDirty model
+    in
+    { model
+        | cancelStatus = CancelIdle
+        , cancelRequest = model.cancelRequest + 1
+        , workspaceStatus = WorkspaceIdle
+        , workspaceEntries = []
+        , workspaceTaskId = Nothing
+        , workspaceRequest = model.workspaceRequest + 1
+        , selectedFilePath =
+            if keepDraft then
+                model.selectedFilePath
+
+            else
+                Nothing
+        , fileContent =
+            if keepDraft then
+                model.fileContent
+
+            else
+                ""
+        , fileBaseline =
+            if keepDraft then
+                model.fileBaseline
+
+            else
+                ""
+        , fileStatus = FileIdle
+        , fileRequest = model.fileRequest + 1
+    }
+
+
+fileEditable : Model -> Bool
+fileEditable model =
+    case model.fileStatus of
+        FileReady ->
+            True
+
+        FileSaved ->
+            True
+
+        FileSaving _ ->
+            True
+
+        FileSaveFailed _ ->
+            True
+
+        _ ->
+            False
 
 
 fileSaving : Model -> Bool
@@ -3530,6 +3608,10 @@ viewFileEditor model =
             text ""
 
         Just path ->
+            let
+                editable =
+                    fileEditable model
+            in
             div [ class "file-editor" ]
                 [ div [ class "file-editor-heading" ]
                     [ strong [] [ text path ]
@@ -3539,25 +3621,36 @@ viewFileEditor model =
                     FileLoading _ ->
                         p [ class "hint" ] [ text "Loading file..." ]
 
-                    FileFailed error ->
+                    FileLoadFailed error ->
                         div [ class "error", attributeRole "alert" ]
-                            [ strong [] [ text "Cannot load or save file" ]
+                            [ strong [] [ text "Cannot load file" ]
                             , p [] [ text (Api.errorMessage error) ]
                             , button [ class "secondary", onClick (LoadWorkspaceFile path) ] [ text "Reload file" ]
                             ]
 
+                    FileSaveFailed error ->
+                        div [ class "error", attributeRole "alert" ]
+                            [ strong [] [ text "Cannot save file" ]
+                            , p [] [ text (Api.errorMessage error) ]
+                            ]
+
                     _ ->
                         text ""
-                , textarea
-                    [ id "file-editor"
-                    , rows 20
-                    , value model.fileContent
-                    , onInput FileContentChanged
-                    , spellcheck False
-                    ]
-                    []
+                , if editable then
+                    textarea
+                        [ id "file-editor"
+                        , rows 20
+                        , value model.fileContent
+                        , onInput FileContentChanged
+                        , disabled (fileSaving model)
+                        , spellcheck False
+                        ]
+                        []
+
+                  else
+                    text ""
                 , div [ class "actions" ]
-                    [ button [ onClick SaveFile, disabled (not (fileDirty model) || fileSaving model) ] [ text (if fileSaving model then "Saving..." else "Save file") ]
+                    [ button [ onClick SaveFile, disabled (not editable || not (fileDirty model) || fileSaving model) ] [ text (if fileSaving model then "Saving..." else "Save file") ]
                     , button [ class "secondary", onClick (LoadWorkspaceFile path), disabled (fileSaving model) ] [ text (if fileDirty model then "Reload (discard changes)" else "Reload") ]
                     ]
                 , case model.fileStatus of
@@ -3567,6 +3660,8 @@ viewFileEditor model =
                     _ ->
                         text ""
                 ]
+
+
 
 
 workspaceParent : String -> String
@@ -3594,7 +3689,7 @@ viewInstructions model detail =
             resumable detail.session.state
                 && prompt /= ""
                 && String.length prompt <= 131072
-                && not pending
+                && not (instructionBlocking model taskId)
                 && not (resumePending model taskId)
                 && model.cancelStatus /= CancelPending
                 && not (fileDirty model)
@@ -3801,7 +3896,10 @@ statusMessages model taskId =
             [ div [ class "error", attributeRole "alert" ]
                 [ strong [] [ text "Instruction outcome unknown" ]
                 , p [] [ text "The request may have succeeded. Refresh the task before trying again." ]
-                , button [ class "secondary", onClick RefreshSession ] [ text "Refresh task" ]
+                , div [ class "actions" ]
+                    [ button [ class "secondary", onClick RefreshSession ] [ text "Refresh task" ]
+                    , button [ class "danger", onClick DismissInstructionUnknown ] [ text "Dismiss and allow resend" ]
+                    ]
                 ]
             ]
 
@@ -3817,7 +3915,7 @@ type ChatLogEvent
 
 chatEntries : List Api.LogEntry -> List ChatItem
 chatEntries logs =
-    List.foldl addChatEntry [] logs
+    List.reverse (List.foldl addChatEntry [] logs)
 
 
 addChatEntry : Api.LogEntry -> List ChatItem -> List ChatItem
@@ -3830,25 +3928,24 @@ addChatEntry entry acc =
             }
     in
     if entry.stream == "stderr" || entry.level == "error" then
-        acc ++ [ item (ChatEvent (truncateChat 2000 entry.message)) ]
+        item (ChatEvent (truncateChat 2000 entry.message)) :: acc
 
     else
         case decodeChatLogEvent entry.message of
             Just (ChatLogAssistant text) ->
-                acc ++ [ item (ChatAssistant (truncateChat 20000 text)) ]
+                item (ChatAssistant (truncateChat 20000 text)) :: acc
 
             Just (ChatLogToolStart toolId toolName detail) ->
-                acc
-                    ++ [ item
-                            (ChatTool
-                                { toolId = toolId
-                                , toolName = toolName
-                                , toolDetail = detail
-                                , toolResult = Nothing
-                                , toolIsError = False
-                                }
-                            )
-                       ]
+                item
+                    (ChatTool
+                        { toolId = toolId
+                        , toolName = toolName
+                        , toolDetail = detail
+                        , toolResult = Nothing
+                        , toolIsError = False
+                        }
+                    )
+                    :: acc
 
             Just (ChatLogToolEnd toolId toolName isError result) ->
                 updateChatTool toolId toolName isError (truncateChat 6000 result) acc
