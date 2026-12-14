@@ -46,6 +46,8 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0025](./0025-operator-retention-deletion.md) | Operator retention deletion command | Accepted | M5 retention |
 | [0026](./0026-failed-retention-recovery.md) | Failed retention recovery | Accepted | M5 retention |
 | [0027](./0027-security-first-scope.md) | Security-first scope decisions | Accepted | Cross-phase |
+| [0028](./0028-web-follow-up-instructions.md) | Web follow-up instructions | Accepted | (f) |
+| [0029](./0029-web-workspace-editing.md) | Web workspace editing | Accepted | (f) |
 
 ADR-0027 records the security-first scope review. Accepted entries are the current operating contract within that scope. ADR-0007 and ADR-0008 remain Proposed because infrastructure-owned ingress authentication and egress enforcement cannot be verified in the current environment.
 

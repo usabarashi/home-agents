@@ -308,10 +308,15 @@ button:disabled {
 
 .client,
 .cursor,
+.attempt-prompt,
 .attempt-step,
 .attempt-times {
   color: #5c5c57;
   font-size: 0.9rem;
+}
+
+.attempt-prompt {
+  white-space: pre-wrap;
 }
 
 .definition {
@@ -656,4 +661,90 @@ dd {
   .log-meta {
     color: #b7b3a9;
   }
+}
+
+.files-pane {
+  margin: 1rem 0;
+}
+
+.files-toolbar {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 0.5rem;
+}
+
+.files-dir {
+  color: #5c5c57;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.file-list {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 0.75rem;
+  border: 1px solid #d3d0c8;
+  border-radius: 0.3rem;
+  background: #fff;
+}
+
+.file-entry {
+  display: flex;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border: 0;
+  border-bottom: 1px solid #ebe8e0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.file-entry:last-child {
+  border-bottom: 0;
+}
+
+.file-kind {
+  color: #5c5c57;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  min-width: 2rem;
+}
+
+.file-name {
+  overflow-wrap: anywhere;
+}
+
+.file-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.file-editor-heading {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.file-dirty {
+  color: #5c5c57;
+  font-size: 0.9rem;
+}
+
+.file-editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.65rem;
+  border: 1px solid #aaa79f;
+  border-radius: 0.3rem;
+  background: #fff;
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9rem;
+  line-height: 1.4;
+  resize: vertical;
 }

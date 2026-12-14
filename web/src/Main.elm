@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), confirmCreate, init, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
 
 import Api
 import Browser
@@ -61,6 +61,30 @@ type ResumeStatus
     | ResumeUnknown String
 
 
+type WorkspaceStatus
+    = WorkspaceIdle
+    | WorkspaceLoading
+    | WorkspaceReady
+    | WorkspaceFailed Api.Error
+
+
+type FileEditStatus
+    = FileIdle
+    | FileLoading String
+    | FileReady
+    | FileSaving String
+    | FileSaved
+    | FileFailed Api.Error
+
+
+type InstructionStatus
+    = InstructionIdle
+    | InstructionPending String
+    | InstructionFailed Api.Error
+    | InstructionRequested String
+    | InstructionUnknown String
+
+
 type alias Model =
     { input : String
     , status : Status
@@ -81,6 +105,20 @@ type alias Model =
     , resumeStatuses : Dict.Dict String ResumeStatus
     , resumeRequest : Int
     , resumeTokens : Dict.Dict String Int
+    , instructionDraft : String
+    , instructionStatus : InstructionStatus
+    , instructionRequest : Int
+    , instructionTaskId : Maybe String
+    , workspaceEntries : List Api.WorkspaceEntry
+    , workspaceStatus : WorkspaceStatus
+    , workspaceRequest : Int
+    , workspaceTaskId : Maybe String
+    , workspaceDir : String
+    , selectedFilePath : Maybe String
+    , fileContent : String
+    , fileBaseline : String
+    , fileStatus : FileEditStatus
+    , fileRequest : Int
     , createPrompt : String
     , createRepository : String
     , createModel : String
@@ -137,6 +175,17 @@ type Msg
     | ConfirmResume
     | DismissResume
     | GotResume Int String (Result Api.Error Api.ResumeTask)
+    | InstructionChanged String
+    | SendInstruction
+    | GotInstruction Int String (Result Api.Error Api.ResumeTask)
+    | LoadWorkspace
+    | GotWorkspace Int String (Result Api.Error Api.WorkspaceListing)
+    | OpenWorkspaceDirectory String
+    | LoadWorkspaceFile String
+    | GotWorkspaceFile Int String String (Result Api.Error Api.WorkspaceFile)
+    | FileContentChanged String
+    | SaveFile
+    | GotSaveFile Int String (Result Api.Error Api.SaveFile)
     | RefreshSession
     | GotRefresh Int String (Result Api.Error Api.SessionDetail)
     | SelectSession String
@@ -163,6 +212,20 @@ init _ =
       , resumeStatuses = Dict.empty
       , resumeRequest = 0
       , resumeTokens = Dict.empty
+      , instructionDraft = ""
+      , instructionStatus = InstructionIdle
+      , instructionRequest = 0
+      , instructionTaskId = Nothing
+      , workspaceEntries = []
+      , workspaceStatus = WorkspaceIdle
+      , workspaceRequest = 0
+      , workspaceTaskId = Nothing
+      , workspaceDir = ""
+      , selectedFilePath = Nothing
+      , fileContent = ""
+      , fileBaseline = ""
+      , fileStatus = FileIdle
+      , fileRequest = 0
       , createPrompt = ""
       , createRepository = ""
       , createModel = ""
@@ -206,7 +269,7 @@ update msg model =
             updateCreateField { model | createTimeout = value }
 
         OpenCreate ->
-            if model.createStatus == CreatePending || model.createOpen then
+            if model.createStatus == CreatePending || model.createOpen || fileDirty model then
                 ( model, Cmd.none )
 
             else
@@ -252,7 +315,7 @@ update msg model =
             ( model, Cmd.none )
 
         ShowRecentTasks ->
-            if model.createStatus == CreatePending then
+            if model.createStatus == CreatePending || fileDirty model then
                 ( model, Cmd.none )
 
             else
@@ -261,7 +324,7 @@ update msg model =
                 )
 
         ShowLookup ->
-            if model.createStatus == CreatePending then
+            if model.createStatus == CreatePending || fileDirty model then
                 ( model, Cmd.none )
 
             else
@@ -517,7 +580,7 @@ update msg model =
                 ( withDetail, detailCommand ) =
                     case withSessions.status of
                         Loaded detail ->
-                            if withSessions.refreshing || withSessions.cancelStatus == CancelPending || resumePending withSessions detail.session.taskId then
+                            if withSessions.refreshing || withSessions.cancelStatus == CancelPending || resumePending withSessions detail.session.taskId || instructionPending withSessions detail.session.taskId then
                                 ( withSessions, Cmd.none )
 
                             else
@@ -755,6 +818,319 @@ update msg model =
                     _ ->
                         ( model, Cmd.none )
 
+        InstructionChanged value ->
+            ( { model | instructionDraft = value }, Cmd.none )
+
+        SendInstruction ->
+            case model.status of
+                Loaded detail ->
+                    let
+                        taskId =
+                            detail.session.taskId
+
+                        prompt =
+                            String.trim model.instructionDraft
+                    in
+                    if
+                        resumable detail.session.state
+                            && prompt /= ""
+                            && String.length prompt <= 131072
+                            && not (instructionPending model taskId)
+                            && not (resumePending model taskId)
+                            && model.cancelStatus /= CancelPending
+                            && not model.refreshing
+                            && not (fileDirty model)
+                    then
+                        case currentAttemptId detail of
+                            Just baseline ->
+                                let
+                                    requestId =
+                                        model.instructionRequest + 1
+                                in
+                                ( { model
+                                    | instructionStatus = InstructionPending baseline
+                                    , instructionRequest = requestId
+                                    , instructionTaskId = Just taskId
+                                  }
+                                , Api.sendInstruction taskId prompt (GotInstruction requestId taskId)
+                                )
+
+                            Nothing ->
+                                ( model, Cmd.none )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        GotInstruction requestId taskId result ->
+            if model.instructionRequest /= requestId || model.instructionTaskId /= Just taskId then
+                ( model, Cmd.none )
+
+            else
+                case model.instructionStatus of
+                    InstructionPending baseline ->
+                        let
+                            status =
+                                case result of
+                                    Ok response ->
+                                        if response.taskId == taskId then
+                                            InstructionRequested response.attemptId
+
+                                        else
+                                            InstructionUnknown baseline
+
+                                    Err error ->
+                                        instructionErrorStatus baseline error
+
+                            updatedModel =
+                                { model | instructionStatus = status }
+                        in
+                        case ( model.status, result ) of
+                            ( Loaded detail, Ok response ) ->
+                                if detail.session.taskId == taskId && response.taskId == taskId then
+                                    let
+                                        updated =
+                                            if currentAttemptId detail == Just baseline then
+                                                applyResumeResponse detail response
+
+                                            else
+                                                detail
+                                    in
+                                    startRefresh
+                                        { updatedModel
+                                            | status = Loaded updated
+                                            , sessions = syncSummary updated model.sessions
+                                            , instructionDraft =
+                                                if currentAttemptId detail == Just baseline then
+                                                    ""
+
+                                                else
+                                                    model.instructionDraft
+                                        }
+                                        taskId
+
+                                else
+                                    ( updatedModel, Cmd.none )
+
+                            ( Loaded detail, Err error ) ->
+                                if detail.session.taskId == taskId && error == Api.TaskNotResumable then
+                                    startRefresh updatedModel taskId
+
+                                else
+                                    ( updatedModel, Cmd.none )
+
+                            _ ->
+                                ( updatedModel, Cmd.none )
+
+                    _ ->
+                        ( model, Cmd.none )
+
+        LoadWorkspace ->
+            if fileDirty model then
+                ( model, Cmd.none )
+
+            else
+                case model.status of
+                Loaded detail ->
+                    case detail.session.repository of
+                        Nothing ->
+                            ( model, Cmd.none )
+
+                        Just _ ->
+                            let
+                                taskId =
+                                    detail.session.taskId
+
+                                requestId =
+                                    model.workspaceRequest + 1
+                            in
+                            ( { model
+                                | workspaceRequest = requestId
+                                , workspaceTaskId = Just taskId
+                                , workspaceDir = ""
+                                , workspaceEntries = []
+                                , workspaceStatus = WorkspaceLoading
+                                , selectedFilePath = Nothing
+                                , fileContent = ""
+                                , fileBaseline = ""
+                                , fileStatus = FileIdle
+                                , fileRequest = model.fileRequest + 1
+                              }
+                            , Api.fetchWorkspace taskId "" (GotWorkspace requestId taskId)
+                            )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        GotWorkspace requestId taskId result ->
+            if model.workspaceRequest /= requestId || model.workspaceTaskId /= Just taskId then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok listing ->
+                        ( { model
+                            | workspaceEntries = listing.entries
+                            , workspaceStatus = WorkspaceReady
+                          }
+                        , Cmd.none
+                        )
+
+                    Err error ->
+                        ( { model | workspaceStatus = WorkspaceFailed error }, Cmd.none )
+
+        OpenWorkspaceDirectory path ->
+            if fileDirty model then
+                ( model, Cmd.none )
+
+            else
+                case model.status of
+                Loaded detail ->
+                    let
+                        taskId =
+                            detail.session.taskId
+
+                        requestId =
+                            model.workspaceRequest + 1
+                    in
+                    ( { model
+                        | workspaceRequest = requestId
+                        , workspaceTaskId = Just taskId
+                        , workspaceDir = path
+                        , workspaceEntries = []
+                        , workspaceStatus = WorkspaceLoading
+                        , selectedFilePath = Nothing
+                        , fileContent = ""
+                        , fileBaseline = ""
+                        , fileStatus = FileIdle
+                        , fileRequest = model.fileRequest + 1
+                      }
+                    , Api.fetchWorkspace taskId path (GotWorkspace requestId taskId)
+                    )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        LoadWorkspaceFile path ->
+            if fileDirty model && model.selectedFilePath /= Just path then
+                ( model, Cmd.none )
+
+            else
+                case model.status of
+                Loaded detail ->
+                    let
+                        taskId =
+                            detail.session.taskId
+
+                        requestId =
+                            model.fileRequest + 1
+                    in
+                    ( { model
+                        | fileRequest = requestId
+                        , selectedFilePath = Just path
+                        , fileContent = ""
+                        , fileBaseline = ""
+                        , fileStatus = FileLoading path
+                      }
+                    , Api.fetchWorkspaceFile taskId path (GotWorkspaceFile requestId taskId path)
+                    )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        GotWorkspaceFile requestId taskId path result ->
+            if model.fileRequest /= requestId || model.selectedFilePath /= Just path || model.workspaceTaskId /= Just taskId then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok file ->
+                        ( { model
+                            | fileContent = file.content
+                            , fileBaseline = file.content
+                            , fileStatus = FileReady
+                          }
+                        , Cmd.none
+                        )
+
+                    Err error ->
+                        ( { model | fileStatus = FileFailed error }, Cmd.none )
+
+        FileContentChanged value ->
+            ( { model
+                | fileContent = value
+                , fileStatus =
+                    case model.fileStatus of
+                        FileSaving snapshot ->
+                            FileSaving snapshot
+
+                        _ ->
+                            FileReady
+              }
+            , Cmd.none
+            )
+
+        SaveFile ->
+            case ( model.status, model.selectedFilePath ) of
+                ( Loaded detail, Just path ) ->
+                    if fileDirty model && not (fileSaving model) && detail.session.repository /= Nothing then
+                        let
+                            taskId =
+                                detail.session.taskId
+
+                            requestId =
+                                model.fileRequest + 1
+
+                            snapshot =
+                                model.fileContent
+                        in
+                        ( { model
+                            | fileRequest = requestId
+                            , fileStatus = FileSaving snapshot
+                          }
+                        , Api.saveWorkspaceFile
+                            taskId
+                            { path = path
+                            , content = snapshot
+                            , expectedContent = model.fileBaseline
+                            }
+                            (GotSaveFile requestId taskId)
+                        )
+
+                    else
+                        ( model, Cmd.none )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        GotSaveFile requestId taskId result ->
+            if model.workspaceTaskId /= Just taskId then
+                ( model, Cmd.none )
+
+            else
+                case model.fileStatus of
+                    FileSaving snapshot ->
+                        if requestId /= model.fileRequest then
+                            ( model, Cmd.none )
+
+                        else
+                            case result of
+                                Ok _ ->
+                                    ( { model
+                                        | fileBaseline = snapshot
+                                        , fileStatus = FileSaved
+                                      }
+                                    , Cmd.none
+                                    )
+
+                                Err error ->
+                                    ( { model | fileStatus = FileFailed error }, Cmd.none )
+
+                    _ ->
+                        ( model, Cmd.none )
+
         GotCancel requestId taskId result ->
             if requestId /= model.cancelRequest then
                 ( model, Cmd.none )
@@ -793,7 +1169,7 @@ update msg model =
         RefreshSession ->
             case model.status of
                 Loaded detail ->
-                    if model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId then
+                    if model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId || instructionPending model detail.session.taskId then
                         ( model, Cmd.none )
 
                     else
@@ -820,6 +1196,8 @@ update msg model =
                                         | status = Loaded refreshed
                                         , resumeStatuses =
                                             Dict.update taskId (Maybe.map (reconcileResume refreshed)) model.resumeStatuses
+                                        , instructionStatus =
+                                            reconcileInstruction refreshed model.instructionStatus
                                         , refreshing = False
                                         , refreshError = Nothing
                                         , sessions = syncSummary refreshed model.sessions
@@ -835,6 +1213,54 @@ update msg model =
 
                                             else
                                                 model.cancelRequest
+                                        , workspaceStatus =
+                                            if resetCancel then
+                                                WorkspaceIdle
+
+                                            else
+                                                model.workspaceStatus
+                                        , workspaceEntries =
+                                            if resetCancel then
+                                                []
+
+                                            else
+                                                model.workspaceEntries
+                                        , selectedFilePath =
+                                            if resetCancel then
+                                                Nothing
+
+                                            else
+                                                model.selectedFilePath
+                                        , fileContent =
+                                            if resetCancel then
+                                                ""
+
+                                            else
+                                                model.fileContent
+                                        , fileBaseline =
+                                            if resetCancel then
+                                                ""
+
+                                            else
+                                                model.fileBaseline
+                                        , fileStatus =
+                                            if resetCancel then
+                                                FileIdle
+
+                                            else
+                                                model.fileStatus
+                                        , workspaceRequest =
+                                            if resetCancel then
+                                                model.workspaceRequest + 1
+
+                                            else
+                                                model.workspaceRequest
+                                        , fileRequest =
+                                            if resetCancel then
+                                                model.fileRequest + 1
+
+                                            else
+                                                model.fileRequest
                                       }
                                     , Cmd.none
                                     )
@@ -858,11 +1284,15 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                let
-                    ( loaded, command ) =
-                        loadSession { model | input = taskId, createStatus = CreateIdle } taskId
-                in
-                ( loaded, Cmd.batch [ selectionFocus model, command ] )
+                if fileDirty model then
+                    ( model, Cmd.none )
+
+                else
+                    let
+                        ( loaded, command ) =
+                            loadSession { model | input = taskId, createStatus = CreateIdle } taskId
+                    in
+                    ( loaded, Cmd.batch [ selectionFocus model, command ] )
 
 
 loadSession : Model -> String -> ( Model, Cmd Msg )
@@ -882,6 +1312,20 @@ loadSession model taskId =
         , logsRequest = model.logsRequest + 1
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
+        , instructionDraft = ""
+        , instructionStatus = InstructionIdle
+        , instructionRequest = model.instructionRequest + 1
+        , instructionTaskId = Nothing
+        , workspaceEntries = []
+        , workspaceStatus = WorkspaceIdle
+        , workspaceRequest = model.workspaceRequest + 1
+        , workspaceTaskId = Nothing
+        , workspaceDir = ""
+        , selectedFilePath = Nothing
+        , fileContent = ""
+        , fileBaseline = ""
+        , fileStatus = FileIdle
+        , fileRequest = model.fileRequest + 1
         , refreshRequest = model.refreshRequest + 1
         , refreshing = False
         , refreshError = Nothing
@@ -929,6 +1373,40 @@ resumePending model taskId =
 resumeStatusFor : Model -> String -> ResumeStatus
 resumeStatusFor model taskId =
     Maybe.withDefault ResumeIdle (Dict.get taskId model.resumeStatuses)
+
+
+instructionStatusFor : Model -> String -> InstructionStatus
+instructionStatusFor model taskId =
+    if model.instructionTaskId == Just taskId then
+        model.instructionStatus
+
+    else
+        InstructionIdle
+
+
+instructionPending : Model -> String -> Bool
+instructionPending model taskId =
+    case instructionStatusFor model taskId of
+        InstructionPending _ ->
+            True
+
+        _ ->
+            False
+
+
+fileDirty : Model -> Bool
+fileDirty model =
+    model.selectedFilePath /= Nothing && model.fileContent /= model.fileBaseline
+
+
+fileSaving : Model -> Bool
+fileSaving model =
+    case model.fileStatus of
+        FileSaving _ ->
+            True
+
+        _ ->
+            False
 
 
 cancellable : String -> Bool
@@ -1129,6 +1607,52 @@ resumeErrorStatus baseline error =
             ResumeFailed error
 
 
+reconcileInstruction : Api.SessionDetail -> InstructionStatus -> InstructionStatus
+reconcileInstruction detail status =
+    case status of
+        InstructionRequested attemptId ->
+            if List.any (\attempt -> attempt.attemptId == attemptId) detail.attempts then
+                InstructionIdle
+
+            else
+                status
+
+        InstructionUnknown baseline ->
+            case currentAttemptId detail of
+                Just attemptId ->
+                    if attemptId /= baseline then
+                        InstructionIdle
+
+                    else
+                        status
+
+                Nothing ->
+                    status
+
+        _ ->
+            status
+
+
+instructionErrorStatus : String -> Api.Error -> InstructionStatus
+instructionErrorStatus baseline error =
+    case error of
+        Api.BackendUnavailable ->
+            InstructionUnknown baseline
+
+        Api.InvalidResponse ->
+            InstructionUnknown baseline
+
+        Api.BackendError status ->
+            if status >= 500 then
+                InstructionUnknown baseline
+
+            else
+                InstructionFailed error
+
+        _ ->
+            InstructionFailed error
+
+
 applyResumeResponse : Api.SessionDetail -> Api.ResumeTask -> Api.SessionDetail
 applyResumeResponse detail response =
     let
@@ -1154,6 +1678,7 @@ applyResumeResponse detail response =
                     ++ [ { attemptId = response.attemptId
                          , state = response.state
                          , step = Nothing
+                         , prompt = Nothing
                          , startedAt = Nothing
                          , finishedAt = Nothing
                          }
@@ -1414,7 +1939,7 @@ navItem model elementId icon label active msg =
                 "false"
             )
         , attribute "aria-label" label
-        , disabled (model.createStatus == CreatePending)
+        , disabled (model.createStatus == CreatePending || fileDirty model)
         , Html.Attributes.title label
         ]
         [ span [ class "nav-icon", attribute "aria-hidden" "true" ] [ text icon ]
@@ -1430,18 +1955,19 @@ viewSidebarPreview model =
             p [ class "hint" ] [ text "No tasks yet." ]
 
           else
-            ul [ class "preview-list" ] (List.map viewPreviewItem (List.take 4 model.sessions))
+            ul [ class "preview-list" ] (List.map (viewPreviewItem model) (List.take 4 model.sessions))
         , button [ class "secondary", onClick ShowRecentTasks ] [ text "View all tasks" ]
         ]
 
 
-viewPreviewItem : Api.SessionSummary -> Html Msg
-viewPreviewItem summary =
+viewPreviewItem : Model -> Api.SessionSummary -> Html Msg
+viewPreviewItem model summary =
     li []
         [ button
             [ class "preview-item"
             , type_ "button"
             , onClick (SelectSession summary.taskId)
+            , disabled (fileDirty model)
             ]
             [ span [ class "preview-state" ] [ text summary.state ]
             , span [ class "preview-title" ] [ text summary.promptExcerpt ]
@@ -1806,7 +2332,7 @@ viewSessionSummary model summary =
             [ class "session-link"
             , type_ "button"
             , onClick (SelectSession summary.taskId)
-            , disabled (model.createStatus == CreatePending)
+            , disabled (model.createStatus == CreatePending || fileDirty model)
             ]
             [ span [ class "session-id" ] [ text summary.taskId ]
             , span [ class "state" ] [ text summary.state ]
@@ -1864,7 +2390,7 @@ viewSession model detail =
             , button
                 [ class "secondary"
                 , onClick RefreshSession
-                , disabled (model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId)
+                , disabled (model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId || instructionPending model detail.session.taskId)
                 ]
                 [ text (if model.refreshing then "Refreshing..." else "Refresh") ]
             ]
@@ -1886,26 +2412,10 @@ viewSession model detail =
             ]
         , h3 [] [ text "Prompt" ]
         , p [ class "prompt" ] [ text detail.session.prompt ]
+        , h3 [] [ text "Files" ]
+        , viewFiles model detail
         , h3 [] [ text "Additional instructions" ]
-        , label [ for "additional-instruction" ] [ text "Instruction" ]
-        , div [ class "additional-instructions" ]
-            [ textarea
-                [ id "additional-instruction"
-                , attribute "aria-describedby" "additional-instruction-reason"
-                , rows 3
-                , disabled True
-                , placeholder "Unavailable"
-                ]
-                []
-            , button
-                [ type_ "button"
-                , attribute "aria-describedby" "additional-instruction-reason"
-                , disabled True
-                ]
-                [ text "Send instruction" ]
-            ]
-        , p [ id "additional-instruction-reason", class "hint" ]
-            [ text "This interface cannot send additional instructions: ADR-0002 does not define an endpoint." ]
+        , viewInstructions model detail
         , h3 [] [ text "Attempts" ]
         , viewAttempts detail.attempts
         , h3 [] [ text "Changed files" ]
@@ -2047,6 +2557,201 @@ viewResumeUnknown =
         ]
 
 
+viewFiles : Model -> Api.SessionDetail -> Html Msg
+viewFiles model detail =
+    if detail.session.repository == Nothing then
+        p [ class "hint" ] [ text "Direct editing is available only for tasks with a repository workspace." ]
+
+    else if not (resumable detail.session.state) then
+        p [ class "hint" ] [ text "Files can be edited after the task finishes." ]
+
+    else
+        case model.workspaceStatus of
+            WorkspaceIdle ->
+                button [ class "secondary", onClick LoadWorkspace ] [ text "Load files" ]
+
+            WorkspaceLoading ->
+                p [ class "hint" ] [ text "Loading files..." ]
+
+            WorkspaceFailed error ->
+                div []
+                    [ div [ class "error", attributeRole "alert" ]
+                        [ strong [] [ text "Cannot load files" ]
+                        , p [] [ text (Api.errorMessage error) ]
+                        ]
+                    , button [ class "secondary", onClick LoadWorkspace ] [ text "Try again" ]
+                    ]
+
+            WorkspaceReady ->
+                div [ class "files-pane" ]
+                    [ div [ class "files-toolbar" ]
+                        [ button [ class "secondary", onClick LoadWorkspace, disabled (fileDirty model) ] [ text "Refresh" ]
+                        , if model.workspaceDir == "" then
+                            text ""
+
+                          else
+                            button [ class "secondary", onClick (OpenWorkspaceDirectory (workspaceParent model.workspaceDir)), disabled (fileDirty model) ] [ text "Up" ]
+                        , span [ class "files-dir" ] [ text (if model.workspaceDir == "" then "/" else "/" ++ model.workspaceDir) ]
+                        ]
+                    , if List.isEmpty model.workspaceEntries then
+                        p [ class "hint" ] [ text "This directory is empty." ]
+
+                      else
+                        ul [ class "file-list" ] (List.map (viewWorkspaceEntry model) model.workspaceEntries)
+                    , viewFileEditor model
+                    ]
+
+
+viewWorkspaceEntry : Model -> Api.WorkspaceEntry -> Html Msg
+viewWorkspaceEntry model entry =
+    li []
+        [ button
+            [ class "file-entry"
+            , type_ "button"
+            , onClick
+                (case entry.kind of
+                    Api.WorkspaceDirectoryEntry ->
+                        OpenWorkspaceDirectory entry.path
+
+                    Api.WorkspaceFileEntry ->
+                        LoadWorkspaceFile entry.path
+                )
+            , disabled (fileDirty model)
+            ]
+            [ span [ class "file-kind" ] [ text (if entry.kind == Api.WorkspaceDirectoryEntry then "dir" else "file") ]
+            , span [ class "file-name" ] [ text entry.name ]
+            ]
+        ]
+
+
+viewFileEditor : Model -> Html Msg
+viewFileEditor model =
+    case model.selectedFilePath of
+        Nothing ->
+            text ""
+
+        Just path ->
+            div [ class "file-editor" ]
+                [ div [ class "file-editor-heading" ]
+                    [ strong [] [ text path ]
+                    , span [ class "file-dirty" ] [ text (if fileDirty model then "unsaved changes; save or reload before switching" else "saved") ]
+                    ]
+                , case model.fileStatus of
+                    FileLoading _ ->
+                        p [ class "hint" ] [ text "Loading file..." ]
+
+                    FileFailed error ->
+                        div [ class "error", attributeRole "alert" ]
+                            [ strong [] [ text "Cannot load or save file" ]
+                            , p [] [ text (Api.errorMessage error) ]
+                            , button [ class "secondary", onClick (LoadWorkspaceFile path) ] [ text "Reload file" ]
+                            ]
+
+                    _ ->
+                        text ""
+                , textarea
+                    [ id "file-editor"
+                    , rows 20
+                    , value model.fileContent
+                    , onInput FileContentChanged
+                    , spellcheck False
+                    ]
+                    []
+                , div [ class "actions" ]
+                    [ button [ onClick SaveFile, disabled (not (fileDirty model) || fileSaving model) ] [ text (if fileSaving model then "Saving..." else "Save file") ]
+                    , button [ class "secondary", onClick (LoadWorkspaceFile path), disabled (fileSaving model) ] [ text (if fileDirty model then "Reload (discard changes)" else "Reload") ]
+                    ]
+                , case model.fileStatus of
+                    FileSaved ->
+                        p [ class "notice" ] [ text "File saved." ]
+
+                    _ ->
+                        text ""
+                ]
+
+
+workspaceParent : String -> String
+workspaceParent path =
+    let
+        parts =
+            String.split "/" path
+    in
+    String.join "/" (List.take (max 0 (List.length parts - 1)) parts)
+
+
+viewInstructions : Model -> Api.SessionDetail -> Html Msg
+viewInstructions model detail =
+    let
+        taskId =
+            detail.session.taskId
+
+        prompt =
+            String.trim model.instructionDraft
+
+        pending =
+            instructionPending model taskId
+
+        sendable =
+            resumable detail.session.state
+                && prompt /= ""
+                && String.length prompt <= 131072
+                && not pending
+                && not (resumePending model taskId)
+                && model.cancelStatus /= CancelPending
+                && not model.refreshing
+    in
+    if not (resumable detail.session.state) then
+        p [ class "hint" ]
+            [ text "Additional instructions are available after the task finishes." ]
+
+    else
+        div []
+            [ label [ for "additional-instruction" ] [ text "Instruction" ]
+            , div [ class "additional-instructions" ]
+                [ textarea
+                    [ id "additional-instruction"
+                    , attribute "aria-describedby" "additional-instruction-reason"
+                    , rows 3
+                    , value model.instructionDraft
+                    , onInput InstructionChanged
+                    , disabled (pending || model.refreshing)
+                    , placeholder "Describe the next change"
+                    ]
+                    []
+                , button
+                    [ type_ "button"
+                    , onClick SendInstruction
+                    , disabled (not sendable)
+                    ]
+                    [ text (if pending then "Sending..." else "Send instruction") ]
+                ]
+            , p [ id "additional-instruction-reason", class "hint" ]
+                [ text "The task continues in the same workspace and Pi session as a new attempt." ]
+            , case instructionStatusFor model taskId of
+                InstructionPending _ ->
+                    p [ class "hint" ] [ text "Starting a new attempt..." ]
+
+                InstructionFailed error ->
+                    div [ class "error", attributeRole "alert" ]
+                        [ strong [] [ text "Cannot send instruction" ]
+                        , p [] [ text (Api.errorMessage error) ]
+                        ]
+
+                InstructionRequested attemptId ->
+                    p [ class "notice" ] [ text ("Instruction accepted for " ++ attemptId ++ ".") ]
+
+                InstructionUnknown _ ->
+                    div [ class "error", attributeRole "alert" ]
+                        [ strong [] [ text "Instruction outcome unknown" ]
+                        , p [] [ text "The request may have succeeded. Refresh the task before trying again." ]
+                        , button [ class "secondary", onClick RefreshSession ] [ text "Refresh task" ]
+                        ]
+
+                InstructionIdle ->
+                    text ""
+            ]
+
+
 viewLogs : Model -> String -> Html Msg
 viewLogs model taskId =
     if model.logsTaskId /= Just taskId then
@@ -2134,6 +2839,12 @@ viewAttempts attempts =
                               else
                                 text ""
                             ]
+                        , case attempt.prompt of
+                            Just prompt ->
+                                p [ class "attempt-prompt" ] [ text prompt ]
+
+                            Nothing ->
+                                text ""
                         , p [ class "attempt-step" ]
                             [ text ("step: " ++ Maybe.withDefault "not reported" attempt.step) ]
                         , p [ class "attempt-times" ]

@@ -305,6 +305,7 @@ data Attempt = Attempt
   { attemptId :: AttemptId
   , attemptState :: TaskState
   , attemptStep :: Maybe Text
+  , attemptPrompt :: Maybe Text
   , attemptCreatedAt :: UTCTime
   , attemptUpdatedAt :: UTCTime
   , attemptStartedAt :: Maybe UTCTime
@@ -339,6 +340,7 @@ newTask tid aid client now spec =
         { attemptId = aid
         , attemptState = initialState
         , attemptStep = Nothing
+        , attemptPrompt = Just (taskPrompt spec)
         , attemptCreatedAt = now
         , attemptUpdatedAt = now
         , attemptStartedAt = Nothing
@@ -360,6 +362,7 @@ instance ToJSON Attempt where
       [ "attempt_id" .= attemptId attempt
       , "state" .= attemptState attempt
       , "step" .= attemptStep attempt
+      , "prompt" .= attemptPrompt attempt
       , "created_at" .= attemptCreatedAt attempt
       , "updated_at" .= attemptUpdatedAt attempt
       , "started_at" .= attemptStartedAt attempt
@@ -375,6 +378,7 @@ instance FromJSON Attempt where
       <$> objectValue .: "attempt_id"
       <*> objectValue .: "state"
       <*> objectValue .:? "step"
+      <*> objectValue .:? "prompt"
       <*> objectValue .: "created_at"
       <*> objectValue .: "updated_at"
       <*> objectValue .:? "started_at"
@@ -409,6 +413,7 @@ instance FromJSON Task where
 data SessionAttempt = SessionAttempt
   { sessionAttemptId :: AttemptId
   , sessionAttemptState :: TaskState
+  , sessionAttemptPrompt :: Maybe Text
   , sessionAttemptStartedAt :: Maybe UTCTime
   , sessionAttemptFinishedAt :: Maybe UTCTime
   }
@@ -449,6 +454,7 @@ taskSessionAttempt attempt =
   SessionAttempt
     { sessionAttemptId = attemptId attempt
     , sessionAttemptState = attemptState attempt
+    , sessionAttemptPrompt = attemptPrompt attempt
     , sessionAttemptStartedAt = attemptStartedAt attempt
     , sessionAttemptFinishedAt = attemptFinishedAt attempt
     }
@@ -498,6 +504,7 @@ instance ToJSON SessionAttempt where
     object
       [ "attempt_id" .= sessionAttemptId attempt
       , "state" .= sessionAttemptState attempt
+      , "prompt" .= sessionAttemptPrompt attempt
       , "started_at" .= sessionAttemptStartedAt attempt
       , "finished_at" .= sessionAttemptFinishedAt attempt
       ]
@@ -507,6 +514,7 @@ instance FromJSON SessionAttempt where
     SessionAttempt
       <$> objectValue .: "attempt_id"
       <*> objectValue .: "state"
+      <*> objectValue .:? "prompt"
       <*> objectValue .:? "started_at"
       <*> objectValue .:? "finished_at"
 

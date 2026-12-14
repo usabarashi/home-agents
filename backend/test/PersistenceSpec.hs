@@ -25,6 +25,45 @@ import Test.Hspec
 
 spec :: Spec
 spec = describe "metadata persistence" $ do
+  it "migrates a version 1 attempts table to store attempt prompts" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    let path = directory </> "state.db"
+    old <- SQLite.open path
+    SQLite.execute_ old "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    SQLite.execute_ old "INSERT INTO schema_meta(key, value) VALUES ('schema_version', '1')"
+    SQLite.execute_
+      old
+      "CREATE TABLE attempts (\
+      \ attempt_id TEXT PRIMARY KEY,\
+      \ task_id TEXT NOT NULL,\
+      \ ordinal INTEGER NOT NULL,\
+      \ state TEXT NOT NULL,\
+      \ step TEXT,\
+      \ created_at TEXT NOT NULL,\
+      \ updated_at TEXT NOT NULL,\
+      \ started_at TEXT,\
+      \ finished_at TEXT,\
+      \ reason TEXT,\
+      \ exit_code INTEGER,\
+      \ changed_files_json TEXT NOT NULL,\
+      \ UNIQUE(task_id, ordinal)\
+      \)"
+    SQLite.execute_
+      old
+      "INSERT INTO attempts(attempt_id, task_id, ordinal, state, step, created_at, updated_at, changed_files_json) \
+      \VALUES ('attempt-old', 'task-old', 0, 'queued', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z', '[]')"
+    SQLite.close old
+    opened <- openPersistence path
+    persistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
+    reader <- SQLite.open path
+    columns <- SQLite.query_ reader "SELECT name FROM pragma_table_info('attempts')" :: IO [SQLite.Only T.Text]
+    map SQLite.fromOnly columns `shouldContain` ["prompt"]
+    versions <- SQLite.query_ reader "SELECT value FROM schema_meta WHERE key = 'schema_version'" :: IO [SQLite.Only T.Text]
+    map SQLite.fromOnly versions `shouldBe` ["2"]
+    migrated <- SQLite.query_ reader "SELECT attempt_id, prompt FROM attempts" :: IO [(T.Text, Maybe T.Text)]
+    migrated `shouldBe` [("attempt-old", Nothing)]
+    SQLite.close reader
+    closePersistence persistence
+
   it "round-trips a terminal task and its attempts" $ withDatabase $ \persistence -> do
     let task = terminalTask
     persisted <- persistTask persistence task
@@ -35,6 +74,22 @@ spec = describe "metadata persistence" $ do
       Right store -> do
         getTask (taskId task) store `shouldBe` Right task
         queuedStartupAttempts store `shouldBe` []
+
+  it "round-trips the prompt of a follow-up attempt" $ withDatabase $ \persistence -> do
+    let resumedAttempt = rightOrFail (mkAttemptId "attempt-next")
+    case resumeTaskWithPrompt t2 (taskId terminalTask) "next change" resumedAttempt =<< insertTask terminalTask emptyStore of
+      Left err -> expectationFailure (show err)
+      Right store -> do
+        let task = rightOrFail (getTask (taskId terminalTask) store)
+        persisted <- persistTask persistence task
+        persisted `shouldBe` Right ()
+        loaded <- loadPersistedStore persistence
+        case loaded of
+          Left err -> expectationFailure (show err)
+          Right restored ->
+            case getTask (taskId terminalTask) restored of
+              Left err -> expectationFailure (show err)
+              Right restoredTask -> attemptPrompt (currentAttempt restoredTask) `shouldBe` Just "next change"
 
   it "rolls back a write when COMMIT cannot acquire the lock" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
     let path = directory </> "state.db"

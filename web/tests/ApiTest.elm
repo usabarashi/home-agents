@@ -1,4 +1,4 @@
-module ApiTest exposing (cancelSuite, createSuite, errorSuite, logsSuite, resumeSuite, sessionsSuite, suite, taskIdSuite)
+module ApiTest exposing (cancelSuite, createSuite, errorSuite, logsSuite, resumeSuite, sessionsSuite, suite, taskIdSuite, workspaceSuite)
 
 import Api
 import Dict
@@ -33,6 +33,7 @@ fixture =
           "attempt_id": "attempt-two",
           "state": "succeeded",
           "step": "checking files",
+          "prompt": "continue with tests",
           "started_at": "2026-01-01T00:00:40Z",
           "finished_at": "2026-01-01T00:01:00Z"
         }
@@ -79,6 +80,13 @@ suite =
                     |> Maybe.andThen Api.currentAttempt
                     |> Maybe.andThen .step
                     |> Expect.equal (Just "checking files")
+        , test "decodes the current attempt prompt" <|
+            \_ ->
+                Decode.decodeString Api.decodeSessionDetail fixture
+                    |> Result.toMaybe
+                    |> Maybe.andThen Api.currentAttempt
+                    |> Maybe.andThen .prompt
+                    |> Expect.equal (Just "continue with tests")
         , test "decodes a missing step as Nothing" <|
             \_ ->
                 case Decode.decodeString Api.decodeSessionDetail fixture of
@@ -277,6 +285,9 @@ resumeSuite =
         [ test "builds the resume URL" <|
             \_ ->
                 Expect.equal "/api/v1/tasks/task-one/resume" (Api.resumeUrl "task-one")
+        , test "builds the instruction URL" <|
+            \_ ->
+                Expect.equal "/api/v1/tasks/task-one/messages" (Api.instructionUrl "task-one")
         , test "decodes the resume acknowledgement" <|
             \_ ->
                 Decode.decodeString Api.decodeResumeTask resumeFixture
@@ -559,3 +570,90 @@ errorSuite =
                     _ ->
                         Expect.fail "a 500 was not preserved"
         ]
+
+
+workspaceListingFixture : String
+workspaceListingFixture =
+    """
+    {
+      "entries": [
+        { "name": "src", "path": "src", "kind": "directory", "size": null },
+        { "name": "README.md", "path": "README.md", "kind": "file", "size": 12 }
+      ]
+    }
+    """
+
+
+workspaceFileFixture : String
+workspaceFileFixture =
+    """
+    { "path": "README.md", "content": "# hello", "size": 7 }
+    """
+
+
+workspaceSuite : Test
+workspaceSuite =
+    describe "workspace editing"
+        [ test "builds workspace URLs" <|
+            \_ ->
+                Expect.all
+                    [ \_ -> Expect.equal "/api/v1/tasks/task-one/files?path=src" (Api.workspaceFilesUrl "task-one" "src")
+                    , \_ -> Expect.equal "/api/v1/tasks/task-one/file?path=README.md" (Api.workspaceFileUrl "task-one" "README.md")
+                    ]
+                    ()
+        , test "decodes a directory listing" <|
+            \_ ->
+                Decode.decodeString Api.decodeWorkspaceListing workspaceListingFixture
+                    |> Result.map (\listing -> List.map .kind listing.entries)
+                    |> Expect.equal (Ok [ Api.WorkspaceDirectoryEntry, Api.WorkspaceFileEntry ])
+        , test "decodes a workspace file" <|
+            \_ ->
+                Decode.decodeString Api.decodeWorkspaceFile workspaceFileFixture
+                    |> Result.map .content
+                    |> Expect.equal (Ok "# hello")
+        , test "maps a file conflict" <|
+            \_ ->
+                Api.handleSaveFileResponse (Http.BadStatus_ (metadata 409) "{\"error\":{\"code\":\"file_conflict\"}}")
+                    |> isFileConflict
+                    |> Expect.equal True
+        , test "maps a non-editable workspace" <|
+            \_ ->
+                Api.handleWorkspaceResponse (Http.BadStatus_ (metadata 409) "{\"error\":{\"code\":\"workspace_not_editable\"}}")
+                    |> isWorkspaceNotEditable
+                    |> Expect.equal True
+        , test "maps a large file" <|
+            \_ ->
+                Api.handleWorkspaceFileResponse (Http.BadStatus_ (metadata 413) "{}")
+                    |> isFileTooLarge
+                    |> Expect.equal True
+        ]
+
+
+isFileConflict : Result Api.Error a -> Bool
+isFileConflict result =
+    case result of
+        Err Api.FileConflict ->
+            True
+
+        _ ->
+            False
+
+
+isWorkspaceNotEditable : Result Api.Error a -> Bool
+isWorkspaceNotEditable result =
+    case result of
+        Err Api.WorkspaceNotEditable ->
+            True
+
+        _ ->
+            False
+
+
+isFileTooLarge : Result Api.Error a -> Bool
+isFileTooLarge result =
+    case result of
+        Err Api.FileTooLarge ->
+            True
+
+        _ ->
+            False

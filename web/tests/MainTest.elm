@@ -28,6 +28,7 @@ sampleAttempt attemptId =
     { attemptId = attemptId
     , state = "succeeded"
     , step = Nothing
+    , prompt = Nothing
     , startedAt = Just "2026-01-01T00:00:00Z"
     , finishedAt = Just "2026-01-01T00:00:30Z"
     }
@@ -65,6 +66,7 @@ runningDetail =
             [ { attemptId = "attempt-one"
               , state = "running"
               , step = Just "running tests"
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Nothing
               }
@@ -80,6 +82,7 @@ completedRunningAttempt =
             [ { attemptId = "attempt-one"
               , state = "succeeded"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:00:30Z"
               }
@@ -95,6 +98,7 @@ cancelledAttemptDetail =
             [ { attemptId = "attempt-one"
               , state = "cancelled"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
               }
@@ -120,6 +124,7 @@ resumedThree =
             , { attemptId = "attempt-three"
               , state = "running"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -134,12 +139,14 @@ resumedAttempt =
             [ { attemptId = "attempt-one"
               , state = "cancelled"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
               }
             , { attemptId = "attempt-two"
               , state = "running"
               , step = Nothing
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -155,6 +162,7 @@ stepDetail =
             , { attemptId = "attempt-two"
               , state = "running"
               , step = Just "running tests"
+              , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
               }
@@ -230,6 +238,20 @@ modelWith detail =
     , resumeStatuses = Dict.empty
     , resumeRequest = 0
     , resumeTokens = Dict.empty
+    , instructionDraft = ""
+    , instructionStatus = Main.InstructionIdle
+    , instructionRequest = 0
+    , instructionTaskId = Nothing
+    , workspaceEntries = []
+    , workspaceStatus = Main.WorkspaceIdle
+    , workspaceRequest = 0
+    , workspaceTaskId = Nothing
+    , workspaceDir = ""
+    , selectedFilePath = Nothing
+    , fileContent = ""
+    , fileBaseline = ""
+    , fileStatus = Main.FileIdle
+    , fileRequest = 0
     , createPrompt = ""
     , createRepository = ""
     , createModel = ""
@@ -514,11 +536,11 @@ suite =
                         |> Query.has [ Selector.text "step: not reported" ]
             ]
         , describe "additional instructions"
-            [ test "shows a disabled control and explains the missing API" <|
+            [ test "offers an instruction field for a finished task" <|
                 \_ ->
                     let
                         base =
-                            modelWith sampleDetail
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
 
                         page =
                             Query.fromHtml (Main.view base)
@@ -527,34 +549,216 @@ suite =
                         [ \_ ->
                             page
                                 |> Query.find [ Selector.id "additional-instruction" ]
-                                |> Query.has [ Selector.disabled True ]
+                                |> Query.has [ Selector.disabled False ]
                         , \_ ->
                             page
                                 |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
-                                |> Query.has [ Selector.disabled True ]
-                        , \_ ->
-                            page
-                                |> Query.find [ Selector.id "additional-instruction" ]
-                                |> Query.has
-                                    [ Selector.attribute
-                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
-                                    ]
-                        , \_ ->
-                            page
-                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
-                                |> Query.has
-                                    [ Selector.attribute
-                                        (Attributes.attribute "aria-describedby" "additional-instruction-reason")
-                                    ]
+                                |> Query.has [ Selector.disabled False ]
                         , \_ ->
                             page
                                 |> Query.has
                                     [ Selector.text
-                                        "This interface cannot send additional instructions: ADR-0002 does not define an endpoint."
+                                        "The task continues in the same workspace and Pi session as a new attempt."
                                     ]
                         ]
                         ()
+            , test "hides the instruction field while the task runs" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith runningDetail))
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.hasNot [ Selector.id "additional-instruction" ]
+                        , \_ ->
+                            page
+                                |> Query.has
+                                    [ Selector.text
+                                        "Additional instructions are available after the task finishes."
+                                    ]
+                        ]
+                        ()
+            , test "records a pending instruction against the current attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        ( pending, _ ) =
+                            Main.update Main.SendInstruction base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.InstructionPending "attempt-two") pending.instructionStatus
+                        , \_ -> Expect.equal (Just "task-example") pending.instructionTaskId
+                        , \_ -> Expect.equal "next" pending.instructionDraft
+                        ]
+                        ()
+            , test "accepts a new instruction attempt" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        ( pending, _ ) =
+                            Main.update Main.SendInstruction base
+
+                        ( accepted, _ ) =
+                            Main.update (Main.GotInstruction pending.instructionRequest "task-example" (Ok resumeAcknowledgement)) pending
+                    in
+                    Expect.equal (Main.InstructionRequested "attempt-three") accepted.instructionStatus
+            , test "ignores an instruction response after switching tasks" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        ( pending, _ ) =
+                            Main.update Main.SendInstruction base
+
+                        ( switched, _ ) =
+                            Main.update (Main.SelectSession "task-other") pending
+
+                        ( late, _ ) =
+                            Main.update (Main.GotInstruction pending.instructionRequest "task-example" (Ok resumeAcknowledgement)) switched
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.InstructionIdle late.instructionStatus
+                        , \_ -> Expect.equal Nothing late.instructionTaskId
+                        ]
+                        ()
             ]
+        , describe "workspace editing"
+            [ test "shows a repository file tree and editor" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceReady
+                                , workspaceEntries =
+                                    [ { name = "src", path = "src", kind = Api.WorkspaceDirectoryEntry, size = Nothing }
+                                    , { name = "README.md", path = "README.md", kind = Api.WorkspaceFileEntry, size = Just 12 }
+                                    ]
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "# hello"
+                                , fileBaseline = "# hello"
+                                , fileStatus = Main.FileReady
+                            }
+
+                        page =
+                            Query.fromHtml (Main.view model)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.text "src" ]
+                        , \_ -> page |> Query.has [ Selector.text "README.md" ]
+                        , \_ -> page |> Query.find [ Selector.id "file-editor" ] |> Query.has [ Selector.attribute (Attributes.value "# hello") ]
+                        ]
+                        ()
+            , test "blocks task and file switching while a file is dirty" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceStatus = Main.WorkspaceReady
+                                , workspaceEntries = [ { name = "README.md", path = "README.md", kind = Api.WorkspaceFileEntry, size = Just 2 } ]
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                            }
+
+                        ( afterTask, _ ) =
+                            Main.update (Main.SelectSession "task-other") model
+
+                        ( afterFile, _ ) =
+                            Main.update (Main.LoadWorkspaceFile "other.txt") model
+
+                        ( afterDirectory, _ ) =
+                            Main.update (Main.OpenWorkspaceDirectory "src") model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Just "README.md") afterTask.selectedFilePath
+                        , \_ -> Expect.equal (Just "README.md") afterFile.selectedFilePath
+                        , \_ -> Expect.equal "" afterDirectory.workspaceDir
+                        ]
+                        ()
+
+            , test "tracks save state without clearing later edits" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                            }
+
+                        ( pending, _ ) =
+                            Main.update Main.SaveFile model
+
+                        ( edited, _ ) =
+                            Main.update (Main.FileContentChanged "later") pending
+
+                        ( saved, _ ) =
+                            Main.update (Main.GotSaveFile pending.fileRequest "task-example" (Ok { path = "README.md", size = 4 })) edited
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.FileSaving "next") pending.fileStatus
+                        , \_ -> Expect.equal "next" saved.fileBaseline
+                        , \_ -> Expect.equal "later" saved.fileContent
+                        ]
+                        ()
+            , test "keeps the editor content after a conflict" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail | session = { sampleSession | repository = Just "demo" } }
+
+                        base =
+                            modelWith detail
+
+                        model =
+                            { base
+                                | workspaceTaskId = Just "task-example"
+                                , workspaceStatus = Main.WorkspaceReady
+                                , selectedFilePath = Just "README.md"
+                                , fileContent = "next"
+                                , fileBaseline = "old"
+                            }
+
+                        ( pending, _ ) =
+                            Main.update Main.SaveFile model
+
+                        ( failed, _ ) =
+                            Main.update (Main.GotSaveFile pending.fileRequest "task-example" (Err Api.FileConflict)) pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "next" failed.fileContent
+                        , \_ -> Expect.equal (Main.FileFailed Api.FileConflict) failed.fileStatus
+                        ]
+                        ()
+            ]
+
         , describe "sidebar toggle"
             [ test "toggles the desktop sidebar without touching task state" <|
                 \_ ->

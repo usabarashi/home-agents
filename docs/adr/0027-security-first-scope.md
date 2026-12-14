@@ -78,7 +78,9 @@ still required.
 Use polling for log updates. Do not add SSE now.
 
 Do not add a runtime additional-instruction API. Use a new task or the explicit
-resume path when a new instruction is required.
+resume path when a new instruction is required. This is superseded for
+terminal-task follow-ups by ADR-0028; live steering of a running task remains
+prohibited.
 
 ### 7. Local persistence and external stores
 

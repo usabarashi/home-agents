@@ -11,6 +11,9 @@ const sessionRoute = /^\/api\/v1\/sessions\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$
 const taskLogsRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/logs$/;
 const taskCancelRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/cancel$/;
 const taskResumeRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/resume$/;
+const taskMessageRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/messages$/;
+const taskFilesRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/files$/;
+const taskFileRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/file$/;
 const taskCreatePath = "/api/v1/tasks";
 const maxCreateBodyBytes = 256 * 1024;
 
@@ -82,13 +85,28 @@ function serveStatic(request, response, root) {
 }
 
 function proxyApi(request, response, apiBase, createTimeoutMillis) {
+  if (request.method === "PUT") {
+    const fileMatch = taskFileRoute.exec(request.url);
+    if (fileMatch === null) {
+      response.writeHead(405, { "content-type": "application/json; charset=utf-8", "allow": "GET" });
+      response.end(JSON.stringify({ error: { code: "read_only", message: "the inspector proxy only allows PUT for file saves" } }));
+      return;
+    }
+    proxyJsonRequest(request, response, apiBase, "PUT", `/v1/tasks/${fileMatch[1]}/file`, createTimeoutMillis);
+    return;
+  }
   if (request.method === "POST") {
     if (request.url === taskCreatePath) {
-      proxyCreate(request, response, apiBase, createTimeoutMillis);
+      proxyJsonRequest(request, response, apiBase, "POST", "/v1/tasks", createTimeoutMillis);
       return;
     }
     const cancelMatch = taskCancelRoute.exec(request.url);
     const resumeMatch = taskResumeRoute.exec(request.url);
+    const messageMatch = taskMessageRoute.exec(request.url);
+    if (messageMatch !== null) {
+      proxyJsonRequest(request, response, apiBase, "POST", `/v1/tasks/${messageMatch[1]}/messages`, createTimeoutMillis);
+      return;
+    }
     if (cancelMatch === null && resumeMatch === null) {
       response.writeHead(405, {
         "content-type": "application/json; charset=utf-8",
@@ -126,14 +144,16 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
   const detailMatch = sessionRoute.exec(request.url);
   const listPath = detailMatch === null ? sessionListPath(request.url) : null;
   const logsPath = detailMatch === null && listPath === null ? taskLogsPath(request.url) : null;
-  if (detailMatch === null && listPath === null && logsPath === null) {
+  const filesPath = detailMatch === null && listPath === null && logsPath === null ? taskFilesPath(request.url) : null;
+  const filePath = detailMatch === null && listPath === null && logsPath === null && filesPath === null ? taskFilePath(request.url) : null;
+  if (detailMatch === null && listPath === null && logsPath === null && filesPath === null && filePath === null) {
     sendJson(response, 404, { error: { code: "not_found", message: "only task reads are proxied" } });
     return;
   }
   const upstreamPath =
     detailMatch !== null
       ? `/v1/sessions/${detailMatch[1]}`
-      : (listPath !== null ? listPath : logsPath);
+      : (listPath !== null ? listPath : logsPath !== null ? logsPath : filesPath !== null ? filesPath : filePath);
 
   const upstream = http.request(
     {
@@ -175,7 +195,7 @@ function isSameOrigin(request) {
   return typeof origin === "string" && typeof host === "string" && origin === `http://${host.toLowerCase()}`;
 }
 
-function proxyCreate(request, response, apiBase, createTimeoutMillis) {
+function proxyJsonRequest(request, response, apiBase, method, upstreamPath, createTimeoutMillis) {
   if (!isSameOrigin(request)) {
     sendJson(response, 403, { error: { code: "invalid_origin", message: "the request requires a same-origin Origin" } });
     request.resume();
@@ -244,8 +264,8 @@ function proxyCreate(request, response, apiBase, createTimeoutMillis) {
         protocol: apiBase.protocol,
         hostname: apiConnectionHostname(apiBase),
         port: apiBase.port,
-        method: "POST",
-        path: "/v1/tasks",
+        method,
+        path: upstreamPath,
         headers: {
           accept: "application/json",
           "content-type": "application/json",
@@ -381,6 +401,40 @@ function taskLogsPath(rawUrl) {
   if (limit !== null) query.set("limit", limit);
   if (since !== null) query.set("since", since);
   return `/v1/tasks/${match[1]}/logs` + (query.toString() === "" ? "" : `?${query.toString()}`);
+}
+
+function taskFilesPath(rawUrl) {
+  return taskWorkspacePath(rawUrl, taskFilesRoute, "files");
+}
+
+function taskFilePath(rawUrl) {
+  return taskWorkspacePath(rawUrl, taskFileRoute, "file");
+}
+
+function taskWorkspacePath(rawUrl, route, suffix) {
+  const queryIndex = rawUrl.indexOf("?");
+  const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+  const match = route.exec(rawPath);
+  if (match === null) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, "http://localhost");
+  } catch {
+    return null;
+  }
+  const params = parsed.searchParams;
+  const seen = new Set();
+  for (const key of params.keys()) {
+    if (key !== "path" || seen.has(key)) return null;
+    seen.add(key);
+  }
+  const path = params.get("path");
+  if (path !== null && (path.length > 2048 || path.includes("\u0000"))) return null;
+
+  const query = new URLSearchParams();
+  if (path !== null) query.set("path", path);
+  return `/v1/tasks/${match[1]}/${suffix}` + (query.toString() === "" ? "" : `?${query.toString()}`);
 }
 
 function sendText(response, statusCode, body) {

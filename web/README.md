@@ -18,16 +18,23 @@ a blank timeout uses the server default. The form rejects values outside
 memory overrides are not applied by the runner, so the form does not expose
 them. Logs are loaded on demand from `GET /v1/tasks/{task_id}/logs`. A queued,
 starting, or running task can be cancelled, and a terminal non-interrupted task
-can be resumed, each after a separate confirmation. Creation, cancellation, and
-resume are the only writes; creation is development-only, and resume supports
-both local and nspawn runners.
+can be resumed, each after a separate confirmation. A terminal non-interrupted
+task also accepts an additional instruction through
+`POST /v1/tasks/{task_id}/messages`; this starts one new attempt with the
+supplied prompt in the same workspace and Pi session. The attempt list shows the
+recorded prompt for each attempt. Creation, cancellation, resume, and follow-up
+instructions are the only writes; creation is development-only, and resume and
+follow-ups support both local and nspawn runners. For a terminal repository task,
+a Files section lists the workspace, opens a UTF-8 text file, and saves it with
+optimistic concurrency. Files are limited to 96 KiB; symlinks, hardlinks, `.git`,
+and the shared workspace are not editable.
 
 UI labels use Task terminology; the read routes retain the historical `sessions` name (`session_id` equals `task_id`, per ADR-0012).
 
 The page is deliberately not a production listener. It has no authentication or
-log streaming. The additional-instruction control is shown disabled because
-ADR-0002 does not define an endpoint for it. Log streaming and production
-hosting remain M6 work. Run it on loopback while the API is running:
+log streaming. A follow-up instruction is a new attempt, not live steering of a
+running task; the instruction field appears only after the task finishes. Log
+streaming and production hosting remain M6 work. Run it on loopback while the API is running:
 
 ```sh
 nix develop
@@ -54,14 +61,15 @@ node --test dev-server.test.mjs
 
 The proxy accepts only validated `GET /api/v1/sessions` list queries,
 `GET /api/v1/sessions/<task-id>`, and `GET /api/v1/tasks/<task-id>/logs`, plus
-`POST /api/v1/tasks` with a JSON body, and
-`POST /api/v1/tasks/<task-id>/cancel` and
+`POST /api/v1/tasks` and `POST /api/v1/tasks/<task-id>/messages` with a JSON
+body, `PUT /api/v1/tasks/<task-id>/file` with a JSON body, GET
+`files`/`file` reads, and `POST /api/v1/tasks/<task-id>/cancel` and
 `POST /api/v1/tasks/<task-id>/resume`, both with no query string and no request
 body. Creation requires `application/json`, a declared body of at most 256 KiB,
 and no transfer encoding; the proxy rejects an incomplete or invalid JSON body
 before contacting the API. A task-creation wait is bounded; a timeout is shown as
 `Task acceptance unknown` and is not retried automatically. Each POST must carry
-an `Origin` exactly matching the validated loopback Host. The proxy does not forward `Origin`; creation and
+an `Origin` exactly matching the validated loopback Host. The proxy does not forward `Origin`; creation, messages, and
 resume add the self-declared `X-Inner-Loop-Client: web-dev` label. Other API
 paths, methods, and query strings are rejected before any upstream request.
 Requests whose Host authority is not `127.0.0.1`, `localhost`, or `[::1]` on the

@@ -39,6 +39,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
+import InnerLoop.Workspace
 import qualified PersistenceSpec
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive, removeFile)
 import System.Environment (getArgs, getExecutablePath, lookupEnv, setEnv, unsetEnv)
@@ -49,7 +50,7 @@ import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (createPipe, fdToHandle)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
-import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, setFileMode)
+import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.IO.Unsafe (unsafePerformIO)
@@ -109,6 +110,71 @@ waitResumeLock directory = do
 runTests :: IO ()
 runTests = hspec $ do
   PersistenceSpec.spec
+
+  describe "workspace editing" $ do
+    it "lists directories and reads UTF-8 text without changing line endings" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        createDirectoryIfMissing True (root </> "src")
+        writeFile (root </> "src" </> "Main.hs") "line one\r\nline two"
+        listing <- listWorkspace root ""
+        case listing of
+          Left err -> expectationFailure (show err)
+          Right entries -> do
+            map workspaceEntryName entries `shouldContain` ["src"]
+            workspaceEntryKind (head (filter ((== "src") . workspaceEntryName) entries)) `shouldBe` WorkspaceDirectoryEntry
+        content <- readWorkspaceFile root "src/Main.hs"
+        case content of
+          Left err -> expectationFailure (show err)
+          Right file -> workspaceFileContent file `shouldBe` "line one\r\nline two"
+
+    it "saves with optimistic concurrency and preserves the executable bit" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        let path = root </> "run.sh"
+        writeFile path "#!/bin/sh\n"
+        setFileMode path 0o755
+        loaded <- readWorkspaceFile root "run.sh"
+        case loaded of
+          Left err -> expectationFailure (show err)
+          Right file -> do
+            saved <- saveWorkspaceFile root "run.sh" (workspaceFileContent file) "#!/bin/sh\necho ok\n"
+            case saved of
+              Left err -> expectationFailure (show err)
+              Right _ -> pure ()
+        readFile path `shouldReturn` "#!/bin/sh\necho ok\n"
+        status <- getFileStatus path
+        (fileMode status .&. 0o111) `shouldSatisfy` (/= 0)
+
+    it "rejects a save after an external change" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        let path = root </> "note.txt"
+        writeFile path "original"
+        writeFile path "external"
+        saveWorkspaceFile root "note.txt" "original" "replacement" `shouldReturn` Left WorkspaceConflict
+        readFile path `shouldReturn` "external"
+
+    it "rejects traversal, absolute paths, .git, symlinks, FIFOs, and hardlinks" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        writeFile (root </> "file.txt") "text"
+        createDirectoryIfMissing True (root </> ".git")
+        writeFile (root </> ".git" </> "config") "secret"
+        createSymbolicLink (root </> "file.txt") (root </> "link")
+        createNamedPipe (root </> "pipe") 0o600
+        createLink (root </> "file.txt") (root </> "hard")
+        readWorkspaceFile root "../file.txt" `shouldReturn` Left WorkspaceInvalidPath
+        readWorkspaceFile root (T.pack (root </> "file.txt")) `shouldReturn` Left WorkspaceInvalidPath
+        readWorkspaceFile root ".git/config" `shouldReturn` Left WorkspaceInvalidPath
+        readWorkspaceFile root ".GIT/config" `shouldReturn` Left WorkspaceInvalidPath
+        readWorkspaceFile root (T.pack ("bad\NULname")) `shouldReturn` Left WorkspaceInvalidPath
+        readWorkspaceFile root "link" `shouldReturn` Left WorkspaceMissing
+        readWorkspaceFile root "pipe" `shouldReturn` Left WorkspaceNotRegular
+        readWorkspaceFile root "hard" `shouldReturn` Left WorkspaceNotRegular
+
+    it "rejects non-UTF-8 and oversized files" $
+      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+        BS.writeFile (root </> "binary") (BS.pack [0xff, 0xfe])
+        readWorkspaceFile root "binary" `shouldReturn` Left WorkspaceNotText
+        BS.writeFile (root </> "large") (BS.replicate (maxWorkspaceFileBytes + 1) 97)
+        readWorkspaceFile root "large" `shouldReturn` Left WorkspaceTooLarge
 
   describe "config validation" $ do
     it "accepts a bounded positive integer" $
@@ -276,6 +342,13 @@ runTests = hspec $ do
             Nothing -> expectationFailure "old attempt missing after resume"
             Just oldAttempt -> attemptState oldAttempt `shouldBe` Succeeded
 
+    it "records the instruction for a new attempt" $
+      case updateToSucceeded >>= resumeTaskWithPrompt t2 sampleTaskId "next change" sampleAttemptId2 of
+        Left err -> expectationFailure (show err)
+        Right store ->
+          let task = rightOrFail (getTask sampleTaskId store)
+           in attemptPrompt (currentAttempt task) `shouldBe` Just "next change"
+
     it "rejects a resume whose expected predecessor is no longer current" $
       case updateToSucceeded >>= resumeTask t2 sampleTaskId sampleAttemptId2 of
         Left err -> expectationFailure (show err)
@@ -327,7 +400,7 @@ runTests = hspec $ do
           detail = taskSessionDetail sampleTask logs
       detailLogCursor detail `shouldBe` "7"
       detailChangedFiles detail `shouldBe` []
-      detailAttempts detail `shouldBe` [SessionAttempt sampleAttemptId Queued Nothing Nothing]
+      detailAttempts detail `shouldBe` [SessionAttempt sampleAttemptId Queued (Just "fix the tests") Nothing Nothing]
       infoTaskId (detailSession detail) `shouldBe` sampleTaskId
 
     it "paginates sessions newest first" $ do
