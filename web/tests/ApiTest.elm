@@ -206,10 +206,10 @@ logsSuite =
     describe "log page decoding"
         [ test "builds the first log URL" <|
             \_ ->
-                Expect.equal "/api/v1/tasks/task-one/logs?limit=100" (Api.logsUrl "task-one" Nothing)
+                Expect.equal "/api/v1/tasks/task-one/logs?limit=1000" (Api.logsUrl "task-one" Nothing)
         , test "encodes the since cursor" <|
             \_ ->
-                Expect.equal "/api/v1/tasks/task-one/logs?limit=100&since=7" (Api.logsUrl "task-one" (Just "7"))
+                Expect.equal "/api/v1/tasks/task-one/logs?limit=1000&since=7" (Api.logsUrl "task-one" (Just "7"))
         , test "decodes entries and the next cursor" <|
             \_ ->
                 Decode.decodeString Api.decodeLogsPage logsFixture

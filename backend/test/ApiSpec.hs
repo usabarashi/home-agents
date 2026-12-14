@@ -304,6 +304,27 @@ spec = describe "HTTP API" $ do
         attemptPrompt (currentAttempt task) `shouldBe` Just "Improve the tests"
         findAttempt sentAttempt task `shouldSatisfy` maybe False (\attempt -> attemptPrompt attempt == Just "Improve the tests")
 
+
+  it "uses the selected model for an additional instruction" $ withResumeApi $ \env _ argsPath releasePath -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile releasePath ""
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Improve the tests" :: Text), "model" .= ("test/selected" :: Text)])
+    simpleStatus sent `shouldBe` accepted202
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    args <- lines <$> readFile argsPath
+    last args `shouldSatisfy` isInfixOf "--model test/selected"
+
+  it "rejects a model override for an nspawn resume" $ withNspawnResumeApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("fix" :: Text)])
+    StartTaskResponse tid <- decodeBody response
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("next" :: Text), "model" .= ("test/selected" :: Text)])
+    simpleStatus sent `shouldBe` conflict409
+    errorBody <- decodeBody sent
+    errorCode errorBody `shouldBe` "model_override_unavailable"
+
   it "rejects an empty additional instruction" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response

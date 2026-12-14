@@ -118,14 +118,17 @@ instance FromJSON StartTaskRequest where
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
 
-newtype MessageTaskRequest = MessageTaskRequest
+data MessageTaskRequest = MessageTaskRequest
   { messagePrompt :: Text
+  , messageModel :: Maybe Text
   }
   deriving stock (Eq, Show)
 
 instance FromJSON MessageTaskRequest where
   parseJSON = withObject "MessageTaskRequest" $ \objectValue ->
-    MessageTaskRequest <$> objectValue .: "prompt"
+    MessageTaskRequest
+      <$> objectValue .: "prompt"
+      <*> objectValue .:? "model"
 
 newtype WorkspaceListing = WorkspaceListing
   { listingEntries :: [WorkspaceEntry]
@@ -674,7 +677,7 @@ resumeHandler env rawTaskId clientHeader = do
     throwApiError status501 "resume_unavailable" "resume is not supported by this runner"
   now <- liftIO getCurrentTime
   aid <- liftIO (newAttemptId env)
-  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now resumePromptText)
+  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now resumePromptText Nothing)
   case result of
     Nothing -> throwApiError status503 "unavailable" "server is shutting down"
     Just (Left (status, code, message)) -> throwApiError status code message
@@ -689,11 +692,17 @@ messageHandler env rawTaskId request clientHeader = do
     throwApiError status400 "invalid_request" "prompt must not be empty"
   when (BS.length (TE.encodeUtf8 prompt) > maxPromptBytes) $
     throwApiError status400 "invalid_request" "prompt is too large"
+  case messageModel request of
+    Nothing -> pure ()
+    Just model
+      | not (validModel model) -> throwApiError status400 "invalid_request" "invalid model"
+      | helperResumeConfigured (runnerConfig (envRunner env)) -> throwApiError status409 "model_override_unavailable" "model override is not supported by this runner"
+      | otherwise -> pure ()
   unless (runnerResumeSupported (runnerConfig (envRunner env))) $
     throwApiError status501 "resume_unavailable" "additional instructions are not supported by this runner"
   now <- liftIO getCurrentTime
   aid <- liftIO (newAttemptId env)
-  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now prompt)
+  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now prompt (messageModel request))
   case result of
     Nothing -> throwApiError status503 "unavailable" "server is shutting down"
     Just (Left (status, code, message)) -> throwApiError status code message
@@ -750,12 +759,12 @@ saveResponse file =
     , savedFileSize = workspaceFileSize file
     }
 
-resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePrepared env tid aid client now prompt =
-  withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt)
+resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePrepared env tid aid client now prompt model =
+  withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
 
-resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePreparedUnlocked env tid aid client now prompt = do
+resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedUnlocked env tid aid client now prompt model = do
   store <- readTVarIO (envStore env)
   case getTask tid store of
     Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
@@ -808,7 +817,7 @@ resumePreparedUnlocked env tid aid client now prompt = do
                                 pure (Left (status500, "internal_error", "internal server error"))
                               Right () -> do
                                 restore (envBeforeLaunch env tid) `onException` cleanup
-                                launched <- launchTask (envRunner env) tid aid cwd (followUpSpec task selectedSession prompt) `onException` cleanup
+                                launched <- launchTask (envRunner env) tid aid cwd (followUpSpec task selectedSession prompt model) `onException` cleanup
                                 case launched of
                                   Right () -> do
                                     writeIORef owned True
@@ -904,8 +913,13 @@ helperError code
   where
     valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 
-followUpSpec :: Task -> FilePath -> Text -> TaskSpec
-followUpSpec task sessionFile prompt = (taskSpec task) { taskPrompt = prompt, taskSessionFile = Just sessionFile }
+followUpSpec :: Task -> FilePath -> Text -> Maybe Text -> TaskSpec
+followUpSpec task sessionFile prompt model =
+  (taskSpec task)
+    { taskPrompt = prompt
+    , taskSessionFile = Just sessionFile
+    , taskModel = maybe (taskModel (taskSpec task)) Just model
+    }
 
 resumeWorkspace :: AppEnv -> Task -> FilePath
 resumeWorkspace env task =

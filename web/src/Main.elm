@@ -6,6 +6,7 @@ import Browser.Dom
 import Browser.Events
 import Dict
 import Json.Decode as Decode
+import Json.Encode as Encode
 import Html exposing (Html, article, aside, button, details, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
@@ -83,6 +84,21 @@ type FileEditStatus
     | FileFailed Api.Error
 
 
+type ChatEntry
+    = ChatAssistant String
+    | ChatTool ChatToolEntry
+    | ChatEvent String
+
+
+type alias ChatToolEntry =
+    { toolId : String
+    , toolName : String
+    , toolDetail : String
+    , toolResult : Maybe String
+    , toolIsError : Bool
+    }
+
+
 type InstructionStatus
     = InstructionIdle
     | InstructionPending String
@@ -107,12 +123,14 @@ type alias Model =
     , logsStatus : LogsStatus
     , logsRequest : Int
     , logsTaskId : Maybe String
+    , logsAutoRemaining : Int
     , cancelStatus : CancelStatus
     , cancelRequest : Int
     , resumeStatuses : Dict.Dict String ResumeStatus
     , resumeRequest : Int
     , resumeTokens : Dict.Dict String Int
     , instructionDraft : String
+    , instructionModel : String
     , instructionStatus : InstructionStatus
     , instructionRequest : Int
     , instructionTaskId : Maybe String
@@ -183,6 +201,7 @@ type Msg
     | DismissResume
     | GotResume Int String (Result Api.Error Api.ResumeTask)
     | InstructionChanged String
+    | InstructionModelChanged String
     | SendInstruction
     | GotInstruction Int String (Result Api.Error Api.ResumeTask)
     | LoadWorkspace
@@ -216,12 +235,14 @@ init _ =
       , logsStatus = LogsIdle
       , logsRequest = 0
       , logsTaskId = Nothing
+      , logsAutoRemaining = 0
       , cancelStatus = CancelIdle
       , cancelRequest = 0
       , resumeStatuses = Dict.empty
       , resumeRequest = 0
       , resumeTokens = Dict.empty
       , instructionDraft = ""
+      , instructionModel = ""
       , instructionStatus = InstructionIdle
       , instructionRequest = 0
       , instructionTaskId = Nothing
@@ -610,7 +631,7 @@ update msg model =
         LoadLogs ->
             case model.status of
                 Loaded detail ->
-                    loadLogs model detail.session.taskId Nothing False
+                    loadLogs { model | logsAutoRemaining = 0 } detail.session.taskId Nothing False
 
                 _ ->
                     ( model, Cmd.none )
@@ -630,21 +651,37 @@ update msg model =
             else
                 case result of
                     Ok page ->
-                        ( { model
-                            | logs =
-                                if append then
-                                    model.logs ++ page.entries
+                        let
+                            updated =
+                                { model
+                                    | logs =
+                                        if append then
+                                            model.logs ++ page.entries
 
-                                else
-                                    page.entries
-                            , logCursor = page.nextCursor
-                            , logsStatus = LogsReady
-                          }
-                        , Cmd.none
-                        )
+                                        else
+                                            page.entries
+                                    , logCursor = page.nextCursor
+                                    , logsStatus = LogsReady
+                                    , logsAutoRemaining =
+                                        if page.entries == [] || page.nextCursor == model.logCursor then
+                                            0
+
+                                        else
+                                            model.logsAutoRemaining
+                                }
+                        in
+                        if updated.logsAutoRemaining > 0 && not (List.isEmpty page.entries) && page.nextCursor /= model.logCursor then
+                            loadLogs
+                                { updated | logsAutoRemaining = updated.logsAutoRemaining - 1 }
+                                taskId
+                                (Just page.nextCursor)
+                                True
+
+                        else
+                            ( { updated | logsAutoRemaining = 0 }, Cmd.none )
 
                     Err error ->
-                        ( { model | logsStatus = LogsFailed error }, Cmd.none )
+                        ( { model | logsStatus = LogsFailed error, logsAutoRemaining = 0 }, Cmd.none )
 
         CancelTask ->
             case model.status of
@@ -837,6 +874,9 @@ update msg model =
         InstructionChanged value ->
             ( { model | instructionDraft = value }, Cmd.none )
 
+        InstructionModelChanged value ->
+            ( { model | instructionModel = value }, Cmd.none )
+
         SendInstruction ->
             case model.status of
                 Loaded detail ->
@@ -868,7 +908,7 @@ update msg model =
                                     , instructionRequest = requestId
                                     , instructionTaskId = Just taskId
                                   }
-                                , Api.sendInstruction taskId prompt (GotInstruction requestId taskId)
+                                , Api.sendInstruction taskId prompt (optionalText model.instructionModel) (GotInstruction requestId taskId)
                                 )
 
                             Nothing ->
@@ -1365,12 +1405,14 @@ loadSession model taskId =
         , nextRequest = requestId
         , logs = []
         , logCursor = ""
-        , logsStatus = LogsIdle
-        , logsTaskId = Nothing
+        , logsStatus = LogsLoading False
+        , logsTaskId = Just taskId
         , logsRequest = model.logsRequest + 1
+        , logsAutoRemaining = 20
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
         , instructionDraft = ""
+        , instructionModel = ""
         , instructionStatus = InstructionIdle
         , instructionRequest = model.instructionRequest + 1
         , instructionTaskId = Nothing
@@ -1392,7 +1434,11 @@ loadSession model taskId =
         , lookupOpen = False
         , mobileSidebarOpen = False
       }
-    , Cmd.batch [ resetDetailScroll, Api.fetchSession taskId (GotSession requestId taskId) ]
+    , Cmd.batch
+        [ resetDetailScroll
+        , Api.fetchSession taskId (GotSession requestId taskId)
+        , Api.fetchLogs taskId Nothing (GotLogs (model.logsRequest + 1) taskId False)
+        ]
     )
 
 
@@ -1892,6 +1938,29 @@ loadLogs model taskId since append =
       }
     , Api.fetchLogs taskId since (GotLogs requestId taskId append)
     )
+
+
+logsPollable : LogsStatus -> Bool
+logsPollable status =
+    case status of
+        LogsReady ->
+            True
+
+        LogsFailed _ ->
+            True
+
+        _ ->
+            False
+
+
+logsLoading : LogsStatus -> Bool
+logsLoading status =
+    case status of
+        LogsLoading _ ->
+            True
+
+        _ ->
+            False
 
 
 sessionsLoading : SessionsStatus -> Bool
@@ -2678,6 +2747,8 @@ viewSession model detail =
                     text ""
             , viewTimeline model detail
             , viewTaskActions model detail
+            , h3 [] [ text "Conversation" ]
+            , viewChat model detail.session.taskId
             , details [ class "task-details" ]
                 [ summary [] [ text "Task details" ]
                 , Html.node "dl" []
@@ -2692,7 +2763,7 @@ viewSession model detail =
                   else
                     ul [ class "files" ] (List.map (\file -> li [] [ text file ]) detail.changedFiles)
                 , p [ class "cursor" ] [ text ("Log cursor: " ++ detail.logCursor) ]
-                , h3 [] [ text "Logs" ]
+                , h3 [] [ text "Raw logs" ]
                 , viewLogs model detail.session.taskId
                 ]
                 , if detail.session.repository == Nothing then
@@ -3093,6 +3164,18 @@ viewInstructions model detail =
                     )
                 ]
                 []
+            , input
+                [ id "instruction-model"
+                , class "composer-model"
+                , type_ "text"
+                , value model.instructionModel
+                , onInput InstructionModelChanged
+                , disabled (pending || model.refreshing || not (resumable detail.session.state))
+                , placeholder "model"
+                , attribute "aria-label" "Model for the next attempt"
+                , Html.Attributes.title "Blank uses the task model"
+                ]
+                []
             , button
                 [ class "send-button"
                 , type_ "button"
@@ -3147,6 +3230,248 @@ statusMessages model taskId =
             []
 
 
+type ChatLogEvent
+    = ChatLogAssistant String
+    | ChatLogToolStart String String String
+    | ChatLogToolEnd String String Bool String
+
+
+chatEntries : List Api.LogEntry -> List ChatEntry
+chatEntries logs =
+    List.foldl addChatEntry [] logs
+
+
+addChatEntry : Api.LogEntry -> List ChatEntry -> List ChatEntry
+addChatEntry entry acc =
+    if entry.stream == "stderr" || entry.level == "error" then
+        acc ++ [ ChatEvent (truncateChat 2000 entry.message) ]
+
+    else
+        case decodeChatLogEvent entry.message of
+            Just (ChatLogAssistant text) ->
+                acc ++ [ ChatAssistant (truncateChat 20000 text) ]
+
+            Just (ChatLogToolStart toolId toolName detail) ->
+                acc
+                    ++ [ ChatTool
+                            { toolId = toolId
+                            , toolName = toolName
+                            , toolDetail = detail
+                            , toolResult = Nothing
+                            , toolIsError = False
+                            }
+                       ]
+
+            Just (ChatLogToolEnd toolId toolName isError result) ->
+                updateChatTool toolId toolName isError (truncateChat 6000 result) acc
+
+            Nothing ->
+                acc
+
+
+updateChatTool : String -> String -> Bool -> String -> List ChatEntry -> List ChatEntry
+updateChatTool toolId toolName isError result entries =
+    List.map
+        (\entry ->
+            case entry of
+                ChatTool tool ->
+                    if tool.toolId == toolId then
+                        ChatTool
+                            { tool
+                                | toolName =
+                                    if tool.toolName == "" then
+                                        toolName
+
+                                    else
+                                        tool.toolName
+                                , toolResult = Just result
+                                , toolIsError = isError
+                            }
+
+                    else
+                        entry
+
+                _ ->
+                    entry
+        )
+        entries
+
+
+decodeChatLogEvent : String -> Maybe ChatLogEvent
+decodeChatLogEvent raw =
+    Decode.decodeString chatLogEventDecoder raw
+        |> Result.toMaybe
+
+
+chatLogEventDecoder : Decode.Decoder ChatLogEvent
+chatLogEventDecoder =
+    Decode.oneOf
+        [ assistantMessageDecoder
+        , toolStartDecoder
+        , toolEndDecoder
+        ]
+
+
+assistantMessageDecoder : Decode.Decoder ChatLogEvent
+assistantMessageDecoder =
+    Decode.field "message"
+        (Decode.map2 Tuple.pair
+            (Decode.field "role" Decode.string)
+            (Decode.field "content" (Decode.list (Decode.maybe chatTextPartDecoder)))
+        )
+        |> Decode.andThen
+            (\( role, parts ) ->
+                let
+                    text =
+                        String.join "\n" (List.filterMap identity parts)
+                in
+                if role == "assistant" && text /= "" then
+                    Decode.succeed (ChatLogAssistant text)
+
+                else
+                    Decode.fail "not an assistant text message"
+            )
+
+
+chatTextPartDecoder : Decode.Decoder String
+chatTextPartDecoder =
+    Decode.field "type" Decode.string
+        |> Decode.andThen
+            (\kind ->
+                if kind == "text" then
+                    Decode.field "text" Decode.string
+
+                else
+                    Decode.fail "not a text part"
+            )
+
+
+toolStartDecoder : Decode.Decoder ChatLogEvent
+toolStartDecoder =
+    Decode.map3
+        (\toolId toolName args -> ChatLogToolStart toolId toolName (toolSummary toolName args))
+        (Decode.field "toolCallId" Decode.string)
+        (Decode.field "toolName" Decode.string)
+        (Decode.field "args" Decode.value)
+
+
+toolEndDecoder : Decode.Decoder ChatLogEvent
+toolEndDecoder =
+    Decode.map4
+        (\toolId toolName isError result -> ChatLogToolEnd toolId toolName isError result)
+        (Decode.field "toolCallId" Decode.string)
+        (Decode.field "toolName" Decode.string)
+        (Decode.field "isError" Decode.bool)
+        (Decode.field "result" toolResultDecoder)
+
+
+toolResultDecoder : Decode.Decoder String
+toolResultDecoder =
+    Decode.oneOf
+        [ Decode.field "content" (Decode.list (Decode.maybe chatTextPartDecoder))
+            |> Decode.map (String.join "\n" << List.filterMap identity)
+        , Decode.field "structuredContent" (Decode.field "output" Decode.string)
+        , Decode.succeed ""
+        ]
+
+
+toolSummary : String -> Decode.Value -> String
+toolSummary toolName args =
+    case Decode.decodeValue (Decode.field "command" Decode.string) args of
+        Ok command ->
+            truncateChat 220 (firstLine command)
+
+        Err _ ->
+            truncateChat 220 (Encode.encode 0 args)
+
+
+firstLine : String -> String
+firstLine text =
+    String.split "\n" text
+        |> List.head
+        |> Maybe.withDefault text
+
+
+truncateChat : Int -> String -> String
+truncateChat limit text =
+    if String.length text > limit then
+        String.left limit text ++ "…"
+
+    else
+        text
+
+
+viewChat : Model -> String -> Html Msg
+viewChat model taskId =
+    if model.logsTaskId /= Just taskId then
+        button [ class "secondary", onClick LoadLogs ] [ text "Load conversation" ]
+
+    else
+        case model.logsStatus of
+            LogsLoading append ->
+                if append && not (List.isEmpty model.logs) then
+                    div [ class "chat-thread" ]
+                        (List.map viewChatEntry (chatEntries model.logs))
+
+                else
+                    p [ class "hint" ] [ text "Loading conversation..." ]
+
+            LogsFailed error ->
+                div []
+                    [ div [ class "error", attributeRole "alert" ]
+                        [ strong [] [ text "Cannot load conversation" ]
+                        , p [] [ text (Api.errorMessage error) ]
+                        ]
+                    , button [ class "secondary", onClick LoadLogs ] [ text "Try again" ]
+                    ]
+
+            _ ->
+                let
+                    entries =
+                        chatEntries model.logs
+                in
+                if List.isEmpty entries then
+                    p [ class "hint" ] [ text "No assistant messages were found in the loaded logs." ]
+
+                else
+                    div [ class "chat-thread" ] (List.map viewChatEntry entries)
+
+
+viewChatEntry : ChatEntry -> Html Msg
+viewChatEntry entry =
+    case entry of
+        ChatAssistant messageText ->
+            div [ class "chat-message assistant-message" ]
+                [ span [ class "chat-message-label" ] [ text "Assistant" ]
+                , div [ class "chat-message-body" ] [ text messageText ]
+                ]
+
+        ChatTool tool ->
+            div [ class "chat-tool" ]
+                [ div [ class "chat-tool-heading" ]
+                    [ span [ class "chat-tool-label" ] [ text "Tool" ]
+                    , strong [] [ text tool.toolName ]
+                    , if tool.toolDetail == "" then
+                        text ""
+
+                      else
+                        span [ class "chat-tool-detail" ] [ text tool.toolDetail ]
+                    ]
+                , case tool.toolResult of
+                    Nothing ->
+                        text ""
+
+                    Just result ->
+                        details [ class "chat-tool-result" ]
+                            [ summary [] [ text (if tool.toolIsError then "Error output" else "Output") ]
+                            , div [ class "chat-tool-output" ] [ text result ]
+                            ]
+                ]
+
+        ChatEvent eventText ->
+            div [ class "chat-event" ] [ text eventText ]
+
+
 viewLogs : Model -> String -> Html Msg
 viewLogs model taskId =
     if model.logsTaskId /= Just taskId then
@@ -3157,7 +3482,7 @@ viewLogs model taskId =
             LogsLoading append ->
                 if append && not (List.isEmpty model.logs) then
                     div [ class "logs" ]
-                        [ viewLogEntries model.logs
+                        [ viewLogEntries (recentLogEntries model.logs)
                         , p [ class "hint" ] [ text "Loading newer logs..." ]
                         ]
 
@@ -3182,9 +3507,18 @@ viewLogs model taskId =
                         p [ class "hint" ] [ text "No log entries." ]
 
                       else
-                        viewLogEntries model.logs
+                        viewLogEntries (recentLogEntries model.logs)
                     , button [ class "secondary", onClick LoadNewerLogs ] [ text "Load newer logs" ]
                     ]
+
+
+recentLogEntries : List Api.LogEntry -> List Api.LogEntry
+recentLogEntries entries =
+    let
+        count =
+            List.length entries
+    in
+    List.drop (max 0 (count - 200)) entries
 
 
 viewLogEntries : List Api.LogEntry -> Html Msg

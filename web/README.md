@@ -10,12 +10,15 @@ loads more with the API cursor, and reads a selected task from
 `GET /v1/sessions/{task_id}`.
 
 The selected task shows the initial prompt once, a timeline of additional
-instructions and run cards, collapsible execution details and logs, and a
-Workspace section. The timeline is an instruction/run history, not an assistant
-transcript. The fixed resume prompt is shown as a resume event. A sticky bottom
+instructions and run cards, an Agent-like conversation parsed from logs, task
+actions, collapsible execution details and raw logs, and a Workspace section. The timeline is an instruction/run history, not an assistant
+transcript. The fixed resume prompt is shown as a resume event. Logs are loaded automatically when a task is selected, up to 20 pages of
+1,000 entries. The conversation thread renders assistant text, tool cards, and
+stderr events; raw logs remain available in Task details. A sticky bottom
 composer sends the next instruction through
 `POST /v1/tasks/{task_id}/messages`; it is visible while the task runs but
-disabled with an explanation. Creation, cancellation, resume, follow-up
+disabled with an explanation. The composer also accepts an optional model for
+the next local attempt. Creation, cancellation, resume, follow-up
 instructions, and file saves are the only writes; creation is development-only,
 and resume and follow-ups support both local and nspawn runners.
 

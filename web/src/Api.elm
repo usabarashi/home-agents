@@ -261,7 +261,7 @@ fetchLogs taskId since toMsg =
 logsUrl : String -> Maybe String -> String
 logsUrl taskId since =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "logs" ] <|
-        Url.Builder.int "limit" 100
+        Url.Builder.int "limit" 1000
             :: (case since of
                     Nothing ->
                         []
@@ -299,11 +299,17 @@ resumeUrl taskId =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "resume" ] []
 
 
-sendInstruction : String -> String -> (Result Error ResumeTask -> msg) -> Cmd msg
-sendInstruction taskId prompt toMsg =
+sendInstruction : String -> String -> Maybe String -> (Result Error ResumeTask -> msg) -> Cmd msg
+sendInstruction taskId prompt model toMsg =
     Http.post
         { url = instructionUrl taskId
-        , body = Http.jsonBody (Encode.object [ ( "prompt", Encode.string prompt ) ])
+        , body =
+            Http.jsonBody
+                (Encode.object
+                    (( "prompt", Encode.string prompt )
+                        :: optionalField "model" model
+                    )
+                )
         , expect = Http.expectStringResponse toMsg handleResumeResponse
         }
 

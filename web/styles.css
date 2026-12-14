@@ -1954,3 +1954,147 @@ details summary::marker {
     font-size: 0.98rem;
   }
 }
+
+.composer-model {
+  flex: 0 1 11rem;
+  width: 11rem;
+  min-width: 6rem;
+  padding: 0.38rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-muted);
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.composer-model::placeholder {
+  color: var(--muted);
+}
+
+@media (max-width: 900px) {
+  .composer-model {
+    flex-basis: 8rem;
+    width: 8rem;
+  }
+}
+
+.chat-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  margin: 0.5rem 0 1.25rem;
+}
+
+.chat-message {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.chat-message-label,
+.chat-tool-label {
+  color: var(--muted);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.chat-message-body {
+  color: var(--text);
+  font-size: 0.92rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.chat-tool {
+  box-sizing: border-box;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-size: 0.82rem;
+}
+
+.chat-tool-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: baseline;
+}
+
+.chat-tool-heading strong {
+  font-weight: 600;
+}
+
+.chat-tool-detail {
+  min-width: 0;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.74rem;
+  overflow-wrap: anywhere;
+}
+
+.chat-tool-result {
+  margin-top: 0.45rem;
+  border-top: 1px solid var(--line);
+  padding-top: 0.45rem;
+}
+
+.chat-tool-result summary {
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.chat-tool-output {
+  max-height: 16rem;
+  margin-top: 0.35rem;
+  overflow: auto;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-event {
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 900px) {
+  .composer-model {
+    flex-basis: 7.5rem;
+    width: 7.5rem;
+    font-size: 0.7rem;
+  }
+}
+
+.composer input.composer-model {
+  flex: 0 1 11rem;
+  width: 11rem;
+  min-width: 6rem;
+  padding: 0.38rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-muted);
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.composer input.composer-model:focus {
+  border-color: var(--line-strong);
+  outline: none;
+}
+
+@media (max-width: 900px) {
+  .composer input.composer-model {
+    flex-basis: 7.5rem;
+    width: 7.5rem;
+    font-size: 0.7rem;
+  }
+}

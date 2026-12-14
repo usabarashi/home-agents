@@ -246,12 +246,14 @@ modelWith detail =
     , logsStatus = Main.LogsIdle
     , logsRequest = 0
     , logsTaskId = Nothing
+    , logsAutoRemaining = 0
     , cancelStatus = Main.CancelIdle
     , cancelRequest = 0
     , resumeStatuses = Dict.empty
     , resumeRequest = 0
     , resumeTokens = Dict.empty
     , instructionDraft = ""
+    , instructionModel = ""
     , instructionStatus = Main.InstructionIdle
     , instructionRequest = 0
     , instructionTaskId = Nothing
@@ -863,6 +865,69 @@ suite =
                     Expect.all
                         [ \_ -> page |> Query.find [ Selector.class "send-button" ] |> Query.has [ Selector.disabled True ]
                         , \_ -> page |> Query.has [ Selector.text "Save or reload the edited file before sending an instruction." ]
+                        ]
+                        ()
+            ]
+
+        , describe "chat log rendering"
+            [ test "renders assistant text and tool cards from logs" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Checking the workspace."}]}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_start","toolCallId":"call-1","toolName":"bash","args":{"command":"git status --short"}}"""
+                              }
+                            , { seq = 3
+                              , ts = "2026-01-01T00:00:02Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":" M src/Main.elm"}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.text "Checking the workspace." ]
+                        , \_ -> page |> Query.has [ Selector.text "bash" ]
+                        , \_ -> page |> Query.has [ Selector.text "git status --short" ]
+                        ]
+                        ()
+            , test "offers a model field in the composer" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        page =
+                            Query.fromHtml (Main.view base)
+
+                        ( typed, _ ) =
+                            Main.update (Main.InstructionModelChanged "test/selected") base
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.has [ Selector.id "instruction-model" ]
+                        , \_ -> Expect.equal "test/selected" typed.instructionModel
                         ]
                         ()
             ]
@@ -2969,8 +3034,8 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal [] afterOld.logs
-                        , \_ -> Expect.equal Nothing afterOld.logsTaskId
-                        , \_ -> Expect.equal Main.LogsIdle afterOld.logsStatus
+                        , \_ -> Expect.equal (Just "task-other") afterOld.logsTaskId
+                        , \_ -> Expect.equal (Main.LogsLoading False) afterOld.logsStatus
                         ]
                         ()
             ]
