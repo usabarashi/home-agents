@@ -4,6 +4,7 @@ import Api
 import Dict
 import Expect
 import Html.Attributes as Attributes
+import Json.Encode as Encode
 import Main
 import Test exposing (Test, describe, test)
 import Test.Html.Event as Event
@@ -999,6 +1000,47 @@ suite =
                     page
                         |> Query.findAll [ Selector.class "chat-message-body", Selector.text "Same answer." ]
                         |> Query.count (Expect.equal 2)
+
+            , test "sends the prompt with Command+Enter" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        page =
+                            Query.fromHtml (Main.view base)
+                    in
+                    page
+                        |> Query.find [ Selector.id "additional-instruction" ]
+                        |> Event.simulate
+                            (Event.custom "keydown"
+                                (Encode.object
+                                    [ ( "key", Encode.string "Enter" )
+                                    , ( "metaKey", Encode.bool True )
+                                    ]
+                                )
+                            )
+                        |> Event.expect Main.SendInstruction
+            , test "does not send the prompt with plain Enter" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail |> (\baseModel -> { baseModel | instructionDraft = "next" })
+
+                        page =
+                            Query.fromHtml (Main.view base)
+                    in
+                    page
+                        |> Query.find [ Selector.id "additional-instruction" ]
+                        |> Event.simulate
+                            (Event.custom "keydown"
+                                (Encode.object
+                                    [ ( "key", Encode.string "Enter" )
+                                    , ( "metaKey", Encode.bool False )
+                                    ]
+                                )
+                            )
+                        |> Event.expect Main.NoOp
 
             , test "opens a model picker and applies a custom model" <|
                 \_ ->
@@ -2141,8 +2183,8 @@ suite =
                             modelWith { sampleDetail | session = { sampleSession | state = "interrupted" } }
                     in
                     Expect.all
-                        [ \_ -> Query.fromHtml (Main.view running) |> Query.hasNot [ Selector.text "Start a new attempt" ]
-                        , \_ -> Query.fromHtml (Main.view interrupted) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        [ \_ -> Query.fromHtml (Main.view running) |> Query.hasNot [ Selector.text "Resume task" ]
+                        , \_ -> Query.fromHtml (Main.view interrupted) |> Query.hasNot [ Selector.text "Resume task" ]
                         , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor (Tuple.first (Main.update Main.ResumeTask interrupted)) "task-example")
                         ]
                         ()
@@ -2157,8 +2199,8 @@ suite =
                     in
                     Expect.all
                         [ \_ -> Expect.equal Main.ResumeConfirming (Main.resumeStatusFor confirming "task-example")
-                        , \_ -> Query.fromHtml (Main.view base) |> Query.has [ Selector.text "Start a new attempt" ]
-                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Start attempt" ]
+                        , \_ -> Query.fromHtml (Main.view base) |> Query.has [ Selector.text "Resume task" ]
+                        , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Resume" ]
                         , \_ -> Query.fromHtml (Main.view confirming) |> Query.has [ Selector.text "Keep finished" ]
                         ]
                         ()
@@ -2223,7 +2265,7 @@ suite =
                         , \_ -> Query.fromHtml (Main.view acknowledged) |> Query.has [ Selector.text "Resume accepted for attempt-three" ]
                         , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor refreshed "task-example")
                         , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Resume accepted" ]
-                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "keeps the resume guard when a refresh still shows the old attempt" <|
@@ -2247,7 +2289,7 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal (Main.ResumeRequested "attempt-three") (Main.resumeStatusFor refreshed "task-example")
                         , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Resume accepted for attempt-three" ]
-                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view refreshed) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "maps a 501 to a permanent runner error without a retry" <|
@@ -2301,7 +2343,7 @@ suite =
                         , \_ -> Expect.equal (Main.ResumeRetryable Api.TaskNotResumable) (Main.resumeStatusFor refreshed "task-example")
                         , \_ -> Query.fromHtml (Main.view refreshed) |> Query.has [ Selector.text "Try again" ]
                         , \_ -> Expect.equal Main.ResumeConfirming (Main.resumeStatusFor retrying "task-example")
-                        , \_ -> Query.fromHtml (Main.view retrying) |> Query.has [ Selector.text "Start attempt" ]
+                        , \_ -> Query.fromHtml (Main.view retrying) |> Query.has [ Selector.text "Resume" ]
                         ]
                         ()
             , test "does not re-enable retry when the conflict refetch fails" <|
@@ -2413,7 +2455,7 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor unknown "task-example")
                         , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Resume outcome unknown" ]
-                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "turns a lost response into an unknown outcome with only refresh" <|
@@ -2447,7 +2489,7 @@ suite =
                         [ \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor unknown "task-example")
                         , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Resume outcome unknown" ]
                         , \_ -> Query.fromHtml (Main.view unknown) |> Query.has [ Selector.text "Refresh task" ]
-                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view unknown) |> Query.hasNot [ Selector.text "Resume task" ]
                         , \_ -> Expect.equal (Main.ResumeUnknown "attempt-two") (Main.resumeStatusFor stillUnknown "task-example")
                         , \_ -> Expect.equal Main.ResumeIdle (Main.resumeStatusFor recovered "task-example")
                         ]
@@ -2549,7 +2591,7 @@ suite =
 
                                 _ ->
                                     Expect.fail "the stale refresh changed the task"
-                        , \_ -> Query.fromHtml (Main.view afterOld) |> Query.hasNot [ Selector.text "Start a new attempt" ]
+                        , \_ -> Query.fromHtml (Main.view afterOld) |> Query.hasNot [ Selector.text "Resume task" ]
                         ]
                         ()
             , test "does not let a pre-resume refresh hide the pending guard" <|

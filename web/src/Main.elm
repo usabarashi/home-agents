@@ -9,7 +9,7 @@ import Json.Decode as Decode
 import Json.Encode as Encode
 import Html exposing (Html, article, aside, button, details, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
-import Html.Events exposing (on, onClick, onInput)
+import Html.Events exposing (on, onClick, onInput, preventDefaultOn)
 import Platform.Sub as Sub
 import Task
 import Time
@@ -995,7 +995,6 @@ update msg model =
                             && not (instructionPending model taskId)
                             && not (resumePending model taskId)
                             && model.cancelStatus /= CancelPending
-                            && not model.refreshing
                             && not (fileDirty model)
                     then
                         case currentAttemptId detail of
@@ -2991,7 +2990,7 @@ viewSession model detail =
                     [ h3 [] [ text "Conversation" ]
                     , viewConversation model detail
                     ]
-                , viewTaskActions model detail
+                , viewCancel model detail
                 , details [ class "task-details" ]
                     [ summary [] [ text "Task details" ]
                     , Html.node "dl" []
@@ -3008,6 +3007,10 @@ viewSession model detail =
                     , p [ class "cursor" ] [ text ("Log cursor: " ++ detail.logCursor) ]
                     , h3 [] [ text "Raw logs" ]
                     , viewLogs model detail.session.taskId
+                    , div [ class "task-resume" ]
+                        [ h3 [] [ text "Resume" ]
+                        , viewResume model detail
+                        ]
                     ]
                 , if detail.session.repository == Nothing then
                     text ""
@@ -3102,14 +3105,6 @@ viewRunCard model detail current number attempt =
         ]
 
 
-viewTaskActions : Model -> Api.SessionDetail -> Html Msg
-viewTaskActions model detail =
-    div [ class "task-actions" ]
-        [ viewCancel model detail
-        , viewResume model detail
-        ]
-
-
 viewComposer : Model -> Api.SessionDetail -> Html Msg
 viewComposer model detail =
     div [ class "composer-shell" ]
@@ -3198,12 +3193,14 @@ viewResume model detail =
         case status of
             ResumeIdle ->
                 div [ class "actions" ]
-                    [ button [ class "secondary", onClick ResumeTask ] [ text "Start a new attempt" ] ]
+                    [ button [ class "secondary", onClick ResumeTask ] [ text "Resume task" ]
+                    , p [ class "hint" ] [ text "Continue without additional instructions." ]
+                    ]
 
             ResumeConfirming ->
                 div [ class "actions" ]
-                    [ span [] [ text "Start a new attempt for this finished task?" ]
-                    , button [ onClick ConfirmResume ] [ text "Start attempt" ]
+                    [ span [] [ text "Resume this finished task?" ]
+                    , button [ onClick ConfirmResume ] [ text "Resume" ]
                     , button [ class "secondary", onClick DismissResume ] [ text "Keep finished" ]
                     ]
 
@@ -3385,7 +3382,6 @@ viewInstructions model detail =
                 && not pending
                 && not (resumePending model taskId)
                 && model.cancelStatus /= CancelPending
-                && not model.refreshing
                 && not (fileDirty model)
     in
     div [ class "composer" ]
@@ -3397,6 +3393,7 @@ viewInstructions model detail =
                 , attribute "aria-describedby" "additional-instruction-reason"
                 , value model.instructionDraft
                 , onInput InstructionChanged
+                , preventDefaultOn "keydown" promptShortcut
                 , disabled (pending || not (resumable detail.session.state))
                 , placeholder
                     (if resumable detail.session.state then
@@ -3414,6 +3411,7 @@ viewInstructions model detail =
                 , onClick SendInstruction
                 , disabled (not sendable)
                 , attribute "aria-label" "Send follow-up"
+                , Html.Attributes.title "Send (⌘Enter)"
                 ]
                 [ text "↑" ]
             ]
@@ -3514,6 +3512,28 @@ viewModelMenu model =
             [ button [ type_ "button", onClick ApplyModel ] [ text "Apply" ] ]
         , p [ class "model-menu-hint" ] [ text "For the next local attempt." ]
         ]
+
+
+promptShortcut : Decode.Decoder ( Msg, Bool )
+promptShortcut =
+    Decode.map5
+        (\key meta ctrl composing repeated ->
+            if not composing && not repeated && key == "Enter" && (meta || ctrl) then
+                ( SendInstruction, True )
+
+            else
+                ( NoOp, False )
+        )
+        (Decode.field "key" Decode.string)
+        (booleanField "metaKey")
+        (booleanField "ctrlKey")
+        (booleanField "isComposing")
+        (booleanField "repeat")
+
+
+booleanField : String -> Decode.Decoder Bool
+booleanField name =
+    Decode.oneOf [ Decode.field name Decode.bool, Decode.succeed False ]
 
 
 modelInputKey : Decode.Decoder Msg

@@ -2565,3 +2565,28 @@ details summary::marker {
     width: 17rem;
   }
 }
+
+.conversation-thread .run-heading {
+  justify-content: flex-start;
+}
+
+.conversation-thread .run-files,
+.conversation-thread .run-details {
+  max-width: none;
+  margin-right: 0;
+  margin-left: 0;
+}
+
+.task-resume {
+  margin-top: 1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--line);
+}
+
+.task-resume h3 {
+  margin-top: 0;
+}
+
+.task-resume .hint {
+  margin-bottom: 0;
+}
