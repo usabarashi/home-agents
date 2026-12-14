@@ -928,6 +928,75 @@ suite =
                         , \_ -> page |> Query.has [ Selector.text "git status --short" ]
                         ]
                         ()
+            , test "does not duplicate a turn_end copy of an assistant message" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.findAll [ Selector.class "chat-message-body", Selector.text "Same answer." ]
+                        |> Query.count (Expect.equal 1)
+            , test "keeps identical text from distinct message_end events" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        logs =
+                            [ { seq = 1
+                              , ts = "2026-01-01T00:00:00Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            , { seq = 2
+                              , ts = "2026-01-01T00:00:01Z"
+                              , stream = "agent"
+                              , level = "info"
+                              , message = """{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Same answer."}]}}"""
+                              }
+                            ]
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | logs = logs
+                                        , logsTaskId = Just "task-example"
+                                        , logsStatus = Main.LogsReady
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.findAll [ Selector.class "chat-message-body", Selector.text "Same answer." ]
+                        |> Query.count (Expect.equal 2)
+
             , test "offers a model field in the composer" <|
                 \_ ->
                     let

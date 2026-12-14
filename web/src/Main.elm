@@ -90,6 +90,20 @@ type ChatEntry
     | ChatEvent String
 
 
+type ConversationItem
+    = ConversationUser String String
+    | ConversationResume String
+    | ConversationChat ChatItem
+    | ConversationRun Int Api.Attempt Bool
+
+
+type alias ChatItem =
+    { chatTimestamp : String
+    , chatSeq : Int
+    , chatEntry : ChatEntry
+    }
+
+
 type alias ChatToolEntry =
     { toolId : String
     , toolName : String
@@ -656,7 +670,7 @@ update msg model =
                                 { model
                                     | logs =
                                         if append then
-                                            model.logs ++ page.entries
+                                            mergeLogs model.logs page.entries
 
                                         else
                                             page.entries
@@ -1940,6 +1954,12 @@ loadLogs model taskId since append =
     )
 
 
+mergeLogs : List Api.LogEntry -> List Api.LogEntry -> List Api.LogEntry
+mergeLogs existing incoming =
+    List.foldl (\entry index -> Dict.insert entry.seq entry index) Dict.empty (existing ++ incoming)
+        |> Dict.values
+
+
 logsPollable : LogsStatus -> Bool
 logsPollable status =
     case status of
@@ -2788,51 +2808,63 @@ viewSession model detail =
     section [ class "conversation-view" ]
         [ div [ id "conversation-scroll", class "conversation-scroll" ]
             [ div [ class "content-column" ]
-                [ div [ class "project-header" ]
-                [ h2 [ id "task-detail-heading", attribute "tabindex" "-1" ]
-                    [ text detail.session.prompt ]
-                , div [ class "state-row project-meta" ]
+                [ h2 [ id "task-detail-heading", class "sr-only", attribute "tabindex" "-1" ]
+                    [ text "Task" ]
+                , div [ class "state-row project-meta task-summary" ]
                     [ span [ class "state" ] [ text detail.session.state ]
                     , span [] [ text detail.session.taskId ]
                     , span [] [ text ("client: " ++ detail.session.client.label) ]
                     , button
                         [ class "link-button"
                         , onClick RefreshSession
-                        , disabled (model.refreshing || model.cancelStatus == CancelPending || resumePending model detail.session.taskId || instructionPending model detail.session.taskId)
+                        , disabled
+                            (model.refreshing
+                                || model.cancelStatus
+                                == CancelPending
+                                || resumePending model detail.session.taskId
+                                || instructionPending model detail.session.taskId
+                            )
                         ]
-                        [ text (if model.refreshing then "Refreshing..." else "Refresh") ]
-                    ]
-                ]
-            , case model.refreshError of
-                Just error ->
-                    div [ class "error", attributeRole "alert" ]
-                        [ strong [] [ text "Cannot refresh task" ]
-                        , p [] [ text (Api.errorMessage error) ]
+                        [ text
+                            (if model.refreshing then
+                                "Refreshing..."
+
+                             else
+                                "Refresh"
+                            )
                         ]
-
-                Nothing ->
-                    text ""
-            , viewTimeline model detail
-            , viewTaskActions model detail
-            , h3 [] [ text "Conversation" ]
-            , viewChat model detail.session.taskId
-            , details [ class "task-details" ]
-                [ summary [] [ text "Task details" ]
-                , Html.node "dl" []
-                    [ definition "Created" detail.session.createdAt
-                    , definition "Updated" detail.session.updatedAt
-                    , definition "Repository" (Maybe.withDefault "none" detail.session.repository)
                     ]
-                , h3 [] [ text "Changed files" ]
-                , if List.isEmpty detail.changedFiles then
-                    p [ class "hint" ] [ text "No changed files." ]
+                , case model.refreshError of
+                    Just error ->
+                        div [ class "error", attributeRole "alert" ]
+                            [ strong [] [ text "Cannot refresh task" ]
+                            , p [] [ text (Api.errorMessage error) ]
+                            ]
 
-                  else
-                    ul [ class "files" ] (List.map (\file -> li [] [ text file ]) detail.changedFiles)
-                , p [ class "cursor" ] [ text ("Log cursor: " ++ detail.logCursor) ]
-                , h3 [] [ text "Raw logs" ]
-                , viewLogs model detail.session.taskId
-                ]
+                    Nothing ->
+                        text ""
+                , div [ class "conversation-section" ]
+                    [ h3 [] [ text "Conversation" ]
+                    , viewConversation model detail
+                    ]
+                , viewTaskActions model detail
+                , details [ class "task-details" ]
+                    [ summary [] [ text "Task details" ]
+                    , Html.node "dl" []
+                        [ definition "Created" detail.session.createdAt
+                        , definition "Updated" detail.session.updatedAt
+                        , definition "Repository" (Maybe.withDefault "none" detail.session.repository)
+                        ]
+                    , h3 [] [ text "Changed files" ]
+                    , if List.isEmpty detail.changedFiles then
+                        p [ class "hint" ] [ text "No changed files." ]
+
+                      else
+                        ul [ class "files" ] (List.map (\file -> li [] [ text file ]) detail.changedFiles)
+                    , p [ class "cursor" ] [ text ("Log cursor: " ++ detail.logCursor) ]
+                    , h3 [] [ text "Raw logs" ]
+                    , viewLogs model detail.session.taskId
+                    ]
                 , if detail.session.repository == Nothing then
                     text ""
 
@@ -3303,30 +3335,39 @@ type ChatLogEvent
     | ChatLogToolEnd String String Bool String
 
 
-chatEntries : List Api.LogEntry -> List ChatEntry
+chatEntries : List Api.LogEntry -> List ChatItem
 chatEntries logs =
     List.foldl addChatEntry [] logs
 
 
-addChatEntry : Api.LogEntry -> List ChatEntry -> List ChatEntry
+addChatEntry : Api.LogEntry -> List ChatItem -> List ChatItem
 addChatEntry entry acc =
+    let
+        item value =
+            { chatTimestamp = entry.ts
+            , chatSeq = entry.seq
+            , chatEntry = value
+            }
+    in
     if entry.stream == "stderr" || entry.level == "error" then
-        acc ++ [ ChatEvent (truncateChat 2000 entry.message) ]
+        acc ++ [ item (ChatEvent (truncateChat 2000 entry.message)) ]
 
     else
         case decodeChatLogEvent entry.message of
             Just (ChatLogAssistant text) ->
-                acc ++ [ ChatAssistant (truncateChat 20000 text) ]
+                acc ++ [ item (ChatAssistant (truncateChat 20000 text)) ]
 
             Just (ChatLogToolStart toolId toolName detail) ->
                 acc
-                    ++ [ ChatTool
-                            { toolId = toolId
-                            , toolName = toolName
-                            , toolDetail = detail
-                            , toolResult = Nothing
-                            , toolIsError = False
-                            }
+                    ++ [ item
+                            (ChatTool
+                                { toolId = toolId
+                                , toolName = toolName
+                                , toolDetail = detail
+                                , toolResult = Nothing
+                                , toolIsError = False
+                                }
+                            )
                        ]
 
             Just (ChatLogToolEnd toolId toolName isError result) ->
@@ -3336,24 +3377,27 @@ addChatEntry entry acc =
                 acc
 
 
-updateChatTool : String -> String -> Bool -> String -> List ChatEntry -> List ChatEntry
+updateChatTool : String -> String -> Bool -> String -> List ChatItem -> List ChatItem
 updateChatTool toolId toolName isError result entries =
     List.map
         (\entry ->
-            case entry of
+            case entry.chatEntry of
                 ChatTool tool ->
                     if tool.toolId == toolId then
-                        ChatTool
-                            { tool
-                                | toolName =
-                                    if tool.toolName == "" then
-                                        toolName
+                        { entry
+                            | chatEntry =
+                                ChatTool
+                                    { tool
+                                        | toolName =
+                                            if tool.toolName == "" then
+                                                toolName
 
-                                    else
-                                        tool.toolName
-                                , toolResult = Just result
-                                , toolIsError = isError
-                            }
+                                            else
+                                                tool.toolName
+                                        , toolResult = Just result
+                                        , toolIsError = isError
+                                    }
+                        }
 
                     else
                         entry
@@ -3381,22 +3425,30 @@ chatLogEventDecoder =
 
 assistantMessageDecoder : Decode.Decoder ChatLogEvent
 assistantMessageDecoder =
-    Decode.field "message"
-        (Decode.map2 Tuple.pair
-            (Decode.field "role" Decode.string)
-            (Decode.field "content" (Decode.list (Decode.maybe chatTextPartDecoder)))
-        )
+    Decode.field "type" Decode.string
         |> Decode.andThen
-            (\( role, parts ) ->
-                let
-                    text =
-                        String.join "\n" (List.filterMap identity parts)
-                in
-                if role == "assistant" && text /= "" then
-                    Decode.succeed (ChatLogAssistant text)
+            (\kind ->
+                if kind == "message_end" then
+                    Decode.field "message"
+                        (Decode.map2 Tuple.pair
+                            (Decode.field "role" Decode.string)
+                            (Decode.field "content" (Decode.list (Decode.maybe chatTextPartDecoder)))
+                        )
+                        |> Decode.andThen
+                            (\( role, parts ) ->
+                                let
+                                    text =
+                                        String.join "\n" (List.filterMap identity parts)
+                                in
+                                if role == "assistant" && text /= "" then
+                                    Decode.succeed (ChatLogAssistant text)
+
+                                else
+                                    Decode.fail "not an assistant text message"
+                            )
 
                 else
-                    Decode.fail "not an assistant text message"
+                    Decode.fail "not a message end"
             )
 
 
@@ -3468,6 +3520,105 @@ truncateChat limit text =
         text
 
 
+conversationItems : Api.SessionDetail -> List Api.LogEntry -> List ConversationItem
+conversationItems detail logs =
+    let
+        chat =
+            List.map ConversationChat (chatEntries logs)
+
+        attempts =
+            List.indexedMap (conversationAttempt detail) detail.attempts
+                |> List.concat
+
+        keyed =
+            List.map (\item -> ( conversationSortKey item, item )) (chat ++ attempts)
+    in
+    List.map Tuple.second (List.sortBy Tuple.first keyed)
+
+
+conversationSortKey : ConversationItem -> ( String, Int, Int )
+conversationSortKey item =
+    case item of
+        ConversationChat chatItem ->
+            ( normalizeSortTimestamp chatItem.chatTimestamp, 1, chatItem.chatSeq )
+
+        ConversationUser timestamp _ ->
+            ( normalizeSortTimestamp timestamp, 0, 0 )
+
+        ConversationResume timestamp ->
+            ( normalizeSortTimestamp timestamp, 0, 0 )
+
+        ConversationRun _ attempt _ ->
+            ( normalizeSortTimestamp (Maybe.withDefault "9999-12-31T23:59:59Z" attempt.finishedAt), 2, 0 )
+
+
+conversationAttempt : Api.SessionDetail -> Int -> Api.Attempt -> List ConversationItem
+conversationAttempt detail index attempt =
+    let
+        number =
+            index + 1
+
+        promptTs =
+            if index == 0 then
+                detail.session.createdAt
+
+            else
+                Maybe.withDefault detail.session.createdAt attempt.startedAt
+
+        promptText =
+            if index == 0 then
+                detail.session.prompt
+
+            else
+                Maybe.withDefault "Instruction not recorded" attempt.prompt
+
+        isResume =
+            attempt.prompt == Just resumePromptText
+
+        userItems =
+            if isResume then
+                [ ConversationResume promptTs ]
+
+            else
+                [ ConversationUser promptTs promptText ]
+    in
+    userItems
+        ++ [ ConversationRun number attempt (index == List.length detail.attempts - 1) ]
+
+
+normalizeSortTimestamp : String -> String
+normalizeSortTimestamp timestamp =
+    Maybe.withDefault timestamp (normalizeTimestamp timestamp)
+
+
+viewConversation : Model -> Api.SessionDetail -> Html Msg
+viewConversation model detail =
+    div [ class "conversation-thread" ]
+        (List.map (viewConversationItem model detail) (conversationItems detail model.logs))
+
+
+viewConversationItem : Model -> Api.SessionDetail -> ConversationItem -> Html Msg
+viewConversationItem model detail item =
+    case item of
+        ConversationUser timestamp body ->
+            div [ class "chat-message user-message" ]
+                [ span [ class "chat-message-label" ] [ text ("You · " ++ displayTimestamp timestamp) ]
+                , div [ class "chat-message-body" ] [ text body ]
+                ]
+
+        ConversationResume timestamp ->
+            div [ class "timeline-event" ]
+                [ span [ class "timeline-label" ] [ text ("Resume · " ++ displayTimestamp timestamp) ]
+                , span [] [ text "Continuation requested for this task." ]
+                ]
+
+        ConversationChat chatItem ->
+            viewChatEntry chatItem
+
+        ConversationRun number attempt current ->
+            viewRunCard model detail current number attempt
+
+
 viewChat : Model -> String -> Html Msg
 viewChat model taskId =
     if model.logsTaskId /= Just taskId then
@@ -3504,19 +3655,19 @@ viewChat model taskId =
                     div [ class "chat-thread" ] (List.map viewChatEntry entries)
 
 
-viewChatEntry : ChatEntry -> Html Msg
-viewChatEntry entry =
-    case entry of
+viewChatEntry : ChatItem -> Html Msg
+viewChatEntry item =
+    case item.chatEntry of
         ChatAssistant messageText ->
             div [ class "chat-message assistant-message" ]
-                [ span [ class "chat-message-label" ] [ text "Assistant" ]
+                [ span [ class "chat-message-label" ] [ text ("Assistant · " ++ displayTimestamp item.chatTimestamp) ]
                 , div [ class "chat-message-body" ] [ text messageText ]
                 ]
 
         ChatTool tool ->
             div [ class "chat-tool" ]
                 [ div [ class "chat-tool-heading" ]
-                    [ span [ class "chat-tool-label" ] [ text "Tool" ]
+                    [ span [ class "chat-tool-label" ] [ text ("Tool · " ++ displayTimestamp item.chatTimestamp) ]
                     , strong [] [ text tool.toolName ]
                     , if tool.toolDetail == "" then
                         text ""

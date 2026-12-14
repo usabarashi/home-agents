@@ -32,7 +32,8 @@ a different model. The nspawn helper currently starts Pi from a fixed
 ## Decision
 
 - The web client parses loaded logs into assistant messages, tool cards, and
-  stderr events. Assistant text comes from `message_end` content parts; tool
+  stderr events. Attempt prompts and chat items are merged by timestamp; run
+  completion markers are placed at `finished_at`. Assistant text comes from `message_end` content parts; tool
   cards come from `tool_execution_start`/`tool_execution_end`; `stderr` and error
   entries remain visible events.
 - Logs are loaded automatically when a task is selected, up to 20 pages of
