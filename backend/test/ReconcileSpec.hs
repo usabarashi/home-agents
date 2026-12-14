@@ -8,10 +8,10 @@ import Control.Concurrent.STM (newTVarIO)
 import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask)
 import InnerLoop.Store (appendLogMessageToFile, emptyStore, getTask, insertTask, newLogWriter, readLogEntries, resumeLaunchStep, setAttemptStep, taskLogPath)
 import InnerLoop.Types (AttemptId, LogEntry (..), LogLevel (..), LogStream (..), TaskId, TaskSpec (..), TaskState (..), attemptState, attemptStep, currentAttempt, mkAttemptId, mkClientLabel, mkTaskId, newTask)
-import System.Directory (createDirectory, doesDirectoryExist, doesFileExist)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (CreateProcess (env), readCreateProcessWithExitCode, readProcessWithExitCode, proc)
 import Test.Hspec
@@ -122,6 +122,39 @@ main = hspec $ do
         againCode `shouldBe` ExitFailure 1
         againErr `shouldContain` "not a retained pending resume"
 
+
+
+    it "refuses to transition when the existing log is malformed" $
+      withSystemTempDirectory "inner-loop-reconcile-bad-log" $ \root -> do
+        let database = root </> "metadata.db"
+            logRoot = root </> "logs"
+            taskId = either (error . show) id (mkTaskId "task-1")
+            attemptId = either (error . show) id (mkAttemptId "attempt-1")
+            logFile = taskLogPath logRoot taskId
+        seeded <- seedPending database taskId attemptId
+        seeded `shouldBe` Right ()
+        createDirectoryIfMissing True (takeDirectory logFile)
+        writeFile logFile "not json\n"
+        (code, _, err) <-
+          run
+            [ "--database", database
+            , "--log-root", logRoot
+            , "--task", "task-1"
+            , "--attempt", "attempt-1"
+            , "--reason", "verified old unit inactive"
+            , "--apply"
+            , "--confirm", "task-1"
+            ]
+        code `shouldBe` ExitFailure 1
+        err `shouldContain` "cannot parse"
+        reopened <- either (error . show) pure =<< openPersistence database
+        loaded <- either (error . show) pure =<< loadPersistedStore reopened
+        case getTask taskId loaded of
+          Left errValue -> expectationFailure (show errValue)
+          Right taskValue -> do
+            attemptState (currentAttempt taskValue) `shouldBe` Queued
+            attemptStep (currentAttempt taskValue) `shouldBe` Just resumeLaunchStep
+        closePersistence reopened
 
 
     it "rejects empty path arguments before changing the task" $

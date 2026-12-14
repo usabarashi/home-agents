@@ -153,7 +153,9 @@ The command re-checks the attempt under the metadata lock, transitions it to
 `failed`, clears the `resume_launch` step, and appends the reason to the task
 log. It does not stop units or verify that the old writer is gone; that remains
 the operator's prerequisite. Run it only with the API stopped and never run two
-reconcile commands concurrently; the metadata store is single-writer.
+reconcile commands concurrently; the metadata store is single-writer. The old
+unit and session writer must already be gone: the command validates existing
+log sequences but cannot serialize against a live external writer.
 
 If the state transition succeeds but the task-log write fails, the command exits
 non-zero with `task transitioned to failed but log write failed`. The attempt is
