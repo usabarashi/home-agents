@@ -33,6 +33,17 @@ body {
   min-width: 0;
 }
 
+.new-session {
+  width: 100%;
+  margin: 1rem 0;
+}
+
+.detail .create {
+  margin-top: 0;
+  border-top: 0;
+  padding-top: 0;
+}
+
 @media (max-width: 900px) {
   .page {
     grid-template-columns: minmax(0, 1fr);
@@ -44,6 +55,11 @@ body {
     max-height: none;
     overflow: visible;
     padding-right: 0;
+  }
+
+  .page.creating .sidebar .sessions,
+  .page.creating .sidebar .lookup {
+    display: none;
   }
 }
 

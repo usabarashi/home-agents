@@ -2,11 +2,13 @@ module Main exposing (CancelStatus(..), CreateStatus(..), LogsStatus(..), Model,
 
 import Api
 import Browser
+import Browser.Dom
 import Dict
 import Html exposing (Html, aside, button, div, h1, h2, h3, input, label, li, main_, p, section, span, strong, text, textarea, ul)
-import Html.Attributes exposing (attribute, autocomplete, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
+import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
+import Task
 import Time
 
 
@@ -82,6 +84,7 @@ type alias Model =
     , createModel : String
     , createTimeout : String
     , createStatus : CreateStatus
+    , createOpen : Bool
     , createRequest : Int
     , refreshRequest : Int
     , refreshing : Bool
@@ -95,6 +98,9 @@ type Msg
     | CreateRepositoryChanged String
     | CreateModelChanged String
     | CreateTimeoutChanged String
+    | OpenCreate
+    | CloseCreate
+    | NoOp
     | ReviewCreate
     | EditCreate
     | ConfirmCreate
@@ -148,6 +154,7 @@ init _ =
       , createModel = ""
       , createTimeout = ""
       , createStatus = CreateIdle
+      , createOpen = False
       , createRequest = 0
       , refreshRequest = 0
       , refreshing = False
@@ -175,12 +182,33 @@ update msg model =
         CreateTimeoutChanged value ->
             updateCreateField { model | createTimeout = value }
 
-        ReviewCreate ->
-            if createRequestValid model then
-                ( { model | createStatus = CreateReview }, Cmd.none )
+        OpenCreate ->
+            if model.createStatus == CreatePending then
+                ( model, Cmd.none )
 
             else
-                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Cmd.none )
+                ( { model | createOpen = True }
+                , Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp)
+                )
+
+        NoOp ->
+            ( model, Cmd.none )
+
+        CloseCreate ->
+            if model.createStatus == CreatePending then
+                ( model, Cmd.none )
+
+            else
+                ( { model | createOpen = False, createStatus = CreateIdle }
+                , Browser.Dom.focus "new-session" |> Task.attempt (\_ -> NoOp)
+                )
+
+        ReviewCreate ->
+            if createRequestValid model then
+                ( { model | createStatus = CreateReview, createOpen = True }, Cmd.none )
+
+            else
+                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest, createOpen = True }, Cmd.none )
 
         EditCreate ->
             case model.createStatus of
@@ -230,15 +258,19 @@ update msg model =
                             ( { model | createStatus = CreateFailed error }, Cmd.none )
 
         Load ->
-            let
-                taskId =
-                    String.trim model.input
-            in
-            if not (Api.isValidTaskId taskId) then
-                ( { model | status = Failed Api.InvalidTaskId }, Cmd.none )
+            if model.createStatus == CreatePending then
+                ( model, Cmd.none )
 
             else
-                loadSession model taskId
+                let
+                    taskId =
+                        String.trim model.input
+                in
+                if not (Api.isValidTaskId taskId) then
+                    ( { model | status = Failed Api.InvalidTaskId }, Cmd.none )
+
+                else
+                    loadSession { model | createStatus = CreateIdle } taskId
 
         GotSession requestId taskId result ->
             case model.status of
@@ -722,7 +754,11 @@ update msg model =
                         ( { model | refreshing = False }, Cmd.none )
 
         SelectSession taskId ->
-            loadSession { model | input = taskId } taskId
+            if model.createStatus == CreatePending then
+                ( model, Cmd.none )
+
+            else
+                loadSession { model | input = taskId, createStatus = CreateIdle } taskId
 
 
 loadSession : Model -> String -> ( Model, Cmd Msg )
@@ -745,6 +781,7 @@ loadSession model taskId =
         , refreshRequest = model.refreshRequest + 1
         , refreshing = False
         , refreshError = Nothing
+        , createOpen = False
       }
     , Api.fetchSession taskId (GotSession requestId taskId)
     )
@@ -1103,12 +1140,33 @@ sessionsLoading status =
 
 view : Model -> Html Msg
 view model =
-    div [ class "page" ]
+    div
+        [ class
+            (if model.createOpen then
+                "page creating"
+
+             else
+                "page"
+            )
+        ]
         [ aside [ class "sidebar" ]
             [ h1 [] [ text "inner-loop task inspector" ]
             , p [ class "lede" ]
                 [ text "Create tasks, inspect persisted sessions, and explicitly request cancellation or resume." ]
-            , viewCreate model
+            , button
+                [ id "new-session"
+                , class
+                    (if model.createOpen then
+                        "new-session active"
+
+                     else
+                        "new-session"
+                    )
+                , type_ "button"
+                , onClick OpenCreate
+                , disabled (model.createStatus == CreatePending)
+                ]
+                [ text "New session" ]
             , viewSessions model
             , section [ class "lookup" ]
                 [ label [ for "task-id" ] [ text "Task ID" ]
@@ -1125,13 +1183,21 @@ view model =
                         []
                     , button
                         [ onClick Load
-                        , disabled (String.trim model.input == "")
+                        , disabled (String.trim model.input == "" || model.createStatus == CreatePending)
                         ]
                         [ text "Load" ]
                     ]
                 ]
             ]
-        , main_ [ class "detail" ] [ viewStatus model ]
+        , main_ [ class "detail" ]
+            (viewAcceptedNotice model
+                ++ [ if model.createOpen then
+                        viewCreate model
+
+                     else
+                        viewStatus model
+                   ]
+            )
         ]
 
 
@@ -1269,10 +1335,31 @@ optionalText value =
         Just trimmed
 
 
+viewAcceptedNotice : Model -> List (Html Msg)
+viewAcceptedNotice model =
+    if model.createOpen then
+        []
+
+    else
+        case model.createStatus of
+        CreateAccepted taskId ->
+            [ div [ class "notice" ]
+                [ text ("Task accepted: " ++ taskId)
+                , button [ class "secondary", onClick (SelectSession taskId) ] [ text "Load task" ]
+                ]
+            ]
+
+        _ ->
+            []
+
+
 viewCreate : Model -> Html Msg
 viewCreate model =
     section [ class "create" ]
-        [ h2 [] [ text "Create task" ]
+        [ div [ class "section-heading" ]
+            [ h2 [] [ text "Create task" ]
+            , button [ class "secondary", type_ "button", onClick CloseCreate, disabled (model.createStatus == CreatePending) ] [ text "Cancel" ]
+            ]
         , case model.createStatus of
             CreateAccepted taskId ->
                 div [ class "notice" ]
@@ -1310,6 +1397,7 @@ viewCreateForm model =
         [ label [ for "create-prompt" ] [ text "Prompt" ]
         , textarea
             [ id "create-prompt"
+            , autofocus True
             , rows 5
             , value model.createPrompt
             , onInput CreatePromptChanged
@@ -1408,7 +1496,7 @@ viewSessions model =
             viewEmptySessions model.sessionsStatus
 
           else
-            ul [ class "session-list" ] (List.map viewSessionSummary model.sessions)
+            ul [ class "session-list" ] (List.map (viewSessionSummary model) model.sessions)
         , case model.nextCursor of
             Just _ ->
                 button
@@ -1436,13 +1524,14 @@ viewEmptySessions status =
             p [ class "hint" ] [ text "No sessions recorded." ]
 
 
-viewSessionSummary : Api.SessionSummary -> Html Msg
-viewSessionSummary summary =
+viewSessionSummary : Model -> Api.SessionSummary -> Html Msg
+viewSessionSummary model summary =
     li []
         [ button
             [ class "session-link"
             , type_ "button"
             , onClick (SelectSession summary.taskId)
+            , disabled (model.createStatus == CreatePending)
             ]
             [ span [ class "session-id" ] [ text summary.taskId ]
             , span [ class "state" ] [ text summary.state ]

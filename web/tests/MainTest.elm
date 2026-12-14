@@ -234,6 +234,7 @@ modelWith detail =
     , createModel = ""
     , createTimeout = ""
     , createStatus = Main.CreateIdle
+    , createOpen = False
     , createRequest = 0
     , refreshRequest = 0
     , refreshing = False
@@ -247,7 +248,7 @@ modelForCreate prompt =
         base =
             modelWith sampleDetail
     in
-    { base | createPrompt = prompt }
+    { base | createPrompt = prompt, createOpen = True }
 
 
 modelForCreateWithModel : String -> String -> Main.Model
@@ -509,8 +510,11 @@ suite =
             [ test "shows a disabled control and explains the missing API" <|
                 \_ ->
                     let
+                        base =
+                            modelWith sampleDetail
+
                         page =
-                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                            Query.fromHtml (Main.view base)
                     in
                     Expect.all
                         [ \_ ->
@@ -544,6 +548,105 @@ suite =
                         ]
                         ()
             ]
+        , describe "new session layout"
+            [ test "shows a New session button instead of the form by default" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.has [ Selector.text "New session" ]
+                        , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        ]
+                        ()
+            , test "opens the create form in the detail pane" <|
+                \_ ->
+                    let
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate (modelWith sampleDetail)
+
+                        page =
+                            Query.fromHtml (Main.view opened)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True opened.createOpen
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.text "Cancel" ]
+                        ]
+                        ()
+            , test "ignores session selection while a create request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base | createStatus = Main.CreatePending }
+
+                        ( afterSelect, _ ) =
+                            Main.update (Main.SelectSession "task-other") pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True afterSelect.createOpen
+                        , \_ -> Expect.equal Main.CreatePending afterSelect.createStatus
+                        , \_ -> Expect.equal pending.status afterSelect.status
+                        ]
+                        ()
+            , test "clears an accepted notice when another session is selected" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        accepted =
+                            { base
+                                | createStatus = Main.CreateAccepted "task-new"
+                                , createOpen = False
+                            }
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-other") accepted
+                    in
+                    Expect.equal Main.CreateIdle selected.createStatus
+            , test "ignores New session while a create request is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        pending =
+                            { base | createStatus = Main.CreatePending, createOpen = False }
+
+                        ( afterOpen, _ ) =
+                            Main.update Main.OpenCreate pending
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False afterOpen.createOpen
+                        , \_ -> Expect.equal Main.CreatePending afterOpen.createStatus
+                        ]
+                        ()
+            , test "closes the create form back to the task detail" <|
+                \_ ->
+                    let
+                        ( opened, _ ) =
+                            Main.update Main.OpenCreate (modelWith sampleDetail)
+
+                        ( closed, _ ) =
+                            Main.update Main.CloseCreate opened
+
+                        page =
+                            Query.fromHtml (Main.view closed)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False closed.createOpen
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.text "Load logs" ]
+                        ]
+                        ()
+            ]
         , describe "task creation"
             [ test "rejects an empty prompt before review" <|
                 \_ ->
@@ -563,8 +666,11 @@ suite =
             , test "shows the timeout override and states unapplied resource limits" <|
                 \_ ->
                     let
+                        base =
+                            modelWith sampleDetail
+
                         page =
-                            Query.fromHtml (Main.view (modelWith sampleDetail))
+                            Query.fromHtml (Main.view { base | createOpen = True })
                     in
                     Expect.all
                         [ \_ -> page |> Query.has [ Selector.id "create-timeout" ]

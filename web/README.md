@@ -1,8 +1,9 @@
 # inner-loop task inspector
 
 Development-only Elm client for persisted tasks. It uses a two-pane layout: a
-session sidebar with creation, pagination, and task-ID lookup, and a detail pane
-for the selected task. It lists recent sessions from `GET /v1/sessions`, loads
+session sidebar with a New session button, pagination, and task-ID lookup, and
+a detail pane for the selected task. The create form opens in the detail pane
+instead of occupying the sidebar. It lists recent sessions from `GET /v1/sessions`, loads
 more with the API cursor, and shows a selected task's current state, attempt
 history (state, step, timestamps), changed files, and log cursor from
 `GET /v1/sessions/{task_id}`. The session list and selected task are refreshed
