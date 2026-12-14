@@ -66,6 +66,7 @@ type alias Model =
     , sessionsStatus : SessionsStatus
     , sessionsRequest : Int
     , pollRequest : Int
+    , pollInFlight : Bool
     , logs : List Api.LogEntry
     , logCursor : String
     , logsStatus : LogsStatus
@@ -131,6 +132,7 @@ init _ =
       , sessionsStatus = SessionsLoading False
       , sessionsRequest = 1
       , pollRequest = 0
+      , pollInFlight = False
       , logs = []
       , logCursor = ""
       , logsStatus = LogsIdle
@@ -282,6 +284,8 @@ update msg model =
             ( { model
                 | sessionsStatus = SessionsLoading False
                 , sessionsRequest = requestId
+                , pollRequest = model.pollRequest + 1
+                , pollInFlight = False
               }
             , Api.fetchSessions Nothing (GotSessions requestId False)
             )
@@ -299,6 +303,8 @@ update msg model =
                     ( { model
                         | sessionsStatus = SessionsLoading True
                         , sessionsRequest = requestId
+                        , pollRequest = model.pollRequest + 1
+                        , pollInFlight = False
                       }
                     , Api.fetchSessions (Just cursor) (GotSessions requestId True)
                     )
@@ -347,17 +353,24 @@ update msg model =
                         ( { model
                             | sessions = mergePolledSessions model.sessions page.items
                             , sessionsStatus = SessionsReady
+                            , nextCursor =
+                                if List.isEmpty model.sessions then
+                                    page.nextCursor
+
+                                else
+                                    model.nextCursor
+                            , pollInFlight = False
                           }
                         , Cmd.none
                         )
 
                     Err _ ->
-                        ( model, Cmd.none )
+                        ( { model | pollInFlight = False }, Cmd.none )
 
         Poll ->
             let
                 ( withSessions, sessionsCommand ) =
-                    if sessionsLoading model.sessionsStatus then
+                    if sessionsLoading model.sessionsStatus || model.pollInFlight then
                         ( model, Cmd.none )
 
                     else
@@ -365,7 +378,7 @@ update msg model =
                             requestId =
                                 model.pollRequest + 1
                         in
-                        ( { model | pollRequest = requestId }
+                        ( { model | pollRequest = requestId, pollInFlight = True }
                         , Api.fetchSessions Nothing (GotPollSessions requestId)
                         )
 

@@ -203,6 +203,7 @@ modelForPoll =
             ]
         , nextCursor = Just "next"
         , pollRequest = 3
+        , pollInFlight = False
     }
 
 
@@ -217,6 +218,7 @@ modelWith detail =
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
     , pollRequest = 0
+    , pollInFlight = False
     , logs = []
     , logCursor = ""
     , logsStatus = Main.LogsIdle
@@ -287,10 +289,89 @@ suite =
                             ( updated, _ ) =
                                 Main.update (Main.GotPollSessions 3 (Ok page)) modelForPoll
                         in
-                        Expect.equal
-                            [ "task-a", "task-c", "task-b" ]
-                            (List.map .taskId updated.sessions)
-                , test "ignores a stale poll response" <|
+                        Expect.all
+                            [ \_ -> Expect.equal [ "task-a", "task-c", "task-b" ] (List.map .taskId updated.sessions)
+                            , \_ -> Expect.equal (Just "next") updated.nextCursor
+                            ]
+                            ()
+                , test "manual page loading invalidates an in-flight poll" <|
+        \_ ->
+            let
+                ( loading, _ ) =
+                    Main.update Main.LoadMoreSessions { modelForPoll | pollInFlight = True, pollRequest = 3 }
+
+                page =
+                    { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
+                    , nextCursor = Just "polled"
+                    }
+
+                ( afterStalePoll, _ ) =
+                    Main.update (Main.GotPollSessions 3 (Ok page)) loading
+            in
+            Expect.all
+                [ \_ -> Expect.equal 4 afterStalePoll.pollRequest
+                , \_ -> Expect.equal False afterStalePoll.pollInFlight
+                , \_ -> Expect.equal (Main.SessionsLoading True) afterStalePoll.sessionsStatus
+                ]
+                ()
+    , test "adopts a cursor when an empty initial list becomes populated" <|
+        \_ ->
+            let
+                empty =
+                    { modelForPoll
+                        | sessions = []
+                        , nextCursor = Nothing
+                        , sessionsStatus = Main.SessionsReady
+                    }
+
+                page =
+                    { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "queued" ]
+                    , nextCursor = Just "populated"
+                    }
+
+                ( updated, _ ) =
+                    Main.update (Main.GotPollSessions 3 (Ok page)) empty
+            in
+            Expect.all
+                [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                , \_ -> Expect.equal (Just "populated") updated.nextCursor
+                ]
+                ()
+    , test "adopts a recovered cursor after an initial list failure" <|
+        \_ ->
+            let
+                failed =
+                    { modelForPoll
+                        | sessions = []
+                        , nextCursor = Nothing
+                        , sessionsStatus = Main.SessionsFailed Api.BackendUnavailable
+                    }
+
+                page =
+                    { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "queued" ]
+                    , nextCursor = Just "recovered"
+                    }
+
+                ( updated, _ ) =
+                    Main.update (Main.GotPollSessions 3 (Ok page)) failed
+            in
+            Expect.all
+                [ \_ -> Expect.equal [ "task-a" ] (List.map .taskId updated.sessions)
+                , \_ -> Expect.equal (Just "recovered") updated.nextCursor
+                ]
+                ()
+    , test "does not start overlapping polls" <|
+        \_ ->
+            let
+                ( updated, _ ) =
+                    Main.update Main.Poll { modelForPoll | pollInFlight = True, pollRequest = 3 }
+            in
+            Expect.all
+                [ \_ -> Expect.equal 3 updated.pollRequest
+                , \_ -> Expect.equal True updated.pollInFlight
+                ]
+                ()
+    , test "ignores a stale poll response" <|
                     \_ ->
                         let
                             page =
