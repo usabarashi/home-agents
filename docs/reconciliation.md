@@ -124,21 +124,24 @@ After the old writer is proven gone, use the local reconcile command. Without
 : "${TASK:?Set TASK to the verified task ID}"
 : "${ATTEMPT:?Set ATTEMPT to the verified attempt ID}"
 : "${DATABASE:?Set DATABASE to the metadata database}"
+: "${LOG_ROOT:?Set LOG_ROOT to the API log root}"
 
 inner-loop-reconcile \
   --database "$DATABASE" \
-  --log-root /var/lib/inner-loop \
+  --log-root "$LOG_ROOT" \
   --task "$TASK" \
   --attempt "$ATTEMPT" \
   --reason "verified old unit inactive"
 ```
 
-Apply the transition with the same verified values:
+Use the API's configured log root, not a guessed sibling path. The Nix module
+default is `/var/lib/inner-loop/logs`. Apply the transition with the same
+verified values:
 
 ```sh
 inner-loop-reconcile \
   --database "$DATABASE" \
-  --log-root /var/lib/inner-loop \
+  --log-root "$LOG_ROOT" \
   --task "$TASK" \
   --attempt "$ATTEMPT" \
   --reason "verified old unit inactive" \

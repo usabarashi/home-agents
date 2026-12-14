@@ -4,9 +4,10 @@ module Main (main) where
 
 import Data.Time.Clock (UTCTime (..))
 import Data.Time.Calendar (fromGregorian)
+import Control.Concurrent.STM (newTVarIO)
 import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask)
-import InnerLoop.Store (emptyStore, getTask, insertTask, resumeLaunchStep, setAttemptStep, taskLogPath)
-import InnerLoop.Types (AttemptId, TaskId, TaskSpec (..), TaskState (..), attemptState, attemptStep, currentAttempt, mkAttemptId, mkClientLabel, mkTaskId, newTask)
+import InnerLoop.Store (appendLogMessageToFile, emptyStore, getTask, insertTask, newLogWriter, readLogEntries, resumeLaunchStep, setAttemptStep, taskLogPath)
+import InnerLoop.Types (AttemptId, LogEntry (..), LogLevel (..), LogStream (..), TaskId, TaskSpec (..), TaskState (..), attemptState, attemptStep, currentAttempt, mkAttemptId, mkClientLabel, mkTaskId, newTask)
 import System.Directory (createDirectory, doesDirectoryExist, doesFileExist)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -31,6 +32,8 @@ main = hspec $ do
         let pendingStore = either (error . show) id (setAttemptStep testNow taskId (Just resumeLaunchStep) (either (error . show) id (insertTask task emptyStore)))
         seeded <- persistTask persistence (either (error . show) id (getTask taskId pendingStore))
         seeded `shouldBe` Right ()
+        existing <- appendExistingLog database logRoot taskId
+        existing `shouldBe` Right ()
         (preflightCode, preflightOut, preflightErr) <-
           runWithEnv wrongEnv ["--database", database, "--log-root", logRoot, "--task", "task-1", "--attempt", "attempt-1"]
         preflightCode `shouldBe` ExitSuccess
@@ -60,6 +63,9 @@ main = hspec $ do
         exists `shouldBe` True
         logBytes <- readFile logFile
         logBytes `shouldContain` "manual reconciliation: verified old unit inactive"
+        logEntries <- either (error . show) pure =<< readLogEntries logFile
+        map logSeq logEntries `shouldBe` [1, 2]
+        map logMessage logEntries `shouldBe` ["existing entry", "manual reconciliation: verified old unit inactive"]
         doesDirectoryExist (root </> "wrong-logs") `shouldReturn` False
         (againCode, _, againErr) <-
           run
@@ -157,6 +163,22 @@ main = hspec $ do
             attemptState (currentAttempt taskValue) `shouldBe` Queued
             attemptStep (currentAttempt taskValue) `shouldBe` Just resumeLaunchStep
         closePersistence reopened
+appendExistingLog :: FilePath -> FilePath -> TaskId -> IO (Either String ())
+appendExistingLog database logRoot taskId = do
+  opened <- openPersistence database
+  case opened of
+    Left err -> pure (Left (show err))
+    Right persistence -> do
+      loaded <- loadPersistedStore persistence
+      case loaded of
+        Left err -> closePersistence persistence >> pure (Left (show err))
+        Right store -> do
+          storeVar <- newTVarIO store
+          writer <- newLogWriter
+          result <- appendLogMessageToFile writer (taskLogPath logRoot taskId) taskId testNow RunnerStream InfoLevel "existing entry" storeVar
+          closePersistence persistence
+          pure (either (Left . show) (const (Right ())) result)
+
 seedPending :: FilePath -> TaskId -> AttemptId -> IO (Either String ())
 seedPending database taskId attemptId = do
   opened <- openPersistence database

@@ -27,22 +27,26 @@ reconcilePreflight tid aid store = do
 applyReconcile :: Persistence -> TVar Store -> FilePath -> TaskId -> AttemptId -> Text -> IO (Either String ())
 applyReconcile persistence storeVar logRoot tid aid reason = do
   now <- getCurrentTime
-  applied <- withMetadata persistence storeVar $ \store -> do
-    reconcilePreflight tid aid store
-    updated <- applyTaskEventForAttempt now tid aid (Fail StartupError) store
-    pure (updated, tid)
-  case applied of
+  writer <- newLogWriter
+  loadedLogs <- loadTaskLogsInto writer logRoot tid storeVar
+  case loadedLogs of
     Left err -> pure (Left (T.unpack (storeErrorText err)))
     Right () -> do
-      writer <- newLogWriter
-      logged <-
-        appendLogMessageToFile
-          writer
-          (taskLogPath logRoot tid)
-          tid
-          now
-          RunnerStream
-          InfoLevel
-          ("manual reconciliation: " <> reason)
-          storeVar
-      pure $ either (\err -> Left ("task transitioned to failed but log write failed: " <> T.unpack (storeErrorText err))) (const (Right ())) logged
+      applied <- withMetadata persistence storeVar $ \store -> do
+        reconcilePreflight tid aid store
+        updated <- applyTaskEventForAttempt now tid aid (Fail StartupError) store
+        pure (updated, tid)
+      case applied of
+        Left err -> pure (Left (T.unpack (storeErrorText err)))
+        Right () -> do
+          logged <-
+            appendLogMessageToFile
+              writer
+              (taskLogPath logRoot tid)
+              tid
+              now
+              RunnerStream
+              InfoLevel
+              ("manual reconciliation: " <> reason)
+              storeVar
+          pure $ either (\err -> Left ("task transitioned to failed but log write failed: " <> T.unpack (storeErrorText err))) (const (Right ())) logged
