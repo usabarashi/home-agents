@@ -2018,9 +2018,7 @@ view model =
                         ]
                         [ span [ attribute "aria-hidden" "true" ] [ text (if sidebarOpen then "«" else "»") ] ]
                     , div [ class "sidebar-brand" ]
-                        [ h1 [] [ text "inner-loop" ]
-                        , p [ class "lede" ] [ text "Tasks and workspaces" ]
-                        ]
+                        [ h1 [] [ text "inner-loop" ] ]
                     ]
                 , div [ class "sidebar-content" ]
                     [ nav [ class "sidebar-nav", attribute "aria-label" "Task navigation" ]
@@ -2653,11 +2651,10 @@ viewSession : Model -> Api.SessionDetail -> Html Msg
 viewSession model detail =
     section [ class "conversation-view" ]
         [ div [ id "conversation-scroll", class "conversation-scroll" ]
-            [ div [ class "project-header" ]
-                [ div [ class "project-mark", attribute "aria-hidden" "true" ] [ text "◆" ]
-                , h2 [ id "task-detail-heading", attribute "tabindex" "-1" ]
-                    [ text (Maybe.withDefault "General" detail.session.repository) ]
-                , p [ class "project-description" ] [ text detail.session.prompt ]
+            [ div [ class "content-column" ]
+                [ div [ class "project-header" ]
+                [ h2 [ id "task-detail-heading", attribute "tabindex" "-1" ]
+                    [ text detail.session.prompt ]
                 , div [ class "state-row project-meta" ]
                     [ span [ class "state" ] [ text detail.session.state ]
                     , span [] [ text detail.session.taskId ]
@@ -2698,8 +2695,15 @@ viewSession model detail =
                 , h3 [] [ text "Logs" ]
                 , viewLogs model detail.session.taskId
                 ]
-            , h3 [] [ text "Workspace" ]
-            , viewFiles model detail
+                , if detail.session.repository == Nothing then
+                    text ""
+
+                  else
+                    div [ class "workspace-section" ]
+                        [ h3 [] [ text "Workspace" ]
+                        , viewFiles model detail
+                        ]
+                ]
             ]
         , viewComposer model detail
         ]
