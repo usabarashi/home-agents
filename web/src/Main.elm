@@ -3221,7 +3221,7 @@ viewInstructions model detail =
                 , attribute "aria-describedby" "additional-instruction-reason"
                 , value model.instructionDraft
                 , onInput InstructionChanged
-                , disabled (pending || model.refreshing || not (resumable detail.session.state))
+                , disabled (pending || not (resumable detail.session.state))
                 , placeholder
                     (if resumable detail.session.state then
                         "Send follow-up"
@@ -3237,7 +3237,7 @@ viewInstructions model detail =
                 , type_ "text"
                 , value model.instructionModel
                 , onInput InstructionModelChanged
-                , disabled (pending || model.refreshing || not (resumable detail.session.state))
+                , disabled (pending || not (resumable detail.session.state))
                 , placeholder "model"
                 , attribute "aria-label" "Model for the next attempt"
                 , Html.Attributes.title "Blank uses the task model"

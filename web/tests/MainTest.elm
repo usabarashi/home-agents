@@ -571,6 +571,21 @@ suite =
                                 |> Query.has [ Selector.disabled False ]
                         ]
                         ()
+            , test "keeps the composer enabled during a background refresh" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        page =
+                            Query.fromHtml (Main.view { base | refreshing = True })
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "additional-instruction" ] |> Query.has [ Selector.disabled False ]
+                        , \_ -> page |> Query.find [ Selector.id "instruction-model" ] |> Query.has [ Selector.disabled False ]
+                        ]
+                        ()
+
             , test "keeps the composer visible but disabled while the task runs" <|
                 \_ ->
                     let
