@@ -11,6 +11,7 @@ import Json.Encode as Encode
 import Html exposing (Html, article, aside, button, details, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (on, onClick, onInput, preventDefaultOn)
+import Html.Lazy as Lazy
 import Platform.Sub as Sub
 import Task
 import Time
@@ -3281,7 +3282,7 @@ viewSession model detail =
                         text ""
                 , div [ class "conversation-section" ]
                     [ h3 [] [ text "Conversation" ]
-                    , viewConversation model detail
+                    , Lazy.lazy2 viewConversation detail model.logs
                     ]
                 , viewCancel model detail
                 , details [ class "task-details" ]
@@ -3363,12 +3364,12 @@ viewTimelineItem model detail lastIndex index attempt =
                 ]
             ]
          )
-            ++ [ viewRunCard model detail (index == lastIndex) (index + 1) attempt ]
+            ++ [ viewRunCard detail (index == lastIndex) (index + 1) attempt ]
         )
 
 
-viewRunCard : Model -> Api.SessionDetail -> Bool -> Int -> Api.Attempt -> Html Msg
-viewRunCard model detail current number attempt =
+viewRunCard : Api.SessionDetail -> Bool -> Int -> Api.Attempt -> Html Msg
+viewRunCard detail current number attempt =
     article [ class ("attempt run-card" ++ (if current then " current" else "")) ]
         [ div [ class "run-heading" ]
             [ strong [] [ text ("Run #" ++ String.fromInt number) ]
@@ -3913,13 +3914,23 @@ type ChatLogEvent
     | ChatLogToolEnd String String Bool String
 
 
+type alias ChatBuild =
+    { items : List ChatItem
+    , toolResults : Dict.Dict String ( String, Bool, String )
+    }
+
+
 chatEntries : List Api.LogEntry -> List ChatItem
 chatEntries logs =
-    List.reverse (List.foldl addChatEntry [] logs)
+    let
+        built =
+            List.foldl addChatEntry { items = [], toolResults = Dict.empty } logs
+    in
+    List.map (applyToolResults built.toolResults) (List.reverse built.items)
 
 
-addChatEntry : Api.LogEntry -> List ChatItem -> List ChatItem
-addChatEntry entry acc =
+addChatEntry : Api.LogEntry -> ChatBuild -> ChatBuild
+addChatEntry entry build =
     let
         item value =
             { chatTimestamp = entry.ts
@@ -3928,61 +3939,64 @@ addChatEntry entry acc =
             }
     in
     if entry.stream == "stderr" || entry.level == "error" then
-        item (ChatEvent (truncateChat 2000 entry.message)) :: acc
+        { build | items = item (ChatEvent (truncateChat 2000 entry.message)) :: build.items }
 
     else
         case decodeChatLogEvent entry.message of
             Just (ChatLogAssistant text) ->
-                item (ChatAssistant (truncateChat 20000 text)) :: acc
+                { build | items = item (ChatAssistant (truncateChat 20000 text)) :: build.items }
 
             Just (ChatLogToolStart toolId toolName detail) ->
-                item
-                    (ChatTool
-                        { toolId = toolId
-                        , toolName = toolName
-                        , toolDetail = detail
-                        , toolResult = Nothing
-                        , toolIsError = False
-                        }
-                    )
-                    :: acc
+                { build
+                    | items =
+                        item
+                            (ChatTool
+                                { toolId = toolId
+                                , toolName = toolName
+                                , toolDetail = detail
+                                , toolResult = Nothing
+                                , toolIsError = False
+                                }
+                            )
+                            :: build.items
+                }
 
             Just (ChatLogToolEnd toolId toolName isError result) ->
-                updateChatTool toolId toolName isError (truncateChat 6000 result) acc
+                { build
+                    | toolResults =
+                        Dict.insert toolId ( toolName, isError, truncateChat 6000 result ) build.toolResults
+                }
 
             Nothing ->
-                acc
+                build
 
 
-updateChatTool : String -> String -> Bool -> String -> List ChatItem -> List ChatItem
-updateChatTool toolId toolName isError result entries =
-    List.map
-        (\entry ->
-            case entry.chatEntry of
-                ChatTool tool ->
-                    if tool.toolId == toolId then
-                        { entry
-                            | chatEntry =
-                                ChatTool
-                                    { tool
-                                        | toolName =
-                                            if tool.toolName == "" then
-                                                toolName
+applyToolResults : Dict.Dict String ( String, Bool, String ) -> ChatItem -> ChatItem
+applyToolResults results item =
+    case item.chatEntry of
+        ChatTool tool ->
+            case Dict.get tool.toolId results of
+                Just ( toolName, isError, result ) ->
+                    { item
+                        | chatEntry =
+                            ChatTool
+                                { tool
+                                    | toolName =
+                                        if tool.toolName == "" then
+                                            toolName
 
-                                            else
-                                                tool.toolName
-                                        , toolResult = Just result
-                                        , toolIsError = isError
-                                    }
-                        }
+                                        else
+                                            tool.toolName
+                                    , toolResult = Just result
+                                    , toolIsError = isError
+                                }
+                    }
 
-                    else
-                        entry
+                Nothing ->
+                    item
 
-                _ ->
-                    entry
-        )
-        entries
+        _ ->
+            item
 
 
 decodeChatLogEvent : String -> Maybe ChatLogEvent
@@ -4168,14 +4182,14 @@ normalizeSortTimestamp timestamp =
     Maybe.withDefault timestamp (normalizeTimestamp timestamp)
 
 
-viewConversation : Model -> Api.SessionDetail -> Html Msg
-viewConversation model detail =
+viewConversation : Api.SessionDetail -> List Api.LogEntry -> Html Msg
+viewConversation detail logs =
     div [ class "conversation-thread" ]
-        (List.map (viewConversationItem model detail) (conversationItems detail model.logs))
+        (List.map (viewConversationItem detail) (conversationItems detail logs))
 
 
-viewConversationItem : Model -> Api.SessionDetail -> ConversationItem -> Html Msg
-viewConversationItem model detail item =
+viewConversationItem : Api.SessionDetail -> ConversationItem -> Html Msg
+viewConversationItem detail item =
     case item of
         ConversationUser timestamp body ->
             div [ class "chat-message user-message" ]
@@ -4193,7 +4207,7 @@ viewConversationItem model detail item =
             viewChatEntry chatItem
 
         ConversationRun number attempt current ->
-            viewRunCard model detail current number attempt
+            viewRunCard detail current number attempt
 
 
 viewChat : Model -> String -> Html Msg
