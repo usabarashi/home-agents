@@ -255,6 +255,8 @@ modelWith detail =
     , resumeTokens = Dict.empty
     , instructionDraft = ""
     , instructionModel = ""
+    , modelMenuOpen = False
+    , modelDraft = ""
     , instructionStatus = Main.InstructionIdle
     , instructionRequest = 0
     , instructionTaskId = Nothing
@@ -568,7 +570,7 @@ suite =
                                 |> Query.has [ Selector.disabled False ]
                         , \_ ->
                             page
-                                |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
+                                |> Query.find [ Selector.class "send-button" ]
                                 |> Query.has [ Selector.disabled False ]
                         ]
                         ()
@@ -583,7 +585,7 @@ suite =
                     in
                     Expect.all
                         [ \_ -> page |> Query.find [ Selector.id "additional-instruction" ] |> Query.has [ Selector.disabled False ]
-                        , \_ -> page |> Query.find [ Selector.id "instruction-model" ] |> Query.has [ Selector.disabled False ]
+                        , \_ -> page |> Query.find [ Selector.class "model-trigger" ] |> Query.has [ Selector.disabled False ]
                         ]
                         ()
 
@@ -998,21 +1000,29 @@ suite =
                         |> Query.findAll [ Selector.class "chat-message-body", Selector.text "Same answer." ]
                         |> Query.count (Expect.equal 2)
 
-            , test "offers a model field in the composer" <|
+            , test "opens a model picker and applies a custom model" <|
                 \_ ->
                     let
                         base =
                             modelWith sampleDetail
 
+                        ( opened, _ ) =
+                            Main.update Main.ToggleModelMenu base
+
                         page =
-                            Query.fromHtml (Main.view base)
+                            Query.fromHtml (Main.view opened)
 
                         ( typed, _ ) =
-                            Main.update (Main.InstructionModelChanged "test/selected") base
+                            Main.update (Main.ModelDraftChanged "test/selected") opened
+
+                        ( applied, _ ) =
+                            Main.update Main.ApplyModel typed
                     in
                     Expect.all
-                        [ \_ -> page |> Query.has [ Selector.id "instruction-model" ]
-                        , \_ -> Expect.equal "test/selected" typed.instructionModel
+                        [ \_ -> page |> Query.has [ Selector.id "model-menu" ]
+                        , \_ -> page |> Query.has [ Selector.id "model-draft" ]
+                        , \_ -> Expect.equal "test/selected" applied.instructionModel
+                        , \_ -> Expect.equal False applied.modelMenuOpen
                         ]
                         ()
             ]

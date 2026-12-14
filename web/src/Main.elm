@@ -9,7 +9,7 @@ import Json.Decode as Decode
 import Json.Encode as Encode
 import Html exposing (Html, article, aside, button, details, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
 import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
-import Html.Events exposing (onClick, onInput)
+import Html.Events exposing (on, onClick, onInput)
 import Platform.Sub as Sub
 import Task
 import Time
@@ -146,6 +146,8 @@ type alias Model =
     , resumeTokens : Dict.Dict String Int
     , instructionDraft : String
     , instructionModel : String
+    , modelMenuOpen : Bool
+    , modelDraft : String
     , instructionStatus : InstructionStatus
     , instructionRequest : Int
     , instructionTaskId : Maybe String
@@ -217,6 +219,12 @@ type Msg
     | GotResume Int String (Result Api.Error Api.ResumeTask)
     | InstructionChanged String
     | InstructionModelChanged String
+    | ToggleModelMenu
+    | ModelDraftChanged String
+    | ApplyModel
+    | SelectDefaultModel
+    | CloseModelMenu
+    | DismissModelMenu
     | SendInstruction
     | GotInstruction Int String (Result Api.Error Api.ResumeTask)
     | LoadWorkspace
@@ -259,6 +267,8 @@ init _ =
       , resumeTokens = Dict.empty
       , instructionDraft = ""
       , instructionModel = ""
+      , modelMenuOpen = False
+      , modelDraft = ""
       , instructionStatus = InstructionIdle
       , instructionRequest = 0
       , instructionTaskId = Nothing
@@ -334,7 +344,10 @@ update msg model =
             ( { model | mobileSidebarOpen = False }, focusSidebarToggle )
 
         KeyDown key ->
-            if key == "Escape" && model.isMobile && model.mobileSidebarOpen then
+            if key == "Escape" && model.modelMenuOpen then
+                ( { model | modelMenuOpen = False, modelDraft = model.instructionModel }, focusModelTrigger )
+
+            else if key == "Escape" && model.isMobile && model.mobileSidebarOpen then
                 ( { model | mobileSidebarOpen = False }, focusSidebarToggle )
 
             else
@@ -932,6 +945,39 @@ update msg model =
         InstructionModelChanged value ->
             ( { model | instructionModel = value }, Cmd.none )
 
+        ToggleModelMenu ->
+            if model.modelMenuOpen then
+                ( { model | modelMenuOpen = False, modelDraft = model.instructionModel }, Cmd.none )
+
+            else
+                ( { model | modelMenuOpen = True, modelDraft = model.instructionModel }
+                , Browser.Dom.focus "model-draft" |> Task.attempt (\_ -> NoOp)
+                )
+
+        ModelDraftChanged value ->
+            ( { model | modelDraft = value }, Cmd.none )
+
+        ApplyModel ->
+            ( { model
+                | instructionModel = String.trim model.modelDraft
+                , modelMenuOpen = False
+              }
+            , focusModelTrigger
+            )
+
+        SelectDefaultModel ->
+            ( { model | instructionModel = "", modelDraft = "", modelMenuOpen = False }
+            , focusModelTrigger
+            )
+
+        CloseModelMenu ->
+            ( { model | modelMenuOpen = False, modelDraft = model.instructionModel }, Cmd.none )
+
+        DismissModelMenu ->
+            ( { model | modelMenuOpen = False, modelDraft = model.instructionModel }
+            , focusModelTrigger
+            )
+
         SendInstruction ->
             case model.status of
                 Loaded detail ->
@@ -1482,6 +1528,8 @@ loadSession model taskId =
         , cancelRequest = model.cancelRequest + 1
         , instructionDraft = ""
         , instructionModel = ""
+        , modelMenuOpen = False
+        , modelDraft = ""
         , instructionStatus = InstructionIdle
         , instructionRequest = model.instructionRequest + 1
         , instructionTaskId = Nothing
@@ -2082,6 +2130,11 @@ scrollConversation mode =
 nearBottom : Browser.Dom.Viewport -> Bool
 nearBottom info =
     info.viewport.y + info.viewport.height >= info.scene.height - 80
+
+
+focusModelTrigger : Cmd Msg
+focusModelTrigger =
+    Browser.Dom.focus "model-trigger" |> Task.attempt (\_ -> NoOp)
 
 
 focusSidebarToggle : Cmd Msg
@@ -3354,18 +3407,7 @@ viewInstructions model detail =
                     )
                 ]
                 []
-            , input
-                [ id "instruction-model"
-                , class "composer-model"
-                , type_ "text"
-                , value model.instructionModel
-                , onInput InstructionModelChanged
-                , disabled (pending || not (resumable detail.session.state))
-                , placeholder "model"
-                , attribute "aria-label" "Model for the next attempt"
-                , Html.Attributes.title "Blank uses the task model"
-                ]
-                []
+            , viewModelPicker model detail pending
             , button
                 [ class "send-button"
                 , type_ "button"
@@ -3390,6 +3432,118 @@ viewInstructions model detail =
          ]
             ++ statusMessages model taskId
         )
+
+
+viewModelPicker : Model -> Api.SessionDetail -> Bool -> Html Msg
+viewModelPicker model detail pending =
+    let
+        name =
+            modelDisplayName model
+    in
+    div [ class "model-picker" ]
+        [ button
+            [ id "model-trigger"
+            , class "model-trigger"
+            , type_ "button"
+            , onClick ToggleModelMenu
+            , disabled (pending || not (resumable detail.session.state))
+            , attribute "aria-expanded"
+                (if model.modelMenuOpen then
+                    "true"
+
+                 else
+                    "false"
+                )
+            , attribute "aria-controls" "model-menu"
+            , attribute "aria-label" ("Model: " ++ name)
+            , Html.Attributes.title name
+            ]
+            [ span [ class "model-dot", attribute "aria-hidden" "true" ] []
+            , span [ class "model-name" ] [ text name ]
+            , span [ class "model-chevron", attribute "aria-hidden" "true" ] [ text "⌄" ]
+            ]
+        , if model.modelMenuOpen then
+            div [ class "model-menu-backdrop", onClick CloseModelMenu ] []
+
+          else
+            text ""
+        , if model.modelMenuOpen then
+            viewModelMenu model
+
+          else
+            text ""
+        ]
+
+
+viewModelMenu : Model -> Html Msg
+viewModelMenu model =
+    let
+        isDefault =
+            String.trim model.instructionModel == ""
+    in
+    div
+        [ id "model-menu"
+        , class "model-menu"
+        , attribute "role" "dialog"
+        , attribute "aria-label" "Model"
+        ]
+        [ div [ class "model-menu-title" ] [ text "Model" ]
+        , button
+            [ class "model-option"
+            , type_ "button"
+            , onClick SelectDefaultModel
+            ]
+            [ span [ class "model-option-check" ] [ text (if isDefault then "✓" else "") ]
+            , span [ class "model-option-name" ] [ text "Default model" ]
+            , span [ class "model-option-note" ] [ text "No override" ]
+            ]
+        , div [ class "model-menu-divider" ] []
+        , label [ for "model-draft" ] [ text "Custom model ID" ]
+        , input
+            [ id "model-draft"
+            , type_ "text"
+            , value model.modelDraft
+            , onInput ModelDraftChanged
+            , on "keydown" modelInputKey
+            , placeholder "provider/model-id"
+            , autocomplete False
+            , spellcheck False
+            ]
+            []
+        , div [ class "model-menu-actions" ]
+            [ button [ type_ "button", onClick ApplyModel ] [ text "Apply" ] ]
+        , p [ class "model-menu-hint" ] [ text "For the next local attempt." ]
+        ]
+
+
+modelInputKey : Decode.Decoder Msg
+modelInputKey =
+    Decode.map2
+        (\key composing ->
+            if composing then
+                NoOp
+
+            else if key == "Enter" then
+                ApplyModel
+
+            else if key == "Escape" then
+                DismissModelMenu
+
+            else
+                NoOp
+        )
+        (Decode.field "key" Decode.string)
+        (Decode.oneOf [ Decode.field "isComposing" Decode.bool, Decode.succeed False ])
+
+
+modelDisplayName : Model -> String
+modelDisplayName model =
+    case optionalText model.instructionModel of
+        Just name ->
+            name
+
+        Nothing ->
+            "Default model"
 
 
 statusMessages : Model -> String -> List (Html Msg)
