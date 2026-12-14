@@ -1936,7 +1936,10 @@ shouldFocusTaskDetail model =
 
 resetDetailScroll : Cmd Msg
 resetDetailScroll =
-    Browser.Dom.setViewportOf "detail-pane" 0 0 |> Task.attempt (\_ -> NoOp)
+    Cmd.batch
+        [ Browser.Dom.setViewportOf "detail-body" 0 0 |> Task.attempt (\_ -> NoOp)
+        , Browser.Dom.setViewportOf "conversation-scroll" 0 0 |> Task.attempt (\_ -> NoOp)
+        ]
 
 
 selectionFocus : Model -> Cmd Msg
@@ -2048,7 +2051,8 @@ view model =
                 )
                 [ viewTopbar model
                 , div
-                    [ class
+                    [ id "detail-body"
+                    , class
                         (if conversationOpen then
                             "detail-body conversation-body"
 
@@ -2648,7 +2652,7 @@ viewStatus model =
 viewSession : Model -> Api.SessionDetail -> Html Msg
 viewSession model detail =
     section [ class "conversation-view" ]
-        [ div [ class "conversation-scroll" ]
+        [ div [ id "conversation-scroll", class "conversation-scroll" ]
             [ div [ class "project-header" ]
                 [ div [ class "project-mark", attribute "aria-hidden" "true" ] [ text "◆" ]
                 , h2 [ id "task-detail-heading", attribute "tabindex" "-1" ]
