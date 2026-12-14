@@ -567,12 +567,6 @@ suite =
                             page
                                 |> Query.find [ Selector.class "additional-instructions", Selector.tag "button" ]
                                 |> Query.has [ Selector.disabled False ]
-                        , \_ ->
-                            page
-                                |> Query.has
-                                    [ Selector.text
-                                        "The task continues in the same workspace and Pi session as a new attempt."
-                                    ]
                         ]
                         ()
             , test "keeps the composer visible but disabled while the task runs" <|

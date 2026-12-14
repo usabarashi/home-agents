@@ -1390,6 +1390,7 @@ loadSession model taskId =
         , createOpen = False
         , recentOpen = False
         , lookupOpen = False
+        , mobileSidebarOpen = False
       }
     , Cmd.batch [ resetDetailScroll, Api.fetchSession taskId (GotSession requestId taskId) ]
     )
@@ -1967,6 +1968,18 @@ view model =
                             "sidebar-collapsed"
                        ]
                 )
+
+        conversationOpen =
+            not model.createOpen
+                && not model.recentOpen
+                && not model.lookupOpen
+                && (case model.status of
+                        Loaded _ ->
+                            True
+
+                        _ ->
+                            False
+                   )
     in
     div [ class "app-shell" ]
         [ div [ class pageClass ]
@@ -2002,9 +2015,8 @@ view model =
                         ]
                         [ span [ attribute "aria-hidden" "true" ] [ text (if sidebarOpen then "«" else "»") ] ]
                     , div [ class "sidebar-brand" ]
-                        [ h1 [] [ text "inner-loop task inspector" ]
-                        , p [ class "lede" ]
-                            [ text "Create tasks, inspect persisted tasks, and explicitly request cancellation or resume." ]
+                        [ h1 [] [ text "inner-loop" ]
+                        , p [ class "lede" ] [ text "Tasks and workspaces" ]
                         ]
                     ]
                 , div [ class "sidebar-content" ]
@@ -2034,21 +2046,31 @@ view model =
                             []
                        )
                 )
-                (viewTopbar model
-                    :: viewAcceptedNotice model
-                    ++ [ if model.createOpen then
-                            viewCreate model
-
-                         else if model.recentOpen then
-                            viewSessions model
-
-                         else if model.lookupOpen then
-                            viewLookup model
+                [ viewTopbar model
+                , div
+                    [ class
+                        (if conversationOpen then
+                            "detail-body conversation-body"
 
                          else
-                            viewStatus model
-                       ]
-                )
+                            "detail-body"
+                        )
+                    ]
+                    (viewAcceptedNotice model
+                        ++ [ if model.createOpen then
+                                viewCreate model
+
+                             else if model.recentOpen then
+                                viewSessions model
+
+                             else if model.lookupOpen then
+                                viewLookup model
+
+                             else
+                                viewStatus model
+                           ]
+                    )
+                ]
             ]
         ]
 
@@ -3081,7 +3103,7 @@ viewInstructions model detail =
                     "Save or reload the edited file before sending an instruction."
 
                  else
-                    "The task continues in the same workspace and Pi session as a new attempt."
+                    ""
                 )
             ]
          ]

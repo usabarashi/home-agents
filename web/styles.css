@@ -1070,3 +1070,616 @@ dd {
 .project-item.active {
   border-color: #aaa79f;
 }
+
+/* Visual system */
+:root {
+  --bg: #f6f6f3;
+  --panel: #ffffff;
+  --panel-muted: #efeee9;
+  --text: #20201d;
+  --muted: #706f68;
+  --line: #e2e0d9;
+  --line-strong: #cbc8be;
+  --accent: #b84435;
+  --radius-sm: 7px;
+  --radius-md: 11px;
+  --radius-lg: 16px;
+  --shadow: 0 10px 30px rgba(30, 29, 25, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171715;
+    --panel: #1f1f1c;
+    --panel-muted: #262622;
+    --text: #f0eee8;
+    --muted: #a5a197;
+    --line: #33332d;
+    --line-strong: #484740;
+    --accent: #df6252;
+    --shadow: 0 12px 34px rgba(0, 0, 0, 0.22);
+  }
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  letter-spacing: -0.015em;
+}
+
+h3 {
+  margin: 1.5rem 0 0.55rem;
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+button {
+  padding: 0.45rem 0.8rem;
+  border: 1px solid var(--text);
+  border-radius: var(--radius-sm);
+  background: var(--text);
+  color: var(--bg);
+  font-size: 0.85rem;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+button.secondary {
+  border-color: var(--line-strong);
+  background: transparent;
+  color: var(--text);
+}
+
+button.secondary:hover:not(:disabled),
+.icon-button:hover:not(:disabled) {
+  border-color: var(--muted);
+  background: var(--panel-muted);
+}
+
+input,
+textarea {
+  border-color: var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.sidebar {
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.sidebar-controls {
+  gap: 0.55rem;
+  align-items: center;
+  padding: 0.75rem 0.8rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.icon-button {
+  width: 2rem;
+  height: 2rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 1rem;
+}
+
+.sidebar-brand h1 {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.sidebar-brand .lede {
+  margin: 0.05rem 0 0;
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.3;
+}
+
+.sidebar-content {
+  padding: 0.85rem 0.55rem 1rem;
+}
+
+.sidebar-nav {
+  gap: 0.1rem;
+  margin-bottom: 1.1rem;
+}
+
+.nav-item {
+  gap: 0.55rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.nav-item:hover:not(:disabled) {
+  background: var(--panel-muted);
+  color: var(--text);
+}
+
+.nav-item.active {
+  border-color: transparent;
+  background: var(--panel-muted);
+  color: var(--text);
+}
+
+.nav-icon {
+  width: 1.2rem;
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+
+.nav-item.active .nav-icon {
+  color: var(--accent);
+}
+
+.sidebar-preview {
+  border-top: 1px solid var(--line);
+  padding-top: 0.85rem;
+}
+
+.sidebar-preview h2 {
+  margin: 0.2rem 0.55rem 0.4rem;
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.preview-list {
+  margin: 0 0 0.85rem;
+}
+
+.preview-item,
+.project-item {
+  margin: 0.1rem 0;
+  padding: 0.42rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.preview-item:hover,
+.preview-item:focus-visible,
+.project-item:hover,
+.project-item:focus-visible {
+  border-color: transparent;
+  background: var(--panel-muted);
+}
+
+.project-item.active {
+  border-color: var(--line);
+  background: var(--panel-muted);
+}
+
+.preview-state {
+  color: var(--muted);
+  font-size: 0.64rem;
+  letter-spacing: 0.08em;
+}
+
+.preview-title {
+  font-size: 0.88rem;
+  line-height: 1.35;
+}
+
+.topbar {
+  min-height: 3.25rem;
+  gap: 0.3rem;
+  padding: 0.4rem 0.85rem;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+}
+
+.topbar-title {
+  gap: 0.45rem;
+  margin-left: 0.3rem;
+  font-size: 0.9rem;
+}
+
+.project-badge {
+  color: var(--accent);
+  font-size: 0.72rem;
+}
+
+.topbar-action {
+  padding: 0.34rem 0.72rem;
+  border-color: var(--line-strong);
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.detail {
+  background: var(--bg);
+}
+
+.conversation-view {
+  max-width: 58rem;
+  padding: 0 2.5rem;
+}
+
+.conversation-scroll {
+  padding: 2.25rem 0 8.5rem;
+}
+
+.project-header {
+  padding: 2.5rem 0 2rem;
+}
+
+.project-mark {
+  font-size: 2rem;
+}
+
+.project-header h2 {
+  margin: 0.55rem 0 0.35rem;
+  font-size: 1.6rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.project-description {
+  max-width: 44rem;
+  margin: 0.6rem auto;
+  color: var(--muted);
+  font-size: 0.98rem;
+  line-height: 1.65;
+}
+
+.project-meta {
+  gap: 0.9rem;
+  margin-top: 1rem;
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.project-meta .state {
+  color: var(--text);
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.link-button {
+  color: var(--muted);
+  text-underline-offset: 0.15em;
+}
+
+.timeline {
+  gap: 1.5rem;
+  max-width: 48rem;
+}
+
+.timeline-item {
+  gap: 0.65rem;
+}
+
+.message-label,
+.timeline-label {
+  color: var(--muted);
+  font-size: 0.64rem;
+  letter-spacing: 0.1em;
+}
+
+.user-message p {
+  margin-top: 0.25rem;
+  font-size: 0.98rem;
+  line-height: 1.6;
+}
+
+.timeline-event {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.run-card {
+  padding: 0.95rem 1.05rem;
+  border-color: var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.run-heading {
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.run-heading strong {
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.run-card .state {
+  color: var(--muted);
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.current-badge {
+  padding: 0.1rem 0.42rem;
+  border-color: var(--line-strong);
+  color: var(--muted);
+  font-size: 0.58rem;
+  letter-spacing: 0.06em;
+}
+
+.run-files {
+  margin-top: 0.55rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.run-details {
+  margin-top: 0.55rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.task-actions {
+  max-width: 48rem;
+  margin: 0.75rem auto 0;
+}
+
+.task-details {
+  max-width: 48rem;
+  margin: 1rem auto;
+  padding: 0.85rem 1rem;
+  border-color: var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.task-details summary {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.definition {
+  grid-template-columns: 7rem 1fr;
+  gap: 0.3rem;
+}
+
+dt {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+dd {
+  font-size: 0.82rem;
+}
+
+.files-pane {
+  max-width: 48rem;
+  margin: 0.5rem auto 2rem;
+}
+
+.files-toolbar {
+  gap: 0.4rem;
+  margin-bottom: 0.6rem;
+}
+
+.files-dir {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.file-list {
+  border-color: var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.file-entry {
+  padding: 0.42rem 0.55rem;
+  border-bottom-color: var(--line);
+  font-size: 0.85rem;
+}
+
+.file-kind {
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.file-editor-heading {
+  font-size: 0.85rem;
+}
+
+.file-dirty {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.file-editor textarea {
+  border-color: var(--line-strong);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.composer-shell {
+  padding: 0.6rem 0 1rem;
+  background: linear-gradient(to top, var(--bg) 78%, transparent);
+}
+
+.composer {
+  max-width: 48rem;
+  padding: 0.42rem 0.5rem 0.38rem;
+  border-color: var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.composer-row {
+  gap: 0.5rem;
+}
+
+.composer-plus {
+  width: 1.7rem;
+  height: 1.7rem;
+  border-color: var(--line);
+  background: var(--panel-muted);
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1.55rem;
+}
+
+.composer input {
+  padding: 0.4rem 0;
+  font-size: 0.9rem;
+}
+
+.send-button {
+  width: 1.9rem;
+  height: 1.9rem;
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--bg);
+  font-size: 0.95rem;
+}
+
+.composer .hint,
+.composer .error,
+.composer .notice {
+  margin: 0.35rem 0.45rem 0.15rem;
+  font-size: 0.74rem;
+}
+
+.notice,
+.error {
+  border-radius: var(--radius-sm);
+}
+
+.session-list {
+  max-width: 58rem;
+}
+
+.session-link {
+  border-color: var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.session-link:hover,
+.session-link:focus-visible {
+  border-color: var(--line-strong);
+}
+
+.session-meta {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+@media (max-width: 900px) {
+  .conversation-view {
+    padding: 0 1rem;
+  }
+
+  .conversation-scroll {
+    padding: 1.25rem 0 9rem;
+  }
+
+  .project-header {
+    padding: 1.5rem 0 1.25rem;
+  }
+
+  .project-header h2 {
+    font-size: 1.35rem;
+  }
+}
+
+.composer .hint:empty {
+  display: none;
+}
+
+.attempt.current {
+  border-color: var(--line-strong);
+  box-shadow: none;
+}
+
+.current-badge {
+  border-color: var(--line-strong);
+  color: var(--accent);
+}
+
+.detail {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 1.25rem 2rem 4rem;
+}
+
+.detail-body.conversation-body {
+  overflow: hidden;
+  padding: 0;
+}
+
+.conversation-body .conversation-view {
+  height: 100%;
+  min-height: 0;
+}
+
+.conversation-body .conversation-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 2.5rem;
+}
+
+.conversation-body .composer-shell {
+  position: static;
+  bottom: auto;
+  margin-top: 0;
+}
+
+@media (max-width: 900px) {
+  .detail-body {
+    overflow: visible;
+    padding: 1rem;
+  }
+
+  .detail-body.conversation-body {
+    overflow: visible;
+    padding: 0;
+  }
+
+  .conversation-body .conversation-view {
+    height: auto;
+    min-height: 0;
+  }
+
+  .conversation-body .conversation-scroll {
+    overflow: visible;
+  }
+
+  .conversation-body .composer-shell {
+    position: sticky;
+    bottom: 0;
+  }
+}
