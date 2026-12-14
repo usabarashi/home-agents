@@ -209,7 +209,7 @@ update msg model =
 
             else
                 ( { model | createOpen = True, recentOpen = False, lookupOpen = False, createReturnRecent = model.recentOpen }
-                , Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp)
+                , Cmd.batch [ resetDetailScroll, Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp) ]
                 )
 
         ToggleSidebar ->
@@ -248,12 +248,12 @@ update msg model =
 
             else
                 ( { model | createOpen = False, recentOpen = True, lookupOpen = False, createStatus = CreateIdle }
-                , focusRecentTasks
+                , Cmd.batch [ resetDetailScroll, focusRecentTasks ]
                 )
 
         ShowLookup ->
             ( { model | createOpen = False, recentOpen = False, lookupOpen = True }
-            , focusLookup
+            , Cmd.batch [ resetDetailScroll, focusLookup ]
             )
 
         CloseCreate ->
@@ -270,7 +270,7 @@ update msg model =
                             "new-task"
                 in
                 ( { model | createOpen = False, recentOpen = model.createReturnRecent, createStatus = CreateIdle }
-                , Browser.Dom.focus focusTarget |> Task.attempt (\_ -> NoOp)
+                , Cmd.batch [ resetDetailScroll, Browser.Dom.focus focusTarget |> Task.attempt (\_ -> NoOp) ]
                 )
 
         ReviewCreate ->
@@ -876,7 +876,7 @@ loadSession model taskId =
         , recentOpen = False
         , lookupOpen = False
       }
-    , Api.fetchSession taskId (GotSession requestId taskId)
+    , Cmd.batch [ resetDetailScroll, Api.fetchSession taskId (GotSession requestId taskId) ]
     )
 
 
@@ -1256,6 +1256,11 @@ focusTaskError =
     Browser.Dom.focus "task-error" |> Task.attempt (\_ -> NoOp)
 
 
+resetDetailScroll : Cmd Msg
+resetDetailScroll =
+    Browser.Dom.setViewportOf "detail-pane" 0 0 |> Task.attempt (\_ -> NoOp)
+
+
 selectionFocus : Model -> Cmd Msg
 selectionFocus model =
     if model.isMobile && model.mobileSidebarOpen then
@@ -1336,7 +1341,7 @@ view model =
                   else
                     text ""
                 ]
-            , main_ [ class "detail" ]
+            , main_ [ id "detail-pane", class "detail" ]
                 (viewAcceptedNotice model
                     ++ [ if model.createOpen then
                             viewCreate model

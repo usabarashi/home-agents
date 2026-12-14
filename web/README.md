@@ -7,7 +7,7 @@ shows the corresponding form or list. Expanded, the sidebar adds labels and a
 short preview of recent tasks; selecting a preview opens that task in the detail
 pane. New task opens the create form, Recent tasks opens the paginated task
 list, and selecting a task switches to its detail. A persistent header button collapses the
-desktop sidebar; on narrow screens the sidebar starts as the collapsed icon rail and expands
+desktop sidebar into a 56px icon rail; on narrow screens the sidebar starts as the collapsed icon rail and expands
 in place without taking over the page. It lists recent tasks from `GET /v1/sessions`, loads
 more with the API cursor, and shows a selected task's current state, attempt
 history (state, step, timestamps), changed files, and log cursor from
