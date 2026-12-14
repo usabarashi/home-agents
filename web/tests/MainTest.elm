@@ -6,6 +6,7 @@ import Expect
 import Html.Attributes as Attributes
 import Main
 import Test exposing (Test, describe, test)
+import Test.Html.Event as Event
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
 
@@ -236,6 +237,7 @@ modelWith detail =
     , createStatus = Main.CreateIdle
     , createOpen = False
     , recentOpen = False
+    , lookupOpen = False
     , createReturnRecent = False
     , sidebarCollapsed = False
     , mobileSidebarOpen = False
@@ -613,7 +615,6 @@ suite =
                         [ \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "true") ]
                         , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-controls" "task-sidebar") ]
                         , \_ -> closedPage |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-expanded" "false") ]
-                        , \_ -> closedPage |> Query.find [ Selector.id "task-sidebar" ] |> Query.has [ Selector.attribute (Attributes.hidden True) ]
                         ]
                         ()
             , test "opens the mobile sidebar independently of desktop state" <|
@@ -638,7 +639,7 @@ suite =
                         , \_ -> Expect.equal False closed.sidebarCollapsed
                         ]
                         ()
-            , test "New task closes the mobile sidebar and opens the form" <|
+            , test "New task keeps the mobile sidebar state and opens the form" <|
                 \_ ->
                     let
                         base =
@@ -651,7 +652,7 @@ suite =
                             Main.update Main.OpenCreate mobile
                     in
                     Expect.all
-                        [ \_ -> Expect.equal False opened.mobileSidebarOpen
+                        [ \_ -> Expect.equal True opened.mobileSidebarOpen
                         , \_ -> Expect.equal True opened.createOpen
                         ]
                         ()
@@ -703,6 +704,200 @@ suite =
                         , \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.hasNot [ Selector.class "active" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.class "session-list" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        ]
+                        ()
+            , test "collapsed rail keeps navigation available" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "page" ] |> Query.has [ Selector.class "sidebar-collapsed" ]
+                        , \_ -> page |> Query.has [ Selector.id "new-task" ]
+                        , \_ -> page |> Query.has [ Selector.id "recent-tasks" ]
+                        , \_ -> page |> Query.has [ Selector.id "task-lookup" ]
+                        ]
+                        ()
+            , test "collapsed rail switches content without expanding" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        ( creating, _ ) =
+                            Main.update Main.OpenCreate collapsed
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks collapsed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True creating.sidebarCollapsed
+                        , \_ -> Expect.equal True creating.createOpen
+                        , \_ -> Expect.equal True recent.sidebarCollapsed
+                        , \_ -> Expect.equal True recent.recentOpen
+                        , \_ -> Query.fromHtml (Main.view creating) |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
+                        , \_ -> Query.fromHtml (Main.view recent) |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.class "sessions" ]
+                        ]
+                        ()
+            , test "expanded nav switches content without collapsing" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks base
+
+                        ( creating, _ ) =
+                            Main.update Main.OpenCreate recent
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False recent.sidebarCollapsed
+                        , \_ -> Expect.equal False creating.sidebarCollapsed
+                        , \_ -> Expect.equal True creating.createOpen
+                        ]
+                        ()
+            , test "preview selection opens the task detail without changing sidebar state" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        withPreview =
+                            { base
+                                | sessions = [ pollSummary "task-preview" "2026-01-01T00:00:00Z" "queued" ]
+                            }
+
+                        ( selected, _ ) =
+                            Main.update (Main.SelectSession "task-preview") withPreview
+                    in
+                    case selected.status of
+                        Main.Loading "task-preview" _ ->
+                            Expect.equal withPreview.sidebarCollapsed selected.sidebarCollapsed
+                        _ ->
+                            Expect.fail "preview selection did not load the task"
+            , test "collapsed rail keeps accessible names for icon-only controls" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    page
+                        |> Query.find [ Selector.id "recent-tasks" ]
+                        |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Recent tasks") ]
+            , test "mobile rail is present while collapsed" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        mobile =
+                            { base | isMobile = True, mobileSidebarOpen = False }
+
+                        page =
+                            Query.fromHtml (Main.view mobile)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.class "page" ] |> Query.has [ Selector.class "sidebar-collapsed" ]
+                        , \_ -> page |> Query.has [ Selector.id "new-task" ]
+                        , \_ -> page |> Query.has [ Selector.id "recent-tasks" ]
+                        ]
+                        ()
+            , test "navigation buttons emit their selection messages" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Event.simulate Event.click |> Event.expect Main.OpenCreate
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Event.simulate Event.click |> Event.expect Main.ShowRecentTasks
+                        , \_ -> page |> Query.find [ Selector.id "task-lookup" ] |> Event.simulate Event.click |> Event.expect Main.ShowLookup
+                        ]
+                        ()
+            , test "preview selection emits SelectSession" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        withPreview =
+                            { base
+                                | sessions = [ pollSummary "task-preview" "2026-01-01T00:00:00Z" "queued" ]
+                            }
+                    in
+                    Query.fromHtml (Main.view withPreview)
+                        |> Query.find [ Selector.class "preview-item" ]
+                        |> Event.simulate Event.click
+                        |> Event.expect (Main.SelectSession "task-preview")
+            , test "icon-only navigation keeps accessible names" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        collapsed =
+                            { base | sidebarCollapsed = True }
+
+                        page =
+                            Query.fromHtml (Main.view collapsed)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "New task") ]
+                        , \_ -> page |> Query.find [ Selector.id "task-lookup" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Task ID lookup") ]
+                        , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Expand sidebar") ]
+                        ]
+                        ()
+            , test "expanded sidebar previews at most four tasks" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        previews =
+                            List.map (\n -> pollSummary ("task-" ++ String.fromInt n) "2026-01-01T00:00:00Z" "queued") (List.range 1 6)
+
+                        page =
+                            Query.fromHtml (Main.view { base | sessions = previews })
+                    in
+                    page
+                        |> Query.find [ Selector.class "sidebar-preview" ]
+                        |> Query.findAll [ Selector.class "preview-item" ]
+                        |> Query.count (Expect.equal 4)
+            , test "Task ID lookup opens in the detail pane" <|
+                \_ ->
+                    let
+                        ( opened, _ ) =
+                            Main.update Main.ShowLookup (modelWith sampleDetail)
+
+                        page =
+                            Query.fromHtml (Main.view opened)
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal True opened.lookupOpen
+                        , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "task-id" ]
                         ]
                         ()
             , test "detail view has no current navigation item" <|

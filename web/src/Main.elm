@@ -6,7 +6,7 @@ import Browser.Dom
 import Browser.Events
 import Dict
 import Html exposing (Html, aside, button, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, text, textarea, ul)
-import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, hidden, id, placeholder, rows, spellcheck, type_, value)
+import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
 import Html.Events exposing (onClick, onInput)
 import Platform.Sub as Sub
 import Task
@@ -87,6 +87,7 @@ type alias Model =
     , createStatus : CreateStatus
     , createOpen : Bool
     , recentOpen : Bool
+    , lookupOpen : Bool
     , createReturnRecent : Bool
     , sidebarCollapsed : Bool
     , mobileSidebarOpen : Bool
@@ -107,6 +108,7 @@ type Msg
     | OpenCreate
     | CloseCreate
     | ShowRecentTasks
+    | ShowLookup
     | ToggleSidebar
     | CloseMobileSidebar
     | GotViewport Int
@@ -166,6 +168,7 @@ init _ =
       , createStatus = CreateIdle
       , createOpen = False
       , recentOpen = True
+      , lookupOpen = False
       , createReturnRecent = False
       , sidebarCollapsed = False
       , mobileSidebarOpen = False
@@ -205,7 +208,7 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                ( { model | createOpen = True, recentOpen = False, createReturnRecent = model.recentOpen, mobileSidebarOpen = False }
+                ( { model | createOpen = True, recentOpen = False, lookupOpen = False, createReturnRecent = model.recentOpen }
                 , Browser.Dom.focus "create-prompt" |> Task.attempt (\_ -> NoOp)
                 )
 
@@ -244,9 +247,14 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                ( { model | createOpen = False, recentOpen = True, createStatus = CreateIdle, mobileSidebarOpen = False }
+                ( { model | createOpen = False, recentOpen = True, lookupOpen = False, createStatus = CreateIdle }
                 , focusRecentTasks
                 )
+
+        ShowLookup ->
+            ( { model | createOpen = False, recentOpen = False, lookupOpen = True }
+            , focusLookup
+            )
 
         CloseCreate ->
             if model.createStatus == CreatePending then
@@ -334,7 +342,7 @@ update msg model =
                 else
                     let
                         ( loaded, command ) =
-                            loadSession { model | createStatus = CreateIdle, mobileSidebarOpen = False } taskId
+                            loadSession { model | createStatus = CreateIdle } taskId
                     in
                     ( loaded, Cmd.batch [ selectionFocus model, command ] )
 
@@ -839,7 +847,7 @@ update msg model =
             else
                 let
                     ( loaded, command ) =
-                        loadSession { model | input = taskId, createStatus = CreateIdle, mobileSidebarOpen = False } taskId
+                        loadSession { model | input = taskId, createStatus = CreateIdle } taskId
                 in
                 ( loaded, Cmd.batch [ selectionFocus model, command ] )
 
@@ -866,6 +874,7 @@ loadSession model taskId =
         , refreshError = Nothing
         , createOpen = False
         , recentOpen = False
+        , lookupOpen = False
       }
     , Api.fetchSession taskId (GotSession requestId taskId)
     )
@@ -1237,6 +1246,11 @@ focusRecentTasks =
     Browser.Dom.focus "recent-tasks-heading" |> Task.attempt (\_ -> NoOp)
 
 
+focusLookup : Cmd Msg
+focusLookup =
+    Browser.Dom.focus "task-id" |> Task.attempt (\_ -> NoOp)
+
+
 focusTaskError : Cmd Msg
 focusTaskError =
     Browser.Dom.focus "task-error" |> Task.attempt (\_ -> NoOp)
@@ -1264,24 +1278,12 @@ view model =
         pageClass =
             String.join " "
                 ([ "page" ]
-                    ++ (if model.createOpen then
-                            [ "creating" ]
+                    ++ [ if sidebarOpen then
+                            "sidebar-expanded"
 
-                        else
-                            []
-                       )
-                    ++ (if model.sidebarCollapsed && not model.isMobile then
-                            [ "sidebar-collapsed" ]
-
-                        else
-                            []
-                       )
-                    ++ (if model.mobileSidebarOpen then
-                            [ "mobile-sidebar-open" ]
-
-                        else
-                            []
-                       )
+                         else
+                            "sidebar-collapsed"
+                       ]
                 )
     in
     div [ class "app-shell" ]
@@ -1301,20 +1303,20 @@ view model =
                     )
                 , attribute "aria-label"
                     (if sidebarOpen then
-                        "Close sidebar"
+                        "Collapse sidebar"
 
                      else
-                        "Open sidebar"
+                        "Expand sidebar"
                     )
                 , Html.Attributes.title
                     (if sidebarOpen then
-                        "Close sidebar"
+                        "Collapse sidebar"
 
                      else
-                        "Open sidebar"
+                        "Expand sidebar"
                     )
                 ]
-                [ span [ attribute "aria-hidden" "true" ] [ text "☰" ] ]
+                [ span [ attribute "aria-hidden" "true" ] [ text (if sidebarOpen then "«" else "»") ] ]
             , div [ class "brand" ]
                 [ h1 [] [ text "inner-loop task inspector" ]
                 , p [ class "lede" ]
@@ -1322,72 +1324,18 @@ view model =
                 ]
             ]
         , div [ class pageClass ]
-            [ aside [ id "task-sidebar", class "sidebar", hidden (not sidebarOpen) ]
-                [ nav [ class "sidebar-nav" ]
-                    [ button
-                        [ id "new-task"
-                        , class
-                            (if model.createOpen then
-                                "nav-item active"
-
-                             else
-                                "nav-item"
-                            )
-                        , type_ "button"
-                        , onClick OpenCreate
-                        , attribute "aria-current"
-                            (if model.createOpen then
-                                "page"
-
-                             else
-                                "false"
-                            )
-                        , disabled (model.createStatus == CreatePending)
-                        ]
-                        [ text "New task" ]
-                    , button
-                        [ id "recent-tasks"
-                        , class
-                            (if model.recentOpen then
-                                "nav-item active"
-
-                             else
-                                "nav-item"
-                            )
-                        , type_ "button"
-                        , onClick ShowRecentTasks
-                        , attribute "aria-current"
-                            (if model.recentOpen then
-                                "page"
-
-                             else
-                                "false"
-                            )
-                        , disabled (model.createStatus == CreatePending)
-                        ]
-                        [ text "Recent tasks" ]
+            [ aside [ id "task-sidebar", class "sidebar" ]
+                [ nav [ class "sidebar-nav", attribute "aria-label" "Task navigation" ]
+                    [ navItem model "new-task" "＋" "New task" model.createOpen OpenCreate
+                    , navItem model "recent-tasks" "☷" "Recent tasks" model.recentOpen ShowRecentTasks
+                    , navItem model "task-lookup" "⌕" "Task ID lookup" model.lookupOpen ShowLookup
                     ]
-            , section [ class "lookup" ]
-                [ label [ for "task-id" ] [ text "Task ID" ]
-                , div [ class "lookup-row" ]
-                    [ input
-                        [ id "task-id"
-                        , type_ "text"
-                        , value model.input
-                        , onInput InputChanged
-                        , placeholder "task-..."
-                        , autocomplete False
-                        , spellcheck False
-                        ]
-                        []
-                    , button
-                        [ onClick Load
-                        , disabled (String.trim model.input == "" || model.createStatus == CreatePending)
-                        ]
-                        [ text "Load" ]
-                    ]
+                , if sidebarOpen then
+                    viewSidebarPreview model
+
+                  else
+                    text ""
                 ]
-            ]
             , main_ [ class "detail" ]
                 (viewAcceptedNotice model
                     ++ [ if model.createOpen then
@@ -1396,6 +1344,9 @@ view model =
                          else if model.recentOpen then
                             viewSessions model
 
+                         else if model.lookupOpen then
+                            viewLookup model
+
                          else
                             viewStatus model
                        ]
@@ -1403,6 +1354,86 @@ view model =
             ]
         ]
 
+
+navItem : Model -> String -> String -> String -> Bool -> Msg -> Html Msg
+navItem model elementId icon label active msg =
+    button
+        [ id elementId
+        , class
+            (if active then
+                "nav-item active"
+
+             else
+                "nav-item"
+            )
+        , type_ "button"
+        , onClick msg
+        , attribute "aria-current"
+            (if active then
+                "page"
+
+             else
+                "false"
+            )
+        , attribute "aria-label" label
+        , disabled (model.createStatus == CreatePending)
+        , Html.Attributes.title label
+        ]
+        [ span [ class "nav-icon", attribute "aria-hidden" "true" ] [ text icon ]
+        , span [ class "nav-label" ] [ text label ]
+        ]
+
+
+viewSidebarPreview : Model -> Html Msg
+viewSidebarPreview model =
+    section [ class "sidebar-preview" ]
+        [ h2 [] [ text "Recent" ]
+        , if List.isEmpty model.sessions then
+            p [ class "hint" ] [ text "No tasks yet." ]
+
+          else
+            ul [ class "preview-list" ] (List.map viewPreviewItem (List.take 4 model.sessions))
+        , button [ class "secondary", onClick ShowRecentTasks ] [ text "View all tasks" ]
+        ]
+
+
+viewPreviewItem : Api.SessionSummary -> Html Msg
+viewPreviewItem summary =
+    li []
+        [ button
+            [ class "preview-item"
+            , type_ "button"
+            , onClick (SelectSession summary.taskId)
+            ]
+            [ span [ class "preview-state" ] [ text summary.state ]
+            , span [ class "preview-title" ] [ text summary.promptExcerpt ]
+            ]
+        ]
+
+
+viewLookup : Model -> Html Msg
+viewLookup model =
+    section [ class "lookup-pane" ]
+        [ h2 [] [ text "Task ID lookup" ]
+        , label [ for "task-id" ] [ text "Task ID" ]
+        , div [ class "lookup-row" ]
+            [ input
+                [ id "task-id"
+                , type_ "text"
+                , value model.input
+                , onInput InputChanged
+                , placeholder "task-..."
+                , autocomplete False
+                , spellcheck False
+                ]
+                []
+            , button
+                [ onClick Load
+                , disabled (String.trim model.input == "" || model.createStatus == CreatePending)
+                ]
+                [ text "Load" ]
+            ]
+        ]
 
 confirmCreate : Model -> ( Model, Maybe Api.TaskRequest )
 confirmCreate model =
