@@ -559,11 +559,14 @@ probeSocket path = go (20 :: Int)
 checkProtectedDirectory :: FilePath -> IO (Either String ())
 checkProtectedDirectory socketPath = do
   statusResult <- try (getFileStatus (takeDirectory socketPath)) :: IO (Either IOException System.Posix.Files.FileStatus)
+  effectiveUid <- fromIntegral <$> getEffectiveUserID
   pure $ case statusResult of
     Left err -> Left ("cannot inspect broker socket directory: " ++ show err)
     Right status
-      | fileOwner status /= 0 || fileMode status .&. 0o022 /= 0 ->
-          Left "broker socket directory must be root-owned and not group/world writable"
+      | fileOwner status /= 0 && fromIntegral (fileOwner status) /= effectiveUid ->
+          Left "broker socket directory must be owned by root or the broker user"
+      | fileMode status .&. 0o022 /= 0 ->
+          Left "broker socket directory must not be group or world writable"
       | otherwise -> Right ()
 
 removeSocket :: ListenerSpec -> IO ()
