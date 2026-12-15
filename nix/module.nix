@@ -498,7 +498,7 @@ in
     };
 
     systemd.tmpfiles.rules = [
-      "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
+      (if cfg.githubBroker.enable then "d ${cfg.home} 0710 ${cfg.user} ${cfg.githubBroker.group} -" else "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -")
       (if cfg.githubBroker.enable then "d ${cfg.workspaceRoot} 2770 ${cfg.user} ${cfg.githubBroker.group} -" else "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -")
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ]

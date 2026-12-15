@@ -623,9 +623,11 @@ insertTaskIfAccepting env task =
 decodeBrokerBinding :: TaskId -> BrokerResponse -> Either (Status, Text, Text) TaskRepositoryBinding
 decodeBrokerBinding tid response = case response of
   BrokerFailure code message -> Left (brokerFailureStatus code, code, message)
-  BrokerSuccess result -> case parseEither (withObject "binding" parseBindingFields) result of
-    Left _ -> Left (status502, "github_invalid_response", "GitHub broker returned an invalid repository binding")
-    Right binding -> Right binding
+  BrokerSuccess result ->
+    case parseEither (withObject "binding response" (\objectValue -> objectValue .: "binding")) result
+      >>= parseEither (withObject "binding" parseBindingFields) of
+      Left _ -> Left (status502, "github_invalid_response", "GitHub broker returned an invalid repository binding")
+      Right binding -> Right binding
   where
     parseBindingFields objectValue = do
       taskIdTextValue <- objectValue .: "task_id" :: Parser Text
