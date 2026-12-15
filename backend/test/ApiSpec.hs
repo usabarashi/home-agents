@@ -26,6 +26,7 @@ import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.API
+import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..))
 import InnerLoop.Container.Resume (ClaimPhase (..))
 import InnerLoop.Persistence (loadPersistedStore, openPersistence)
 import InnerLoop.Repository (RepositoryPolicy (..))
@@ -33,11 +34,11 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store (appendLogMessage, applyTaskEvent, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status413, status500, status501, status503, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status403, status413, status500, status501, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeDirectory)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createNamedPipe, setFileMode)
 import System.Environment (getEnvironment)
@@ -78,6 +79,80 @@ spec = describe "HTTP API" $ do
     simpleStatus statusUnavailable `shouldBe` status503
     statusUnavailableBody <- decodeBody statusUnavailable
     errorCode statusUnavailableBody `shouldBe` "publication_unavailable"
+
+  it "starts a read-only task through the GitHub gateway and disables publications and edits" $ withGatewayApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)])
+    simpleStatus response `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    let selected = filter ((== tid) . taskId) tasks
+    length selected `shouldBe` 1
+    case selected of
+      [] -> expectationFailure "task not stored"
+      task : _ -> case taskRepositoryBinding task of
+        Nothing -> expectationFailure "gateway task has no repository binding"
+        Just binding -> do
+          taskBindingCapability binding `shouldBe` TaskRepositoryReadOnly
+          taskBindingInstallationId binding `shouldBe` Nothing
+          taskBindingRepositoryUrl binding `shouldBe` "https://github.com/ExampleOrg/Project"
+    gitArgs <- readFile (gatewayDirectoryFor env </> "git-args.log")
+    gitArgs `shouldContain` "https://127.0.0.1:18443/git/ExampleOrg/Project.git"
+    publication <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/publications") (object [])
+    simpleStatus publication `shouldBe` status503
+    publicationBody <- decodeBody publication
+    errorCode publicationBody `shouldBe` "publication_unavailable"
+    editResponse <- putPath env ("/v1/tasks/" <> taskIdText tid <> "/file") (object ["path" .= ("README" :: Text), "content" .= ("changed" :: Text), "expected_content" .= ("ok\n" :: Text)])
+    simpleStatus editResponse `shouldBe` conflict409
+    editBody <- decodeBody editResponse
+    errorCode editBody `shouldBe` "workspace_read_only"
+
+  it "fail-closes legacy editable bindings in gateway mode" $ withGatewayApi $ \env -> do
+    now <- getCurrentTime
+    let tid = either (error . show) id (mkTaskId "task-legacy")
+        aid = either (error . show) id (mkAttemptId "attempt-legacy")
+        binding =
+          TaskRepositoryBinding
+            { taskBindingRepositoryUrl = "https://github.com/ExampleOrg/Project"
+            , taskBindingRepositoryId = 9001
+            , taskBindingOwnerId = 100
+            , taskBindingOwnerLogin = "ExampleOrg"
+            , taskBindingRepositoryName = "Project"
+            , taskBindingInstallationId = Just 70
+            , taskBindingCapability = TaskRepositoryEditable
+            , taskBindingDefaultBranch = "main"
+            }
+        spec = TaskSpec "legacy" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing
+        task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec) {taskRepositoryBinding = Just binding}
+    atomically $ modifyTVar' (envStore env) $ \store -> either (error . show) id (insertTask task store)
+    statusResponse <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
+    simpleStatus statusResponse `shouldBe` status403
+    statusBody <- decodeBody statusResponse
+    errorCode statusBody `shouldBe` "repository_identity_changed"
+    legacyEdit <- putPath env ("/v1/tasks/" <> taskIdText tid <> "/file") (object ["path" .= ("README" :: Text), "content" .= ("changed" :: Text), "expected_content" .= ("ok\n" :: Text)])
+    simpleStatus legacyEdit `shouldBe` status403
+    legacyEditBody <- decodeBody legacyEdit
+    errorCode legacyEditBody `shouldBe` "repository_identity_changed"
+    resumeResponse <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
+    simpleStatus resumeResponse `shouldBe` status403
+    resumeBody <- decodeBody resumeResponse
+    errorCode resumeBody `shouldBe` "repository_identity_changed"
+    publication <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/publications") (object [])
+    simpleStatus publication `shouldBe` status503
+    publicationBody <- decodeBody publication
+    errorCode publicationBody `shouldBe` "publication_unavailable"
+
+  it "fails closed without legacy fallback when the gateway is unavailable" $ withGatewayApi $ \env -> do
+    writeFile (gatewayDirectoryFor env </> "response.status") "503"
+    writeFile (gatewayDirectoryFor env </> "response.body") "{}"
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)])
+    simpleStatus response `shouldBe` status503
+    body <- decodeBody response
+    errorCode body `shouldBe` "github_unavailable"
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    tasks `shouldBe` []
+    doesFileExist (gatewayDirectoryFor env </> "git-args.log") `shouldReturn` False
 
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])
@@ -1108,8 +1183,71 @@ withApiWithHook beforeLaunch action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env { envBeforeLaunch = beforeLaunch }
+
+withGatewayApi :: (AppEnv -> IO a) -> IO a
+withGatewayApi action =
+  withSystemTempDirectory "inner-loop-api-gateway" $ \directory -> do
+    let gatewayDirectory = directory </> "gateway"
+        fixturesDirectory = gatewayDirectory </> "fixtures"
+        piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        curlPath = fixturesDirectory </> "fake-curl"
+        gitPath = fixturesDirectory </> "fake-git"
+        responseBody =
+          "{\"repository_id\":9001,\"owner_id\":100,\"owner_login\":\"ExampleOrg\",\"repository_name\":\"Project\",\"installation_id\":null,\"capability\":\"read_only\",\"default_branch\":\"main\"}"
+    createDirectoryIfMissing True workspace
+    createDirectoryIfMissing True fixturesDirectory
+    mapM_ (\name -> writeFile (gatewayDirectory </> name) "dummy\n") ["ca.pem", "client.crt", "client.key"]
+    writeFile (gatewayDirectory </> "response.status") "200"
+    writeFile (gatewayDirectory </> "response.body") responseBody
+    writeFile piPath "#!/bin/sh\nexit 0\n"
+    setFileMode piPath 0o755
+    writeFile
+      curlPath
+      ( unlines
+          [ "#!/bin/sh"
+          , "set -eu"
+          , "printf '%s\\n' \"$@\" > " <> shellQuote (gatewayDirectory </> "curl-args.log")
+          , "cat > " <> shellQuote (gatewayDirectory </> "curl-stdin.log")
+          , "cat " <> shellQuote (gatewayDirectory </> "response.body")
+          , "printf '\\n%s' \"$(cat " <> shellQuote (gatewayDirectory </> "response.status") <> ")\""
+          ]
+      )
+    writeFile
+      gitPath
+      ( unlines
+          [ "#!/bin/sh"
+          , "set -eu"
+          , "printf '%s\\n' \"$@\" > " <> shellQuote (gatewayDirectory </> "git-args.log")
+          , "last=\"\""
+          , "for arg in \"$@\"; do last=\"$arg\"; done"
+          , "mkdir -p \"$last\""
+          , "printf 'ok\\n' > \"$last/README\""
+          ]
+      )
+    setFileMode curlPath 0o755
+    setFileMode gitPath 0o755
+    store <- newTVarIO emptyStore
+    runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1, runnerResumeSupported = True}) store
+    let gatewayConfig =
+          GitHubGatewayConfig
+            { gatewayBaseUrl = "https://127.0.0.1:18443"
+            , gatewayCaFile = gatewayDirectory </> "ca.pem"
+            , gatewayClientCertificateFile = gatewayDirectory </> "client.crt"
+            , gatewayClientKeyFile = gatewayDirectory </> "client.key"
+            , gatewayCurlPath = curlPath
+            , gatewayGitPath = gitPath
+            }
+        policy = RepositoryPolicy False False 120000000 "git" [] Map.empty
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy (GitHubAccessGateway gatewayConfig))
+    action env
+
+gatewayDirectoryFor :: AppEnv -> FilePath
+gatewayDirectoryFor env = case apiGitHubAccess (envApiConfig env) of
+  GitHubAccessGateway config -> takeDirectory (gatewayCaFile config)
+  _ -> error "not a gateway environment"
 
 withPersistedApi :: (AppEnv -> IO a) -> IO a
 withPersistedApi action =
@@ -1125,7 +1263,7 @@ withPersistedApi action =
       Right value -> pure value
     store <- newTVarIO emptyStore
     runner <- newRunnerWithPersistence (Just persistence) ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnvWithPersistence (Just persistence) store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnvWithPersistence (Just persistence) store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env
 
 withRepositoryApi :: (AppEnv -> IO a) -> IO a
@@ -1148,7 +1286,7 @@ withRepositoryApiHook beforeLaunch action =
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy GitHubAccessDisabled)
     action env { envBeforeLaunch = beforeLaunch }
 
 withRepositoryApiBrokenLog :: (AppEnv -> IO a) -> IO a
@@ -1170,7 +1308,7 @@ withRepositoryApiBrokenLog action =
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
     let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy GitHubAccessDisabled)
     action env
 
 withSlowRepositoryApi :: Int -> (AppEnv -> FilePath -> IO a) -> IO a
@@ -1190,7 +1328,7 @@ withSlowRepositoryApi timeoutMicros action =
     setFileMode piPath 0o755
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     let policy = RepositoryPolicy True True timeoutMicros "/bin/sh" [fakeGit] (Map.singleton "slow" "https://example.com/repo")
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy GitHubAccessDisabled)
     action env readyPath
 
 withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
@@ -1205,7 +1343,7 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env
 
 withNspawnResumeSlotApi :: (AppEnv -> IORef Int -> FilePath -> MVar () -> IO a) -> IO a
@@ -1241,7 +1379,7 @@ withNspawnResumeSlotApi action =
             , runnerSlotWaitHook = Just (putMVar slotWait ())
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env starts readyPath slotWait
 
 withNspawnResumeShutdownApi :: (AppEnv -> MVar () -> IO a) -> IO a
@@ -1267,7 +1405,7 @@ withNspawnResumeShutdownApi action =
             , runnerResumeStart = Just (\_ _ _ _ -> putMVar started () >> takeMVar release >> pure (Right target))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env started
 
 withNspawnResumeClaimFailureApi :: (AppEnv -> IO a) -> IO a
@@ -1289,7 +1427,7 @@ withNspawnResumeClaimFailureApi action =
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "unexpected start"))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env
 
 withNspawnResumeStartFailureApi :: (AppEnv -> IO a) -> IO a
@@ -1311,7 +1449,7 @@ withNspawnResumeStartFailureApi action =
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "start_failed"))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env
 
 withNspawnResumeApi :: (AppEnv -> IO a) -> IO a
@@ -1357,7 +1495,7 @@ withNspawnResumeStatusSequenceApi supported statuses action =
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Right target))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env
 
 withNspawnMessageApi :: (AppEnv -> IORef (Maybe Text) -> IO a) -> IO a
@@ -1382,7 +1520,7 @@ withNspawnMessageApi action =
             , runnerResumeStart = Just (\_ _ _ prompt -> writeIORef startedPrompt (Just prompt) >> pure (Right target))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env startedPrompt
 
 withResumeApi :: (AppEnv -> FilePath -> FilePath -> FilePath -> IO a) -> IO a
@@ -1435,7 +1573,7 @@ withResumeApi action =
             , runnerResumeSupported = True
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env sessionRoot argsPath releasePath
 
 withResumeLaunchFailureApi :: (AppEnv -> IO a) -> IO a
@@ -1480,7 +1618,7 @@ withResumeLaunchFailureApi action =
             , runnerResumeSupported = True
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env
 
 startTask :: AppEnv -> Value -> IO SResponse

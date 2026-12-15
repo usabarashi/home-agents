@@ -290,6 +290,30 @@ in
       };
     };
 
+    githubGateway = {
+      enable = lib.mkEnableOption "the external GitHub credential gateway consumer mode";
+      url = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Configurable HTTPS base URL of the external GitHub credential gateway. The gateway implementation is not owned by this repository.";
+      };
+      caFile = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Absolute path to the CA certificate used to verify the gateway TLS server.";
+      };
+      clientCertificateFile = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Absolute path to the workload-identity client certificate presented to the gateway.";
+      };
+      clientKeyFile = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Absolute path to the workload-identity client private key presented to the gateway.";
+      };
+    };
+
     containerHelper = {
       enable = lib.mkEnableOption "the root container helper";
       socketPath = lib.mkOption {
@@ -496,6 +520,40 @@ in
             && lib.hasPrefix "/run/" cfg.githubBroker.socketDirectory
           );
         message = "services.inner-loop.githubBroker.databasePath and socketDirectory must be absolute and socketDirectory must be under /run.";
+      }
+      {
+        assertion = !(cfg.githubBroker.enable && cfg.githubGateway.enable);
+        message = "services.inner-loop.githubBroker and githubGateway are mutually exclusive; the gateway mode must not run the local broker.";
+      }
+      {
+        assertion =
+          !cfg.githubGateway.enable
+          || (
+            lib.hasPrefix "https://" cfg.githubGateway.url
+            && !(lib.hasSuffix "/" cfg.githubGateway.url)
+            && !(lib.hasInfix "@" cfg.githubGateway.url)
+            && !(lib.hasInfix "?" cfg.githubGateway.url)
+            && !(lib.hasInfix "#" cfg.githubGateway.url)
+            && !(lib.hasInfix " " cfg.githubGateway.url)
+            && !(lib.hasInfix "\t" cfg.githubGateway.url)
+          );
+        message = "services.inner-loop.githubGateway.url must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
+      }
+      {
+        assertion =
+          !cfg.githubGateway.enable
+          || (
+            let
+              validRuntimeFile = value:
+                value != ""
+                && lib.hasPrefix "/" value
+                && !(lib.hasPrefix "/nix/store/" value);
+            in
+            validRuntimeFile cfg.githubGateway.caFile
+            && validRuntimeFile cfg.githubGateway.clientCertificateFile
+            && validRuntimeFile cfg.githubGateway.clientKeyFile
+          );
+        message = "services.inner-loop.githubGateway certificate paths must be absolute runtime paths outside the Nix store.";
       }
     ];
 
@@ -707,6 +765,7 @@ in
         pkgs.git
         pkgs.openssh
       ]
+      ++ lib.optionals cfg.githubGateway.enable [ pkgs.curl ]
       ++ cfg.extraPackages;
       environment = {
         INNER_LOOP_HOST = cfg.address;
@@ -734,6 +793,14 @@ in
       // lib.optionalAttrs cfg.githubBroker.enable {
         INNER_LOOP_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
         INNER_LOOP_GITHUB_LEASE_SECONDS = "60";
+      }
+      // lib.optionalAttrs cfg.githubGateway.enable {
+        INNER_LOOP_GITHUB_GATEWAY_URL = cfg.githubGateway.url;
+        INNER_LOOP_GITHUB_GATEWAY_CA_FILE = cfg.githubGateway.caFile;
+        INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubGateway.clientCertificateFile;
+        INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubGateway.clientKeyFile;
+        INNER_LOOP_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
+        INNER_LOOP_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
       };
     };
   };

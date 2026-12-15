@@ -18,6 +18,7 @@ library
       InnerLoop.GitHub.Checkout
       InnerLoop.GitHub.BrokerStore
       InnerLoop.GitHub.Client
+      InnerLoop.GitHub.Gateway
       InnerLoop.GitHub.Git
       InnerLoop.GitHub.Policy
       InnerLoop.GitHub.Process
@@ -82,6 +83,7 @@ test-suite spec
       BrokerSpec
       GitHubClientSpec
       GitHubProcessSpec
+      GitHubGatewaySpec
       GitHubAuditSpec
       GitHubGitSpec
       PublicationSpec

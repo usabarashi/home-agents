@@ -307,6 +307,28 @@ credential, or administrative capability accessible from that domain can
 bypass the gateway policy for protected resources. Unrelated workloads may
 remain unmigrated only where their privileges cannot undermine that policy.
 
+### Implementation status (co-located read-only prototype)
+
+Driven by a later explicit user request, the first co-located read-only
+prototype is implemented in the infrastructure repository: Envoy terminates
+mTLS with an exact workload URI SAN, and a small reverse-proxy GitHub adapter
+resolves allowlisted repositories and proxies read-only Git smart HTTP while
+holding the read-only App key and cached installation tokens. inner-loop
+implements the consumer contract as `services.inner-loop.githubGateway` /
+`INNER_LOOP_GITHUB_GATEWAY_URL` with read-only bindings, gateway Git clone,
+fail-closed revalidation, and disabled publication; legacy `public-read-only`
+and prompt-only modes remain available when no gateway is configured.
+
+This prototype intentionally uses the adapter-as-reverse-proxy variant rather
+than the preferred `ext_authz` gRPC candidate, so installation tokens never
+traverse back through Envoy. It is `co-located-gateway`, not
+`isolated-production`: the adapter shares the existing read-only App with other
+services, certificates are runtime-generated, host compromise is not resisted,
+and network-enforced execution egress is not implemented. Publication remains
+disabled and ADR-0033/0034 remain Proposed. The infrastructure implementation
+is deployed configuration only after the normal commit/build/deploy flow; this
+status note does not claim live activation or isolated assurance.
+
 ### 6. Deferred work (explicitly not started now)
 
 - Envoy configuration, NixOS module, and gRPC `ext_authz` adapter implementation
@@ -316,7 +338,7 @@ remain unmigrated only where their privileges cannot undermine that policy.
   gateway by itself)
 - Consumer migrations, local key retirement, network/firewall changes
 - GraphQL, Git push, and publication gateway implementation
-- Any change to current GitHub App/publication deployment
+- Live deployment of the co-located prototype and changes to other services' GitHub authentication/publication deployment
 
 Future implementation stages:
 
@@ -326,6 +348,9 @@ Future implementation stages:
 2. **Co-located read-only gateway prototype** — Envoy + GitHub adapter on the
    current host (or dedicated Cloudflare Worker evaluation) with explicit Git
    clone/fetch and allowlisted REST operations; labeled prototype/co-located.
+   The infrastructure repository now contains this co-located adapter/Envoy
+   configuration for inner-loop read-only access, but it has not been deployed
+   or smoke-tested against real GitHub credentials.
 3. **Independent deployment when infrastructure is available** — move the same
    deployment unit to the independent trust domain without changing the
    consumer contract.

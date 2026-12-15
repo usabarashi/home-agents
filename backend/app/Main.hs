@@ -4,11 +4,12 @@ module Main (main) where
 import Control.Concurrent.STM (TVar, newTVarIO, readTVarIO)
 import Control.Monad (forM_, void, when)
 import qualified Data.ByteString as BS
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnvWithPersistence, shutdownApp, startGitHubLeaseLoop)
+import InnerLoop.API (ApiConfig (..), AppEnv, GitHubAccess (..), apiApp, newAppEnvWithPersistence, shutdownApp, startGitHubLeaseLoop)
+import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..), validateGitHubGatewayConfig)
 import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
@@ -45,6 +46,7 @@ main = do
   repositoryClone <- readRepositoryClone
   databasePath <- lookupEnv "INNER_LOOP_DATABASE"
   githubBrokerSocket <- lookupEnv "INNER_LOOP_GITHUB_REQUEST_SOCKET"
+  githubAccess <- loadGitHubAccess githubBrokerSocket
   persistence <- traverse openDatabase databasePath
   store <- case persistence of
     Nothing -> newTVarIO emptyStore
@@ -103,9 +105,9 @@ main = do
           , runnerResumeStart = nspawnStartResume <$> helperSocket
           }
   runner <- newRunnerWithPersistence persistence runnerConfig store
-  env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) (githubBrokerSocket >>= \value -> if null value then Nothing else Just value))
+  env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) githubAccess)
   leaseSeconds <- readLeaseSeconds
-  when (isJustBroker githubBrokerSocket && leaseSeconds > 0) $ void (startGitHubLeaseLoop env leaseSeconds)
+  when (isBrokerAccess githubAccess && leaseSeconds > 0) $ void (startGitHubLeaseLoop env leaseSeconds)
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 
@@ -156,10 +158,66 @@ readLeaseSeconds = do
       Just seconds | seconds >= 10 && seconds <= 3600 -> pure seconds
       _ -> ioError (userError "INNER_LOOP_GITHUB_LEASE_SECONDS must be between 10 and 3600")
 
-isJustBroker :: Maybe String -> Bool
-isJustBroker value = case value of
-  Just text -> not (null text)
-  Nothing -> False
+isBrokerAccess :: GitHubAccess -> Bool
+isBrokerAccess access = case access of
+  GitHubAccessBroker _ -> True
+  _ -> False
+
+loadGitHubAccess :: Maybe String -> IO GitHubAccess
+loadGitHubAccess brokerSocketValue = do
+  brokerSocket <- nonEmptyValue "INNER_LOOP_GITHUB_REQUEST_SOCKET" brokerSocketValue
+  gatewayUrl <- nonEmptyEnv "INNER_LOOP_GITHUB_GATEWAY_URL"
+  gatewaySettings <- mapM nonEmptyEnv gatewaySettingNames
+  let gatewayAny = any isJust gatewaySettings
+  case (brokerSocket, gatewayUrl) of
+    (Just _, _) | gatewayAny -> ioError (userError "INNER_LOOP_GITHUB_REQUEST_SOCKET and GitHub gateway settings are mutually exclusive")
+    (Just _, Just _) -> ioError (userError "INNER_LOOP_GITHUB_REQUEST_SOCKET and GitHub gateway settings are mutually exclusive")
+    (Just socketPath, Nothing) -> pure (GitHubAccessBroker socketPath)
+    (Nothing, Nothing) ->
+      if gatewayAny
+        then ioError (userError "INNER_LOOP_GITHUB_GATEWAY_URL is required when gateway client settings are configured")
+        else pure GitHubAccessDisabled
+    (Nothing, Just url) -> do
+      caFile <- requireEnv "INNER_LOOP_GITHUB_GATEWAY_CA_FILE"
+      certificateFile <- requireEnv "INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE"
+      keyFile <- requireEnv "INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE"
+      curlPath <- maybe "curl" id <$> nonEmptyEnv "INNER_LOOP_GITHUB_GATEWAY_CURL"
+      gitPath <- maybe "git" id <$> nonEmptyEnv "INNER_LOOP_GITHUB_GATEWAY_GIT"
+      let gatewayConfig =
+            GitHubGatewayConfig
+              { gatewayBaseUrl = T.pack url
+              , gatewayCaFile = caFile
+              , gatewayClientCertificateFile = certificateFile
+              , gatewayClientKeyFile = keyFile
+              , gatewayCurlPath = curlPath
+              , gatewayGitPath = gitPath
+              }
+      either (ioError . userError . T.unpack) pure (validateGitHubGatewayConfig gatewayConfig)
+      pure (GitHubAccessGateway gatewayConfig)
+
+gatewaySettingNames :: [String]
+gatewaySettingNames =
+  [ "INNER_LOOP_GITHUB_GATEWAY_URL"
+  , "INNER_LOOP_GITHUB_GATEWAY_CA_FILE"
+  , "INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE"
+  , "INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE"
+  , "INNER_LOOP_GITHUB_GATEWAY_CURL"
+  , "INNER_LOOP_GITHUB_GATEWAY_GIT"
+  ]
+
+nonEmptyEnv :: String -> IO (Maybe String)
+nonEmptyEnv name = lookupEnv name >>= nonEmptyValue name
+
+nonEmptyValue :: String -> Maybe String -> IO (Maybe String)
+nonEmptyValue _ Nothing = pure Nothing
+nonEmptyValue _ (Just value)
+  | null value = pure Nothing
+  | otherwise = pure (Just value)
+
+requireEnv :: String -> IO String
+requireEnv name = do
+  value <- nonEmptyEnv name
+  maybe (ioError (userError (name <> " is required"))) pure value
 
 lookupModel :: IO String
 lookupModel = do

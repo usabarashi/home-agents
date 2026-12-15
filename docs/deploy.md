@@ -175,3 +175,56 @@ prototype on the current host and later relocation to an independent trust
 domain when infrastructure is available; independent proxy hardware is not
 required now. Publication remains disabled until an accepted boundary is
 implemented.
+
+## External GitHub credential gateway consumer (ADR-0034)
+
+`services.inner-loop.githubGateway` enables the consumer side of the external
+credential gateway contract. The concrete Envoy/adapter implementation is not
+owned by this repository; infrastructure deploys it and exposes a configurable
+HTTPS base URL. The API authenticates to it with a workload-identity mTLS
+client certificate and calls only the typed read-only resolve operation; fresh
+Git clone uses the gateway's read-only smart-HTTP URL. The current consumer does
+not refresh existing workspaces through the gateway; resume and retry reuse the
+existing workspace after gateway revalidation. Credentials are never returned
+to the API or workspaces.
+
+```nix
+services.inner-loop.githubGateway = {
+  enable = true;
+  url = "https://127.0.0.1:18443";
+  caFile = "/run/github-credential-gateway-certs/ca.crt";
+  clientCertificateFile = "/run/github-credential-gateway-certs/client.crt";
+  clientKeyFile = "/run/github-credential-gateway-certs/client.key";
+};
+```
+
+The corresponding runtime environment variables are
+`INNER_LOOP_GITHUB_GATEWAY_URL`,
+`INNER_LOOP_GITHUB_GATEWAY_CA_FILE`,
+`INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE`,
+`INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE`, optional
+`INNER_LOOP_GITHUB_GATEWAY_CURL` / `INNER_LOOP_GITHUB_GATEWAY_GIT`, and are
+mutually exclusive with `INNER_LOOP_GITHUB_REQUEST_SOCKET` (the local broker).
+Partial or invalid gateway settings fail startup; no legacy broker or direct
+GitHub fallback is attempted. In gateway mode the local broker service, App
+private key, operator socket, and publication workers are not configured.
+
+Canonical GitHub repository URLs are resolved as read-only bindings and cloned
+through the gateway with isolated Git configuration (no system/global config,
+no credential helper, no redirects, HTTPS only). Revalidation calls the gateway
+and fails closed on identity changes; a legacy editable binding from broker
+mode fails with `repository_identity_changed`, and pending local broker
+publications are never resumed by this mode. Publication endpoints return
+`503 publication_unavailable`; workspace edits remain rejected with
+`409 workspace_read_only`. Gateway outage, denied repositories, and invalid
+responses fail closed. Existing `public-read-only` and prompt-only modes are
+unchanged when the gateway is not configured.
+
+Gateway mode is a co-located read-only prototype boundary, not isolated
+production: the host can still compromise both services, environment-level
+egress denial is not implemented, and `git-upload-pack` grants repository-level
+read access. The inner-loop service user and local-runner task processes share
+the same Unix identity, so a task process can read the workload client key and
+use the gateway's allowlisted read-only capability; this is not per-task
+workload isolation. A dedicated read-only GitHub App and an independently
+hosted gateway are prerequisites for stronger assurance.

@@ -7,6 +7,7 @@
 module InnerLoop.API
   ( API
   , ApiConfig (..)
+  , GitHubAccess (..)
   , AppEnv (..)
   , newAppEnv
   , newAppEnvWithPersistence
@@ -53,8 +54,9 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import InnerLoop.Container (ContainerRequest (..), encodeContainerRequest)
-import InnerLoop.GitHub (RepositoryCapability (..), parseRepositoryUrl)
+import InnerLoop.GitHub (RepositoryCapability (..), RepositoryResolution (..), RepositoryUrl (..), parseRepositoryUrl, repositoryUrlText)
 import InnerLoop.GitHub.Broker (BrokerOperatorRequest, BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
+import InnerLoop.GitHub.Gateway (GitHubGatewayConfig, gatewayCloneRepository, gatewayResolveRepository)
 import InnerLoop.Container.Resume (ClaimPhase)
 import InnerLoop.Persistence
 import InnerLoop.PiSession
@@ -328,11 +330,17 @@ instance FromJSON ErrorResponse where
       <*> errorObject .: "message"
       <*> (maybe (object []) id <$> errorObject .:? "details")
 
+data GitHubAccess
+  = GitHubAccessDisabled
+  | GitHubAccessBroker FilePath
+  | GitHubAccessGateway GitHubGatewayConfig
+  deriving stock (Eq, Show)
+
 data ApiConfig = ApiConfig
   { apiPort :: Int
   , apiAllowedHosts :: [BS.ByteString]
   , apiRepositoryPolicy :: RepositoryPolicy
-  , apiGitHubBrokerSocket :: Maybe FilePath
+  , apiGitHubAccess :: GitHubAccess
   }
   deriving stock (Eq, Show)
 
@@ -538,15 +546,36 @@ revalidateTaskRepository :: AppEnv -> Task -> IO (Either (Status, Text, Text) ()
 revalidateTaskRepository env task =
   case taskRepositoryBinding task of
     Nothing -> pure (Right ())
-    Just _ ->
-      case apiGitHubBrokerSocket (envApiConfig env) of
-        Nothing -> pure (Right ())
-        Just socketPath -> do
+    Just binding ->
+      case apiGitHubAccess (envApiConfig env) of
+        GitHubAccessDisabled -> pure (Right ())
+        GitHubAccessBroker socketPath -> do
           response <- sendBrokerOrFailure socketPath (BrokerRevalidateRepository (taskId task))
           pure $ case response of
             Left err -> Left err
             Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
             Right (BrokerSuccess _) -> Right ()
+        GitHubAccessGateway gatewayConfig -> do
+          case parseRepositoryUrl (taskBindingRepositoryUrl binding) of
+            Left _ -> pure (Left (status400, "invalid_repository_url", "repository binding URL is invalid"))
+            Right repositoryUrl -> do
+              resolved <- gatewayResolveRepository gatewayConfig repositoryUrl
+              pure $ case resolved of
+                Left code -> Left (brokerFailureStatus code, code, "GitHub gateway repository is no longer authorized")
+                Right resolution
+                  | gatewayResolutionMatchesBinding binding resolution -> Right ()
+                  | otherwise -> Left (status403, "repository_identity_changed", "repository binding no longer matches the gateway resolution")
+
+gatewayResolutionMatchesBinding :: TaskRepositoryBinding -> RepositoryResolution -> Bool
+gatewayResolutionMatchesBinding binding resolution =
+  resolvedRepositoryId resolution == taskBindingRepositoryId binding
+    && resolvedRepositoryOwnerId resolution == taskBindingOwnerId binding
+    && resolvedRepositoryOwnerLogin resolution == taskBindingOwnerLogin binding
+    && resolvedRepositoryName resolution == taskBindingRepositoryName binding
+    && resolvedRepositoryInstallationId resolution == taskBindingInstallationId binding
+    && resolvedRepositoryCapability resolution == RepositoryReadOnly
+    && taskBindingCapability binding == TaskRepositoryReadOnly
+    && resolvedRepositoryDefaultBranch resolution == taskBindingDefaultBranch binding
 
 withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
 withEditableWorkspace env tid action = do
@@ -588,8 +617,8 @@ withEditableWorkspaceUnlocked env tid action =
 
 ensurePublicationCaptureComplete :: AppEnv -> Task -> IO (Either (Status, Text, Text) ())
 ensurePublicationCaptureComplete env task =
-  case (apiGitHubBrokerSocket (envApiConfig env), taskRepositoryBinding task) of
-    (Just socketPath, Just _) -> do
+  case (apiGitHubAccess (envApiConfig env), taskRepositoryBinding task) of
+    (GitHubAccessBroker socketPath, Just _) -> do
       response <- sendBrokerOrFailure socketPath (BrokerGetLatestPublication (taskId task))
       pure $ case response of
         Left err -> Left err
@@ -721,38 +750,63 @@ sendBrokerOrFailure socketPath request = do
 
 prepareGitHubTaskRepository ::
   AppEnv ->
-  FilePath ->
+  GitHubAccess ->
   TaskId ->
   Maybe Text ->
   IO (Either (Status, Text, Text) (FilePath, Maybe TaskRepositoryBinding))
-prepareGitHubTaskRepository env socketPath tid repositoryValue =
+prepareGitHubTaskRepository env access tid repositoryValue =
   case repositoryValue of
     Nothing -> pure (Right (envWorkspaceRoot env, Nothing))
     Just rawUrl ->
       case parseRepositoryUrl rawUrl of
         Left _ -> pure (Left (status400, "invalid_repository_url", "repository must be a canonical GitHub URL"))
-        Right _ -> do
-          resolved <- sendBrokerOrFailure socketPath (BrokerResolveRepository tid rawUrl)
-          case resolved >>= decodeBrokerBinding tid of
-            Left err -> pure (Left err)
-            Right binding -> do
-              checked <- sendBrokerOrFailure socketPath (BrokerCheckoutRepository tid)
-              case checked of
-                Left err -> pure (Left err)
-                Right (BrokerFailure code message) -> pure (Left (brokerFailureStatus code, code, message))
-                Right (BrokerSuccess _) -> do
-                  let cwd = envWorkspaceRoot env </> T.unpack (taskIdText tid)
-                  exists <- doesDirectoryExist cwd
-                  if exists
-                    then pure (Right (cwd, Just binding))
-                    else pure (Left (status502, "github_checkout_failed", "checked out workspace is missing"))
+        Right parsed -> case access of
+          GitHubAccessBroker socketPath -> do
+            resolved <- sendBrokerOrFailure socketPath (BrokerResolveRepository tid rawUrl)
+            case resolved >>= decodeBrokerBinding tid of
+              Left err -> pure (Left err)
+              Right binding -> do
+                checked <- sendBrokerOrFailure socketPath (BrokerCheckoutRepository tid)
+                case checked of
+                  Left err -> pure (Left err)
+                  Right (BrokerFailure code message) -> pure (Left (brokerFailureStatus code, code, message))
+                  Right (BrokerSuccess _) -> done tid binding
+          GitHubAccessGateway gatewayConfig -> do
+            resolved <- gatewayResolveRepository gatewayConfig parsed
+            case resolved of
+              Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway repository resolution failed"))
+              Right resolution -> do
+                checkoutResult <- gatewayCloneRepository gatewayConfig (envWorkspaceRoot env) tid parsed
+                case checkoutResult of
+                  Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway checkout failed"))
+                  Right () -> done tid (gatewayBinding parsed resolution)
+          GitHubAccessDisabled -> pure (Left (status503, "github_broker_unavailable", "GitHub access is not configured"))
+  where
+    done taskId binding = do
+      let cwd = envWorkspaceRoot env </> T.unpack (taskIdText taskId)
+      exists <- doesDirectoryExist cwd
+      if exists
+        then pure (Right (cwd, Just binding))
+        else pure (Left (status502, "github_checkout_failed", "checked out workspace is missing"))
+
+gatewayBinding :: RepositoryUrl -> RepositoryResolution -> TaskRepositoryBinding
+gatewayBinding parsed resolution =
+  TaskRepositoryBinding
+    { taskBindingRepositoryUrl = repositoryUrlText parsed
+    , taskBindingRepositoryId = resolvedRepositoryId resolution
+    , taskBindingOwnerId = resolvedRepositoryOwnerId resolution
+    , taskBindingOwnerLogin = resolvedRepositoryOwnerLogin resolution
+    , taskBindingRepositoryName = resolvedRepositoryName resolution
+    , taskBindingInstallationId = Nothing
+    , taskBindingCapability = TaskRepositoryReadOnly
+    , taskBindingDefaultBranch = resolvedRepositoryDefaultBranch resolution
+    }
 
 startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
 startPrepared env request client now tid aid = mask $ \restore -> do
   prepared <- restore $
-    case apiGitHubBrokerSocket (envApiConfig env) of
-      Just socketPath -> prepareGitHubTaskRepository env socketPath tid (startRepository request)
-      Nothing ->
+    case apiGitHubAccess (envApiConfig env) of
+      GitHubAccessDisabled ->
         let legacyResult result = case result of
               Left err -> Left (repositoryErrorStatus err, repositoryErrorCode err, repositoryErrorText err)
               Right cwd -> Right (cwd, Nothing)
@@ -770,6 +824,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
                 (envWorkspaceRoot env)
                 tid
                 (startRepository request))
+      access -> prepareGitHubTaskRepository env access tid (startRepository request)
   case prepared of
     Left err -> pure (Left err)
     Right (cwd, repositoryBinding) -> do
@@ -858,8 +913,9 @@ startHandler env request clientHeader = do
   case startResources request >>= resourcePolicyError of
     Nothing -> pure ()
     Just message -> throwApiError status400 "invalid_request" message
-  case (apiGitHubBrokerSocket (envApiConfig env), startRepository request) of
-    (Just _, Just rawUrl) ->
+  case (apiGitHubAccess (envApiConfig env), startRepository request) of
+    (GitHubAccessDisabled, _) -> pure ()
+    (_, Just rawUrl) ->
       case parseRepositoryUrl rawUrl of
         Left _ -> throwApiError status400 "invalid_repository_url" "repository must be a canonical GitHub URL"
         Right _ -> pure ()
@@ -1329,9 +1385,7 @@ publicationHandler env rawTaskId body = do
     Object objectValue
       | KM.null objectValue -> pure ()
     _ -> throwApiError status400 "invalid_request" "publication request body must be an empty object"
-  socketPath <- case apiGitHubBrokerSocket (envApiConfig env) of
-    Nothing -> throwApiError status503 "publication_unavailable" "publication broker is not configured"
-    Just path -> pure path
+  socketPath <- publicationBrokerSocket env
   store <- liftIO $ readTVarIO (envStore env)
   task <- case getTask tid store of
     Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
@@ -1369,13 +1423,17 @@ publicationHandler env rawTaskId body = do
     Left (status, code, message) -> throwApiError status code message
     Right value -> pure value
 
+publicationBrokerSocket :: AppEnv -> Handler FilePath
+publicationBrokerSocket env = case apiGitHubAccess (envApiConfig env) of
+  GitHubAccessBroker path -> pure path
+  GitHubAccessGateway _ -> throwApiError status503 "publication_unavailable" "publication is not available through the read-only GitHub gateway"
+  GitHubAccessDisabled -> throwApiError status503 "publication_unavailable" "publication broker is not configured"
+
 publicationStatusHandler :: AppEnv -> Text -> Text -> Handler Value
 publicationStatusHandler env rawTaskId rawOperationId = do
   tid <- parseTaskId rawTaskId
   operationId <- parsePublicationOperationId rawOperationId
-  socketPath <- case apiGitHubBrokerSocket (envApiConfig env) of
-    Nothing -> throwApiError status503 "publication_unavailable" "publication broker is not configured"
-    Just path -> pure path
+  socketPath <- publicationBrokerSocket env
   store <- liftIO $ readTVarIO (envStore env)
   task <- case getTask tid store of
     Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"

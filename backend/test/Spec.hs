@@ -49,6 +49,7 @@ import qualified PublicationSpec
 import qualified PolicySpec
 import qualified WorkspaceStateSpec
 import qualified GitHubProcessSpec
+import qualified GitHubGatewaySpec
 import qualified GitHubSnapshotSpec
 import qualified GitHubSpec
 import qualified PersistenceSpec
@@ -124,6 +125,7 @@ runTests = hspec $ do
   GitHubSpec.spec
   GitHubClientSpec.spec
   GitHubProcessSpec.spec
+  GitHubGatewaySpec.spec
   GitHubSnapshotSpec.spec
   GitHubAuditSpec.spec
   GitHubGitSpec.spec

@@ -25,6 +25,7 @@ import qualified Network.Socket.ByteString as NSB
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.Environment (getEnvironment)
 import System.FilePath ((</>))
+import System.Exit (ExitCode (..))
 import System.IO (IOMode (WriteMode), withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.User (getEffectiveUserID)
@@ -37,6 +38,29 @@ main = hspec spec
 
 spec :: Spec
 spec = describe "server startup reconciliation" $ do
+  it "rejects partial GitHub gateway configuration without legacy fallback" $
+    withSystemTempDirectory "inner-loop-startup-gateway-config" $ \directory -> do
+      createDirectoryIfMissing True (directory </> "workspace")
+      baseEnv <- getEnvironment
+      let overrides =
+            [ ("INNER_LOOP_WORKSPACE", directory </> "workspace")
+            , ("INNER_LOOP_PORT", "18091")
+            , ("INNER_LOOP_HOST", "127.0.0.1")
+            , ("INNER_LOOP_GITHUB_GATEWAY_CA_FILE", "/tmp/ca.pem")
+            ]
+          environment = Just (filter (\(key, _) -> not ("INNER_LOOP_" `isPrefixOf` key)) baseEnv <> overrides)
+          process =
+            (proc "inner-loop-server" [])
+              { env = environment
+              , cwd = Just directory
+              , std_in = NoStream
+              , std_out = NoStream
+              , std_err = NoStream
+              }
+      (exitCode, _, errorOutput) <- readCreateProcessWithExitCode process ""
+      exitCode `shouldBe` ExitFailure 1
+      errorOutput `shouldContain` "INNER_LOOP_GITHUB_GATEWAY_URL"
+
   it "fails an unclaimed pending resume before serving HTTP" $
     withStartupServer (Right Nothing) $ \directory started entered release -> do
       withServerProcess directory $ \(port, handle, errorPath) -> do
