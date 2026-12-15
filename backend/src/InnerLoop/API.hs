@@ -590,23 +590,8 @@ revalidateTaskRepository env task =
               case resolved of
                 Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway repository is no longer authorized"))
                 Right resolution
-                  | not (gatewayResolutionMatchesBinding binding resolution) ->
-                      pure (Left (status403, "repository_identity_changed", "repository binding no longer matches the gateway resolution"))
-                  | otherwise ->
-                      case taskBindingPullRequest binding of
-                        Nothing -> pure (Right ())
-                        Just pullRequest -> do
-                          inspected <-
-                            gatewayInspectPullRequest
-                              gatewayConfig
-                              repositoryUrl
-                              (resolvedRepositoryId resolution)
-                              (taskPullRequestNumber pullRequest)
-                          pure $ case inspected of
-                            Left code -> Left (brokerFailureStatus code, code, "GitHub pull request binding is no longer valid")
-                            Right current
-                              | current == pullRequest -> Right ()
-                              | otherwise -> Left (status409, "pull_request_changed", "GitHub pull request changed since the task was bound")
+                  | gatewayResolutionMatchesBinding binding resolution -> pure (Right ())
+                  | otherwise -> pure (Left (status403, "repository_identity_changed", "repository binding no longer matches the gateway resolution"))
 
 gatewayResolutionMatchesBinding :: TaskRepositoryBinding -> RepositoryResolution -> Bool
 gatewayResolutionMatchesBinding binding resolution =
@@ -623,15 +608,7 @@ gatewayResolutionMatchesBinding binding resolution =
           && resolvedRepositoryCapability resolution == RepositoryReadOnly
 
 withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
-withEditableWorkspace env tid action = do
-  store <- readTVarIO (envStore env)
-  case getTask tid store of
-    Right task -> do
-      revalidated <- revalidateTaskRepository env task
-      case revalidated of
-        Left err -> pure (Left err)
-        Right () -> withEditableWorkspaceUnlocked env tid action
-    Left _ -> withEditableWorkspaceUnlocked env tid action
+withEditableWorkspace = withEditableWorkspaceUnlocked
 
 withEditableWorkspaceUnlocked :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
 withEditableWorkspaceUnlocked env tid action =
@@ -1228,15 +1205,8 @@ saveResponse file =
     }
 
 resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePrepared env tid aid client now prompt model = do
-  store <- readTVarIO (envStore env)
-  case getTask tid store of
-    Right task -> do
-      revalidated <- revalidateTaskRepository env task
-      case revalidated of
-        Left err -> pure (Left err)
-        Right () -> withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
-    Left _ -> withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
+resumePrepared env tid aid client now prompt model =
+  withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
 
 resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
 resumePreparedUnlocked env tid aid client now prompt model = do
@@ -1529,26 +1499,22 @@ statusHandler env rawTaskId = do
     case getTask tid store of
       Left _ -> pure (Left (status404, "task_not_found", "task not found"))
       Right taskValue -> do
-        revalidated <- revalidateTaskRepository env taskValue
-        case revalidated of
-          Left err -> pure (Left err)
-          Right () -> do
-            publicationValue <-
-              case (apiGitHubAccess (envApiConfig env), taskRepositoryBinding taskValue) of
-                (GitHubAccessBroker socketPath, Just binding)
-                  | isJust (taskBindingPublicationMode binding) -> do
-                      result <- sendBrokerRequest socketPath (BrokerGetLatestPublication tid)
-                      pure $ case result of
-                        Right (BrokerSuccess value) ->
-                          case parseEither (withObject "latest publication" (\objectValue -> objectValue .: "publication" :: Parser (Maybe Value))) value of
-                            Right parsed -> parsed
-                            Left _ -> Nothing
-                        _ -> Nothing
-                _ -> pure Nothing
-            pure $ case logsFor tid store of
-              Left _ -> Left (status500, "internal_error", "internal server error")
-              Right entries ->
-                Right ((taskStatus taskValue (recentLogs entries)) {statusPublication = publicationValue})
+        publicationValue <-
+          case (apiGitHubAccess (envApiConfig env), taskRepositoryBinding taskValue) of
+            (GitHubAccessBroker socketPath, Just binding)
+              | isJust (taskBindingPublicationMode binding) -> do
+                  result <- sendBrokerRequest socketPath (BrokerGetLatestPublication tid)
+                  pure $ case result of
+                    Right (BrokerSuccess value) ->
+                      case parseEither (withObject "latest publication" (\objectValue -> objectValue .: "publication" :: Parser (Maybe Value))) value of
+                        Right parsed -> parsed
+                        Left _ -> Nothing
+                    _ -> Nothing
+            _ -> pure Nothing
+        pure $ case logsFor tid store of
+          Left _ -> Left (status500, "internal_error", "internal server error")
+          Right entries ->
+            Right ((taskStatus taskValue (recentLogs entries)) {statusPublication = publicationValue})
   case result of
     Left (status, code, message) -> throwApiError status code message
     Right status -> pure status
@@ -1556,14 +1522,6 @@ statusHandler env rawTaskId = do
 cancelHandler :: AppEnv -> Text -> Handler (Union CancelResponses)
 cancelHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
-  taskCheck <- liftIO $ do
-    store <- readTVarIO (envStore env)
-    case getTask tid store of
-      Left _ -> pure (Left (status404, "task_not_found", "task not found"))
-      Right taskValue -> revalidateTaskRepository env taskValue
-  case taskCheck of
-    Left (status, code, message) -> throwApiError status code message
-    Right () -> pure ()
   result <- liftIO $ cancelTask (envRunner env) tid
   case result of
     Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
@@ -1618,15 +1576,11 @@ publicationHandler env rawTaskId body = do
                 | attemptState (currentAttempt currentTask) /= Succeeded ->
                     pure (Left (status409, "task_not_publishable", "only a succeeded task can be published"))
                 | otherwise -> do
-                    revalidated <- revalidateTaskRepository env currentTask
-                    case revalidated of
-                      Left err -> pure (Left err)
-                      Right () -> do
-                        response <- sendBrokerOrFailure socketPath (BrokerRequestPublication tid (attemptId (currentAttempt currentTask)))
-                        pure $ case response of
-                          Left err -> Left err
-                          Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
-                          Right (BrokerSuccess value) -> Right value
+                    response <- sendBrokerOrFailure socketPath (BrokerRequestPublication tid (attemptId (currentAttempt currentTask)))
+                    pure $ case response of
+                      Left err -> Left err
+                      Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+                      Right (BrokerSuccess value) -> Right value
   case result of
     Left (status, code, message) -> throwApiError status code message
     Right value -> pure value
@@ -1647,10 +1601,7 @@ publicationStatusHandler env rawTaskId rawOperationId = do
     Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
     Left _ -> throwApiError status500 "internal_error" "internal server error"
     Right value -> pure value
-  revalidated <- liftIO $ revalidateTaskRepository env task
-  case revalidated of
-    Left (status, code, message) -> throwApiError status code message
-    Right () -> pure ()
+  let _ = task
   response <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetPublication operationId)
   case response of
     Left (status, code, message) -> throwApiError status code message
@@ -1755,15 +1706,11 @@ pullRequestMergeRequestHandler env rawTaskId body = do
                 | attemptState (currentAttempt currentTask) /= Succeeded ->
                     pure (Left (status409, "task_not_publishable", "only a succeeded task can request a pull request merge"))
                 | otherwise -> do
-                    revalidated <- revalidateTaskRepository env currentTask
-                    case revalidated of
-                      Left err -> pure (Left err)
-                      Right () -> do
-                        response <-
-                          sendBrokerOrFailure
-                            socketPath
-                            (BrokerRequestMerge tid (attemptId (currentAttempt currentTask)) mergeMethod)
-                        pure $ case response of
+                    response <-
+                      sendBrokerOrFailure
+                        socketPath
+                        (BrokerRequestMerge tid (attemptId (currentAttempt currentTask)) mergeMethod)
+                    pure $ case response of
                           Left err -> Left err
                           Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
                           Right (BrokerSuccess value) -> Right value
@@ -1832,15 +1779,11 @@ pullRequestUpdateRequestHandler env rawTaskId body = do
                 | attemptState (currentAttempt currentTask) /= Succeeded ->
                     pure (Left (status409, "task_not_publishable", "only a succeeded task can request a pull request update"))
                 | otherwise -> do
-                    revalidated <- revalidateTaskRepository env currentTask
-                    case revalidated of
-                      Left err -> pure (Left err)
-                      Right () -> do
-                        response <-
-                          sendBrokerOrFailure
-                            socketPath
-                            (BrokerRequestPullRequestUpdate tid (attemptId (currentAttempt currentTask)))
-                        pure $ case response of
+                    response <-
+                      sendBrokerOrFailure
+                        socketPath
+                        (BrokerRequestPullRequestUpdate tid (attemptId (currentAttempt currentTask)))
+                    pure $ case response of
                           Left err -> Left err
                           Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
                           Right (BrokerSuccess value) -> Right value
@@ -1881,14 +1824,6 @@ logsHandler :: AppEnv -> Text -> Maybe Text -> Maybe Int -> Handler LogsResponse
 logsHandler env rawTaskId sinceText limit = do
   tid <- parseTaskId rawTaskId
   since <- parseLogCursor sinceText
-  taskCheck <- liftIO $ do
-    store <- readTVarIO (envStore env)
-    case getTask tid store of
-      Left _ -> pure (Left (status404, "task_not_found", "task not found"))
-      Right taskValue -> revalidateTaskRepository env taskValue
-  case taskCheck of
-    Left (status, code, message) -> throwApiError status code message
-    Right () -> pure ()
   when (maybe False (\value -> value <= 0 || value > maxLogLimit) limit) $
     throwApiError status400 "invalid_request" "invalid log limit"
   entries <- liftIO $ atomically $ logsFor tid <$> readTVar (envStore env)
@@ -1936,27 +1871,16 @@ sessionsHandler env limit cursor = do
   case result of
     Left (StoreTaskNotFound _) -> throwApiError status400 "invalid_cursor" "session cursor not found"
     Left _ -> throwApiError status500 "internal_error" "internal server error"
-    Right (tasks, nextCursor) -> do
-      authorized <- liftIO $ filterM (\taskValue -> do
-        revalidated <- revalidateTaskRepository env taskValue
-        pure (either (const False) (const True) revalidated)) tasks
+    Right (tasks, nextCursor) ->
       pure
         SessionsResponse
-          { sessionItems = map taskSessionSummary authorized
+          { sessionItems = map taskSessionSummary tasks
           , sessionsNextCursor = fmap taskIdText nextCursor
           }
 
 sessionHandler :: AppEnv -> Text -> Handler SessionDetail
 sessionHandler env rawSessionId = do
   tid <- parseSessionId rawSessionId
-  taskCheck <- liftIO $ do
-    store <- readTVarIO (envStore env)
-    case getTask tid store of
-      Left _ -> pure (Left (status404, "session_not_found", "session not found"))
-      Right taskValue -> revalidateTaskRepository env taskValue
-  case taskCheck of
-    Left (status, code, message) -> throwApiError status code message
-    Right () -> pure ()
   result <- liftIO $ atomically $ do
     store <- readTVar (envStore env)
     pure $ do
@@ -2053,43 +1977,21 @@ runTaskPublicationOnce env = do
           | taskBindingPublicationMode binding == Just "create_draft_pr" ->
               if attemptState (currentAttempt task) /= Succeeded
                 then pure ()
-                else do
-                  latest <- sendBrokerRequest socketPath (BrokerGetLatestPublication (taskId task))
-                  case latest of
-                    Right (BrokerSuccess value) ->
-                      case parseEither (withObject "latest publication" (\objectValue -> objectValue .: "publication" :: Parser (Maybe Value))) value of
-                        Right Nothing -> requestAutomatic appEnv socketPath task
-                        Right (Just publicationValue) ->
-                          case parseEither (withObject "publication" (\objectValue -> objectValue .: "state" :: Parser Text)) publicationValue of
-                            Right "snapshot_ready" ->
-                              case parseEither (withObject "publication" (\objectValue -> objectValue .: "operation_id" :: Parser Text)) publicationValue of
-                                Right operationId ->
-                                  void (sendBrokerRequest socketPath (BrokerAutoApprovePublication (taskId task) operationId))
-                                Left _ -> pure ()
-                            _ -> pure ()
-                        Left _ -> pure ()
-                    _ -> pure ()
+                else withTaskWorkspaceLock appEnv (taskId task) $ do
+                  let tid = taskId task
+                  live <- runnerHasLiveTask (envRunner appEnv) tid
+                  unless live $ do
+                    currentStore <- readTVarIO (envStore appEnv)
+                    case getTask tid currentStore of
+                      Right currentTask
+                        | attemptState (currentAttempt currentTask) == Succeeded ->
+                            void
+                              ( sendBrokerRequest
+                                  socketPath
+                                  (BrokerAdvanceAutomaticPublication tid (attemptId (currentAttempt currentTask)))
+                              )
+                      _ -> pure ()
         _ -> pure ()
-
-    requestAutomatic appEnv socketPath task =
-      let tid = taskId task
-       in withTaskWorkspaceLock appEnv tid $ do
-            live <- runnerHasLiveTask (envRunner appEnv) tid
-            unless live $ do
-              currentStore <- readTVarIO (envStore appEnv)
-              case getTask tid currentStore of
-                Right currentTask
-                  | attemptState (currentAttempt currentTask) == Succeeded -> do
-                      revalidated <- revalidateTaskRepository appEnv currentTask
-                      case revalidated of
-                        Left _ -> pure ()
-                        Right () -> do
-                          _ <-
-                            sendBrokerRequest
-                              socketPath
-                              (BrokerRequestAutomaticPublication tid (attemptId (currentAttempt currentTask)))
-                          pure ()
-                _ -> pure ()
 
 startTaskPublicationLoop :: AppEnv -> IO ThreadId
 startTaskPublicationLoop env = forkIO loop

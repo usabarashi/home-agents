@@ -426,7 +426,7 @@ readUmask = do
 
 resolutionBody :: String
 resolutionBody =
-  "{\"repository_id\":9001,\"owner_id\":100,\"owner_login\":\"ExampleOrg\",\"repository_name\":\"Project\",\"installation_id\":null,\"capability\":\"read_only\",\"default_branch\":\"main\"}"
+  "{\"repository_id\":9001,\"owner_id\":100,\"owner_login\":\"ExampleOrg\",\"repository_name\":\"Project\",\"installation_id\":null,\"capability\":\"read_only\",\"default_branch\":\"main\",\"actions\":[\"read\"]}"
 
 replaceFirst :: String -> String -> String -> String
 replaceFirst needle replacement haystack = go haystack

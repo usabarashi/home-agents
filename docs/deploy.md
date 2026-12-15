@@ -278,6 +278,23 @@ repositories. Existing `githubGateway` (API-direct read-only) and
 `githubBroker.mode = "github-app"` modes remain separate; broker and API-direct
 gateway modes are mutually exclusive.
 
+### Task/control-plane boundary after refactor
+
+Task status, logs, sessions, workspace reads/edits, and resume/cancel no
+longer call GitHub to revalidate PR head/base freshness; they are local reads
+and lifecycle operations. Repository authorization is checked at Task
+resolution/checkout and by gateway/broker policy at write execution. PR/head
+metadata in the Task binding is retained only as checkout provenance/target
+reference for existing PR workflows, not as live GitHub policy state. Workflow
+path prohibition is enforced by the gateway on every write path (publication
+parent tree, PR update delta/existing PR files, merge PR files), and the
+duplicate inner-loop snapshot workflow rejection was removed. Gateway
+publication metadata is validated through an explicit actions capability
+contract rather than a hardcoded policy-mode string. The API automatic
+publication loop delegates progression to a single broker
+`advance_automatic_publication` request instead of interpreting gateway
+publication states itself.
+
 ### Autonomous Task-requested draft PR publication
 
 For a broker-backed editable repository (explicitly enabled by gateway

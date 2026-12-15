@@ -327,25 +327,9 @@ main = do
                                       Nothing ->
                                         resolvedRepositoryInstallationId resolution == bindingInstallationId binding
                                           && resolvedRepositoryCapability resolution == bindingCapability binding
-                              if not (identityMatches && capabilityMatches)
-                                then pure (Left "repository_identity_changed")
-                                else case bindingPullRequest binding of
-                                  Nothing -> pure (Right ())
-                                  Just pullRequest ->
-                                    case (brokerModeValue, gatewayConfigForMode) of
-                                      (GatewayPublicationMode, Just gatewayConfig) -> do
-                                        inspected <-
-                                          gatewayInspectPullRequest
-                                            gatewayConfig
-                                            url
-                                            (resolvedRepositoryId resolution)
-                                            (taskPullRequestNumber pullRequest)
-                                        pure $ case inspected of
-                                          Left code -> Left code
-                                          Right current
-                                            | current == pullRequest -> Right ()
-                                            | otherwise -> Left "pull_request_changed"
-                                      _ -> pure (Left "pull_request_unavailable")
+                              if identityMatches && capabilityMatches
+                                then pure (Right ())
+                                else pure (Left "repository_identity_changed")
                   , brokerListNewWorkspaceFiles = \tid -> do
                       manifestResult <- loadBaseManifest (configStateRoot config) tid
                       case manifestResult of

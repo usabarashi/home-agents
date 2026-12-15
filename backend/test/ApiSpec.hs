@@ -108,7 +108,7 @@ spec = describe "HTTP API" $ do
     editBody <- decodeBody editResponse
     errorCode editBody `shouldBe` "workspace_read_only"
 
-  it "fail-closes legacy editable bindings in gateway mode" $ withGatewayApi $ \env -> do
+  it "serves task status locally without revalidating legacy bindings against GitHub" $ withGatewayApi $ \env -> do
     now <- getCurrentTime
     let tid = either (error . show) id (mkTaskId "task-legacy")
         aid = either (error . show) id (mkAttemptId "attempt-legacy")
@@ -129,17 +129,8 @@ spec = describe "HTTP API" $ do
         task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec) {taskRepositoryBinding = Just binding}
     atomically $ modifyTVar' (envStore env) $ \store -> either (error . show) id (insertTask task store)
     statusResponse <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
-    simpleStatus statusResponse `shouldBe` status403
-    statusBody <- decodeBody statusResponse
-    errorCode statusBody `shouldBe` "repository_identity_changed"
-    legacyEdit <- putPath env ("/v1/tasks/" <> taskIdText tid <> "/file") (object ["path" .= ("README" :: Text), "content" .= ("changed" :: Text), "expected_content" .= ("ok\n" :: Text)])
-    simpleStatus legacyEdit `shouldBe` status403
-    legacyEditBody <- decodeBody legacyEdit
-    errorCode legacyEditBody `shouldBe` "repository_identity_changed"
-    resumeResponse <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
-    simpleStatus resumeResponse `shouldBe` status403
-    resumeBody <- decodeBody resumeResponse
-    errorCode resumeBody `shouldBe` "repository_identity_changed"
+    simpleStatus statusResponse `shouldBe` ok200
+    BS.isInfixOf ("repository_binding" :: BS.ByteString) (BL.toStrict (simpleBody statusResponse)) `shouldBe` True
     publication <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/publications") (object [])
     simpleStatus publication `shouldBe` status503
     publicationBody <- decodeBody publication
@@ -1376,7 +1367,7 @@ withGatewayApi action =
         curlPath = fixturesDirectory </> "fake-curl"
         gitPath = fixturesDirectory </> "fake-git"
         responseBody =
-          "{\"repository_id\":9001,\"owner_id\":100,\"owner_login\":\"ExampleOrg\",\"repository_name\":\"Project\",\"installation_id\":null,\"capability\":\"read_only\",\"default_branch\":\"main\"}"
+          "{\"repository_id\":9001,\"owner_id\":100,\"owner_login\":\"ExampleOrg\",\"repository_name\":\"Project\",\"installation_id\":null,\"capability\":\"read_only\",\"default_branch\":\"main\",\"actions\":[\"read\"]}"
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True fixturesDirectory
     mapM_ (\name -> writeFile (gatewayDirectory </> name) "dummy\n") ["ca.pem", "client.crt", "client.key"]

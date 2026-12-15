@@ -98,7 +98,6 @@ data SnapshotError
   | SnapshotTooManyFiles
   | SnapshotFileTooLarge Text
   | SnapshotTotalTooLarge
-  | SnapshotWorkflowChange Text
   | SnapshotForbiddenFile Text
   | SnapshotMissingIncludedFile Text
   | SnapshotUnreadable Text
@@ -112,7 +111,6 @@ snapshotErrorText err = case err of
   SnapshotTooManyFiles -> "too many workspace files"
   SnapshotFileTooLarge path -> "workspace file too large: " <> path
   SnapshotTotalTooLarge -> "workspace snapshot is too large"
-  SnapshotWorkflowChange path -> "workflow changes are not allowed: " <> path
   SnapshotForbiddenFile path -> "forbidden publication file: " <> path
   SnapshotMissingIncludedFile path -> "included file is missing: " <> path
   SnapshotUnreadable path -> "cannot read workspace file: " <> path
@@ -208,9 +206,6 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
         , Just (executable, digest, _) <- [Map.lookup path workspaceFiles]
         , executable /= baseExecutable original || digest /= baseDigest original
         ]
-  mapM_ validateWorkflowDeletion deleted
-  mapM_ validateWorkflowPath (Map.keys newCandidates)
-  mapM_ validateWorkflowChange changedBase
   let additions = Map.keys includedNew
       modified = changedBase
       allFiles =
@@ -238,17 +233,10 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
     validateIncluded path =
       case Map.lookup path workspaceFiles of
         Nothing -> Left (SnapshotMissingIncludedFile path)
-        Just _ -> validateForbidden path >> validateWorkflowPath path
-    validateWorkflowPath path =
-      if isWorkflowPath path then Left (SnapshotWorkflowChange path) else Right ()
-    validateWorkflowChange path =
-      if isWorkflowPath path then Left (SnapshotWorkflowChange path) else Right ()
-    validateWorkflowDeletion path =
-      if isWorkflowPath path then Left (SnapshotWorkflowChange path) else Right ()
+        Just _ -> validateForbidden path
     validateForbidden path
       | forbiddenPath path = Left (SnapshotForbiddenFile path)
       | otherwise = Right ()
-    isWorkflowPath path = ".github/workflows/" `T.isPrefixOf` T.toLower path
     forbiddenPath path =
       let base = T.toLower (last (T.splitOn "/" path))
        in base == ".env"

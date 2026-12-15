@@ -410,6 +410,17 @@ not the intended final authorization boundary; the write-expansion design
 above requires moving permission and workflow policy enforcement into the
 gateway and validating it with negative tests before expanding operations.
 
+The boundary was tightened so Task status/log/session/workspace-edit/resume
+paths no longer perform live GitHub PR/head revalidation; they are local
+lifecycle reads. Checkout provenance/target metadata remains attached to the
+Task, while GitHub policy/state validation is owned by the gateway/broker at
+operation execution. Workflow-path rejection was removed from the inner-loop
+snapshot implementation after gateway enforcement covered publication create,
+existing-PR update, and merge routes; gateway capability actions replace the
+literal publication policy-mode check. Automatic publication progression is
+delegated to a single broker advance operation so the API no longer interprets
+GitHub publication states.
+
 An explicit Task `publication.mode = "create_draft_pr"` intent can now
 automatically drive existing create-only draft-PR publication after successful
 Task execution: the API discovers/persists the immutable snapshot, the broker

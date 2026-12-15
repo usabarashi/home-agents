@@ -47,20 +47,22 @@ spec = describe "GitHub publication snapshot" $ do
         snapshotDigestValue snapshot `shouldSatisfy` (not . T.null)
         snapshotDigestValue snapshot `shouldBe` snapshotDigestValue snapshot
 
-  it "rejects changes or deletions under .github/workflows" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
+  it "collects workflow changes for gateway policy enforcement and validates inclusion paths" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> ".github" </> "workflows")
     writeFile (root </> ".github" </> "workflows" </> "ci.yml") "changed"
     let base = Map.singleton ".github/workflows/ci.yml" (baseFile False "ci")
-    collectSnapshot root base Set.empty `shouldReturn` Left (SnapshotWorkflowChange ".github/workflows/ci.yml")
+    collected <- collectSnapshot root base Set.empty
+    case collected of
+      Left err -> expectationFailure (T.unpack (snapshotErrorText err))
+      Right snapshot -> snapshotChanges snapshot `shouldBe` [SnapshotModified ".github/workflows/ci.yml"]
+    writeFile (root </> ".github" </> "workflows" </> "new.yml") "new"
+    added <- collectSnapshot root base (Set.singleton ".github/workflows/new.yml")
+    case added of
+      Left err -> expectationFailure (T.unpack (snapshotErrorText err))
+      Right snapshot -> map snapshotPath (snapshotFiles snapshot) `shouldMatchList` [".github/workflows/ci.yml", ".github/workflows/new.yml"]
     writeFile (root </> "new.yml") "new"
-    collectSnapshot root base (Set.singleton ".github/workflows/new.yml")
-      `shouldReturn` Left (SnapshotMissingIncludedFile ".github/workflows/new.yml")
-
-  it "rejects a modified workflow even when the file exists" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
-    createDirectoryIfMissing True (root </> ".github" </> "workflows")
-    writeFile (root </> ".github" </> "workflows" </> "ci.yml") "changed"
-    let base = Map.singleton ".github/workflows/ci.yml" (baseFile False "ci")
-    collectSnapshot root base Set.empty `shouldReturn` Left (SnapshotWorkflowChange ".github/workflows/ci.yml")
+    collectSnapshot root base (Set.singleton ".github/workflows/missing.yml")
+      `shouldReturn` Left (SnapshotMissingIncludedFile ".github/workflows/missing.yml")
 
   it "rejects symlinks, hardlinks, special files, and nested repositories" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
     writeFile (root </> "file.txt") "file"

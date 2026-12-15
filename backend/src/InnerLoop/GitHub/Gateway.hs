@@ -22,7 +22,7 @@ module InnerLoop.GitHub.Gateway
   ) where
 
 import Control.Exception (IOException, bracket, mask, try)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Aeson
   ( Value (..)
   , eitherDecodeStrict'
@@ -180,13 +180,23 @@ decodeGatewayResolution requested (status, body)
       value <- case eitherDecodeStrict' body of
         Left _ -> Left "github_invalid_response"
         Right parsed -> Right parsed
+      actions <- either (const (Left "github_invalid_response")) Right (parseEither parseActions value)
       resolution <- either (const (Left "github_invalid_response")) Right (parseEither parseResolution value)
       publication <- either (const (Left "github_invalid_response")) Right (parseEither parsePublicationField value)
+      let knownActions = ["read", "create_draft_pr", "merge_pull_request", "update_pull_request_head"]
+      if "read" `notElem` actions || any (`notElem` knownActions) actions
+        then Left "github_invalid_response"
+        else if isJust publication && "create_draft_pr" `notElem` actions
+          then Left "github_invalid_response"
+          else pure ()
       validated <- validateResolution requested resolution
       pure (validated, publication)
   | status `elem` [400, 401, 403, 404] = Left "github_repository_denied"
   | status == 429 || status >= 500 || status < 200 = Left "github_unavailable"
   | otherwise = Left "github_unavailable"
+
+parseActions :: Value -> Parser [Text]
+parseActions = withObject "gateway actions" $ \objectValue -> objectValue .: "actions"
 
 parsePublicationField :: Value -> Parser (Maybe GatewayPublicationMetadata)
 parsePublicationField = withObject "gateway repository resolution" $ \objectValue -> do
@@ -200,7 +210,7 @@ parsePublicationMetadata = withObject "gateway publication metadata" $ \objectVa
   appId <- objectValue .: "app_id"
   installationId <- objectValue .: "installation_id"
   policyMode <- objectValue .: "policy_mode" :: Parser Text
-  if appId <= 0 || installationId <= 0 || policyMode /= "gateway-enforced-create-only"
+  if appId <= 0 || installationId <= 0 || T.null policyMode || T.length policyMode > 128 || T.any (\c -> isControl c || isSpace c) policyMode
     then fail "invalid gateway publication metadata"
     else pure GatewayPublicationMetadata {publicationAppId = appId, publicationInstallation = installationId, publicationPolicyMode = policyMode}
 
