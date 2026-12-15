@@ -27,6 +27,11 @@ data Command
   | CommandApproveMerge Text Text
   | CommandRejectMerge Text
   | CommandReconcileMerge Text
+  | CommandInspectPullRequestUpdate Text
+  | CommandListPullRequestUpdates TaskId
+  | CommandApprovePullRequestUpdate Text Text
+  | CommandRejectPullRequestUpdate Text
+  | CommandReconcilePullRequestUpdate Text
 
 data Options = Options
   { optionsSocketPath :: Maybe FilePath
@@ -58,6 +63,11 @@ runCommand options = do
         CommandApproveMerge operationId digest -> OperatorApproveMerge operationId digest
         CommandRejectMerge operationId -> OperatorRejectMerge operationId
         CommandReconcileMerge operationId -> OperatorReconcileMerge operationId
+        CommandInspectPullRequestUpdate operationId -> OperatorInspectPullRequestUpdate operationId
+        CommandListPullRequestUpdates taskId -> OperatorListPullRequestUpdates taskId
+        CommandApprovePullRequestUpdate operationId digest -> OperatorApprovePullRequestUpdate operationId digest
+        CommandRejectPullRequestUpdate operationId -> OperatorRejectPullRequestUpdate operationId
+        CommandReconcilePullRequestUpdate operationId -> OperatorReconcilePullRequestUpdate operationId
   result <- sendOperatorRequest socketPath request
   case result of
     Left err -> die err
@@ -108,8 +118,14 @@ parseOptions envSocket = go Nothing
       CommandApproveMerge <$> validateToken "operation_id" operationId <*> validateDigest digest
     parseCommand ["reject-merge", operationId] = CommandRejectMerge <$> validateToken "operation_id" operationId
     parseCommand ["reconcile-merge", operationId] = CommandReconcileMerge <$> validateToken "operation_id" operationId
+    parseCommand ["inspect-update", operationId] = CommandInspectPullRequestUpdate <$> validateToken "operation_id" operationId
+    parseCommand ["list-updates", taskId] = CommandListPullRequestUpdates <$> validateTaskId taskId
+    parseCommand ["approve-update", operationId, digest] =
+      CommandApprovePullRequestUpdate <$> validateToken "operation_id" operationId <*> validateDigest digest
+    parseCommand ["reject-update", operationId] = CommandRejectPullRequestUpdate <$> validateToken "operation_id" operationId
+    parseCommand ["reconcile-update", operationId] = CommandReconcilePullRequestUpdate <$> validateToken "operation_id" operationId
     parseCommand _ =
-      Left "usage: inner-loop-github-operator [--socket PATH] (inspect OP | list TASK | approve OP DIGEST | reject OP | include OP PATH... | inspect-merge OP | list-merges TASK | approve-merge OP DIGEST | reject-merge OP | reconcile-merge OP)"
+      Left "usage: inner-loop-github-operator [--socket PATH] (inspect OP | list TASK | approve OP DIGEST | reject OP | include OP PATH... | inspect-merge OP | list-merges TASK | approve-merge OP DIGEST | reject-merge OP | reconcile-merge OP | inspect-update OP | list-updates TASK | approve-update OP DIGEST | reject-update OP | reconcile-update OP)"
 
 validateTaskId :: String -> Either String TaskId
 validateTaskId raw =

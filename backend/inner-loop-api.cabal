@@ -20,6 +20,7 @@ library
       InnerLoop.GitHub.Client
       InnerLoop.GitHub.Gateway
       InnerLoop.GitHub.GatewayPublication
+      InnerLoop.GitHub.GatewayPullRequestUpdate
       InnerLoop.GitHub.Git
       InnerLoop.GitHub.Policy
       InnerLoop.GitHub.Process

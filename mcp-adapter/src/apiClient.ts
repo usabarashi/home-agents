@@ -43,6 +43,8 @@ export interface ApiClient {
   getPullRequestCi(taskId: string): Promise<unknown>;
   requestPullRequestMerge(taskId: string, mergeMethod?: string): Promise<unknown>;
   getPullRequestMergeStatus(taskId: string, operationId: string): Promise<unknown>;
+  requestPullRequestUpdate(taskId: string): Promise<unknown>;
+  getPullRequestUpdateStatus(taskId: string, operationId: string): Promise<unknown>;
 }
 
 export class ApiError extends Error {
@@ -190,6 +192,26 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       }
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-merges/${encodeURIComponent(operationId)}`,
+        { method: "GET" },
+        "inner-loop API request timed out",
+      );
+    },
+    requestPullRequestUpdate(taskId) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
+      return request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-updates`,
+        { method: "POST", body: "{}" },
+        "inner-loop API request timed out; pull request update request may have succeeded",
+      );
+    },
+    getPullRequestUpdateStatus(taskId, operationId) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
+      return request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-updates/${encodeURIComponent(operationId)}`,
         { method: "GET" },
         "inner-loop API request timed out",
       );

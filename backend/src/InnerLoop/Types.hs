@@ -34,6 +34,9 @@ module InnerLoop.Types
   , PullRequestMergeTarget (..)
   , MergeExecutionResult (..)
   , MergeReconciliationResult (..)
+  , PullRequestUpdateTarget (..)
+  , PullRequestUpdateExecutionResult (..)
+  , PullRequestUpdateReconciliationResult (..)
   , TaskRepositoryBinding (..)
   , Task (..)
   , newTask
@@ -483,6 +486,33 @@ data MergeReconciliationResult
   = MergeReconciledMerged (Maybe Text)
   | MergeReconciledOpen
   | MergeReconciledClosed
+  deriving stock (Eq, Show)
+
+data PullRequestUpdateTarget = PullRequestUpdateTarget
+  { updateOperationId :: Text
+  , updateRepositoryId :: Integer
+  , updatePullRequestNumber :: Integer
+  , updatePullRequestId :: Integer
+  , updateHeadRepositoryId :: Integer
+  , updateHeadRef :: Text
+  , updateExpectedHeadSha :: Text
+  , updateBaseRef :: Text
+  , updateBaseSha :: Text
+  , updateTreeSha :: Text
+  , updateCommitMessage :: Text
+  }
+  deriving stock (Eq, Show)
+
+data PullRequestUpdateExecutionResult
+  = PullRequestUpdateCompleted Text
+  | PullRequestUpdateOutcomeUnknown
+  | PullRequestUpdateDenied Text
+  deriving stock (Eq, Show)
+
+data PullRequestUpdateReconciliationResult
+  = UpdateReconciledSucceeded Text
+  | UpdateReconciledNotApplied
+  | UpdateReconciledConflict
   deriving stock (Eq, Show)
 
 data TaskRepositoryBinding = TaskRepositoryBinding

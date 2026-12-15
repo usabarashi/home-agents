@@ -315,6 +315,13 @@ inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock 
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject-merge merge-<task-id>-1
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list-merges <task-id>
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reconcile-merge merge-<task-id>-1
+
+# Existing pull request head update (snapshot -> commit onto existing PR branch)
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect-update update-<task-id>-1
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve-update update-<task-id>-1 <payload-digest>
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject-update update-<task-id>-1
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list-updates <task-id>
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reconcile-update update-<task-id>-1
 ```
 
 After approval an asynchronous broker worker claims the operation, calls the
@@ -331,3 +338,32 @@ executing records are marked `outcome_unknown` on broker startup. GitHub's REST 
 atomic with the merge; without GitHub rulesets this residual TOCTOU risk remains
 documented, and merge support stays default-off (`merge_pull_request` action +
 non-empty required-check policy in the gateway allowlist).
+
+### Existing pull request head updates
+
+For a Task bound to an existing pull request, MCP `request_pull_request_update`
+(or `POST /v1/tasks/{id}/pull-request-updates`) prepares a snapshot of existing
+file modifications/deletions, computes the expected tree SHA, and asks the
+gateway `POST /v1/pull-requests/update-head/verify` to validate the configured
+`update_pull_request_head` action, allowed bot branch patterns (for example
+`renovate/*`, `update/main/*`, `dependabot/*`), exact PR/head/base identity,
+the expected old head SHA, current tree/parent identity, and that existing PR
+files and the proposed delta do not touch `.github/workflows/**`. The broker
+stores an immutable `awaiting_approval` operation with a payload digest bound
+to the task/attempt/revision, PR identity, head branch, old head SHA, base
+SHA, snapshot digest, expected tree SHA, commit message, and gateway policy
+digest. Human approval is required via the operator CLI (`inspect-update`,
+`list-updates`, `approve-update`, `reject-update`, `reconcile-update`).
+
+After approval the broker worker atomically claims the operation and calls
+`POST /v1/pull-requests/update-head/execute`. The gateway independently
+revalidates all preconditions and calls GitHub GraphQL `createCommitOnBranch`
+with `expectedHeadOid` so GitHub performs the server-side conditional head
+update without a force-push route. It verifies the returned commit's sole
+parent equals the expected old head and its tree equals the approved tree SHA.
+Ambiguous outcomes become `outcome_unknown` and are not retried automatically;
+`reconcile-update` reads the authoritative PR head/commit and records whether
+the approved commit was applied, not applied, or conflicts. Executable/mode
+changes, new untracked files, force pushes, default-branch pushes, and workflow
+changes are rejected. Existing PR private data/branch targets remain limited to
+allowlisted immutable repository IDs.

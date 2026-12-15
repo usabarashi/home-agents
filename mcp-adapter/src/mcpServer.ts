@@ -224,6 +224,45 @@ export function createMcpServer(api: ApiClient): McpServer {
   );
 
   server.registerTool(
+    "request_pull_request_update",
+    {
+      title: "Request pull request update",
+      description: "Request operator approval to push the fixed task workspace snapshot to the existing pull request head branch. Prepares and verifies an immutable update operation; this does not push.",
+      inputSchema: taskIdSchema,
+    },
+    async ({ task_id }) => {
+      try {
+        return success(await api.requestPullRequestUpdate(task_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_pull_request_update_status",
+    {
+      title: "Get pull request update status",
+      description: "Return the state and metadata of a pull request head update operation.",
+      inputSchema: z.object({
+        task_id: z
+          .string()
+          .min(1)
+          .max(128)
+          .refine(isValidTaskId, "invalid task_id"),
+        operation_id: z.string().min(1).max(256),
+      }),
+    },
+    async ({ task_id, operation_id }) => {
+      try {
+        return success(await api.getPullRequestUpdateStatus(task_id, operation_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
     "list_sessions",
     {
       title: "List sessions",

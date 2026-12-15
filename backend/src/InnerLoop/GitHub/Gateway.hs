@@ -12,6 +12,9 @@ module InnerLoop.GitHub.Gateway
   , gatewayVerifyPullRequestMerge
   , gatewayExecutePullRequestMerge
   , gatewayReconcilePullRequestMerge
+  , gatewayVerifyPullRequestUpdate
+  , gatewayExecutePullRequestUpdate
+  , gatewayReconcilePullRequestUpdate
   , gatewayCloneRepository
   , gatewayClonePullRequest
   , gatewayFetchParentCommit
@@ -30,6 +33,7 @@ import Data.Aeson
   , (.=)
   )
 import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Data.Char (isAsciiLower, isAsciiUpper, isControl, isDigit, isSpace)
 import qualified Data.ByteString as BS
@@ -46,7 +50,7 @@ import InnerLoop.GitHub
   , RepositoryUrl (..)
   , repositoryUrlKey
   )
-import InnerLoop.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestCheckRun (..), PullRequestMergeTarget (..), TaskId, TaskPullRequestBinding (..), taskIdText)
+import InnerLoop.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestCheckRun (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskId, TaskPullRequestBinding (..), taskIdText)
 import System.Directory (createDirectory, createDirectoryIfMissing, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -575,6 +579,8 @@ parseMergeGatewayError body =
         && T.length code <= 128
         && T.all (\c -> (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') code
         && ( "merge_" `T.isPrefixOf` code
+               || "update_" `T.isPrefixOf` code
+               || "pull_request_" `T.isPrefixOf` code
                || code == "workflow_change_denied"
                || code == "repository_denied"
                || code == "invalid_request"
@@ -633,6 +639,183 @@ parseReconcileResponse = withObject "gateway merge reconcile" $ \objectValue -> 
   stateText <- objectValue .: "state"
   mergeCommitShaValue <- objectValue .:? "merge_commit_sha"
   pure (stateText, mergeCommitShaValue)
+
+gatewayVerifyPullRequestUpdate ::
+  GitHubGatewayConfig ->
+  PullRequestUpdateTarget ->
+  [(Text, Text)] ->
+  [Text] ->
+  IO (Either Text Text)
+gatewayVerifyPullRequestUpdate config target additions deletions
+  | not (validUpdateTarget target) || null (additions <> [(path, "") | path <- deletions]) =
+      pure (Left "invalid_update_request")
+  | otherwise =
+      case validateGitHubGatewayConfig config of
+        Left _ -> pure (Left "github_unavailable")
+        Right () -> do
+          let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
+          response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/verify" payload
+          pure $ case response of
+            Left _ -> Left "github_unavailable"
+            Right (200, body) ->
+              case eitherDecodeStrict' body of
+                Left _ -> Left "github_invalid_response"
+                Right value ->
+                  case parseEither parseUpdatePolicyDigest value of
+                    Right digest | validGatewayDigest digest -> Right digest
+                    _ -> Left "github_invalid_response"
+            Right (status, body) ->
+              if status == 429 || status >= 500
+                then Left "github_unavailable"
+                else Left (updateGatewayErrorCode status body)
+
+gatewayExecutePullRequestUpdate ::
+  GitHubGatewayConfig ->
+  PullRequestUpdateTarget ->
+  Text ->
+  [(Text, Text)] ->
+  [Text] ->
+  IO (Either Text PullRequestUpdateExecutionResult)
+gatewayExecutePullRequestUpdate config target policyDigest additions deletions
+  | not (validUpdateTarget target) || not (validGatewayDigest policyDigest) || null (additions <> [(path, "") | path <- deletions]) =
+      pure (Left "invalid_update_request")
+  | otherwise =
+      case validateGitHubGatewayConfig config of
+        Left _ -> pure (Left "github_unavailable")
+        Right () -> do
+          let value = updateRequestJson target additions deletions
+              withDigest =
+                case value of
+                  Object objectValue -> Object (KM.insert "policy_digest" (String policyDigest) objectValue)
+                  other -> other
+              payload = BL.toStrict (Aeson.encode withDigest)
+          response <- gatewayPostJson config 60 "/v1/pull-requests/update-head/execute" payload
+          pure $ case response of
+            Left _ -> Right PullRequestUpdateOutcomeUnknown
+            Right (200, body) ->
+              case eitherDecodeStrict' body of
+                Left _ -> Right PullRequestUpdateOutcomeUnknown
+                Right responseValue ->
+                  case parseEither parseUpdateExecuteResponse responseValue of
+                    Right (stateText, newCommitSha) ->
+                      case stateText of
+                        "completed" | validGatewaySha40 newCommitSha -> Right (PullRequestUpdateCompleted newCommitSha)
+                        _ -> Right PullRequestUpdateOutcomeUnknown
+                    Left _ -> Right PullRequestUpdateOutcomeUnknown
+            Right (status, body) ->
+              case parseMergeGatewayError body of
+                Just code
+                  | code == "update_outcome_unknown" -> Right PullRequestUpdateOutcomeUnknown
+                  | otherwise -> Left code
+                Nothing
+                  | status >= 500 -> Right PullRequestUpdateOutcomeUnknown
+                  | otherwise -> Left (updateGatewayErrorCode status body)
+
+gatewayReconcilePullRequestUpdate ::
+  GitHubGatewayConfig ->
+  Text ->
+  Integer ->
+  Integer ->
+  IO (Either Text PullRequestUpdateReconciliationResult)
+gatewayReconcilePullRequestUpdate config operationId repositoryId pullRequestNumber
+  | T.null operationId || T.length operationId > 200 || repositoryId <= 0 || pullRequestNumber <= 0 || pullRequestNumber > 1000000000 =
+      pure (Left "invalid_update_request")
+  | otherwise =
+      case validateGitHubGatewayConfig config of
+        Left _ -> pure (Left "github_unavailable")
+        Right () -> do
+          let payload =
+                BL.toStrict
+                  ( Aeson.encode
+                      ( object
+                          [ "operation_id" .= operationId
+                          , "repository_id" .= repositoryId
+                          , "pull_request_number" .= pullRequestNumber
+                          ]
+                      )
+                  )
+          response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/reconcile" payload
+          pure $ case response of
+            Left _ -> Left "github_unavailable"
+            Right (200, body) ->
+              case eitherDecodeStrict' body of
+                Left _ -> Left "github_invalid_response"
+                Right value ->
+                  case parseEither parseUpdateReconcileResponse value of
+                    Left _ -> Left "github_invalid_response"
+                    Right (stateText, newCommitSha) -> case stateText of
+                      "reconciled_succeeded" ->
+                        case newCommitSha of
+                          Just sha | validGatewaySha40 sha -> Right (UpdateReconciledSucceeded sha)
+                          _ -> Left "github_invalid_response"
+                      "reconciled_not_applied" -> Right UpdateReconciledNotApplied
+                      "reconciled_conflict" -> Right UpdateReconciledConflict
+                      _ -> Left "github_invalid_response"
+            Right (status, body) ->
+              if status == 429 || status >= 500
+                then Left "github_unavailable"
+                else Left (updateGatewayErrorCode status body)
+
+updateRequestJson :: PullRequestUpdateTarget -> [(Text, Text)] -> [Text] -> Value
+updateRequestJson target additions deletions =
+  object
+    [ "operation_id" .= updateOperationId target
+    , "repository_id" .= updateRepositoryId target
+    , "pull_request_number" .= updatePullRequestNumber target
+    , "pull_request_id" .= updatePullRequestId target
+    , "head_repository_id" .= updateHeadRepositoryId target
+    , "head_ref" .= updateHeadRef target
+    , "expected_head_sha" .= updateExpectedHeadSha target
+    , "base_ref" .= updateBaseRef target
+    , "base_sha" .= updateBaseSha target
+    , "tree_sha" .= updateTreeSha target
+    , "commit_message" .= updateCommitMessage target
+    , "additions" .= [object ["path" .= path, "content" .= content] | (path, content) <- additions]
+    , "deletions" .= deletions
+    ]
+
+validUpdateTarget :: PullRequestUpdateTarget -> Bool
+validUpdateTarget target =
+  not (T.null (updateOperationId target))
+    && T.length (updateOperationId target) <= 200
+    && updateRepositoryId target > 0
+    && updatePullRequestNumber target > 0
+    && updatePullRequestNumber target <= 1000000000
+    && updatePullRequestId target > 0
+    && updateHeadRepositoryId target > 0
+    && validGatewayBranch (updateHeadRef target)
+    && validGatewaySha40 (updateExpectedHeadSha target)
+    && validGatewayBranch (updateBaseRef target)
+    && validGatewaySha40 (updateBaseSha target)
+    && validGatewaySha40 (updateTreeSha target)
+    && not (T.null (updateCommitMessage target))
+    && T.length (updateCommitMessage target) <= 65536
+
+updateGatewayErrorCode :: Int -> BS.ByteString -> Text
+updateGatewayErrorCode status body =
+  case parseMergeGatewayError body of
+    Just code -> code
+    Nothing
+      | status == 403 -> "update_policy_denied"
+      | status == 409 -> "update_failed"
+      | status == 400 -> "invalid_update_request"
+      | status == 429 || status >= 500 -> "github_unavailable"
+      | otherwise -> "github_invalid_response"
+
+parseUpdatePolicyDigest :: Value -> Parser Text
+parseUpdatePolicyDigest = withObject "gateway update verify" (.: "policy_digest")
+
+parseUpdateExecuteResponse :: Value -> Parser (Text, Text)
+parseUpdateExecuteResponse = withObject "gateway update execute" $ \objectValue -> do
+  stateText <- objectValue .: "state"
+  newCommitSha <- objectValue .: "new_commit_sha"
+  pure (stateText, newCommitSha)
+
+parseUpdateReconcileResponse :: Value -> Parser (Text, Maybe Text)
+parseUpdateReconcileResponse = withObject "gateway update reconcile" $ \objectValue -> do
+  stateText <- objectValue .: "state"
+  newCommitSha <- objectValue .:? "new_commit_sha"
+  pure (stateText, newCommitSha)
 
 gatewayFetchParentCommit :: GitHubGatewayConfig -> FilePath -> RepositoryUrl -> Text -> Text -> IO (Either Text ())
 gatewayFetchParentCommit config workDirectory requested branchName expectedSha

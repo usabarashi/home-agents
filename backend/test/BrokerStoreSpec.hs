@@ -12,7 +12,7 @@ import Data.Time.Clock (UTCTime (..))
 import Data.Time (addUTCTime)
 import InnerLoop.GitHub (RepositoryCapability (..))
 import InnerLoop.GitHub.BrokerStore
-import InnerLoop.Types (AttemptId, TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
+import InnerLoop.Types (AttemptId, PullRequestUpdateReconciliationResult (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
@@ -134,6 +134,74 @@ spec = describe "GitHub App broker store" $ do
     beginMergeExecution store (addUTCTime 4000 t1) (mergeOperationId (fst second)) `shouldReturn` Left (BrokerApprovalExpired (mergeOperationId (fst second)))
     latest <- rightOrFail (getLatestMergeForTask store taskOne)
     latest `shouldSatisfy` maybe False (\value -> mergeState value == MergeFailed && mergeErrorCode value == Just "approval_expired")
+  it "manages pull request update operations with digest approval and single execution" $ withBrokerStore $ \store -> do
+    let policyDigest = T.replicate 64 "a"
+        treeSha = T.replicate 40 "c"
+        newCommit = T.replicate 40 "d"
+        base =
+          PullRequestUpdateRecord
+            { pruOperationId = "update-task-1-1"
+            , pruTaskId = taskOne
+            , pruAttemptId = attemptOne
+            , pruRevision = 1
+            , pruRepositoryId = 9001
+            , pruInstallationId = 0
+            , pruPullRequestNumber = 7
+            , pruPullRequestId = 700
+            , pruHeadRepositoryId = 9001
+            , pruHeadRef = "renovate/scala-deps"
+            , pruExpectedHeadSha = T.replicate 40 "b"
+            , pruBaseRef = "main"
+            , pruBaseSha = T.replicate 40 "a"
+            , pruSnapshotDigest = "snap-1"
+            , pruTreeSha = treeSha
+            , pruCommitMessage = "inner-loop: update pull request\n\nOperation: update-task-1-1\n"
+            , pruPayloadDigest = ""
+            , pruPolicyDigest = policyDigest
+            , pruState = UpdateAwaitingApproval
+            , pruNewCommitSha = Nothing
+            , pruOperatorUid = Nothing
+            , pruRequestedAt = t0
+            , pruApprovedAt = Nothing
+            , pruRejectedAt = Nothing
+            , pruConsumedAt = Nothing
+            , pruExpiresAt = Nothing
+            , pruErrorCode = Nothing
+            }
+        record = base {pruPayloadDigest = pullRequestUpdateDigest base}
+    (inserted, created) <- rightOrFail (insertPullRequestUpdate store t0 record)
+    created `shouldBe` True
+    pruPayloadDigest inserted `shouldBe` pullRequestUpdateDigest record
+    (existing, createdAgain) <- rightOrFail (insertPullRequestUpdate store t1 record)
+    createdAgain `shouldBe` False
+    pruOperationId existing `shouldBe` "update-task-1-1"
+    approvePullRequestUpdate store t1 "update-task-1-1" 501 "wrong" `shouldReturn` Left (BrokerInvalidApproval "update approval digest does not match")
+    approved <- rightOrFail (approvePullRequestUpdate store t1 "update-task-1-1" 501 (pruPayloadDigest record))
+    pruState approved `shouldBe` UpdateApproved
+    pruExpiresAt approved `shouldBe` Just (addUTCTime 3600 t1)
+    beginOne <- newEmptyMVar
+    beginTwo <- newEmptyMVar
+    _ <- forkIO (beginPullRequestUpdateExecution store t2 "update-task-1-1" >>= putMVar beginOne)
+    _ <- forkIO (beginPullRequestUpdateExecution store t2 "update-task-1-1" >>= putMVar beginTwo)
+    firstBegin <- takeMVar beginOne
+    secondBegin <- takeMVar beginTwo
+    length (filter isRight [firstBegin, secondBegin]) `shouldBe` 1
+    length (filter isLeft [firstBegin, secondBegin]) `shouldBe` 1
+    completed <- rightOrFail (completePullRequestUpdate store t2 "update-task-1-1" newCommit)
+    pruState completed `shouldBe` UpdateCompleted
+    pruNewCommitSha completed `shouldBe` Just newCommit
+    latest <- rightOrFail (getLatestPullRequestUpdate store taskOne)
+    latest `shouldSatisfy` maybe False (\value -> pruState value == UpdateCompleted)
+    let reconciledBase =
+          record
+            { pruOperationId = "update-task-1-2"
+            , pruRevision = 2
+            , pruState = UpdateOutcomeUnknown
+            }
+    (reconciledRecord, _) <- rightOrFail (insertPullRequestUpdate store t1 reconciledBase)
+    reconciled <- rightOrFail (reconcilePullRequestUpdate store t2 (pruOperationId reconciledRecord) (UpdateReconciledSucceeded newCommit))
+    pruState reconciled `shouldBe` UpdateCompleted
+    pruNewCommitSha reconciled `shouldBe` Just newCommit
   it "rejects publication requests for missing and read-only bindings" $ withBrokerStore $ \store -> do
     requestPublication store t0 taskOne attemptOne `shouldReturn` Left (BrokerBindingMissing taskOne)
     seedBinding store (readOnlyBinding taskOne t0)

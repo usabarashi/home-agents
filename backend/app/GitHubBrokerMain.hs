@@ -18,13 +18,14 @@ import InnerLoop.GitHub.Broker
 import InnerLoop.GitHub.BrokerStore
 import InnerLoop.GitHub.Checkout (checkoutHeadSha, cloneRepositoryCheckout)
 import InnerLoop.GitHub.Snapshot (collectBaseFiles, snapshotErrorText)
-import InnerLoop.Types (MergeExecutionResult (..), PullRequestMergeTarget (..), TaskPullRequestBinding (..), taskIdText)
+import InnerLoop.Types (MergeExecutionResult (..), PullRequestMergeTarget (..), PullRequestUpdateReconciliationResult, TaskPullRequestBinding (..), taskIdText)
 import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
 import InnerLoop.GitHub.Client (githubClientErrorCode, mintRepositoryToken, resolvePublicRepository, resolveRepository)
 import InnerLoop.GitHub.Process (GitHubProcessConfig (..), newGitHubProcessClient)
 import InnerLoop.GitHub.BrokerRuntime (prepareProductionCommit, productionPublicationOps, productionRecoveryOps)
 import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..), gatewayClonePullRequest, gatewayCloneRepository, gatewayExecutePullRequestMerge, gatewayInspectPullRequest, gatewayPullRequestCi, gatewayReconcilePullRequestMerge, gatewayResolveRepositoryWithPublication, gatewayVerifyPullRequestMerge, validateGitHubGatewayConfig)
 import InnerLoop.GitHub.GatewayPublication (gatewayPrepareCommit, gatewayPublicationOps, gatewayRecoveryOps)
+import InnerLoop.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate, preparePullRequestUpdate, reconcilePullRequestUpdateViaGateway)
 import InnerLoop.GitHub.Publication (executeApprovedPublication, preparationFailureCode, preparePublicationSnapshot, recoverBrokerPublications, recoverInterruptedCaptures)
 import InnerLoop.GitHub.SnapshotProvider (prepareSnapshotProvider)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
@@ -233,6 +234,46 @@ main = do
                             (mergeRepositoryId record)
                             (mergePullRequestNumber record)
                         _ -> pure (Left "pull_request_merge_unavailable")
+                  , brokerPreparePullRequestUpdate = \_tid record binding ->
+                      case (brokerModeValue, gatewayConfigForMode) of
+                        (GatewayPublicationMode, Just gatewayConfig) ->
+                          preparePullRequestUpdate
+                            gatewayConfig
+                            (configStateRoot config)
+                            (configCheckoutRoot config)
+                            binding
+                            record
+                        _ -> pure (Left "pull_request_update_unavailable")
+                  , brokerExecutePullRequestUpdate = \record ->
+                      case (brokerModeValue, gatewayConfigForMode) of
+                        (GatewayPublicationMode, Just gatewayConfig) -> do
+                          bindingResult <- getBinding brokerStoreHandle (pruTaskId record)
+                          case bindingResult of
+                            Right (Just binding)
+                              | bindingRepositoryId binding == pruRepositoryId record
+                                  && bindingCapability binding == RepositoryReadOnly
+                                  && case bindingPullRequest binding of
+                                    Just pullRequest ->
+                                      taskPullRequestNumber pullRequest == pruPullRequestNumber record
+                                        && taskPullRequestId pullRequest == pruPullRequestId record
+                                        && taskPullRequestHeadRepositoryId pullRequest == pruHeadRepositoryId record
+                                        && taskPullRequestHeadRef pullRequest == pruHeadRef record
+                                        && taskPullRequestHeadSha pullRequest == pruExpectedHeadSha record
+                                        && taskPullRequestBaseRef pullRequest == pruBaseRef record
+                                        && taskPullRequestBaseSha pullRequest == pruBaseSha record
+                                    Nothing -> False ->
+                                  executePullRequestUpdate
+                                    gatewayConfig
+                                    (configStateRoot config)
+                                    (configCheckoutRoot config)
+                                    record
+                            _ -> pure (Left "pull_request_changed")
+                        _ -> pure (Left "pull_request_update_unavailable")
+                  , brokerReconcilePullRequestUpdate = \record ->
+                      case (brokerModeValue, gatewayConfigForMode) of
+                        (GatewayPublicationMode, Just gatewayConfig) ->
+                          reconcilePullRequestUpdateViaGateway gatewayConfig record
+                        _ -> pure (Left "pull_request_update_unavailable")
                   , brokerCheckoutRepository = \tid binding ->
                       case (brokerModeValue, bindingCapability binding, bindingInstallationId binding) of
                         (PublicReadOnlyMode, RepositoryEditable, _) -> pure (Left "repository_not_editable")

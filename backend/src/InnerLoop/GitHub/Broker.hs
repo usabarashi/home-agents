@@ -52,7 +52,7 @@ import InnerLoop.GitHub
   )
 import InnerLoop.GitHub.BrokerStore
 import InnerLoop.GitHub.Publication (preparationFailureCode)
-import InnerLoop.Types (AttemptId, MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCiEvidence, PullRequestMergeTarget (..), TaskId, TaskPullRequestBinding (..), attemptIdText, mkAttemptId, mkTaskId, taskIdText)
+import InnerLoop.Types (AttemptId, MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCiEvidence, PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult, TaskId, TaskPullRequestBinding (..), attemptIdText, mkAttemptId, mkTaskId, taskIdText)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
@@ -76,6 +76,9 @@ data BrokerActions = BrokerActions
   , brokerVerifyMerge :: PullRequestMergeTarget -> IO (Either Text Text)
   , brokerExecuteMerge :: MergeOperationRecord -> IO (Either Text MergeExecutionResult)
   , brokerReconcileMerge :: MergeOperationRecord -> IO (Either Text MergeReconciliationResult)
+  , brokerPreparePullRequestUpdate :: TaskId -> PullRequestUpdateRecord -> RepositoryBinding -> IO (Either Text (Text, Text, Text))
+  , brokerExecutePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateExecutionResult)
+  , brokerReconcilePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateReconciliationResult)
   , brokerCheckoutRepository :: TaskId -> RepositoryBinding -> IO (Either Text ())
   , brokerPreparePublication :: PublicationRecord -> IO (Either Text ())
   , brokerPrepareCommit :: PublicationRecord -> IO (Either Text ())
@@ -107,6 +110,7 @@ data RunningBroker = RunningBroker
   , brokerPreparationWorker :: Maybe (ThreadId, MVar ())
   , brokerPublicationWorker :: Maybe (ThreadId, MVar ())
   , brokerMergeWorker :: Maybe (ThreadId, MVar ())
+  , brokerUpdateWorker :: Maybe (ThreadId, MVar ())
   , brokerStopAction :: IO ()
   }
 
@@ -117,6 +121,9 @@ data BrokerRequest
   | BrokerRequestMerge TaskId AttemptId Text
   | BrokerGetMerge Text
   | BrokerGetLatestMerge TaskId
+  | BrokerRequestPullRequestUpdate TaskId AttemptId
+  | BrokerGetPullRequestUpdate Text
+  | BrokerGetLatestPullRequestUpdate TaskId
   | BrokerGetBinding TaskId
   | BrokerRequestPublication TaskId AttemptId
   | BrokerCheckoutRepository TaskId
@@ -136,6 +143,11 @@ data BrokerOperatorRequest
   | OperatorRejectMerge Text
   | OperatorListMerges TaskId
   | OperatorReconcileMerge Text
+  | OperatorInspectPullRequestUpdate Text
+  | OperatorApprovePullRequestUpdate Text Text
+  | OperatorRejectPullRequestUpdate Text
+  | OperatorListPullRequestUpdates TaskId
+  | OperatorReconcilePullRequestUpdate Text
   deriving stock (Eq, Show)
 
 data BrokerResponse = BrokerSuccess Value | BrokerFailure Text Text
@@ -183,6 +195,17 @@ instance FromJSON BrokerRequest where
       "get_latest_merge" -> do
         onlyKeys objectValue ["op", "task_id"]
         BrokerGetLatestMerge <$> (objectValue .: "task_id" >>= parseTaskIdField)
+      "request_pull_request_update" -> do
+        onlyKeys objectValue ["op", "task_id", "attempt_id"]
+        BrokerRequestPullRequestUpdate
+          <$> (objectValue .: "task_id" >>= parseTaskIdField)
+          <*> (objectValue .: "attempt_id" >>= parseAttemptIdField)
+      "get_pull_request_update" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        BrokerGetPullRequestUpdate <$> objectValue .: "operation_id"
+      "get_latest_pull_request_update" -> do
+        onlyKeys objectValue ["op", "task_id"]
+        BrokerGetLatestPullRequestUpdate <$> (objectValue .: "task_id" >>= parseTaskIdField)
       "get_binding" -> do
         onlyKeys objectValue ["op", "task_id"]
         BrokerGetBinding <$> (objectValue .: "task_id" >>= parseTaskIdField)
@@ -229,6 +252,16 @@ instance ToJSON BrokerRequest where
       object ["op" .= ("get_merge" :: Text), "operation_id" .= operationId]
     BrokerGetLatestMerge tid ->
       object ["op" .= ("get_latest_merge" :: Text), "task_id" .= taskIdText tid]
+    BrokerRequestPullRequestUpdate tid aid ->
+      object
+        [ "op" .= ("request_pull_request_update" :: Text)
+        , "task_id" .= taskIdText tid
+        , "attempt_id" .= attemptIdText aid
+        ]
+    BrokerGetPullRequestUpdate operationId ->
+      object ["op" .= ("get_pull_request_update" :: Text), "operation_id" .= operationId]
+    BrokerGetLatestPullRequestUpdate tid ->
+      object ["op" .= ("get_latest_pull_request_update" :: Text), "task_id" .= taskIdText tid]
     BrokerGetBinding tid ->
       object ["op" .= ("get_binding" :: Text), "task_id" .= taskIdText tid]
     BrokerRequestPublication tid aid ->
@@ -264,6 +297,16 @@ instance ToJSON BrokerOperatorRequest where
       object ["op" .= ("list_merges" :: Text), "task_id" .= taskIdText tid]
     OperatorReconcileMerge operationId ->
       object ["op" .= ("reconcile_merge" :: Text), "operation_id" .= operationId]
+    OperatorInspectPullRequestUpdate operationId ->
+      object ["op" .= ("inspect_update" :: Text), "operation_id" .= operationId]
+    OperatorApprovePullRequestUpdate operationId digest ->
+      object ["op" .= ("approve_update" :: Text), "operation_id" .= operationId, "payload_digest" .= digest]
+    OperatorRejectPullRequestUpdate operationId ->
+      object ["op" .= ("reject_update" :: Text), "operation_id" .= operationId]
+    OperatorListPullRequestUpdates tid ->
+      object ["op" .= ("list_updates" :: Text), "task_id" .= taskIdText tid]
+    OperatorReconcilePullRequestUpdate operationId ->
+      object ["op" .= ("reconcile_update" :: Text), "operation_id" .= operationId]
 
 instance FromJSON BrokerOperatorRequest where
   parseJSON = withObject "BrokerOperatorRequest" $ \objectValue -> do
@@ -305,6 +348,23 @@ instance FromJSON BrokerOperatorRequest where
       "reconcile_merge" -> do
         onlyKeys objectValue ["op", "operation_id"]
         OperatorReconcileMerge <$> objectValue .: "operation_id"
+      "inspect_update" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        OperatorInspectPullRequestUpdate <$> objectValue .: "operation_id"
+      "approve_update" -> do
+        onlyKeys objectValue ["op", "operation_id", "payload_digest"]
+        OperatorApprovePullRequestUpdate
+          <$> objectValue .: "operation_id"
+          <*> objectValue .: "payload_digest"
+      "reject_update" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        OperatorRejectPullRequestUpdate <$> objectValue .: "operation_id"
+      "list_updates" -> do
+        onlyKeys objectValue ["op", "task_id"]
+        OperatorListPullRequestUpdates <$> (objectValue .: "task_id" >>= parseTaskIdField)
+      "reconcile_update" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        OperatorReconcilePullRequestUpdate <$> objectValue .: "operation_id"
       _ -> fail "unknown operator request operation"
 
 onlyKeys :: KM.KeyMap Value -> [Key.Key] -> Parser ()
@@ -453,6 +513,101 @@ handleBrokerRequest config request = case request of
       Left err -> storeFailure err
       Right Nothing -> success (object ["merge" .= (Nothing :: Maybe Value)])
       Right (Just record) -> success (object ["merge" .= mergeValue record])
+  BrokerRequestPullRequestUpdate tid aid ->
+    if brokerMode config == PublicReadOnlyMode
+      then pure (failure "pull_request_update_unavailable" "pull request update is disabled in public read-only mode")
+      else do
+        bindingResult <- getBinding (brokerStore config) tid
+        case bindingResult of
+          Left err -> pure (storeFailure err)
+          Right Nothing -> pure (storeFailure (BrokerBindingMissing tid))
+          Right (Just binding) ->
+            case bindingPullRequest binding of
+              Nothing -> pure (failure "pull_request_unavailable" "task is not bound to a pull request")
+              Just pullRequest -> do
+                latestResult <- getLatestPullRequestUpdate (brokerStore config) tid
+                case latestResult of
+                  Left err -> pure (storeFailure err)
+                  Right (Just existing)
+                    | pruState existing `elem` [UpdateAwaitingApproval, UpdateApproved, UpdateExecuting, UpdateOutcomeUnknown] ->
+                        pure (success (updateValue existing))
+                  _ -> do
+                    existingList <- listPullRequestUpdatesForTask (brokerStore config) tid
+                    case existingList of
+                      Left err -> pure (storeFailure err)
+                      Right records -> do
+                        now <- brokerNow (brokerActions config)
+                        let revision = maximum (0 : map pruRevision records) + 1
+                            operationId = "update-" <> taskIdText tid <> "-" <> T.pack (show revision)
+                            commitMessage =
+                              "inner-loop: update pull request "
+                                <> T.pack (show (taskPullRequestNumber pullRequest))
+                                <> " from task "
+                                <> taskIdText tid
+                                <> " revision "
+                                <> T.pack (show revision)
+                                <> "\n\nTask: "
+                                <> taskIdText tid
+                                <> "\nOperation: "
+                                <> operationId
+                                <> "\n"
+                            candidate =
+                              PullRequestUpdateRecord
+                                { pruOperationId = operationId
+                                , pruTaskId = tid
+                                , pruAttemptId = aid
+                                , pruRevision = revision
+                                , pruRepositoryId = bindingRepositoryId binding
+                                , pruInstallationId = maybe 0 id (bindingInstallationId binding)
+                                , pruPullRequestNumber = taskPullRequestNumber pullRequest
+                                , pruPullRequestId = taskPullRequestId pullRequest
+                                , pruHeadRepositoryId = taskPullRequestHeadRepositoryId pullRequest
+                                , pruHeadRef = taskPullRequestHeadRef pullRequest
+                                , pruExpectedHeadSha = taskPullRequestHeadSha pullRequest
+                                , pruBaseRef = taskPullRequestBaseRef pullRequest
+                                , pruBaseSha = taskPullRequestBaseSha pullRequest
+                                , pruSnapshotDigest = ""
+                                , pruTreeSha = ""
+                                , pruCommitMessage = commitMessage
+                                , pruPayloadDigest = ""
+                                , pruPolicyDigest = ""
+                                , pruState = UpdateAwaitingApproval
+                                , pruNewCommitSha = Nothing
+                                , pruOperatorUid = Nothing
+                                , pruRequestedAt = now
+                                , pruApprovedAt = Nothing
+                                , pruRejectedAt = Nothing
+                                , pruConsumedAt = Nothing
+                                , pruExpiresAt = Nothing
+                                , pruErrorCode = Nothing
+                                }
+                        prepared <- brokerPreparePullRequestUpdate (brokerActions config) tid candidate binding
+                        case prepared of
+                          Left code -> pure (failure code "pull request update preparation failed")
+                          Right (snapshotDigestValue, treeShaValue, policyDigestValue) -> do
+                            let withPrepared =
+                                  candidate
+                                    { pruSnapshotDigest = snapshotDigestValue
+                                    , pruTreeSha = treeShaValue
+                                    , pruPolicyDigest = policyDigestValue
+                                    }
+                                record = withPrepared {pruPayloadDigest = pullRequestUpdateDigest withPrepared}
+                            stored <- insertPullRequestUpdate (brokerStore config) now record
+                            pure $ case stored of
+                              Left err -> storeFailure err
+                              Right (saved, _) -> success (updateValue saved)
+  BrokerGetPullRequestUpdate operationId -> do
+    result <- getPullRequestUpdate (brokerStore config) operationId
+    pure $ case result of
+      Left err -> storeFailure err
+      Right Nothing -> failure "update_not_found" "pull request update not found"
+      Right (Just record) -> success (updateValue record)
+  BrokerGetLatestPullRequestUpdate tid -> do
+    result <- getLatestPullRequestUpdate (brokerStore config) tid
+    pure $ case result of
+      Left err -> storeFailure err
+      Right Nothing -> success (object ["update" .= (Nothing :: Maybe Value)])
+      Right (Just record) -> success (object ["update" .= updateValue record])
   BrokerGetBinding tid -> do
     result <- getBinding (brokerStore config) tid
     pure $ case result of
@@ -539,6 +694,41 @@ handleOperatorRequest config operatorUid request
                 now <- brokerNow (brokerActions config)
                 updated <- reconcileMergeOperation (brokerStore config) now operationId result
                 pure $ either storeFailure (success . mergeValue) updated
+  OperatorInspectPullRequestUpdate operationId -> do
+    result <- getPullRequestUpdate (brokerStore config) operationId
+    pure $ case result of
+      Left err -> storeFailure err
+      Right Nothing -> failure "update_not_found" "pull request update not found"
+      Right (Just record) -> success (updateValue record)
+  OperatorApprovePullRequestUpdate operationId expectedDigest -> do
+    now <- brokerNow (brokerActions config)
+    result <- approvePullRequestUpdate (brokerStore config) now operationId operatorUid expectedDigest
+    pure $ either storeFailure (success . updateValue) result
+  OperatorRejectPullRequestUpdate operationId -> do
+    now <- brokerNow (brokerActions config)
+    result <- rejectPullRequestUpdate (brokerStore config) now operationId operatorUid
+    pure $ either storeFailure (success . updateValue) result
+  OperatorListPullRequestUpdates tid -> do
+    result <- listPullRequestUpdatesForTask (brokerStore config) tid
+    pure $ case result of
+      Left err -> storeFailure err
+      Right records -> success (object ["updates" .= map updateValue records])
+  OperatorReconcilePullRequestUpdate operationId -> do
+    existing <- getPullRequestUpdate (brokerStore config) operationId
+    case existing of
+      Left err -> pure (storeFailure err)
+      Right Nothing -> pure (failure "update_not_found" "pull request update not found")
+      Right (Just record)
+        | pruState record /= UpdateOutcomeUnknown && pruState record /= UpdateExecuting ->
+            pure (storeFailure (BrokerUpdateInvalidState record))
+        | otherwise -> do
+            reconciled <- brokerReconcilePullRequestUpdate (brokerActions config) record
+            case reconciled of
+              Left code -> pure (failure code "pull request update reconciliation failed")
+              Right result -> do
+                now <- brokerNow (brokerActions config)
+                updated <- reconcilePullRequestUpdate (brokerStore config) now operationId result
+                pure $ either storeFailure (success . updateValue) updated
   OperatorInspectMerge operationId -> do
     result <- getMergeOperation (brokerStore config) operationId
     pure $ case result of
@@ -707,6 +897,8 @@ storeFailure err = case err of
   BrokerInvalidApproval _ -> failure "invalid_approval" (brokerStoreErrorText err)
   BrokerMergeNotFound _ -> failure "merge_not_found" (brokerStoreErrorText err)
   BrokerMergeInvalidState _ -> failure "merge_invalid_state" (brokerStoreErrorText err)
+  BrokerUpdateNotFound _ -> failure "update_not_found" (brokerStoreErrorText err)
+  BrokerUpdateInvalidState _ -> failure "update_invalid_state" (brokerStoreErrorText err)
   BrokerStoreOpenError _ -> failure "broker_unavailable" "broker database is unavailable"
   BrokerStoreQueryError _ -> failure "broker_unavailable" "broker database operation failed"
   BrokerStoreDecodeError _ -> failure "broker_unavailable" "broker metadata is invalid"
@@ -789,6 +981,50 @@ mergeWorker config = loop
             Right (Left code) -> do
               now' <- brokerNow (brokerActions config)
               _ <- markMergeFailed (brokerStore config) now' (mergeOperationId active) code
+              pure ()
+
+updateWorker :: BrokerConfig -> IO ()
+updateWorker config = loop
+  where
+    loop = do
+      result <- listAllPullRequestUpdates (brokerStore config)
+      case result of
+        Left _ -> pure ()
+        Right records -> mapM_ executeOne [record | record <- records, pruState record == UpdateApproved]
+      threadDelay 100000
+      loop
+
+    executeOne record = do
+      now <- brokerNow (brokerActions config)
+      begun <- beginPullRequestUpdateExecution (brokerStore config) now (pruOperationId record)
+      case begun of
+        Left _ -> pure ()
+        Right active -> do
+          outcome <-
+            try (brokerExecutePullRequestUpdate (brokerActions config) active) :: IO (Either SomeException (Either Text PullRequestUpdateExecutionResult))
+          case outcome of
+            Left exception ->
+              case fromException exception :: Maybe SomeAsyncException of
+                Just _ -> throwIO exception
+                Nothing -> do
+                  now' <- brokerNow (brokerActions config)
+                  _ <- markPullRequestUpdateOutcomeUnknown (brokerStore config) now' (pruOperationId active)
+                  pure ()
+            Right (Right (PullRequestUpdateCompleted sha)) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- completePullRequestUpdate (brokerStore config) now' (pruOperationId active) sha
+              pure ()
+            Right (Right PullRequestUpdateOutcomeUnknown) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- markPullRequestUpdateOutcomeUnknown (brokerStore config) now' (pruOperationId active)
+              pure ()
+            Right (Right (PullRequestUpdateDenied code)) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- markPullRequestUpdateFailed (brokerStore config) now' (pruOperationId active) code
+              pure ()
+            Right (Left code) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- markPullRequestUpdateFailed (brokerStore config) now' (pruOperationId active) code
               pure ()
 
 preparationWorker :: BrokerConfig -> IO ()
@@ -890,6 +1126,37 @@ mergeValue record =
     , "consumed_at" .= fmap formatTimeValue (mergeConsumedAt record)
     , "expires_at" .= fmap formatTimeValue (mergeExpiresAt record)
     , "error_code" .= mergeErrorCode record
+    ]
+
+updateValue :: PullRequestUpdateRecord -> Value
+updateValue record =
+  object
+    [ "operation_id" .= pruOperationId record
+    , "task_id" .= taskIdText (pruTaskId record)
+    , "attempt_id" .= attemptIdText (pruAttemptId record)
+    , "revision" .= pruRevision record
+    , "repository_id" .= pruRepositoryId record
+    , "installation_id" .= pruInstallationId record
+    , "pull_request_number" .= pruPullRequestNumber record
+    , "pull_request_id" .= pruPullRequestId record
+    , "head_repository_id" .= pruHeadRepositoryId record
+    , "head_ref" .= pruHeadRef record
+    , "expected_head_sha" .= pruExpectedHeadSha record
+    , "base_ref" .= pruBaseRef record
+    , "base_sha" .= pruBaseSha record
+    , "snapshot_digest" .= pruSnapshotDigest record
+    , "tree_sha" .= pruTreeSha record
+    , "payload_digest" .= pruPayloadDigest record
+    , "policy_digest" .= pruPolicyDigest record
+    , "state" .= updateStateToText (pruState record)
+    , "new_commit_sha" .= pruNewCommitSha record
+    , "operator_uid" .= pruOperatorUid record
+    , "requested_at" .= formatTimeValue (pruRequestedAt record)
+    , "approved_at" .= fmap formatTimeValue (pruApprovedAt record)
+    , "rejected_at" .= fmap formatTimeValue (pruRejectedAt record)
+    , "consumed_at" .= fmap formatTimeValue (pruConsumedAt record)
+    , "expires_at" .= fmap formatTimeValue (pruExpiresAt record)
+    , "error_code" .= pruErrorCode record
     ]
 
 formatTimeValue :: UTCTime -> Text
@@ -1010,6 +1277,20 @@ removeSocketPath :: FilePath -> IO ()
 removeSocketPath path =
   (removeFile path `catch` (\(_ :: IOException) -> pure ()))
 
+recoverInterruptedPullRequestUpdates :: BrokerConfig -> IO ()
+recoverInterruptedPullRequestUpdates config = do
+  result <- listAllPullRequestUpdates (brokerStore config)
+  case result of
+    Left _ -> pure ()
+    Right records ->
+      mapM_
+        (\record ->
+          when (pruState record == UpdateExecuting) $ do
+            now <- brokerNow (brokerActions config)
+            _ <- markPullRequestUpdateOutcomeUnknown (brokerStore config) now (pruOperationId record)
+            pure ())
+        records
+
 recoverInterruptedMerges :: BrokerConfig -> IO ()
 recoverInterruptedMerges config = do
   result <- listAllMergeOperations (brokerStore config)
@@ -1027,6 +1308,7 @@ recoverInterruptedMerges config = do
 startGitHubBroker :: BrokerConfig -> IO (Either String RunningBroker)
 startGitHubBroker config = do
   recoverInterruptedMerges config
+  recoverInterruptedPullRequestUpdates config
   listenersResult <- prepareListeners config
   case listenersResult of
     Left err -> pure (Left err)
@@ -1061,6 +1343,13 @@ startGitHubBroker config = do
             threadId <- forkFinally (mergeWorker config) (\_ -> putMVar done ())
             pure (Just (threadId, done))
           else pure Nothing
+      updateWorkerHandle <-
+        if brokerMode config == GatewayPublicationMode
+          then do
+            done <- newEmptyMVar
+            threadId <- forkFinally (updateWorker config) (\_ -> putMVar done ())
+            pure (Just (threadId, done))
+          else pure Nothing
       pure
         ( Right
             RunningBroker
@@ -1070,6 +1359,7 @@ startGitHubBroker config = do
               , brokerPreparationWorker = preparationWorkerHandle
               , brokerPublicationWorker = publicationWorkerHandle
               , brokerMergeWorker = mergeWorkerHandle
+              , brokerUpdateWorker = updateWorkerHandle
               , brokerStopAction = do
                   case preparationWorkerHandle of
                     Nothing -> pure ()
@@ -1078,6 +1368,9 @@ startGitHubBroker config = do
                     Nothing -> pure ()
                     Just (threadId, done) -> killThread threadId >> takeMVar done
                   case mergeWorkerHandle of
+                    Nothing -> pure ()
+                    Just (threadId, done) -> killThread threadId >> takeMVar done
+                  case updateWorkerHandle of
                     Nothing -> pure ()
                     Just (threadId, done) -> killThread threadId >> takeMVar done
                   mapM_ killThread threads

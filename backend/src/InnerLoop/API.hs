@@ -115,6 +115,8 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-ci" :> Get '[JSON] PullRequestCiEvidence
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-merges" :> ReqBody '[JSON] Value :> Verb 'POST 202 '[JSON] Value
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-merges" :> Capture "operation_id" Text :> Get '[JSON] Value
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-updates" :> ReqBody '[JSON] Value :> Verb 'POST 202 '[JSON] Value
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-updates" :> Capture "operation_id" Text :> Get '[JSON] Value
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
     :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
     :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
@@ -472,6 +474,8 @@ apiServer env =
     :<|> pullRequestCiHandler env
     :<|> pullRequestMergeRequestHandler env
     :<|> pullRequestMergeStatusHandler env
+    :<|> pullRequestUpdateRequestHandler env
+    :<|> pullRequestUpdateStatusHandler env
     :<|> logsHandler env
     :<|> sessionsHandler env
     :<|> sessionHandler env
@@ -778,6 +782,28 @@ brokerFailureStatus code = case code of
   "merge_reconciliation_required" -> status409
   "merge_in_progress" -> status409
   "approval_expired" -> status409
+  "pull_request_update_unavailable" -> status409
+  "invalid_update_request" -> status400
+  "update_not_found" -> status404
+  "update_invalid_state" -> status409
+  "update_policy_denied" -> status403
+  "update_policy_changed" -> status409
+  "update_replay_mismatch" -> status409
+  "pull_request_mismatch" -> status409
+  "pull_request_head_changed" -> status409
+  "pull_request_base_changed" -> status409
+  "pull_request_not_open" -> status409
+  "update_evidence_incomplete" -> status409
+  "executable_update_unsupported" -> status409
+  "empty_update" -> status409
+  "base_manifest_mismatch" -> status409
+  "update_permission_denied" -> status403
+  "update_outcome_unknown" -> status409
+  "update_in_progress" -> status409
+  "update_reconciliation_required" -> status409
+  "update_reconciliation_conflict" -> status409
+  "update_failed" -> status409
+  "reconciled_not_applied" -> status409
   "publication_unavailable" -> status409
   "publication_preparing" -> status409
   "snapshot_failed" -> status409
@@ -1036,13 +1062,26 @@ rejectActiveMergeForTask env tid = case apiGitHubAccess (envApiConfig env) of
   GitHubAccessBroker socketPath -> do
     result <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetLatestMerge tid)
     case result of
-      Right (BrokerSuccess value) -> case parseEither (withObject "latest merge" (\objectValue -> objectValue .: "merge" :: Parser (Maybe Value))) value of
-        Right (Just mergeValue) -> case parseEither (withObject "merge" (\objectValue -> objectValue .: "state" :: Parser Text)) mergeValue of
-          Right stateText
-            | stateText `elem` ["awaiting_approval", "approved", "executing", "outcome_unknown"] ->
-                throwApiError status409 "merge_pending" "pending pull request merge must complete or be rejected before changing the task attempt"
+      Right (BrokerSuccess value) -> do
+        case parseEither (withObject "latest merge" (\objectValue -> objectValue .: "merge" :: Parser (Maybe Value))) value of
+          Right (Just mergeValue) -> case parseEither (withObject "merge" (\objectValue -> objectValue .: "state" :: Parser Text)) mergeValue of
+            Right stateText
+              | stateText `elem` ["awaiting_approval", "approved", "executing", "outcome_unknown"] ->
+                  throwApiError status409 "merge_pending" "pending pull request merge must complete or be rejected before changing the task attempt"
+            _ -> pure ()
           _ -> pure ()
-        _ -> pure ()
+        updateResponse <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetLatestPullRequestUpdate tid)
+        case updateResponse of
+          Right (BrokerSuccess updateResult) ->
+            case parseEither (withObject "latest update" (\objectValue -> objectValue .: "update" :: Parser (Maybe Value))) updateResult of
+              Right (Just updateValue) ->
+                case parseEither (withObject "update" (\objectValue -> objectValue .: "state" :: Parser Text)) updateValue of
+                  Right stateText
+                    | stateText `elem` ["awaiting_approval", "approved", "executing", "outcome_unknown"] ->
+                        throwApiError status409 "update_pending" "pending pull request update must complete or be rejected before changing the task attempt"
+                  _ -> pure ()
+              _ -> pure ()
+          _ -> pure ()
       _ -> pure ()
   _ -> pure ()
 
@@ -1695,6 +1734,82 @@ pullRequestMergeStatusHandler env rawTaskId rawOperationId = do
       case parseEither (withObject "merge" (\objectValue -> objectValue .: "task_id")) value :: Either String Text of
         Right mergeTaskIdValue | mergeTaskIdValue == taskIdText tid -> pure value
         _ -> throwApiError status404 "merge_not_found" "merge operation not found"
+
+prUpdateBrokerSocket :: AppEnv -> Handler FilePath
+prUpdateBrokerSocket env = case apiGitHubAccess (envApiConfig env) of
+  GitHubAccessBroker path -> pure path
+  GitHubAccessGateway _ -> throwApiError status503 "pull_request_update_unavailable" "pull request updates are not available through the read-only GitHub gateway"
+  GitHubAccessDisabled -> throwApiError status503 "pull_request_update_unavailable" "GitHub broker is not configured"
+
+pullRequestUpdateRequestHandler :: AppEnv -> Text -> Value -> Handler Value
+pullRequestUpdateRequestHandler env rawTaskId body = do
+  tid <- parseTaskId rawTaskId
+  case body of
+    Object objectValue | KM.null objectValue -> pure ()
+    _ -> throwApiError status400 "invalid_request" "pull request update body must be an empty object"
+  socketPath <- prUpdateBrokerSocket env
+  store <- liftIO $ readTVarIO (envStore env)
+  task <-
+    case getTask tid store of
+      Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+      Left _ -> throwApiError status500 "internal_error" "internal server error"
+      Right value -> pure value
+  case taskRepositoryBinding task of
+    Just binding | isJust (taskBindingPullRequest binding) -> pure ()
+    _ -> throwApiError status409 "pull_request_unavailable" "task is not bound to a pull request"
+  result <-
+    liftIO $
+      withTaskWorkspaceLock env tid $ do
+        live <- runnerHasLiveTask (envRunner env) tid
+        if live
+          then pure (Left (status409, "task_not_publishable", "task still has a live runner"))
+          else do
+            currentStore <- readTVarIO (envStore env)
+            case getTask tid currentStore of
+              Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+              Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+              Right currentTask
+                | attemptState (currentAttempt currentTask) /= Succeeded ->
+                    pure (Left (status409, "task_not_publishable", "only a succeeded task can request a pull request update"))
+                | otherwise -> do
+                    revalidated <- revalidateTaskRepository env currentTask
+                    case revalidated of
+                      Left err -> pure (Left err)
+                      Right () -> do
+                        response <-
+                          sendBrokerOrFailure
+                            socketPath
+                            (BrokerRequestPullRequestUpdate tid (attemptId (currentAttempt currentTask)))
+                        pure $ case response of
+                          Left err -> Left err
+                          Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+                          Right (BrokerSuccess value) -> Right value
+  case result of
+    Left (status, code, message) -> throwApiError status code message
+    Right value -> pure value
+
+pullRequestUpdateStatusHandler :: AppEnv -> Text -> Text -> Handler Value
+pullRequestUpdateStatusHandler env rawTaskId rawOperationId = do
+  tid <- parseTaskId rawTaskId
+  operationId <- parsePublicationOperationId rawOperationId
+  socketPath <- prUpdateBrokerSocket env
+  store <- liftIO $ readTVarIO (envStore env)
+  task <-
+    case getTask tid store of
+      Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+      Left _ -> throwApiError status500 "internal_error" "internal server error"
+      Right value -> pure value
+  case taskRepositoryBinding task of
+    Just binding | isJust (taskBindingPullRequest binding) -> pure ()
+    _ -> throwApiError status409 "pull_request_unavailable" "task is not bound to a pull request"
+  response <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetPullRequestUpdate operationId)
+  case response of
+    Left (status, code, message) -> throwApiError status code message
+    Right (BrokerFailure code message) -> throwApiError (brokerFailureStatus code) code message
+    Right (BrokerSuccess value) ->
+      case parseEither (withObject "update" (\objectValue -> objectValue .: "task_id")) value :: Either String Text of
+        Right updateTaskIdValue | updateTaskIdValue == taskIdText tid -> pure value
+        _ -> throwApiError status404 "update_not_found" "pull request update not found"
 
 parsePublicationOperationId :: Text -> Handler Text
 parsePublicationOperationId raw

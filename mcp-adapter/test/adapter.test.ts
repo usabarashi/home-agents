@@ -50,6 +50,12 @@ function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     async getPullRequestMergeStatus(taskId, operationId) {
       return { task_id: taskId, operation_id: operationId, state: "awaiting_approval" };
     },
+    async requestPullRequestUpdate(taskId) {
+      return { operation_id: `update-${taskId}-1`, state: "awaiting_approval" };
+    },
+    async getPullRequestUpdateStatus(taskId, operationId) {
+      return { task_id: taskId, operation_id: operationId, state: "awaiting_approval" };
+    },
     ...overrides,
   };
 }
@@ -73,7 +79,7 @@ test("exposes the task and session tools", async () => {
     const result = await client.listTools();
     assert.deepEqual(
       result.tools.map((tool) => tool.name).sort(),
-      ["get_publication_status", "get_pull_request_ci", "get_pull_request_merge_status", "get_session", "get_status", "list_sessions", "request_publication", "request_pull_request_merge", "resume_task", "start_task"],
+      ["get_publication_status", "get_pull_request_ci", "get_pull_request_merge_status", "get_pull_request_update_status", "get_session", "get_status", "list_sessions", "request_publication", "request_pull_request_merge", "request_pull_request_update", "resume_task", "start_task"],
     );
   });
 });

@@ -421,8 +421,12 @@ fail-closed permission/CI/base/head/workflow checks.
 Merge remains default-off per repository policy and is denied when the App lacks
 Checks: Read / Commit statuses: Read permissions or evidence is incomplete; the
 current deployment has not exercised a live merge. The inner-loop snapshot
-workflow rejection remains as defense in depth while existing-PR head updates
-are not implemented.
+workflow rejection remains as defense in depth. A further step adds
+operator-approved existing-PR head updates through GitHub GraphQL
+`createCommitOnBranch` with `expectedHeadOid`, binding approval to the fixed PR
+identity, old head/base SHA, expected tree SHA, snapshot digest and gateway
+policy digest, with explicit outcome-unknown reconciliation and no force-push or
+default-branch route.
 
 This prototype intentionally uses the adapter-as-reverse-proxy variant rather
 than the preferred `ext_authz` gRPC candidate, so installation tokens never

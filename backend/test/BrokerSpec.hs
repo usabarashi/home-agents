@@ -20,7 +20,7 @@ import Data.Time.Clock (UTCTime (..))
 import InnerLoop.GitHub
 import InnerLoop.GitHub.Broker
 import InnerLoop.GitHub.BrokerStore
-import InnerLoop.Types (AttemptId, MergeExecutionResult (..), PullRequestMergeTarget (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
+import InnerLoop.Types (AttemptId, MergeExecutionResult (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -169,6 +169,75 @@ spec = describe "GitHub App broker sockets" $ do
             Just (Aeson.Array values) -> length values `shouldBe` 1
             _ -> expectationFailure "missing merges list"
           other -> expectationFailure ("unexpected list response: " ++ show other)
+
+  it "requests, approves, and executes a gateway pull request head update asynchronously" $ do
+    let newCommit = "dddddddddddddddddddddddddddddddddddddddd"
+        policyDigest = T.replicate 64 "a"
+        headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = baseSha
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = headSha
+            }
+        binding =
+          RepositoryBinding
+            { bindingTaskId = taskOne
+            , bindingRepositoryUrl = "https://github.com/example/private"
+            , bindingRepositoryId = 9001
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "private"
+            , bindingInstallationId = Nothing
+            , bindingCapability = RepositoryReadOnly
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Just pullRequest
+            , bindingCreatedAt = t0
+            , bindingUpdatedAt = t0
+            }
+        actions =
+          defaultActions
+            { brokerPreparePullRequestUpdate = \_ record _ -> do
+                pure $
+                  if pruExpectedHeadSha record == headSha && pruHeadRef record == "renovate/scala-deps"
+                    then Right ("snap-update-1", T.replicate 40 "c", policyDigest)
+                    else Left "pull_request_mismatch"
+            , brokerExecutePullRequestUpdate = \record -> do
+                pure $
+                  if pruTreeSha record == T.replicate 40 "c" && pruPolicyDigest record == policyDigest
+                    then Right (PullRequestUpdateCompleted newCommit)
+                    else Left "pull_request_changed"
+            }
+    withBrokerMode GatewayPublicationMode actions $ \config -> do
+      upsertBinding (brokerStore config) binding `shouldReturn` Right ()
+      withRunningBroker config $ \_ -> do
+        requested <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
+        fieldText requested "state" `shouldBe` Just "awaiting_approval"
+        fieldText requested "operation_id" `shouldBe` Just "update-task-1-1"
+        fieldText requested "head_ref" `shouldBe` Just "renovate/scala-deps"
+        fieldText requested "snapshot_digest" `shouldBe` Just "snap-update-1"
+        let operationId = maybe "" id (fieldText requested "operation_id")
+            digest = maybe "" id (fieldText requested "payload_digest")
+        replay <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
+        fieldText replay "operation_id" `shouldBe` Just operationId
+        wrongApproval <- sendOperator config (OperatorApprovePullRequestUpdate operationId "bbbb")
+        failureCode wrongApproval `shouldBe` Just "invalid_approval"
+        approved <- mergeFromSuccess =<< sendOperator config (OperatorApprovePullRequestUpdate operationId digest)
+        fieldText approved "state" `shouldBe` Just "approved"
+        completed <- waitForUpdateState config operationId "completed"
+        fieldText completed "new_commit_sha" `shouldBe` Just newCommit
+        stored <- getPullRequestUpdate (brokerStore config) operationId
+        case stored of
+          Left err -> expectationFailure (show err)
+          Right (Just record) -> do
+            pruState record `shouldBe` UpdateCompleted
+            pruNewCommitSha record `shouldBe` Just newCommit
+          Right Nothing -> expectationFailure "update operation missing"
 
   it "allows operator inspection, digest-bound approval, and rejection only on the operator socket" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do
@@ -405,6 +474,9 @@ defaultActions =
     , brokerVerifyMerge = \_ -> pure (Left "pull_request_merge_unavailable")
     , brokerExecuteMerge = \_ -> pure (Left "pull_request_merge_unavailable")
     , brokerReconcileMerge = \_ -> pure (Left "pull_request_merge_unavailable")
+    , brokerPreparePullRequestUpdate = \_ _ _ -> pure (Left "pull_request_update_unavailable")
+    , brokerExecutePullRequestUpdate = \_ -> pure (Left "pull_request_update_unavailable")
+    , brokerReconcilePullRequestUpdate = \_ -> pure (Left "pull_request_update_unavailable")
     , brokerCheckoutRepository = \_ binding -> pure (if bindingCapability binding == RepositoryEditable then Right () else Left "checkout_failed")
     , brokerPreparePublication = \_ -> pure (Right ())
     , brokerPrepareCommit = \_ -> pure (Right ())
@@ -551,6 +623,20 @@ waitForMergeState config operationId expected = go (100 :: Int)
 fieldValue :: Value -> Text -> Maybe Value
 fieldValue (Aeson.Object objectValue) key = KM.lookup (Key.fromText key) objectValue
 fieldValue _ _ = Nothing
+
+waitForUpdateState :: BrokerConfig -> Text -> Text -> IO Value
+waitForUpdateState config operationId expected = go (100 :: Int)
+  where
+    go 0 = expectationFailure "update state did not settle" >> fail "timeout"
+    go remaining = do
+      response <- sendRequest config (BrokerGetPullRequestUpdate operationId)
+      case response of
+        BrokerSuccess value
+          | fieldText value "state" == Just expected -> pure value
+          | fieldText value "state" `elem` map Just ["failed", "outcome_unknown", "rejected"] ->
+              expectationFailure ("update ended in unexpected state: " ++ show value) >> fail "unexpected"
+          | otherwise -> threadDelay 50000 >> go (remaining - 1)
+        BrokerFailure _ _ -> threadDelay 50000 >> go (remaining - 1)
 
 bindingFromSuccess :: BrokerResponse -> IO Value
 bindingFromSuccess response = case response of

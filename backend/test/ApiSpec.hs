@@ -309,6 +309,18 @@ spec = describe "HTTP API" $ do
     statusBody <- decodeBody statusResponse
     errorCode statusBody `shouldBe` "pull_request_merge_unavailable"
 
+  it "validates pull request update requests and reports unavailable without a broker" $ withApi $ \env -> do
+    invalid <- postPath env "/v1/tasks/task-1/pull-request-updates" (object ["unexpected" .= (True :: Bool)])
+    simpleStatus invalid `shouldBe` badRequest400
+    unavailable <- postPath env "/v1/tasks/task-1/pull-request-updates" (object [])
+    simpleStatus unavailable `shouldBe` status503
+    unavailableBody <- decodeBody unavailable
+    errorCode unavailableBody `shouldBe` "pull_request_update_unavailable"
+    statusResponse <- getPath env "/v1/tasks/task-1/pull-request-updates/update-task-1-1"
+    simpleStatus statusResponse `shouldBe` status503
+    statusBody <- decodeBody statusResponse
+    errorCode statusBody `shouldBe` "pull_request_update_unavailable"
+
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])
     simpleStatus response `shouldBe` badRequest400
