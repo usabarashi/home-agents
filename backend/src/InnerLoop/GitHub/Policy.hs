@@ -41,7 +41,7 @@ verifyPublicationPolicy client target = do
     Left err -> pure (Left err)
     Right token -> do
       let basePath = "/repos/" <> policyOwner target <> "/" <> policyRepository target <> "/rulesets"
-      listed <- gitHubJsonRequest client (GitHubHttpRequest GitHubGet (basePath <> "?includes_parents=true") (Just token) Nothing)
+      listed <- gitHubJsonRequest client (GitHubHttpRequest GitHubGet (basePath <> "?includes_parents=true") (Just ("Bearer " <> token)) Nothing)
       case listed of
         Left err -> pure (Left err)
         Right (status, body)
@@ -50,7 +50,7 @@ verifyPublicationPolicy client target = do
               Left err -> pure (Left err)
               Right identifiers -> do
                 details <- forM identifiers $ \identifier -> do
-                  response <- gitHubJsonRequest client (GitHubHttpRequest GitHubGet (basePath <> "/" <> T.pack (show identifier) <> "?includes_parents=true") (Just token) Nothing)
+                  response <- gitHubJsonRequest client (GitHubHttpRequest GitHubGet (basePath <> "/" <> T.pack (show identifier) <> "?includes_parents=true") (Just ("Bearer " <> token)) Nothing)
                   pure $ case response of
                     Left err -> Left err
                     Right (detailStatus, detailBody)

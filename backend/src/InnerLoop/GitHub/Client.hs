@@ -68,6 +68,9 @@ data GitHubHttpResponse = GitHubHttpResponse
   }
   deriving stock (Eq, Show)
 
+bearerAuthorization :: Text -> Maybe Text
+bearerAuthorization token = Just ("Bearer " <> token)
+
 data GitHubClient = GitHubClient
   { githubHttp :: GitHubHttpRequest -> IO (Either Text GitHubHttpResponse)
   , githubSignJwt :: UTCTime -> IO (Either Text Text)
@@ -119,7 +122,7 @@ resolveRepository client requested = do
       installationLookup <-
         httpJson
           client
-          (GitHubHttpRequest GitHubGet (repositoryPath requested <> "/installation") (Just jwt) Nothing)
+          (GitHubHttpRequest GitHubGet (repositoryPath requested <> "/installation") (bearerAuthorization jwt) Nothing)
       case installationLookup of
         Left err -> pure (Left err)
         Right (404, _) -> resolveUninstalled client requested
@@ -149,7 +152,7 @@ resolveInstalled client now jwt requested installationIdentifier = do
   installationResponse <-
     httpJson
       client
-      (GitHubHttpRequest GitHubGet ("/app/installations/" <> T.pack (show installationIdentifier)) (Just jwt) Nothing)
+      (GitHubHttpRequest GitHubGet ("/app/installations/" <> T.pack (show installationIdentifier)) (bearerAuthorization jwt) Nothing)
   case installationResponse of
     Left err -> pure (Left err)
     Right (status, body)
@@ -169,7 +172,7 @@ resolveInstalled client now jwt requested installationIdentifier = do
                       Left err -> pure (Left err)
                       Right token -> do
                         repositoryResponse <-
-                          httpJson client (GitHubHttpRequest GitHubGet (repositoryPath requested) (Just token) Nothing)
+                          httpJson client (GitHubHttpRequest GitHubGet (repositoryPath requested) (bearerAuthorization token) Nothing)
                         case repositoryResponse of
                           Left err -> pure (Left err)
                           Right (repositoryStatus, repositoryBody)
@@ -211,7 +214,7 @@ mintInstallationTokenWithPermissions client now jwt purpose installationIdentifi
       ( GitHubHttpRequest
           GitHubPost
           ("/app/installations/" <> T.pack (show installationIdentifier) <> "/access_tokens")
-          (Just jwt)
+          (bearerAuthorization jwt)
           ( Just
               ( object
                   [ "repositories" .= [repositoryNameValue]
@@ -239,7 +242,7 @@ getBranchSha client installationIdentifier owner repositoryNameValue branchName 
       response <-
         httpJson
           client
-          (GitHubHttpRequest GitHubGet ("/repos/" <> owner <> "/" <> repositoryNameValue <> "/git/ref/heads/" <> percentEncode branchName) (Just token) Nothing)
+          (GitHubHttpRequest GitHubGet ("/repos/" <> owner <> "/" <> repositoryNameValue <> "/git/ref/heads/" <> percentEncode branchName) (bearerAuthorization token) Nothing)
       pure $ case response of
         Left err -> Left err
         Right (404, _) -> Right Nothing
@@ -291,7 +294,7 @@ createPullRequest client input = do
           ( GitHubHttpRequest
               GitHubPost
               ("/repos/" <> pullRequestInputOwner input <> "/" <> pullRequestInputRepository input <> "/pulls")
-              (Just token)
+              (bearerAuthorization token)
               ( Just
                   ( object
                       [ "title" .= pullRequestInputTitle input
@@ -324,7 +327,7 @@ lookupPullRequests client installationIdentifier owner repositoryNameValue headB
       response <-
         httpJson
           client
-          (GitHubHttpRequest GitHubGet ("/repos/" <> owner <> "/" <> repositoryNameValue <> "/pulls" <> query) (Just token) Nothing)
+          (GitHubHttpRequest GitHubGet ("/repos/" <> owner <> "/" <> repositoryNameValue <> "/pulls" <> query) (bearerAuthorization token) Nothing)
       pure $ case response of
         Left err -> Left err
         Right (status, body)

@@ -22,15 +22,15 @@ spec = describe "GitHub API repository resolution" $ do
     requestsRef <- newIORef []
     let handler request
           | httpPath request == "/repos/example/private/installation" = do
-              httpAuthorization request `shouldBe` Just "jwt-token"
+              httpAuthorization request `shouldBe` Just "Bearer jwt-token"
               httpMethod request `shouldBe` GitHubGet
               pure (Right (response 200 (object ["id" .= (70 :: Integer)])))
           | httpPath request == "/app/installations/70" = do
-              httpAuthorization request `shouldBe` Just "jwt-token"
+              httpAuthorization request `shouldBe` Just "Bearer jwt-token"
               pure (Right (response 200 (installationJson 70 100 "example" "selected" Nothing)))
           | httpPath request == "/app/installations/70/access_tokens" = do
               httpMethod request `shouldBe` GitHubPost
-              httpAuthorization request `shouldBe` Just "jwt-token"
+              httpAuthorization request `shouldBe` Just "Bearer jwt-token"
               httpBody request
                 `shouldBe` Just
                   ( object
@@ -40,7 +40,7 @@ spec = describe "GitHub API repository resolution" $ do
                   )
               pure (Right (response 201 tokenValue))
           | httpPath request == "/repos/example/private" = do
-              httpAuthorization request `shouldBe` Just "installation-token"
+              httpAuthorization request `shouldBe` Just "Bearer installation-token"
               pure (Right (response 200 (repositoryValue "private" 9001 True)))
           | otherwise = expectationFailure ("unexpected request: " ++ show request) >> pure (Left "unexpected")
     (result, requests) <- runClient requestsRef handler $ \client ->
@@ -195,7 +195,7 @@ spec = describe "GitHub API repository resolution" $ do
               pure (Right (response 201 (permissionToken "pull_requests" "write")))
           | httpPath request == "/repos/example/private/pulls" = do
               httpMethod request `shouldBe` GitHubPost
-              httpAuthorization request `shouldBe` Just "installation-token"
+              httpAuthorization request `shouldBe` Just "Bearer installation-token"
               httpBody request
                 `shouldBe` Just
                   ( object
