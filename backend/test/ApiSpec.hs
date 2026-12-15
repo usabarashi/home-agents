@@ -123,6 +123,7 @@ spec = describe "HTTP API" $ do
             , taskBindingCapability = TaskRepositoryEditable
             , taskBindingDefaultBranch = "main"
             , taskBindingPullRequest = Nothing
+            , taskBindingPublicationMode = Nothing
             }
         spec = TaskSpec "legacy" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing
         task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec) {taskRepositoryBinding = Just binding}
@@ -320,6 +321,18 @@ spec = describe "HTTP API" $ do
     simpleStatus statusResponse `shouldBe` status503
     statusBody <- decodeBody statusResponse
     errorCode statusBody `shouldBe` "pull_request_update_unavailable"
+
+  it "validates automatic task publication intent before starting a task" $ withApi $ \env -> do
+    missingRepository <- startTask env (object ["prompt" .= ("hello" :: Text), "publication" .= object ["mode" .= ("create_draft_pr" :: Text)]])
+    simpleStatus missingRepository `shouldBe` badRequest400
+    missingRepositoryBody <- decodeBody missingRepository
+    errorCode missingRepositoryBody `shouldBe` "invalid_request"
+    invalidMode <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "publication" .= object ["mode" .= ("merge" :: Text)]])
+    simpleStatus invalidMode `shouldBe` badRequest400
+    withRepo <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "publication" .= object ["mode" .= ("create_draft_pr" :: Text)]])
+    simpleStatus withRepo `shouldBe` conflict409
+    withRepoBody <- decodeBody withRepo
+    errorCode withRepoBody `shouldBe` "task_publication_unavailable"
 
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])

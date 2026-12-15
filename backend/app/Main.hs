@@ -8,7 +8,7 @@ import Data.Maybe (isJust, isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.API (ApiConfig (..), AppEnv, GitHubAccess (..), apiApp, newAppEnvWithPersistence, shutdownApp, startGitHubLeaseLoop)
+import InnerLoop.API (ApiConfig (..), AppEnv, GitHubAccess (..), apiApp, newAppEnvWithPersistence, shutdownApp, startGitHubLeaseLoop, startTaskPublicationLoop)
 import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..), validateGitHubGatewayConfig)
 import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import InnerLoop.Repository (RepositoryPolicy (..))
@@ -108,6 +108,7 @@ main = do
   env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) githubAccess)
   leaseSeconds <- readLeaseSeconds
   when (isBrokerAccess githubAccess && leaseSeconds > 0) $ void (startGitHubLeaseLoop env leaseSeconds)
+  when (isBrokerAccess githubAccess) $ void (startTaskPublicationLoop env)
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 

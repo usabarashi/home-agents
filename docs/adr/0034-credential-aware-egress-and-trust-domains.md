@@ -410,6 +410,16 @@ not the intended final authorization boundary; the write-expansion design
 above requires moving permission and workflow policy enforcement into the
 gateway and validating it with negative tests before expanding operations.
 
+An explicit Task `publication.mode = "create_draft_pr"` intent can now
+automatically drive existing create-only draft-PR publication after successful
+Task execution: the API discovers/persists the immutable snapshot, the broker
+auto-approves the prepared publication under the configured gateway repository
+action policy, and the gateway remains the final enforcement point for
+create-only/workflow/branch constraints. This delegated write authority is
+limited to that explicit create-draft-PR Task flow and explicitly enabled
+repository policy; merge and existing-PR update approval semantics remain
+unchanged.
+
 A later prototype step added read-only pull request Tasks bound to a fixed PR
 identity and head SHA (`refs/pull/<n>/head` checkout after SHA verification),
 typed CI evidence via separate repository-scoped checks/statuses read tokens,

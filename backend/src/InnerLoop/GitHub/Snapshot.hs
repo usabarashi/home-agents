@@ -13,6 +13,7 @@ module InnerLoop.GitHub.Snapshot
   , maxSnapshotFiles
   , maxSnapshotTotalBytes
   , collectSnapshot
+  , listNewWorkspacePaths
   , materializeSnapshot
   , collectBaseFiles
   , loadMaterializedSnapshot
@@ -128,6 +129,14 @@ collectSnapshot workspaceRoot baseFiles inclusionManifest =
     case collected of
       Left err -> pure (Left err)
       Right files -> pure (buildSnapshot baseFiles inclusionManifest files)
+
+listNewWorkspacePaths :: FilePath -> Map Text BaseFile -> IO (Either SnapshotError [Text])
+listNewWorkspacePaths workspaceRoot baseFiles =
+  withRoot workspaceRoot $ \rootFd -> do
+    collected <- collectDirectory rootFd [] 0
+    case collected of
+      Left err -> pure (Left err)
+      Right files -> pure (Right (sortOn id [pathText | pathText <- Map.keys files, not (Map.member pathText baseFiles)]))
 
 collectDirectory :: Fd -> [Text] -> Int -> IO (Either SnapshotError (Map Text (Bool, Text, BS.ByteString)))
 collectDirectory directoryFd parentComponents totalSize = do

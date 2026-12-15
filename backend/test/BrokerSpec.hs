@@ -299,6 +299,57 @@ spec = describe "GitHub App broker sockets" $ do
         _ <- waitForUpdateState config "update-task-1-2" "preparation_failed"
         pure ()
 
+  it "requests automatic publication with discovered new files and auto-approves it without operator uid" $ withBrokerMode GatewayPublicationMode defaultActions $ \baseConfig -> do
+    seedEditable baseConfig taskOne
+    let config =
+          baseConfig
+            { brokerActions =
+                (brokerActions baseConfig)
+                  { brokerListNewWorkspaceFiles = \_ -> pure (Right ["new-file.txt"])
+                  , brokerPreparePublication = \record -> do
+                      captured <-
+                        recordPublicationSnapshot
+                          (brokerStore baseConfig)
+                          t1
+                          (publicationOperationId record)
+                          "aa"
+                          "bb"
+                          "base"
+                          (Just "parent")
+                          (Just "base")
+                          (Just "old")
+                          t3
+                      case captured of
+                        Left err -> pure (Left (brokerStoreErrorText err))
+                        Right _ -> do
+                          committed <-
+                            completePublicationCommit
+                              (brokerStore baseConfig)
+                              t2
+                              (publicationOperationId record)
+                              1
+                              (T.replicate 40 "c")
+                              (T.replicate 40 "d")
+                          pure (either (Left . brokerStoreErrorText) (const (Right ())) committed)
+                  }
+            }
+    seedEditable config taskOne
+    requested <- publicationFromSuccess =<< handleBrokerRequest config (BrokerRequestAutomaticPublication taskOne attemptOne)
+    fieldText requested "state" `shouldBe` Just "snapshot_ready"
+    fieldText requested "branch" `shouldBe` Just "inner-loop/task-1/1"
+    case fieldValue requested "inclusion_manifest" of
+      Just (Aeson.Array values) -> length values `shouldBe` 1
+      _ -> expectationFailure "new files were not included automatically"
+    let operationId = maybe "" id (fieldText requested "operation_id")
+    approved <- publicationFromSuccess =<< handleBrokerRequest config (BrokerAutoApprovePublication taskOne operationId)
+    fieldText approved "state" `shouldBe` Just "approved"
+    fieldMaybeInteger approved "operator_uid" `shouldBe` Nothing
+    unauthorized <- handleBrokerRequest config (BrokerAutoApprovePublication taskTwo operationId)
+    failureCode unauthorized `shouldBe` Just "publication_not_found"
+    let nonGateway = config {brokerMode = GitHubAppMode}
+    rejected <- handleBrokerRequest nonGateway (BrokerRequestAutomaticPublication taskOne attemptOne)
+    failureCode rejected `shouldBe` Just "task_publication_unavailable"
+
   it "allows operator inspection, digest-bound approval, and rejection only on the operator socket" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do
       seedEditable config taskOne
@@ -538,6 +589,7 @@ defaultActions =
     , brokerExecutePullRequestUpdate = \_ -> pure (Left "pull_request_update_unavailable")
     , brokerReconcilePullRequestUpdate = \_ -> pure (Left "pull_request_update_unavailable")
     , brokerCheckoutRepository = \_ binding -> pure (if bindingCapability binding == RepositoryEditable then Right () else Left "checkout_failed")
+    , brokerListNewWorkspaceFiles = \_ -> pure (Right [])
     , brokerPreparePublication = \_ -> pure (Right ())
     , brokerPrepareCommit = \_ -> pure (Right ())
     , brokerRevalidateRepository = \_ -> pure (Right ())

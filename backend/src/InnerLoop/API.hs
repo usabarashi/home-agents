@@ -27,6 +27,8 @@ module InnerLoop.API
   , ErrorResponse (..)
   , maxRequestBodyBytes
   , startGitHubLeaseLoop
+  , startTaskPublicationLoop
+  , runTaskPublicationOnce
   , shutdownApp
   ) where
 
@@ -126,6 +128,7 @@ data StartTaskRequest = StartTaskRequest
   , startRepository :: Maybe Text
   , startResearchRepository :: Maybe Text
   , startPullRequest :: Maybe Integer
+  , startPublicationMode :: Maybe Text
   , startModel :: Maybe Text
   , startResources :: Maybe Resources
   }
@@ -138,8 +141,20 @@ instance FromJSON StartTaskRequest where
       <*> objectValue .:? "repository"
       <*> objectValue .:? "research_repository"
       <*> objectValue .:? "pull_request"
+      <*> (objectValue .:? "publication" >>= parsePublicationIntent)
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
+
+parsePublicationIntent :: Maybe Value -> Parser (Maybe Text)
+parsePublicationIntent Nothing = pure Nothing
+parsePublicationIntent (Just (Object objectValue))
+  | KM.size objectValue == 1 =
+      case KM.lookup "mode" objectValue of
+        Just (String mode)
+          | mode == "create_draft_pr" -> pure (Just mode)
+        _ -> fail "unsupported publication mode"
+  | otherwise = fail "invalid publication intent"
+parsePublicationIntent _ = fail "invalid publication intent"
 
 data MessageTaskRequest = MessageTaskRequest
   { messagePrompt :: Text
@@ -745,6 +760,7 @@ decodeBrokerBinding tid response = case response of
           , taskBindingCapability = capability
           , taskBindingDefaultBranch = defaultBranch
           , taskBindingPullRequest = pullRequest
+          , taskBindingPublicationMode = Nothing
           }
 
 brokerFailureStatus :: Text -> Status
@@ -908,6 +924,7 @@ gatewayBinding parsed resolution pullRequest =
     , taskBindingCapability = TaskRepositoryReadOnly
     , taskBindingDefaultBranch = resolvedRepositoryDefaultBranch resolution
     , taskBindingPullRequest = pullRequest
+    , taskBindingPublicationMode = Nothing
     }
 
 startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
@@ -935,7 +952,23 @@ startPrepared env request client now tid aid = mask $ \restore -> do
       access -> prepareGitHubTaskRepository env access tid (startRepository request) (startPullRequest request)
   case prepared of
     Left err -> pure (Left err)
-    Right (cwd, repositoryBinding) -> do
+    Right (cwd, rawReferenceBinding) -> do
+      let repositoryBinding =
+            rawReferenceBinding >>= \binding ->
+              case startPublicationMode request of
+                Nothing -> Just binding
+                Just _ ->
+                  if taskBindingCapability binding == TaskRepositoryEditable
+                    then Just binding {taskBindingPublicationMode = startPublicationMode request}
+                    else Nothing
+      case (startPublicationMode request, rawReferenceBinding, repositoryBinding) of
+        (Just _, _, Nothing) -> do
+          when (isJust (startRepository request)) $
+            void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+          pure (Left (status409, "task_publication_unavailable", "repository is not editable for automatic publication"))
+        _ -> startWithBinding cwd repositoryBinding
+  where
+    startWithBinding cwd repositoryBinding = do
       owned <- newIORef False
       inserted <- newIORef False
       let cleanup =
@@ -958,9 +991,15 @@ startPrepared env request client now tid aid = mask $ \restore -> do
             case repositoryBinding of
               Just binding -> Just (taskBindingRepositoryUrl binding)
               Nothing -> startRepository request
+          promptText =
+            case startPublicationMode request of
+              Nothing -> startPrompt request
+              Just _ ->
+                startPrompt request
+                  <> "\n\nAfter this task finishes successfully, the workspace changes will be automatically published as a draft pull request. Leave no untracked build artifacts such as node_modules or caches."
           spec =
             TaskSpec
-              { taskPrompt = startPrompt request
+              { taskPrompt = promptText
               , taskRepository = repositoryField
               , taskModel = startModel request
               , taskResources = startResources request
@@ -1038,6 +1077,14 @@ startHandler env request clientHeader = do
         Left _ -> throwApiError status400 "invalid_repository_url" "repository must be a canonical GitHub URL"
         Right _ -> pure ()
     _ -> pure ()
+  when (isJust (startPublicationMode request)) $ do
+    unless (isJust (startRepository request)) $
+      throwApiError status400 "invalid_request" "publication requires repository"
+    when (isJust (startPullRequest request)) $
+      throwApiError status400 "invalid_request" "automatic publication cannot be combined with pull_request"
+    case apiGitHubAccess (envApiConfig env) of
+      GitHubAccessBroker _ -> pure ()
+      _ -> throwApiError status409 "task_publication_unavailable" "automatic task publication requires the GitHub broker"
   when (isJust (startRepository request) && isJust (startResearchRepository request)) $
     throwApiError status400 "invalid_request" "repository and research_repository are mutually exclusive"
   when (isJust (startResearchRepository request)) $
@@ -1485,10 +1532,23 @@ statusHandler env rawTaskId = do
         revalidated <- revalidateTaskRepository env taskValue
         case revalidated of
           Left err -> pure (Left err)
-          Right () ->
+          Right () -> do
+            publicationValue <-
+              case (apiGitHubAccess (envApiConfig env), taskRepositoryBinding taskValue) of
+                (GitHubAccessBroker socketPath, Just binding)
+                  | isJust (taskBindingPublicationMode binding) -> do
+                      result <- sendBrokerRequest socketPath (BrokerGetLatestPublication tid)
+                      pure $ case result of
+                        Right (BrokerSuccess value) ->
+                          case parseEither (withObject "latest publication" (\objectValue -> objectValue .: "publication" :: Parser (Maybe Value))) value of
+                            Right parsed -> parsed
+                            Left _ -> Nothing
+                        _ -> Nothing
+                _ -> pure Nothing
             pure $ case logsFor tid store of
               Left _ -> Left (status500, "internal_error", "internal server error")
-              Right entries -> Right (taskStatus taskValue (recentLogs entries))
+              Right entries ->
+                Right ((taskStatus taskValue (recentLogs entries)) {statusPublication = publicationValue})
   case result of
     Left (status, code, message) -> throwApiError status code message
     Right status -> pure status
@@ -1981,6 +2041,63 @@ validModel model =
 lastMay :: [a] -> Maybe a
 lastMay [] = Nothing
 lastMay values = Just (last values)
+
+runTaskPublicationOnce :: AppEnv -> IO ()
+runTaskPublicationOnce env = do
+  store <- readTVarIO (envStore env)
+  mapM_ (processTask env) (getTasks store)
+  where
+    processTask appEnv task =
+      case (apiGitHubAccess (envApiConfig appEnv), taskRepositoryBinding task) of
+        (GitHubAccessBroker socketPath, Just binding)
+          | taskBindingPublicationMode binding == Just "create_draft_pr" ->
+              if attemptState (currentAttempt task) /= Succeeded
+                then pure ()
+                else do
+                  latest <- sendBrokerRequest socketPath (BrokerGetLatestPublication (taskId task))
+                  case latest of
+                    Right (BrokerSuccess value) ->
+                      case parseEither (withObject "latest publication" (\objectValue -> objectValue .: "publication" :: Parser (Maybe Value))) value of
+                        Right Nothing -> requestAutomatic appEnv socketPath task
+                        Right (Just publicationValue) ->
+                          case parseEither (withObject "publication" (\objectValue -> objectValue .: "state" :: Parser Text)) publicationValue of
+                            Right "snapshot_ready" ->
+                              case parseEither (withObject "publication" (\objectValue -> objectValue .: "operation_id" :: Parser Text)) publicationValue of
+                                Right operationId ->
+                                  void (sendBrokerRequest socketPath (BrokerAutoApprovePublication (taskId task) operationId))
+                                Left _ -> pure ()
+                            _ -> pure ()
+                        Left _ -> pure ()
+                    _ -> pure ()
+        _ -> pure ()
+
+    requestAutomatic appEnv socketPath task =
+      let tid = taskId task
+       in withTaskWorkspaceLock appEnv tid $ do
+            live <- runnerHasLiveTask (envRunner appEnv) tid
+            unless live $ do
+              currentStore <- readTVarIO (envStore appEnv)
+              case getTask tid currentStore of
+                Right currentTask
+                  | attemptState (currentAttempt currentTask) == Succeeded -> do
+                      revalidated <- revalidateTaskRepository appEnv currentTask
+                      case revalidated of
+                        Left _ -> pure ()
+                        Right () -> do
+                          _ <-
+                            sendBrokerRequest
+                              socketPath
+                              (BrokerRequestAutomaticPublication tid (attemptId (currentAttempt currentTask)))
+                          pure ()
+                _ -> pure ()
+
+startTaskPublicationLoop :: AppEnv -> IO ThreadId
+startTaskPublicationLoop env = forkIO loop
+  where
+    loop = do
+      runTaskPublicationOnce env
+      threadDelay 1000000
+      loop
 
 startGitHubLeaseLoop :: AppEnv -> Int -> IO ThreadId
 startGitHubLeaseLoop env seconds =

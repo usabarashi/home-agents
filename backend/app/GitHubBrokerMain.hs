@@ -17,9 +17,9 @@ import InnerLoop.GitHub (AllowedInstallation (..), RepositoryCapability (..), Re
 import InnerLoop.GitHub.Broker
 import InnerLoop.GitHub.BrokerStore
 import InnerLoop.GitHub.Checkout (checkoutHeadSha, cloneRepositoryCheckout)
-import InnerLoop.GitHub.Snapshot (collectBaseFiles, snapshotErrorText)
+import InnerLoop.GitHub.Snapshot (collectBaseFiles, listNewWorkspacePaths, snapshotErrorText)
 import InnerLoop.Types (MergeExecutionResult (..), PullRequestMergeTarget (..), PullRequestUpdateReconciliationResult, TaskPullRequestBinding (..), taskIdText)
-import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
+import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), loadBaseManifest, saveBaseManifest)
 import InnerLoop.GitHub.Client (githubClientErrorCode, mintRepositoryToken, resolvePublicRepository, resolveRepository)
 import InnerLoop.GitHub.Process (GitHubProcessConfig (..), newGitHubProcessClient)
 import InnerLoop.GitHub.BrokerRuntime (prepareProductionCommit, productionPublicationOps, productionRecoveryOps)
@@ -346,6 +346,18 @@ main = do
                                             | current == pullRequest -> Right ()
                                             | otherwise -> Left "pull_request_changed"
                                       _ -> pure (Left "pull_request_unavailable")
+                  , brokerListNewWorkspaceFiles = \tid -> do
+                      manifestResult <- loadBaseManifest (configStateRoot config) tid
+                      case manifestResult of
+                        Left err -> pure (Left err)
+                        Right manifest -> do
+                          discovered <-
+                            listNewWorkspacePaths
+                              (configCheckoutRoot config </> T.unpack (taskIdText tid))
+                              (manifestFiles manifest)
+                          pure $ case discovered of
+                            Left err -> Left ("snapshot_failed:" <> snapshotErrorText err)
+                            Right paths -> Right paths
                   , brokerPreparePublication = case brokerModeValue of
                       PublicReadOnlyMode -> \_ -> pure (Left "repository_not_editable")
                       _ -> prepareCapture

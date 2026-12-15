@@ -5,6 +5,7 @@ export interface StartTaskInput {
   repository?: string;
   research_repository?: string;
   pull_request?: number;
+  publication?: { mode: "create_draft_pr" };
   model?: string;
   resources?: {
     cpu?: number;

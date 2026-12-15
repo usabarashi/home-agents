@@ -14,6 +14,7 @@ const startTaskSchema = z.object({
   repository: z.string().optional(),
   research_repository: z.string().optional(),
   pull_request: z.number().int().positive().max(1000000000).optional(),
+  publication: z.object({ mode: z.literal("create_draft_pr") }).optional(),
   model: z.string().optional(),
   resources: resourcesSchema.optional(),
 });

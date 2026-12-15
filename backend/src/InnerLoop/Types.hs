@@ -525,6 +525,7 @@ data TaskRepositoryBinding = TaskRepositoryBinding
   , taskBindingCapability :: TaskRepositoryCapability
   , taskBindingDefaultBranch :: Text
   , taskBindingPullRequest :: Maybe TaskPullRequestBinding
+  , taskBindingPublicationMode :: Maybe Text
   }
   deriving stock (Eq, Show)
 
@@ -540,6 +541,7 @@ instance ToJSON TaskRepositoryBinding where
       , "capability" .= capabilityText (taskBindingCapability binding)
       , "default_branch" .= taskBindingDefaultBranch binding
       , "pull_request" .= taskBindingPullRequest binding
+      , "publication_mode" .= taskBindingPublicationMode binding
       ]
 
 instance FromJSON TaskRepositoryBinding where
@@ -559,6 +561,7 @@ instance FromJSON TaskRepositoryBinding where
       <*> pure parsedCapability
       <*> objectValue .: "default_branch"
       <*> objectValue .:? "pull_request"
+      <*> objectValue .:? "publication_mode"
 
 capabilityText :: TaskRepositoryCapability -> Text
 capabilityText capability = case capability of
@@ -858,6 +861,7 @@ data TaskStatus = TaskStatus
   , statusReason :: Maybe FailureReason
   , statusClient :: ClientLabel
   , statusRepositoryBinding :: Maybe TaskRepositoryBinding
+  , statusPublication :: Maybe Value
   }
   deriving stock (Eq, Show)
 
@@ -878,6 +882,7 @@ taskStatus task logs =
     , statusReason = attemptReason attempt
     , statusClient = taskClient task
     , statusRepositoryBinding = taskRepositoryBinding task
+    , statusPublication = Nothing
     }
   where
     attempt = currentAttempt task
@@ -899,6 +904,7 @@ instance ToJSON TaskStatus where
       , "reason" .= statusReason status
       , "client" .= object ["label" .= clientLabelText (statusClient status)]
       , "repository_binding" .= statusRepositoryBinding status
+      , "publication" .= statusPublication status
       ]
 
 data TaskError

@@ -72,6 +72,8 @@ module InnerLoop.GitHub.BrokerStore
   , requestPullRequestUpdateOperation
   , completePullRequestUpdatePreparation
   , markPullRequestUpdatePreparationFailed
+  , setPublicationInclusionManifestBeforePrepare
+  , autoApprovePublication
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
@@ -760,6 +762,34 @@ recordPublicationSnapshot store now operationId snapshotDigest payloadDigest bas
                     }
             writePublication connection updated
             pure (Right updated)
+
+setPublicationInclusionManifestBeforePrepare :: BrokerStore -> Text -> [Text] -> IO (Either BrokerStoreError PublicationRecord)
+setPublicationInclusionManifestBeforePrepare store operationId inclusionManifest =
+  withLockedPublication store operationId $ \connection record ->
+    if publicationState record /= PublicationSnapshotPending
+      then pure (Left (BrokerInvalidState record PublicationSnapshotPending))
+      else do
+        let updated = record {publicationInclusionManifest = inclusionManifest}
+        writePublication connection updated
+        pure (Right updated)
+
+autoApprovePublication :: BrokerStore -> UTCTime -> Text -> IO (Either BrokerStoreError PublicationRecord)
+autoApprovePublication store now operationId =
+  withLockedPublication store operationId $ \connection record ->
+    if publicationState record /= PublicationSnapshotReady
+      then pure (Left (BrokerInvalidState record PublicationSnapshotReady))
+      else if not (isJust (publicationSnapshotDigest record)) || not (isJust (publicationCommitSha record)) || not (isJust (publicationTreeSha record)) || not (isValidApproval record now)
+        then pure (Left (BrokerInvalidApproval "automatic approval requires a ready snapshot and commit before expiration"))
+        else do
+          let updated =
+                record
+                  { publicationState = PublicationApproved
+                  , publicationApprovedAt = Just now
+                  , publicationOperatorUid = Nothing
+                  , publicationErrorCode = Nothing
+                  }
+          writePublication connection updated
+          pure (Right updated)
 
 approvePublication :: BrokerStore -> UTCTime -> Text -> Integer -> IO (Either BrokerStoreError PublicationRecord)
 approvePublication store now operationId operatorUid =

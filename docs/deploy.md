@@ -278,6 +278,24 @@ repositories. Existing `githubGateway` (API-direct read-only) and
 `githubBroker.mode = "github-app"` modes remain separate; broker and API-direct
 gateway modes are mutually exclusive.
 
+### Autonomous Task-requested draft PR publication
+
+For a broker-backed editable repository (explicitly enabled by gateway
+publication policy), `start_task` may include
+`publication = { mode = "create_draft_pr" }`. The intent is persisted in the
+Task repository binding; admission rejects missing repository, `pull_request`,
+non-broker access, or non-editable bindings. After the Task succeeds and no
+runner owns the workspace, the API task-publication loop requests an automatic
+broker publication. The broker discovers all new workspace files (validated by
+the same snapshot path/forbidden/workflow/size rules), captures the immutable
+snapshot, and lets the normal gateway commit preparation reach
+`snapshot_ready`. The loop then auto-approves that exact operation (without
+impersonating a human operator UID) and the existing gateway publication worker
+executes the create-only draft-PR flow. The task status `publication` field
+exposes the latest operation state, PR ID/number, and commit SHA. Failed,
+cancelled, or interrupted Tasks are never published automatically; merge and
+existing-PR update operations retain their operator-approval requirement.
+
 ### Read-only pull request Tasks, CI evidence, and approved merges
 
 With the gateway-backed broker, `POST /v1/tasks` / MCP `start_task` may include
