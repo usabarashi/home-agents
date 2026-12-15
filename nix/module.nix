@@ -487,6 +487,7 @@ in
       group = cfg.group;
       home = cfg.home;
       createHome = false;
+      extraGroups = lib.optional cfg.githubBroker.enable cfg.githubBroker.group;
     };
     users.groups.${cfg.githubBroker.group} = lib.mkIf cfg.githubBroker.enable { };
     users.users.${cfg.githubBroker.user} = lib.mkIf cfg.githubBroker.enable {
@@ -495,7 +496,6 @@ in
       home = "/var/lib/inner-loop-github-broker";
       createHome = false;
     };
-    users.users.${cfg.user}.extraGroups = lib.optional cfg.githubBroker.enable cfg.githubBroker.group;
 
     systemd.tmpfiles.rules = [
       "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
