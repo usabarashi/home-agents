@@ -10,6 +10,7 @@ module InnerLoop.GitHub.Client
   , githubClientErrorCode
   , githubClientErrorMessage
   , resolveRepository
+  , resolvePublicRepository
   , mintRepositoryToken
   , mintRepositoryTokenFor
   , PullRequestInput (..)
@@ -132,6 +133,20 @@ resolveRepository client requested = do
           | otherwise -> case parseEither decodeInstallationId body of
               Left _ -> pure (Left GitHubClientInvalidResponse)
               Right identifier -> resolveInstalled client now jwt requested identifier
+
+resolvePublicRepository :: GitHubClient -> RepositoryUrl -> IO (Either GitHubClientError RepositoryResolution)
+resolvePublicRepository client requested = do
+  response <- httpJson client (GitHubHttpRequest GitHubGet (repositoryPath requested) Nothing Nothing)
+  case response of
+    Left err -> pure (Left err)
+    Right (200, body) -> case decodeGitHubRepository body Nothing of
+      Left err -> pure (Left err)
+      Right repository ->
+        pure (mapPolicyError (resolveRepositoryAccess Set.empty requested repository))
+    Right (404, _) -> pure (Left GitHubClientRequestDenied)
+    Right (403, _) -> pure (Left (GitHubClientHttpUnavailable "anonymous GitHub API access denied or rate limited"))
+    Right (429, _) -> pure (Left (GitHubClientHttpUnavailable "anonymous GitHub API rate limit exceeded"))
+    Right (status, _) -> pure (Left (GitHubClientHttpUnavailable ("status " <> T.pack (show status))))
 
 -- The actual resolution flow after the installation lookup is defined below.
 resolveUninstalled :: GitHubClient -> RepositoryUrl -> IO (Either GitHubClientError RepositoryResolution)

@@ -37,7 +37,7 @@ import System.Timeout (timeout)
 
 data GitHubProcessConfig = GitHubProcessConfig
   { processAppId :: Integer
-  , processPrivateKeyPath :: FilePath
+  , processPrivateKeyPath :: Maybe FilePath
   , processApiBaseUrl :: Text
   , processAllowedInstallations :: Set AllowedInstallation
   , processCurlPath :: FilePath
@@ -49,7 +49,9 @@ newGitHubProcessClient config =
   pure
     GitHubClient
       { githubHttp = curlTransport (processCurlPath config) (processApiBaseUrl config)
-      , githubSignJwt = signAppJwt (processOpenSSLPath config) (processPrivateKeyPath config) (processAppId config)
+      , githubSignJwt = case processPrivateKeyPath config of
+          Just path -> signAppJwt (processOpenSSLPath config) path (processAppId config)
+          Nothing -> \_ -> pure (Left "github_jwt_failed")
       , githubNow = getCurrentTime
       , githubAppId = processAppId config
       , githubAllowedInstallations = processAllowedInstallations config

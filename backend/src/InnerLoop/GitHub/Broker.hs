@@ -3,7 +3,8 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module InnerLoop.GitHub.Broker
-  ( BrokerConfig (..)
+  ( BrokerMode (..)
+  , BrokerConfig (..)
   , BrokerActions (..)
   , RunningBroker (..)
   , BrokerRequest (..)
@@ -18,7 +19,7 @@ module InnerLoop.GitHub.Broker
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, onException, throwIO, try)
@@ -61,6 +62,9 @@ import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
 import System.Timeout (timeout)
 
+data BrokerMode = GitHubAppMode | PublicReadOnlyMode
+  deriving stock (Eq, Show)
+
 data BrokerActions = BrokerActions
   { brokerResolveRepository :: TaskId -> RepositoryUrl -> IO (Either Text RepositoryResolution)
   , brokerCheckoutRepository :: TaskId -> RepositoryBinding -> IO (Either Text ())
@@ -84,12 +88,14 @@ data BrokerConfig = BrokerConfig
   , brokerRequestTimeoutMicros :: Int
   , brokerMaxMessageBytes :: Int
   , brokerActions :: BrokerActions
+  , brokerMode :: BrokerMode
   }
 
 data RunningBroker = RunningBroker
   { brokerListenerThreads :: [ThreadId]
   , brokerWorkerThreads :: TVar (Map ThreadId ())
   , brokerSocketsToRemove :: [FilePath]
+  , brokerPreparationWorker :: Maybe (ThreadId, MVar ())
   , brokerStopAction :: IO ()
   }
 
@@ -253,7 +259,10 @@ handleBrokerRequest config request = case request of
     pure $ case result of
       Left err -> storeFailure err
       Right value -> success (maybe (object ["binding" .= (Nothing :: Maybe Value)]) bindingValue value)
-  BrokerRequestPublication tid aid -> do
+  BrokerRequestPublication tid aid ->
+    if brokerMode config == PublicReadOnlyMode
+      then pure (failure "repository_not_editable" "publication is disabled in public read-only mode")
+      else do
     now <- brokerNow (brokerActions config)
     result <- requestPublicationWithStatus (brokerStore config) now tid aid
     case result of
@@ -277,20 +286,26 @@ handleBrokerRequest config request = case request of
       Left err -> pure (storeFailure err)
       Right Nothing -> pure (storeFailure (BrokerBindingMissing tid))
       Right (Just binding) -> do
-        checked <- brokerCheckoutRepository (brokerActions config) tid binding
-        pure $ case checked of
-          Left code -> failure code "repository checkout failed"
-          Right () -> success (object ["task_id" .= taskIdText tid, "checked_out" .= True])
+        if brokerMode config == PublicReadOnlyMode && bindingCapability binding == RepositoryEditable
+          then pure (failure "repository_not_editable" "editable repository access is disabled in public read-only mode")
+          else do
+            checked <- brokerCheckoutRepository (brokerActions config) tid binding
+            pure $ case checked of
+              Left code -> failure code "repository checkout failed"
+              Right () -> success (object ["task_id" .= taskIdText tid, "checked_out" .= True])
   BrokerRevalidateRepository tid -> do
     bindingResult <- getBinding (brokerStore config) tid
     case bindingResult of
       Left err -> pure (storeFailure err)
       Right Nothing -> pure (storeFailure (BrokerBindingMissing tid))
       Right (Just binding) -> do
-        checked <- brokerRevalidateRepository (brokerActions config) binding
-        pure $ case checked of
-          Left code -> failure code "repository is no longer authorized"
-          Right () -> success (object ["task_id" .= taskIdText tid, "valid" .= True])
+        if brokerMode config == PublicReadOnlyMode && bindingCapability binding == RepositoryEditable
+          then pure (failure "repository_identity_changed" "repository binding was created in GitHub App mode")
+          else do
+            checked <- brokerRevalidateRepository (brokerActions config) binding
+            pure $ case checked of
+              Left code -> failure code "repository is no longer authorized"
+              Right () -> success (object ["task_id" .= taskIdText tid, "valid" .= True])
   BrokerGetPublication operationId -> do
     result <- getPublication (brokerStore config) operationId
     pure $ either storeFailure (success . publicationValue) result
@@ -302,7 +317,9 @@ handleBrokerRequest config request = case request of
       Right (Just record) -> success (object ["publication" .= publicationValue record])
 
 handleOperatorRequest :: BrokerConfig -> Integer -> BrokerOperatorRequest -> IO BrokerResponse
-handleOperatorRequest config operatorUid request = case request of
+handleOperatorRequest config operatorUid request
+  | brokerMode config == PublicReadOnlyMode = pure (failure "publication_unavailable" "publication is disabled in public read-only mode")
+  | otherwise = case request of
   OperatorInspectPublication operationId -> do
     result <- getPublication (brokerStore config) operationId
     pure $ either storeFailure (success . publicationValue) result
@@ -533,7 +550,7 @@ data ListenerSpec = ListenerSpec
 
 prepareListeners :: BrokerConfig -> IO (Either String [(Socket, ListenerSpec)])
 prepareListeners config = do
-  if brokerRequestSocketPath config == brokerOperatorSocketPath config
+  if brokerMode config == GitHubAppMode && brokerRequestSocketPath config == brokerOperatorSocketPath config
     then pure (Left "request and operator sockets must be distinct")
     else do
       if brokerRequireProtectedDirectory config
@@ -545,10 +562,13 @@ prepareListeners config = do
         else bindAll config
   where
     bindAll cfg = do
-      let specs =
-            [ ListenerSpec (brokerRequestSocketPath cfg) (brokerRequestAllowedUid cfg) (brokerRequestSocketOwner cfg)
-            , ListenerSpec (brokerOperatorSocketPath cfg) (brokerOperatorAllowedUid cfg) (brokerOperatorSocketOwner cfg)
-            ]
+      let requestListener =
+            ListenerSpec (brokerRequestSocketPath cfg) (brokerRequestAllowedUid cfg) (brokerRequestSocketOwner cfg)
+          operatorListener =
+            ListenerSpec (brokerOperatorSocketPath cfg) (brokerOperatorAllowedUid cfg) (brokerOperatorSocketOwner cfg)
+          specs =
+            requestListener
+              : [operatorListener | brokerMode cfg == GitHubAppMode]
       results <- mapM bindListener specs
       pure (sequence results)
 
@@ -645,15 +665,24 @@ startGitHubBroker config = do
                   `finally` close listener
             pure threadId
       threads <- mapM startListener listeners
-      preparationThread <- forkIO (preparationWorker config)
+      preparationWorkerHandle <-
+        if brokerMode config == GitHubAppMode
+          then do
+            done <- newEmptyMVar
+            threadId <- forkFinally (preparationWorker config) (\_ -> putMVar done ())
+            pure (Just (threadId, done))
+          else pure Nothing
       pure
         ( Right
             RunningBroker
               { brokerListenerThreads = threads
               , brokerWorkerThreads = workers
               , brokerSocketsToRemove = map (listenerPath . snd) listeners
+              , brokerPreparationWorker = preparationWorkerHandle
               , brokerStopAction = do
-                  killThread preparationThread
+                  case preparationWorkerHandle of
+                    Nothing -> pure ()
+                    Just (threadId, done) -> killThread threadId >> takeMVar done
                   mapM_ killThread threads
                   current <- readTVarIO workers
                   mapM_ killThread (Map.keys current)

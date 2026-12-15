@@ -85,6 +85,21 @@ acceptance test for each before enabling publication:
   consumption/revocation times, repository/installation identity, snapshot and
   commit/tree digests, each external operation result, and recovery results.
 
+## Public read-only mode checks
+
+- Broker starts with `mode = "public-read-only"` and no App ID, private key,
+  installation, or operator socket; request socket works and no operator socket
+  is created.
+- Public repository resolves and checks out anonymously as a read-only binding;
+  private, missing, renamed, visibility-changed, rate-limited, and API-error
+  cases fail closed without credentials. GitHub requests carry no Authorization
+  header.
+- Publication request is rejected before snapshot or operation creation;
+  workspace save/edit returns `workspace_read_only`; prompt-only tasks continue
+  to work.
+- Switching an existing GitHub App broker database to public-read-only mode
+  cannot revalidate or publish old editable bindings or pending publications.
+
 ## NixOS integration checks
 
 On a Linux KVM-capable test host:

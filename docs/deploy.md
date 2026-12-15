@@ -128,12 +128,41 @@ For an initial local run, use a documented temporary network path if needed and 
 - Which MCP hostname and authentication flow does the client support?
 - Real Pi first, or an authenticated MCP smoke test with a fake Pi first?
 
-## GitHub App broker (ADR-0033, Proposed)
+## GitHub repository broker (ADR-0033, Proposed)
 
 `services.inner-loop.githubBroker` is default-off. When enabled it creates a dedicated
-broker user/group, state directory, request socket, and operator socket under
-`/run/inner-loop-github-broker`. The App private key is delivered only to the broker
-service via `LoadCredential` or `LoadCredentialEncrypted` from a root-owned source
-outside the Nix store. The API user is added to the broker group for socket access;
-`operatorUser` defaults to `root`. Publication remains disabled until ADR-0033 and
-the real GitHub ruleset/push/PR acceptance tests are accepted.
+broker user/group, state directory, request socket, and (in GitHub App mode) an
+operator socket under `/run/inner-loop-github-broker`. The API user is added to the
+broker group for socket access; `operatorUser` defaults to `root`.
+
+The broker has two explicit modes:
+
+- `mode = "github-app"` (default): requires `appId`, a non-empty
+  `allowedInstallations`, and exactly one of `privateKeyFile` or
+  `privateKeyEncryptedFile`. The App private key is delivered only to the broker
+  service via `LoadCredential` or `LoadCredentialEncrypted` from a root-owned source
+  outside the Nix store. Selected repositories are editable; unselected public
+  repositories are anonymous read-only; publication remains disabled until ADR-0033
+  and the real GitHub ruleset/push/PR acceptance tests are accepted.
+- `mode = "public-read-only"`: requires no GitHub App registration, App ID,
+  installation, private key, or operator socket. It resolves and checks out public
+  GitHub repositories anonymously through the existing canonical
+  `start_task.repository` field as read-only bindings; private, missing, renamed, or
+  visibility-changed repositories fail closed. Publication is always disabled, the
+  operator socket and App credentials are not created, workers are not started, and
+  anonymous GitHub API rate limits apply per source IP. Read-only means no GitHub
+  publication or repository writes; the local runner still executes repository
+  contents with host authentication, so use it only with trusted repositories.
+
+```nix
+services.inner-loop.githubBroker = {
+  enable = true;
+  mode = "public-read-only";
+};
+```
+
+Prompt-only tasks work with `githubBroker.enable = false` and do not require any
+GitHub configuration. Switching a deployment from `github-app` to
+`public-read-only` does not turn existing editable bindings or pending publications
+into read-only writes: editable bindings fail revalidation and publication is
+rejected.

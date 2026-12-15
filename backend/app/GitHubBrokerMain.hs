@@ -20,12 +20,11 @@ import InnerLoop.GitHub.Checkout (checkoutHeadSha, cloneRepositoryCheckout)
 import InnerLoop.GitHub.Snapshot (collectBaseFiles, snapshotErrorText)
 import InnerLoop.Types (taskIdText)
 import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
-import InnerLoop.GitHub.Client (githubClientErrorCode, mintRepositoryToken, resolveRepository)
+import InnerLoop.GitHub.Client (githubClientErrorCode, mintRepositoryToken, resolvePublicRepository, resolveRepository)
 import InnerLoop.GitHub.Process (GitHubProcessConfig (..), newGitHubProcessClient)
 import InnerLoop.GitHub.BrokerRuntime (prepareProductionCommit, productionPublicationOps, productionRecoveryOps)
 import InnerLoop.GitHub.Publication (executeApprovedPublication, preparationFailureCode, preparePublicationSnapshot, recoverBrokerPublications, recoverInterruptedCaptures)
 import InnerLoop.GitHub.SnapshotProvider (prepareSnapshotProvider)
-import qualified Data.Set as Set
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (exitFailure)
@@ -49,7 +48,8 @@ instance FromJSON AllowedInstallationJson where
       <*> objectValue .: "account_login"
 
 data BrokerAppConfig = BrokerAppConfig
-  { configDatabasePath :: FilePath
+  { configBrokerMode :: BrokerMode
+  , configDatabasePath :: FilePath
   , configRequestSocketPath :: FilePath
   , configOperatorSocketPath :: FilePath
   , configRequestUid :: Integer
@@ -59,7 +59,7 @@ data BrokerAppConfig = BrokerAppConfig
   , configApiBaseUrl :: Text
   , configCurlPath :: FilePath
   , configOpenSSLPath :: FilePath
-  , configPrivateKeyPath :: FilePath
+  , configPrivateKeyPath :: Maybe FilePath
   , configCheckoutRoot :: FilePath
   , configStateRoot :: FilePath
   }
@@ -105,6 +105,11 @@ main = do
                         }
                   pure (either Left Right saved)
 
+        brokerModeValue = configBrokerMode config
+        resolveForMode repositoryUrl =
+          case brokerModeValue of
+            PublicReadOnlyMode -> resolvePublicRepository client repositoryUrl
+            GitHubAppMode -> resolveRepository client repositoryUrl
         brokerConfig =
           BrokerConfig
             { brokerStore = brokerStoreHandle
@@ -118,21 +123,23 @@ main = do
             , brokerMaxConnections = 16
             , brokerRequestTimeoutMicros = 30 * 1000000
             , brokerMaxMessageBytes = 65536
+            , brokerMode = brokerModeValue
             , brokerActions =
                 BrokerActions
                   { brokerResolveRepository = \_ repositoryUrl -> do
-                      resolved <- resolveRepository client repositoryUrl
+                      resolved <- resolveForMode repositoryUrl
                       pure $ case resolved of
                         Left err -> Left (githubClientErrorCode err)
                         Right resolution -> Right resolution
                   , brokerCheckoutRepository = \tid binding ->
-                      case (bindingCapability binding, bindingInstallationId binding) of
-                        (RepositoryReadOnly, _) -> do
+                      case (brokerModeValue, bindingCapability binding, bindingInstallationId binding) of
+                        (PublicReadOnlyMode, RepositoryEditable, _) -> pure (Left "repository_not_editable")
+                        (_, RepositoryReadOnly, _) -> do
                           cloned <- cloneRepositoryCheckout "git" (configCheckoutRoot config) tid (bindingRepositoryUrl binding) Nothing
                           case cloned of
                             Left code -> pure (Left code)
                             Right () -> captureBaseManifest tid
-                        (RepositoryEditable, Just installation) -> do
+                        (GitHubAppMode, RepositoryEditable, Just installation) -> do
                           tokenResult <- mintRepositoryToken client installation (bindingRepositoryName binding)
                           case tokenResult of
                             Left err -> pure (Left (githubClientErrorCode err))
@@ -141,17 +148,19 @@ main = do
                               case cloned of
                                 Left code -> pure (Left code)
                                 Right () -> captureBaseManifest tid
-                        (RepositoryEditable, Nothing) -> pure (Left "github_checkout_unavailable")
+                        _ -> pure (Left "github_checkout_unavailable")
                   , brokerNow = getCurrentTime
-                  , brokerExecutePublication = \record -> do
-                      ops <- productionPublicationOps brokerStoreHandle client (configStateRoot config) (configAppId config)
-                      result <- executeApprovedPublication brokerStoreHandle ops (publicationOperationId record)
-                      pure (either Left (const (Right ())) result)
+                  , brokerExecutePublication = case brokerModeValue of
+                      PublicReadOnlyMode -> \_ -> pure (Left "publication_unavailable")
+                      GitHubAppMode -> \record -> do
+                        ops <- productionPublicationOps brokerStoreHandle client (configStateRoot config) (configAppId config)
+                        result <- executeApprovedPublication brokerStoreHandle ops (publicationOperationId record)
+                        pure (either Left (const (Right ())) result)
                   , brokerRevalidateRepository = \binding ->
                       case parseRepositoryUrl (bindingRepositoryUrl binding) of
                         Left _ -> pure (Left "invalid_repository_url")
                         Right url -> do
-                          resolved <- resolveRepository client url
+                          resolved <- resolveForMode url
                           pure $ case resolved of
                             Left err -> Left (githubClientErrorCode err)
                             Right resolution ->
@@ -164,17 +173,21 @@ main = do
                                 && resolvedRepositoryDefaultBranch resolution == bindingDefaultBranch binding
                                 then Right ()
                                 else Left "repository_identity_changed"
-                  , brokerPreparePublication = prepareCapture
-                  , brokerPrepareCommit = \record -> do
-                      now <- getCurrentTime
-                      case publicationExpiresAt record of
-                        Just expiresAt | now >= expiresAt -> pure (Left "approval_expired")
-                        _ -> do
-                          bindingResult <- getBinding brokerStoreHandle (publicationTaskId record)
-                          case bindingResult of
-                            Left err -> pure (Left (brokerStoreErrorText err))
-                            Right Nothing -> pure (Left "binding_missing")
-                            Right (Just binding) -> prepareProductionCommit brokerStoreHandle client (configStateRoot config) record binding
+                  , brokerPreparePublication = case brokerModeValue of
+                      PublicReadOnlyMode -> \_ -> pure (Left "repository_not_editable")
+                      GitHubAppMode -> prepareCapture
+                  , brokerPrepareCommit = case brokerModeValue of
+                      PublicReadOnlyMode -> \_ -> pure (Left "publication_unavailable")
+                      GitHubAppMode -> \record -> do
+                        now <- getCurrentTime
+                        case publicationExpiresAt record of
+                          Just expiresAt | now >= expiresAt -> pure (Left "approval_expired")
+                          _ -> do
+                            bindingResult <- getBinding brokerStoreHandle (publicationTaskId record)
+                            case bindingResult of
+                              Left err -> pure (Left (brokerStoreErrorText err))
+                              Right Nothing -> pure (Left "binding_missing")
+                              Right (Just binding) -> prepareProductionCommit brokerStoreHandle client (configStateRoot config) record binding
                   }
             }
         prepareCapture record = do
@@ -221,60 +234,100 @@ loadConfig = do
   env <- getEnvironment
   case parseConfigEnv env of
     Left err -> pure (Left err)
-    Right config -> do
-      exists <- doesFileExist (configPrivateKeyPath config)
-      if not exists
-        then pure (Left ("GitHub App private key not found: " <> configPrivateKeyPath config))
-        else do
-          statusResult <- try (getFileStatus (configPrivateKeyPath config)) :: IO (Either IOException FileStatus)
-          pure $ case statusResult of
-            Left err -> Left ("cannot inspect GitHub App private key: " ++ show err)
-            Right status
-              | isRegularFile status -> Right config
-              | otherwise -> Left "GitHub App private key must be a regular file"
+    Right config -> case configPrivateKeyPath config of
+      Nothing -> pure (Right config)
+      Just privateKeyPath -> do
+        exists <- doesFileExist privateKeyPath
+        if not exists
+          then pure (Left ("GitHub App private key not found: " <> privateKeyPath))
+          else do
+            statusResult <- try (getFileStatus privateKeyPath) :: IO (Either IOException FileStatus)
+            pure $ case statusResult of
+              Left err -> Left ("cannot inspect GitHub App private key: " ++ show err)
+              Right status
+                | isRegularFile status -> Right config
+                | otherwise -> Left "GitHub App private key must be a regular file"
+
+brokerModeFromEnv :: [(String, String)] -> Either String BrokerMode
+brokerModeFromEnv env =
+  case lookup "INNER_LOOP_GITHUB_BROKER_MODE" env of
+    Nothing -> Right GitHubAppMode
+    Just "github-app" -> Right GitHubAppMode
+    Just "public-read-only" -> Right PublicReadOnlyMode
+    Just _ -> Left "INNER_LOOP_GITHUB_BROKER_MODE must be github-app or public-read-only"
 
 parseConfigEnv :: [(String, String)] -> Either String BrokerAppConfig
 parseConfigEnv env = do
+  mode <- brokerModeFromEnv env
   databasePath <- requireNonEmpty env "INNER_LOOP_GITHUB_BROKER_DB"
   requestSocketPath <- requireAbsolutePath env "INNER_LOOP_GITHUB_REQUEST_SOCKET"
-  operatorSocketPath <- requireAbsolutePath env "INNER_LOOP_GITHUB_OPERATOR_SOCKET"
   requestUid <- requirePositiveInteger env "INNER_LOOP_GITHUB_REQUEST_UID"
-  operatorUid <- requirePositiveIntegerAllowZero env "INNER_LOOP_GITHUB_OPERATOR_UID"
-  if requestUid == operatorUid
-    then Left "request and operator UIDs must be distinct"
-    else Right ()
-  appId <- requirePositiveInteger env "INNER_LOOP_GITHUB_APP_ID"
-  allowedJson <- requireNonEmpty env "INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS"
-  allowedEntries <-
-    case eitherDecodeStrict' (TE.encodeUtf8 (T.pack allowedJson)) of
-      Left err -> Left ("invalid INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS JSON: " <> err)
-      Right entries -> validateAllowed entries
   apiBase <- maybe (Right "https://api.github.com") validateApiBase (lookup "INNER_LOOP_GITHUB_API_BASE_URL" env)
   let curlPath = maybe "curl" id (lookup "INNER_LOOP_GITHUB_CURL" env)
       openSSLPath = maybe "openssl" id (lookup "INNER_LOOP_GITHUB_OPENSSL" env)
   if null curlPath || null openSSLPath
     then Left "curl and openssl paths must not be empty"
     else Right ()
-  privateKeyPath <- resolvePrivateKeyPath env
   checkoutRoot <- requireAbsolutePath env "INNER_LOOP_GITHUB_CHECKOUT_ROOT"
   stateRoot <- requireAbsolutePath env "INNER_LOOP_GITHUB_STATE_ROOT"
-  pure
-    BrokerAppConfig
-      { configDatabasePath = databasePath
-      , configRequestSocketPath = requestSocketPath
-      , configOperatorSocketPath = operatorSocketPath
-      , configRequestUid = requestUid
-      , configOperatorUid = operatorUid
-      , configAppId = appId
-      , configAllowedInstallations = Set.fromList (map toAllowed allowedEntries)
-      , configApiBaseUrl = apiBase
-      , configCurlPath = curlPath
-      , configOpenSSLPath = openSSLPath
-      , configPrivateKeyPath = privateKeyPath
-      , configCheckoutRoot = checkoutRoot
-      , configStateRoot = stateRoot
-      }
+  case mode of
+    GitHubAppMode -> do
+      operatorSocketPath <- requireAbsolutePath env "INNER_LOOP_GITHUB_OPERATOR_SOCKET"
+      operatorUid <- requirePositiveIntegerAllowZero env "INNER_LOOP_GITHUB_OPERATOR_UID"
+      if requestUid == operatorUid
+        then Left "request and operator UIDs must be distinct"
+        else Right ()
+      appId <- requirePositiveInteger env "INNER_LOOP_GITHUB_APP_ID"
+      allowedJson <- requireNonEmpty env "INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS"
+      allowedEntries <-
+        case eitherDecodeStrict' (TE.encodeUtf8 (T.pack allowedJson)) of
+          Left err -> Left ("invalid INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS JSON: " <> err)
+          Right entries -> validateAllowed entries
+      privateKeyPath <- resolvePrivateKeyPath env
+      pure
+        BrokerAppConfig
+          { configBrokerMode = GitHubAppMode
+          , configDatabasePath = databasePath
+          , configRequestSocketPath = requestSocketPath
+          , configOperatorSocketPath = operatorSocketPath
+          , configRequestUid = requestUid
+          , configOperatorUid = operatorUid
+          , configAppId = appId
+          , configAllowedInstallations = Set.fromList (map toAllowed allowedEntries)
+          , configApiBaseUrl = apiBase
+          , configCurlPath = curlPath
+          , configOpenSSLPath = openSSLPath
+          , configPrivateKeyPath = Just privateKeyPath
+          , configCheckoutRoot = checkoutRoot
+          , configStateRoot = stateRoot
+          }
+    PublicReadOnlyMode -> do
+      rejectEnv env "INNER_LOOP_GITHUB_APP_ID"
+      rejectEnv env "INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS"
+      rejectEnv env "INNER_LOOP_GITHUB_PRIVATE_KEY_PATH"
+      rejectEnv env "INNER_LOOP_GITHUB_OPERATOR_SOCKET"
+      pure
+        BrokerAppConfig
+          { configBrokerMode = PublicReadOnlyMode
+          , configDatabasePath = databasePath
+          , configRequestSocketPath = requestSocketPath
+          , configOperatorSocketPath = ""
+          , configRequestUid = requestUid
+          , configOperatorUid = 0
+          , configAppId = 0
+          , configAllowedInstallations = Set.empty
+          , configApiBaseUrl = apiBase
+          , configCurlPath = curlPath
+          , configOpenSSLPath = openSSLPath
+          , configPrivateKeyPath = Nothing
+          , configCheckoutRoot = checkoutRoot
+          , configStateRoot = stateRoot
+          }
   where
+    rejectEnv vars name =
+      case lookup name vars of
+        Nothing -> Right ()
+        Just _ -> Left (name <> " must not be set in public-read-only mode")
     toAllowed entry =
       AllowedInstallation
         { allowedInstallationId = allowedJsonInstallationId entry

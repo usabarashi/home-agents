@@ -568,20 +568,23 @@ withEditableWorkspaceUnlocked env tid action =
       Left _ -> pure (Left (status500, "internal_error", "internal server error"))
       Right task -> case taskRepository (taskSpec task) of
         Nothing -> pure (Left (status409, "workspace_not_editable", "the shared workspace is not editable"))
-        Just _ ->
-          if attemptState (currentAttempt task) == Interrupted
-            then pure (Left (status409, "task_not_editable", "interrupted task requires verified cleanup before its workspace can be edited"))
-            else if not (isTerminal (attemptState (currentAttempt task)))
-              then pure (Left (status409, "task_not_editable", "task must finish before its workspace can be edited"))
-              else do
-                live <- runnerHasLiveTask (envRunner env) tid
-                if live
-                  then pure (Left (status409, "task_not_editable", "task still has a live runner"))
-                  else do
-                    captureCheck <- ensurePublicationCaptureComplete env task
-                    case captureCheck of
-                      Left err -> pure (Left err)
-                      Right () -> withTaskRoot env tid action
+        Just _ -> case taskRepositoryBinding task of
+          Just binding | taskBindingCapability binding == TaskRepositoryReadOnly ->
+            pure (Left (status409, "workspace_read_only", "read-only repository workspace cannot be edited"))
+          _ ->
+            if attemptState (currentAttempt task) == Interrupted
+              then pure (Left (status409, "task_not_editable", "interrupted task requires verified cleanup before its workspace can be edited"))
+              else if not (isTerminal (attemptState (currentAttempt task)))
+                then pure (Left (status409, "task_not_editable", "task must finish before its workspace can be edited"))
+                else do
+                  live <- runnerHasLiveTask (envRunner env) tid
+                  if live
+                    then pure (Left (status409, "task_not_editable", "task still has a live runner"))
+                    else do
+                      captureCheck <- ensurePublicationCaptureComplete env task
+                      case captureCheck of
+                        Left err -> pure (Left err)
+                        Right () -> withTaskRoot env tid action
 
 ensurePublicationCaptureComplete :: AppEnv -> Task -> IO (Either (Status, Text, Text) ())
 ensurePublicationCaptureComplete env task =
@@ -688,6 +691,8 @@ brokerFailureStatus code = case code of
   "invalid_repository_url" -> status400
   "invalid_request" -> status400
   "repository_not_editable" -> status409
+  "repository_identity_changed" -> status403
+  "publication_unavailable" -> status409
   "publication_preparing" -> status409
   "snapshot_failed" -> status409
   "snapshot_storage_failed" -> status500

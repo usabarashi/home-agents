@@ -302,6 +302,22 @@ Recovery may use available authorized read credentials without new write
 authorization and may resume only the exact operation and phases with the
 immutable snapshot/commit after renewed checks. Approvals cannot be reused.
 
+### Addendum: public-read-only broker mode
+
+The broker may run without GitHub App credentials when configured explicitly as
+`public-read-only`. In that mode, canonical public GitHub repository URLs are
+resolved through unauthenticated GitHub API reads, checked out anonymously as
+read-only bindings, and revalidated with fail-closed identity/visibility checks.
+Private or missing repositories, API rate limits, and errors are denied without
+falling back to credentials. No App JWT, installation token, private key loader,
+operator socket, or publication preparation worker is initialized; publication,
+inclusion, approval, push, PR creation, and operator mutations are rejected.
+Existing editable bindings or pending publication records from GitHub App mode
+do not regain write authority. This mode follows ADR-0011's public read-only
+boundary and ADR-0027's default read-only policy; publication remains disabled
+while ADR-0033 is Proposed, and read-only does not make untrusted repository code
+safe on the trusted local runner.
+
 ### 5. Snapshot, files, and GitHub Actions boundary
 
 The broker ignores the workspace `.git` directory and never trusts workspace

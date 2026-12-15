@@ -199,6 +199,21 @@ spec = describe "GitHub App broker sockets" $ do
         loaded <- inspect config operationId
         fieldText loaded "error_code" `shouldBe` Just "github_unavailable"
 
+  it "disables publication and omits the operator socket in public read-only mode" $ withBrokerMode PublicReadOnlyMode defaultActions $ \config -> do
+    seedEditable config taskOne
+    withRunningBroker config $ \_ -> do
+      doesFileExist (brokerOperatorSocketPath config) `shouldReturn` False
+      doesFileExist (brokerRequestSocketPath config) `shouldReturn` True
+      publication <- sendRequest config (BrokerRequestPublication taskOne attemptOne)
+      failureCode publication `shouldBe` Just "repository_not_editable"
+      getPublicationByTask (brokerStore config) taskOne `shouldReturn` Right Nothing
+      checkout <- sendRequest config (BrokerCheckoutRepository taskOne)
+      failureCode checkout `shouldBe` Just "repository_not_editable"
+      revalidate <- sendRequest config (BrokerRevalidateRepository taskOne)
+      failureCode revalidate `shouldBe` Just "repository_identity_changed"
+      operatorResult <- handleOperatorRequest config 0 (OperatorIncludePublicationFiles "publication-task-1-1" ["src/new.txt"])
+      failureCode operatorResult `shouldBe` Just "publication_unavailable"
+
   it "creates socket files with restricted permissions and removes them on stop" $ withBroker defaultActions $ \config -> do
     running <- startOrFail config
     requestStatus <- getFileStatus (brokerRequestSocketPath config)
@@ -278,7 +293,10 @@ defaultActions =
     }
 
 withBroker :: BrokerActions -> (BrokerConfig -> IO a) -> IO a
-withBroker actions action =
+withBroker = withBrokerMode GitHubAppMode
+
+withBrokerMode :: BrokerMode -> BrokerActions -> (BrokerConfig -> IO a) -> IO a
+withBrokerMode mode actions action =
   withSystemTempDirectory "inner-loop-broker-socket" $ \directory -> do
     store <- openStoreOrFail (directory </> "broker.db")
     uid <- fromIntegral <$> getEffectiveUserID
@@ -296,6 +314,7 @@ withBroker actions action =
             , brokerRequestTimeoutMicros = 5000000
             , brokerMaxMessageBytes = 65536
             , brokerActions = actions
+            , brokerMode = mode
             }
     bracket (pure store) closeBrokerStore $ \_ -> action config
 

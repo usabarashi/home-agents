@@ -252,6 +252,50 @@ spec = describe "GitHub API repository resolution" $ do
       Left err -> expectationFailure (show err)
       Right identities -> map pullRequestNumber identities `shouldBe` [12]
 
+  it "resolves public repositories anonymously without signing an App JWT" $ do
+    requestsRef <- newIORef []
+    let handler request
+          | httpPath request == "/repos/example/public" = do
+              httpAuthorization request `shouldBe` Nothing
+              httpMethod request `shouldBe` GitHubGet
+              pure (Right (response 200 (repositoryValue "public" 9002 False)))
+          | otherwise = expectationFailure ("unexpected request: " ++ show request) >> pure (Left "unexpected")
+        client = (baseClient requestsRef handler) {githubSignJwt = \_ -> expectationFailure "JWT must not be signed" >> fail "unreachable"}
+    result <- resolvePublicRepository client (url "https://github.com/example/public")
+    case result of
+      Left err -> expectationFailure (show err)
+      Right resolution -> do
+        resolvedRepositoryId resolution `shouldBe` 9002
+        resolvedRepositoryCapability resolution `shouldBe` RepositoryReadOnly
+        resolvedRepositoryInstallationId resolution `shouldBe` Nothing
+    readIORef requestsRef `shouldReturn` [GitHubHttpRequest GitHubGet "/repos/example/public" Nothing Nothing]
+
+  it "distinguishes anonymous repository denial from rate limits" $ do
+    let cases =
+          [ (404, Left GitHubClientRequestDenied)
+          , (403, Left (GitHubClientHttpUnavailable "anonymous GitHub API access denied or rate limited"))
+          , (429, Left (GitHubClientHttpUnavailable "anonymous GitHub API rate limit exceeded"))
+          ]
+    mapM_
+      (\(status, expected) -> do
+        requestsRef <- newIORef []
+        let handler request
+              | httpPath request == "/repos/example/public" = pure (Right (response status (object [])))
+              | otherwise = expectationFailure ("unexpected request: " ++ show request) >> pure (Left "unexpected")
+            client = (baseClient requestsRef handler) {githubSignJwt = \_ -> pure (Left "unexpected")}
+        resolvePublicRepository client (url "https://github.com/example/public") `shouldReturn` expected
+      )
+      cases
+
+  it "rejects a private repository from anonymous resolution" $ do
+    requestsRef <- newIORef []
+    let handler request
+          | httpPath request == "/repos/example/private" = pure (Right (response 200 (repositoryValue "private" 9001 True)))
+          | otherwise = expectationFailure ("unexpected request: " ++ show request) >> pure (Left "unexpected")
+        client = (baseClient requestsRef handler) {githubSignJwt = \_ -> pure (Left "unexpected")}
+    resolvePublicRepository client (url "https://github.com/example/private")
+      `shouldReturn` Left (GitHubClientPolicyError GitHubRepositoryPrivate)
+
 permissionToken :: Text -> Text -> Value
 permissionToken permission value =
   object
