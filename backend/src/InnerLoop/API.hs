@@ -810,10 +810,8 @@ brokerFailureStatus code = case code of
   "workspace_exists" -> status409
   "github_repository_denied" -> status403
   "github_policy_error" -> status403
-  "github_app_identity_mismatch" -> status403
   "github_unavailable" -> status503
   "github_invalid_response" -> status502
-  "github_jwt_failed" -> status502
   "github_transport_failed" -> status502
   "github_checkout_failed" -> status502
   "github_checkout_unavailable" -> status503

@@ -32,7 +32,7 @@ import System.Timeout (timeout)
 import Test.Hspec
 
 spec :: Spec
-spec = describe "GitHub App broker sockets" $ do
+spec = describe "GitHub broker sockets" $ do
   it "resolves repositories and records read-only and editable capability" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do
       resolvedPublic <- bindingFromSuccess =<< sendRequest config (BrokerResolveRepository taskOne "https://github.com/example/public")
@@ -47,7 +47,7 @@ spec = describe "GitHub App broker sockets" $ do
       fieldMaybeInteger resolvedPrivate "installation_id" `shouldBe` Just 70
       publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskTwo attemptOne)
       fieldText publication "state" `shouldBe` Just "snapshot_pending"
-      fieldText publication "branch" `shouldBe` Just "inner-loop/task-2"
+      fieldText publication "branch" `shouldBe` Just "inner-loop/task-2/1"
       fieldText publication "base_ref" `shouldBe` Just "main"
       duplicate <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskTwo attemptOne)
       fieldText duplicate "operation_id" `shouldBe` fieldText publication "operation_id"
@@ -352,7 +352,7 @@ spec = describe "GitHub App broker sockets" $ do
     fieldMaybeInteger approved "operator_uid" `shouldBe` Nothing
     unauthorized <- handleBrokerRequest config (BrokerAutoApprovePublication taskTwo attemptOne operationId)
     failureCode unauthorized `shouldBe` Just "task_publication_unavailable"
-    let nonGateway = config {brokerMode = GitHubAppMode}
+    let nonGateway = config {brokerMode = PublicReadOnlyMode}
     rejected <- handleBrokerRequest nonGateway (BrokerRequestAutomaticPublication taskOne attemptOne)
     failureCode rejected `shouldBe` Just "task_publication_unavailable"
 
@@ -696,7 +696,7 @@ defaultActions =
     }
 
 withBroker :: BrokerActions -> (BrokerConfig -> IO a) -> IO a
-withBroker = withBrokerMode GitHubAppMode
+withBroker = withBrokerMode GatewayPublicationMode
 
 withBrokerMode :: BrokerMode -> BrokerActions -> (BrokerConfig -> IO a) -> IO a
 withBrokerMode mode actions action =

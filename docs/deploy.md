@@ -131,41 +131,32 @@ For an initial local run, use a documented temporary network path if needed and 
 ## GitHub repository broker (ADR-0033, Proposed)
 
 `services.inner-loop.githubBroker` is default-off. When enabled it creates a dedicated
-broker user/group, state directory, request socket, and (in GitHub App mode) an
+broker user/group, state directory, request socket, and (in gateway-publication mode) an
 operator socket under `/run/inner-loop-github-broker`. The API user is added to the
 broker group for socket access; `operatorUser` defaults to `root`.
 
 The broker has two explicit modes:
 
-- `mode = "github-app"` (default): requires `appId`, a non-empty
-  `allowedInstallations`, and exactly one of `privateKeyFile` or
-  `privateKeyEncryptedFile`. The App private key is delivered only to the broker
-  service via `LoadCredential` or `LoadCredentialEncrypted` from a root-owned source
-  outside the Nix store. Selected repositories are editable; unselected public
-  repositories are anonymous read-only; publication remains disabled until ADR-0033
-  and the real GitHub ruleset/push/PR acceptance tests are accepted.
-- `mode = "public-read-only"`: requires no GitHub App registration, App ID,
-  installation, private key, or operator socket. It resolves and checks out public
-  GitHub repositories anonymously through the existing canonical
-  `start_task.repository` field as read-only bindings; private, missing, renamed, or
-  visibility-changed repositories fail closed. Publication is always disabled, the
-  operator socket and App credentials are not created, workers are not started, and
-  anonymous GitHub API rate limits apply per source IP. Read-only means no GitHub
-  publication or repository writes; the local runner still executes repository
-  contents with host authentication, so use it only with trusted repositories.
-
-```nix
-services.inner-loop.githubBroker = {
-  enable = true;
-  mode = "public-read-only";
-};
-```
+- `mode = "gateway-publication"` (default): all GitHub reads and typed publication
+  operations are delegated to the external credential gateway configured with
+  `gatewayUrl`, the mTLS CA/client certificate/client key runtime files, and
+  `gatewayPublicationRepositoryIds`. No GitHub App private key or token minting
+  lives in inner-loop; gateway repository/action/branch/workflow policy remains
+  the final enforcement point. Merge/update operations and manual publication
+  still require operator approval; explicit `publication.mode =
+  "create_draft_pr"` Tasks advance only their persisted automatic publication.
+- `mode = "public-read-only"`: requires no gateway settings or operator socket. It
+  resolves and checks out public GitHub repositories anonymously as read-only
+  bindings; private, missing, renamed, or visibility-changed repositories fail
+  closed. Publication is always disabled and anonymous API rate limits apply per
+  source IP. Read-only means no GitHub publication or repository writes; the local
+  runner still executes repository contents with host authentication, so use it
+  only with trusted repositories.
 
 Prompt-only tasks work with `githubBroker.enable = false` and do not require any
-GitHub configuration. Switching a deployment from `github-app` to
-`public-read-only` does not turn existing editable bindings or pending publications
-into read-only writes: editable bindings fail revalidation and publication is
-rejected.
+GitHub configuration. Switching a deployment from `gateway-publication` to `public-read-only` does not
+turn existing editable bindings or pending publications into read-only writes:
+editable bindings fail revalidation and publication is rejected.
 
 The host-local broker is a trusted-local/development arrangement: its key and
 tokens run on the same host as task execution. ADR-0034 (Proposed) reconsiders
@@ -275,8 +266,8 @@ must match the create-only task namespace, branch updates/force-push/deletion
 are rejected, and only draft PRs are created. This is weaker than ruleset-backed
 publication; it is not a substitute for ADR-0033 acceptance on protected
 repositories. Existing `githubGateway` (API-direct read-only) and
-`githubBroker.mode = "github-app"` modes remain separate; broker and API-direct
-gateway modes are mutually exclusive.
+`githubBroker.mode = "gateway-publication"` / `"public-read-only"` modes remain
+separate; broker and API-direct gateway settings are mutually exclusive.
 
 ### Task/control-plane boundary after refactor
 

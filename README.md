@@ -27,7 +27,6 @@ Choose the path that matches what you are running.
 - Development, tests, and CI: [`docs/development.md`](./docs/development.md)
 - Retention cleanup and explicit deletion: [`docs/cleanup.md`](./docs/cleanup.md)
 - Manual reconciliation for retained resume attempts: [`docs/reconciliation.md`](./docs/reconciliation.md)
-- GitHub App broker acceptance checks: [`docs/github-app-acceptance.md`](./docs/github-app-acceptance.md)
 
 The local runner is intended for trusted repositories only. It uses host authentication and does not provide filesystem isolation.
 

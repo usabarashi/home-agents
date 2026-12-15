@@ -14,7 +14,6 @@ library
       InnerLoop.GitHub
       InnerLoop.GitHub.Audit
       InnerLoop.GitHub.Broker
-      InnerLoop.GitHub.BrokerRuntime
       InnerLoop.GitHub.Checkout
       InnerLoop.GitHub.BrokerStore
       InnerLoop.GitHub.Client
@@ -22,7 +21,6 @@ library
       InnerLoop.GitHub.GatewayPublication
       InnerLoop.GitHub.GatewayPullRequestUpdate
       InnerLoop.GitHub.Git
-      InnerLoop.GitHub.Policy
       InnerLoop.GitHub.Process
       InnerLoop.GitHub.Publication
       InnerLoop.GitHub.Sha256
@@ -89,7 +87,6 @@ test-suite spec
       GitHubAuditSpec
       GitHubGitSpec
       PublicationSpec
-      PolicySpec
       WorkspaceStateSpec
       GitHubSnapshotSpec
   build-depends:

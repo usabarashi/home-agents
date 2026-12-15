@@ -46,7 +46,6 @@ import qualified GitHubClientSpec
 import qualified GitHubAuditSpec
 import qualified GitHubGitSpec
 import qualified PublicationSpec
-import qualified PolicySpec
 import qualified WorkspaceStateSpec
 import qualified GitHubProcessSpec
 import qualified GitHubGatewaySpec
@@ -130,7 +129,6 @@ runTests = hspec $ do
   GitHubAuditSpec.spec
   GitHubGitSpec.spec
   PublicationSpec.spec
-  PolicySpec.spec
   WorkspaceStateSpec.spec
   BrokerStoreSpec.spec
   BrokerSpec.spec

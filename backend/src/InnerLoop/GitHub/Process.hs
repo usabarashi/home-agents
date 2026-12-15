@@ -6,42 +6,30 @@ module InnerLoop.GitHub.Process
   ( GitHubProcessConfig (..)
   , newGitHubProcessClient
   , curlTransport
-  , signAppJwt
-  , base64UrlEncode
   ) where
 
 import Control.Exception (IOException, bracket, finally, mask, try)
 import Control.Monad (unless)
-import Data.Aeson (encode, object, (.=))
+import Data.Aeson (Value, encode)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
-import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isSpace)
-import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, getCurrentTime)
-import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
-import InnerLoop.GitHub (AllowedInstallation)
 import InnerLoop.GitHub.Client
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
 import System.IO (hClose, openBinaryTempFile)
 import System.Posix.Files (setFileMode)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 
 data GitHubProcessConfig = GitHubProcessConfig
-  { processAppId :: Integer
-  , processPrivateKeyPath :: Maybe FilePath
-  , processApiBaseUrl :: Text
-  , processAllowedInstallations :: Set AllowedInstallation
+  { processApiBaseUrl :: Text
   , processCurlPath :: FilePath
-  , processOpenSSLPath :: FilePath
   }
 
 newGitHubProcessClient :: GitHubProcessConfig -> IO GitHubClient
@@ -49,78 +37,7 @@ newGitHubProcessClient config =
   pure
     GitHubClient
       { githubHttp = curlTransport (processCurlPath config) (processApiBaseUrl config)
-      , githubSignJwt = case processPrivateKeyPath config of
-          Just path -> signAppJwt (processOpenSSLPath config) path (processAppId config)
-          Nothing -> \_ -> pure (Left "github_jwt_failed")
-      , githubNow = getCurrentTime
-      , githubAppId = processAppId config
-      , githubAllowedInstallations = processAllowedInstallations config
       }
-
-base64UrlEncode :: BS.ByteString -> Text
-base64UrlEncode bytes = T.pack (encodeBytes (map fromIntegral (BS.unpack bytes)))
-  where
-    alphabet index = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" !! index
-    encodeBytes [] = []
-    encodeBytes [a] =
-      [ alphabet (a `shiftR` 2)
-      , alphabet ((a .&. 3) `shiftL` 4)
-      ]
-    encodeBytes [a, b] =
-      [ alphabet (a `shiftR` 2)
-      , alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-      , alphabet ((b .&. 15) `shiftL` 2)
-      ]
-    encodeBytes (a : b : c : rest) =
-      alphabet (a `shiftR` 2)
-        : alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-        : alphabet (((b .&. 15) `shiftL` 2) .|. (c `shiftR` 6))
-        : alphabet (c .&. 63)
-        : encodeBytes rest
-
-signAppJwt :: FilePath -> FilePath -> Integer -> UTCTime -> IO (Either Text Text)
-signAppJwt opensslPath privateKeyPath appId now = do
-  let header = encode (object ["alg" .= ("RS256" :: Text), "typ" .= ("JWT" :: Text)])
-      issuedAt = round (utcTimeToPOSIXSeconds (addUTCTime (-60) now)) :: Integer
-      expiresAt = round (utcTimeToPOSIXSeconds (addUTCTime 540 now)) :: Integer
-      payload = encode (object ["iat" .= issuedAt, "exp" .= expiresAt, "iss" .= appId])
-      signingInput = base64UrlEncode (BL.toStrict header) <> "." <> base64UrlEncode (BL.toStrict payload)
-  environment <- safeEnvironment
-  result <-
-    try
-      ( bracket
-          ( createProcess
-              (proc opensslPath ["dgst", "-sha256", "-sign", privateKeyPath])
-                { env = Just environment
-                , std_in = CreatePipe
-                , std_out = CreatePipe
-                , std_err = NoStream
-                , create_group = True
-                }
-          )
-          (\(_, _, _, processHandle) -> do
-             _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
-             _ <- timeout 1000000 (waitForProcess processHandle)
-             pure ()
-          )
-          (\(stdinHandle, stdoutHandle, _, processHandle) ->
-             case (stdinHandle, stdoutHandle) of
-               (Just stdinHandleValue, Just stdoutHandleValue) -> do
-                 BS.hPut stdinHandleValue (TE.encodeUtf8 signingInput)
-                 hClose stdinHandleValue
-                 signature <- BS.hGetContents stdoutHandleValue
-                 hClose stdoutHandleValue
-                 exitCode <- waitForProcess processHandle
-                 pure (exitCode, signature)
-               _ -> pure (ExitFailure 1, BS.empty)
-          )
-      ) :: IO (Either IOException (ExitCode, BS.ByteString))
-  pure $ case result of
-    Left _ -> Left "github_jwt_failed"
-    Right (ExitFailure _, _) -> Left "github_jwt_failed"
-    Right (ExitSuccess, signature)
-      | BS.null signature -> Left "github_jwt_failed"
-      | otherwise -> Right (signingInput <> "." <> base64UrlEncode signature)
 
 safeEnvironment :: IO [(String, String)]
 safeEnvironment = do

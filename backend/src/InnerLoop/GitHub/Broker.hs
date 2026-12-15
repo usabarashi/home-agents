@@ -48,7 +48,6 @@ import InnerLoop.GitHub
   , parseRepositoryUrl
   , repositoryUrlKey
   , repositoryUrlText
-  , taskBranchName
   )
 import InnerLoop.GitHub.BrokerStore
 import InnerLoop.GitHub.Publication (preparationFailureCode)
@@ -63,7 +62,7 @@ import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
 import System.Timeout (timeout)
 
-data BrokerMode = GitHubAppMode | PublicReadOnlyMode | GatewayPublicationMode
+data BrokerMode = PublicReadOnlyMode | GatewayPublicationMode
   deriving stock (Eq, Show)
 
 brokerHasOperatorSocket :: BrokerMode -> Bool
@@ -619,9 +618,7 @@ handleBrokerRequest config request = case request of
       else do
     now <- brokerNow (brokerActions config)
     let branchFor taskIdValue revision =
-          case brokerMode config of
-            GatewayPublicationMode -> "inner-loop/" <> taskIdText taskIdValue <> "/" <> T.pack (show revision)
-            _ -> taskBranchName taskIdValue
+          "inner-loop/" <> taskIdText taskIdValue <> "/" <> T.pack (show revision)
     result <- requestPublicationWithStatusBranch (brokerStore config) now tid aid branchFor
     case result of
       Left err -> pure (storeFailure err)
@@ -714,7 +711,7 @@ handleBrokerRequest config request = case request of
       Right Nothing -> pure (storeFailure (BrokerBindingMissing tid))
       Right (Just binding) -> do
         if brokerMode config == PublicReadOnlyMode && bindingCapability binding == RepositoryEditable
-          then pure (failure "repository_identity_changed" "repository binding was created in GitHub App mode")
+          then pure (failure "repository_identity_changed" "editable binding is disabled in public read-only mode")
           else do
             checked <- brokerRevalidateRepository (brokerActions config) binding
             pure $ case checked of
