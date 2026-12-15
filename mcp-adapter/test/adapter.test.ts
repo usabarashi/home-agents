@@ -35,6 +35,9 @@ function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     async getSession(sessionId) {
       return { session: { task_id: sessionId }, attempts: [], changed_files: [], log_cursor: "0" };
     },
+    async requestPublication(taskId) {
+      return { operation_id: `publication-${taskId}-1`, state: "snapshot_pending" };
+    },
     ...overrides,
   };
 }
@@ -58,7 +61,7 @@ test("exposes the task and session tools", async () => {
     const result = await client.listTools();
     assert.deepEqual(
       result.tools.map((tool) => tool.name).sort(),
-      ["get_session", "get_status", "list_sessions", "resume_task", "start_task"],
+      ["get_session", "get_status", "list_sessions", "request_publication", "resume_task", "start_task"],
     );
   });
 });

@@ -64,6 +64,17 @@ spec = describe "HTTP API" $ do
     simpleStatus response `shouldBe` ok200
     eitherDecode (simpleBody response) `shouldBe` Right (Health "ok")
 
+  it "validates publication request bodies and reports an unconfigured broker" $ withApi $ \env -> do
+    invalid <- postPath env "/v1/tasks/task-1/publications" (object ["unexpected" .= (True :: Bool)])
+    simpleStatus invalid `shouldBe` badRequest400
+    eitherDecode (simpleBody invalid) `shouldSatisfy` (\value -> case value of
+      Right body -> errorCode body == "invalid_request"
+      Left _ -> False)
+    unavailable <- postPath env "/v1/tasks/task-1/publications" (object [])
+    simpleStatus unavailable `shouldBe` status503
+    unavailableBody <- decodeBody unavailable
+    errorCode unavailableBody `shouldBe` "publication_unavailable"
+
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])
     simpleStatus response `shouldBe` badRequest400
@@ -1093,7 +1104,7 @@ withApiWithHook beforeLaunch action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env { envBeforeLaunch = beforeLaunch }
 
 withPersistedApi :: (AppEnv -> IO a) -> IO a
@@ -1110,7 +1121,7 @@ withPersistedApi action =
       Right value -> pure value
     store <- newTVarIO emptyStore
     runner <- newRunnerWithPersistence (Just persistence) ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnvWithPersistence (Just persistence) store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnvWithPersistence (Just persistence) store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env
 
 withRepositoryApi :: (AppEnv -> IO a) -> IO a
@@ -1133,7 +1144,7 @@ withRepositoryApiHook beforeLaunch action =
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy Nothing)
     action env { envBeforeLaunch = beforeLaunch }
 
 withRepositoryApiBrokenLog :: (AppEnv -> IO a) -> IO a
@@ -1155,7 +1166,7 @@ withRepositoryApiBrokenLog action =
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
     let policy = RepositoryPolicy True True 120000000 "git" [] (Map.singleton "demo" (T.pack ("file://" <> source)))
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy Nothing)
     action env
 
 withSlowRepositoryApi :: Int -> (AppEnv -> FilePath -> IO a) -> IO a
@@ -1175,7 +1186,7 @@ withSlowRepositoryApi timeoutMicros action =
     setFileMode piPath 0o755
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
     let policy = RepositoryPolicy True True timeoutMicros "/bin/sh" [fakeGit] (Map.singleton "slow" "https://example.com/repo")
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy)
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] policy Nothing)
     action env readyPath
 
 withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
@@ -1190,7 +1201,7 @@ withApiAtLogRoot action =
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = blocker </> "logs", runnerMaxConcurrency = 1}) store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env
 
 withNspawnResumeSlotApi :: (AppEnv -> IORef Int -> FilePath -> MVar () -> IO a) -> IO a
@@ -1226,7 +1237,7 @@ withNspawnResumeSlotApi action =
             , runnerSlotWaitHook = Just (putMVar slotWait ())
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env starts readyPath slotWait
 
 withNspawnResumeShutdownApi :: (AppEnv -> MVar () -> IO a) -> IO a
@@ -1252,7 +1263,7 @@ withNspawnResumeShutdownApi action =
             , runnerResumeStart = Just (\_ _ _ _ -> putMVar started () >> takeMVar release >> pure (Right target))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env started
 
 withNspawnResumeClaimFailureApi :: (AppEnv -> IO a) -> IO a
@@ -1274,7 +1285,7 @@ withNspawnResumeClaimFailureApi action =
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "unexpected start"))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env
 
 withNspawnResumeStartFailureApi :: (AppEnv -> IO a) -> IO a
@@ -1296,7 +1307,7 @@ withNspawnResumeStartFailureApi action =
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "start_failed"))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env
 
 withNspawnResumeApi :: (AppEnv -> IO a) -> IO a
@@ -1342,7 +1353,7 @@ withNspawnResumeStatusSequenceApi supported statuses action =
             , runnerResumeStart = Just (\_ _ _ _ -> pure (Right target))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env
 
 withNspawnMessageApi :: (AppEnv -> IORef (Maybe Text) -> IO a) -> IO a
@@ -1367,7 +1378,7 @@ withNspawnMessageApi action =
             , runnerResumeStart = Just (\_ _ _ prompt -> writeIORef startedPrompt (Just prompt) >> pure (Right target))
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env startedPrompt
 
 withResumeApi :: (AppEnv -> FilePath -> FilePath -> FilePath -> IO a) -> IO a
@@ -1420,7 +1431,7 @@ withResumeApi action =
             , runnerResumeSupported = True
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env sessionRoot argsPath releasePath
 
 withResumeLaunchFailureApi :: (AppEnv -> IO a) -> IO a
@@ -1465,7 +1476,7 @@ withResumeLaunchFailureApi action =
             , runnerResumeSupported = True
             }
     runner <- newRunner config store
-    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty))
+    env <- newAppEnv store runner workspace (ApiConfig testPort [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) Nothing)
     action env
 
 startTask :: AppEnv -> Value -> IO SResponse

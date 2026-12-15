@@ -1,0 +1,356 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module BrokerSpec (spec) where
+
+import Control.Exception (bracket)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Aeson (Value, eitherDecodeStrict')
+import qualified Data.Aeson as Aeson
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KM
+import Data.Aeson.Types (fromJSON)
+import Data.Bits ((.&.))
+import Data.Either (isLeft, isRight)
+import Data.Text (Text)
+import qualified Data.Text as T
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..))
+import InnerLoop.GitHub
+import InnerLoop.GitHub.Broker
+import InnerLoop.GitHub.BrokerStore
+import InnerLoop.Types (AttemptId, TaskId, mkAttemptId, mkTaskId)
+import System.Directory (doesFileExist)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (getFileStatus, fileMode)
+import System.Posix.User (getEffectiveUserID)
+import System.Timeout (timeout)
+import Test.Hspec
+
+spec :: Spec
+spec = describe "GitHub App broker sockets" $ do
+  it "resolves repositories and records read-only and editable capability" $ withBroker defaultActions $ \config -> do
+    withRunningBroker config $ \_ -> do
+      resolvedPublic <- bindingFromSuccess =<< sendRequest config (BrokerResolveRepository taskOne "https://github.com/example/public")
+      fieldText resolvedPublic "capability" `shouldBe` Just "read_only"
+      fieldInteger resolvedPublic "repository_id" `shouldBe` Just 9002
+      fieldMaybeInteger resolvedPublic "installation_id" `shouldBe` Nothing
+      readOnlyFailure <- sendRequestOrFail config (BrokerRequestPublication taskOne attemptOne)
+      failureCode readOnlyFailure `shouldBe` Just "repository_not_editable"
+
+      resolvedPrivate <- bindingFromSuccess =<< sendRequest config (BrokerResolveRepository taskTwo "https://github.com/example/private")
+      fieldText resolvedPrivate "capability" `shouldBe` Just "editable"
+      fieldMaybeInteger resolvedPrivate "installation_id" `shouldBe` Just 70
+      publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskTwo attemptOne)
+      fieldText publication "state" `shouldBe` Just "snapshot_pending"
+      fieldText publication "branch" `shouldBe` Just "inner-loop/task-2"
+      fieldText publication "base_ref" `shouldBe` Just "main"
+      duplicate <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskTwo attemptOne)
+      fieldText duplicate "operation_id" `shouldBe` fieldText publication "operation_id"
+      latest <- publicationFieldFromLatest =<< sendRequest config (BrokerGetLatestPublication taskTwo)
+      fieldText latest "operation_id" `shouldBe` fieldText publication "operation_id"
+      missingFailure <- sendRequestOrFail config (BrokerGetPublication "publication-missing-1")
+      failureCode missingFailure `shouldBe` Just "publication_not_found"
+
+  it "allows operator inspection, digest-bound approval, and rejection only on the operator socket" $ withBroker defaultActions $ \config -> do
+    withRunningBroker config $ \_ -> do
+      seedEditable config taskOne
+      _ <- resolveTask config taskOne
+      publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
+      let operationId = maybe "" id (fieldText publication "operation_id")
+      pending <- inspect config operationId
+      fieldText pending "state" `shouldBe` Just "snapshot_pending"
+      wrongState <- sendOperatorOrFail config (OperatorApprovePublication operationId "aa")
+      failureCode wrongState `shouldBe` Just "invalid_state"
+      _ <- attachSnapshot config operationId "aa" t3
+      wrongDigest <- sendOperatorOrFail config (OperatorApprovePublication operationId "bb")
+      failureCode wrongDigest `shouldBe` Just "approval_snapshot_mismatch"
+      approved <- publicationFromSuccess =<< sendOperator config (OperatorApprovePublication operationId "aa")
+      fieldText approved "state" `shouldBe` Just "approved"
+      currentUid <- fromIntegral <$> getEffectiveUserID
+      fieldMaybeInteger approved "operator_uid" `shouldBe` Just currentUid
+      listed <- listPublications config taskOne
+      length listed `shouldBe` 1
+
+  it "rejects a peer with the wrong UID on both sockets" $ withBroker defaultActions $ \config -> do
+    currentUid <- fromIntegral <$> getEffectiveUserID
+    let rejected = config {brokerRequestAllowedUid = currentUid + 1, brokerOperatorAllowedUid = currentUid + 1}
+    withRunningBroker rejected $ \_ -> do
+      requestResult <- timeout 5000000 (sendBrokerRequest (brokerRequestSocketPath rejected) (BrokerGetBinding taskOne))
+      case requestResult of
+        Nothing -> expectationFailure "request socket did not close"
+        Just (Left _) -> pure ()
+        Just (Right response) -> expectationFailure ("unexpected response: " ++ show response)
+      operatorResult <- timeout 5000000 (sendOperatorRequest (brokerOperatorSocketPath rejected) (OperatorInspectPublication "publication-task-1-1"))
+      case operatorResult of
+        Nothing -> expectationFailure "operator socket did not close"
+        Just (Left _) -> pure ()
+        Just (Right response) -> expectationFailure ("unexpected response: " ++ show response)
+
+  it "propagates repository revalidation failures from the broker" $ do
+    let rejecting = defaultActions {brokerRevalidateRepository = \_ -> pure (Left "github_policy_error")}
+    withBroker rejecting $ \config -> withRunningBroker config $ \_ -> do
+      seedEditable config taskOne
+      invalid <- sendRequest config (BrokerRevalidateRepository taskOne)
+      failureCode invalid `shouldBe` Just "github_policy_error"
+      ok <- sendRequest config (BrokerRevalidateRepository taskTwo)
+      failureCode ok `shouldBe` Just "binding_missing"
+
+  it "validates and applies operator inclusion manifest paths" $ do
+    manifestsRef <- newIORef []
+    let actions =
+          defaultActions
+            { brokerPreparePublicationWithManifest = \_ paths -> modifyIORef' manifestsRef (++ [paths]) >> pure (Right ()) }
+    withBroker actions $ \config -> withRunningBroker config $ \_ -> do
+      seedEditable config taskOne
+      _ <- resolveTask config taskOne
+      publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
+      let operationId = maybe "" id (fieldText publication "operation_id")
+      _ <- attachSnapshot config operationId "aa" t3
+      invalid <- sendOperator config (OperatorIncludePublicationFiles operationId ["../secret"])
+      failureCode invalid `shouldBe` Just "invalid_request"
+      invalidGit <- sendOperator config (OperatorIncludePublicationFiles operationId ["nested/.git/config"])
+      failureCode invalidGit `shouldBe` Just "invalid_request"
+      updated <- publicationFromSuccess =<< sendOperator config (OperatorIncludePublicationFiles operationId ["src/new.txt"])
+      fieldText updated "state" `shouldBe` Just "snapshot_pending"
+      readIORef manifestsRef `shouldReturn` [["src/new.txt"]]
+
+  it "creates socket files with restricted permissions and removes them on stop" $ withBroker defaultActions $ \config -> do
+    running <- startOrFail config
+    requestStatus <- getFileStatus (brokerRequestSocketPath config)
+    operatorStatus <- getFileStatus (brokerOperatorSocketPath config)
+    (fileMode requestStatus .&. 0o777) `shouldBe` 0o660
+    (fileMode operatorStatus .&. 0o777) `shouldBe` 0o660
+    stopGitHubBroker running
+    doesFileExist (brokerRequestSocketPath config) `shouldReturn` False
+    doesFileExist (brokerOperatorSocketPath config) `shouldReturn` False
+
+  it "rejects unknown fields and malformed protocol payloads" $ do
+    let request = eitherDecodeStrict' "{\"op\":\"get_binding\",\"task_id\":\"task-1\",\"extra\":true}" :: Either String BrokerRequest
+    request `shouldSatisfy` isLeft
+    let operatorRequest = eitherDecodeStrict' "{\"op\":\"approve_publication\",\"operation_id\":\"x\",\"snapshot_digest\":\"aa\",\"extra\":true}" :: Either String BrokerOperatorRequest
+    operatorRequest `shouldSatisfy` isLeft
+    let validRequest = eitherDecodeStrict' "{\"op\":\"get_binding\",\"task_id\":\"task-1\"}" :: Either String BrokerRequest
+    validRequest `shouldSatisfy` isRight
+
+  it "rejects an approval after expiry" $ withBroker defaultActions $ \config -> do
+    withRunningBroker config $ \_ -> do
+      seedEditable config taskOne
+      _ <- resolveTask config taskOne
+      publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
+      let operationId = maybe "" id (fieldText publication "operation_id")
+      _ <- attachSnapshot config operationId "aa" t1
+      operatorUid <- fromIntegral <$> getEffectiveUserID
+      response <- handleOperatorRequest (config {brokerActions = (brokerActions config) {brokerNow = pure t2}}) operatorUid (OperatorApprovePublication operationId "aa")
+      failureCode response `shouldBe` Just "invalid_approval"
+
+t0, t1, t2, t3 :: UTCTime
+t0 = UTCTime (fromGregorian 2026 12 15) 0
+t1 = UTCTime (fromGregorian 2026 12 15) 10
+t2 = UTCTime (fromGregorian 2026 12 15) 20
+t3 = UTCTime (fromGregorian 2026 12 15) 30
+
+taskOne, taskTwo :: TaskId
+taskOne = either (error . show) id (mkTaskId "task-1")
+taskTwo = either (error . show) id (mkTaskId "task-2")
+
+attemptOne :: AttemptId
+attemptOne = either (error . show) id (mkAttemptId "attempt-1")
+
+defaultActions :: BrokerActions
+defaultActions =
+  BrokerActions
+    { brokerResolveRepository = \_ url ->
+        pure $ case repositoryUrlText url of
+          "https://github.com/example/private" ->
+            Right
+              RepositoryResolution
+                { resolvedRepositoryId = 9001
+                , resolvedRepositoryOwnerId = 100
+                , resolvedRepositoryOwnerLogin = "example"
+                , resolvedRepositoryName = "private"
+                , resolvedRepositoryInstallationId = Just 70
+                , resolvedRepositoryCapability = RepositoryEditable
+                , resolvedRepositoryDefaultBranch = "main"
+                }
+          "https://github.com/example/public" ->
+            Right
+              RepositoryResolution
+                { resolvedRepositoryId = 9002
+                , resolvedRepositoryOwnerId = 100
+                , resolvedRepositoryOwnerLogin = "example"
+                , resolvedRepositoryName = "public"
+                , resolvedRepositoryInstallationId = Nothing
+                , resolvedRepositoryCapability = RepositoryReadOnly
+                , resolvedRepositoryDefaultBranch = "main"
+                }
+          _ -> Left "repository_not_authorized"
+    , brokerCheckoutRepository = \_ binding -> pure (if bindingCapability binding == RepositoryEditable then Right () else Left "checkout_failed")
+    , brokerPreparePublication = \_ -> pure (Right ())
+    , brokerPreparePublicationWithManifest = \_ _ -> pure (Right ())
+    , brokerRevalidateRepository = \_ -> pure (Right ())
+    , brokerExecutePublication = \_ -> pure (Right ())
+    , brokerNow = pure t0
+    }
+
+withBroker :: BrokerActions -> (BrokerConfig -> IO a) -> IO a
+withBroker actions action =
+  withSystemTempDirectory "inner-loop-broker-socket" $ \directory -> do
+    store <- openStoreOrFail (directory </> "broker.db")
+    uid <- fromIntegral <$> getEffectiveUserID
+    let config =
+          BrokerConfig
+            { brokerStore = store
+            , brokerRequestSocketPath = directory </> "request.sock"
+            , brokerOperatorSocketPath = directory </> "operator.sock"
+            , brokerRequestAllowedUid = uid
+            , brokerOperatorAllowedUid = uid
+            , brokerRequestSocketOwner = Nothing
+            , brokerOperatorSocketOwner = Nothing
+            , brokerRequireProtectedDirectory = False
+            , brokerMaxConnections = 8
+            , brokerRequestTimeoutMicros = 5000000
+            , brokerMaxMessageBytes = 65536
+            , brokerActions = actions
+            }
+    bracket (pure store) closeBrokerStore $ \_ -> action config
+
+withRunningBroker :: BrokerConfig -> (RunningBroker -> IO a) -> IO a
+withRunningBroker config action =
+  bracket (startOrFail config) stopGitHubBroker action
+
+startOrFail :: BrokerConfig -> IO RunningBroker
+startOrFail config =
+  startGitHubBroker config >>= \result ->
+    case result of
+      Left err -> expectationFailure err >> fail "unreachable"
+      Right running -> pure running
+
+openStoreOrFail :: FilePath -> IO BrokerStore
+openStoreOrFail path =
+  openBrokerStore path >>= \result ->
+    case result of
+      Left err -> expectationFailure (show err) >> fail "unreachable"
+      Right store -> pure store
+
+seedEditable :: BrokerConfig -> TaskId -> IO ()
+seedEditable config tid = do
+  let binding =
+        RepositoryBinding
+          { bindingTaskId = tid
+          , bindingRepositoryUrl = "https://github.com/example/private"
+          , bindingRepositoryId = 9001
+          , bindingOwnerId = 100
+          , bindingOwnerLogin = "example"
+          , bindingRepositoryName = "private"
+          , bindingInstallationId = Just 70
+          , bindingCapability = RepositoryEditable
+          , bindingDefaultBranch = "main"
+          , bindingCreatedAt = t0
+          , bindingUpdatedAt = t0
+          }
+  upsertBinding (brokerStore config) binding >>= (`shouldBe` Right ())
+
+resolveTask :: BrokerConfig -> TaskId -> IO Value
+resolveTask config tid =
+  bindingFromSuccess =<< sendRequest config (BrokerResolveRepository tid "https://github.com/example/private")
+
+attachSnapshot :: BrokerConfig -> Text -> Text -> UTCTime -> IO PublicationRecord
+attachSnapshot config operationId digest expiry = do
+  ready <-
+    recordPublicationSnapshot
+      (brokerStore config)
+      t1
+      operationId
+      digest
+      "bb"
+      "base-sha"
+      Nothing
+      Nothing
+      Nothing
+      expiry >>= \result ->
+      case result of
+        Left err -> expectationFailure (show err) >> fail "unreachable"
+        Right record -> pure record
+  committed <- recordPublicationCommit (brokerStore config) t1 operationId (T.replicate 40 "a") (T.replicate 40 "b")
+  case committed of
+    Left err -> expectationFailure (show err) >> fail "unreachable"
+    Right record -> pure record
+
+sendRequest :: BrokerConfig -> BrokerRequest -> IO BrokerResponse
+sendRequest config request = sendWithTimeout (sendBrokerRequest (brokerRequestSocketPath config) request)
+
+sendRequestOrFail :: BrokerConfig -> BrokerRequest -> IO BrokerResponse
+sendRequestOrFail config request = sendWithTimeout (sendBrokerRequest (brokerRequestSocketPath config) request)
+
+sendOperator :: BrokerConfig -> BrokerOperatorRequest -> IO BrokerResponse
+sendOperator config request = sendWithTimeout (sendOperatorRequest (brokerOperatorSocketPath config) request)
+
+sendOperatorOrFail :: BrokerConfig -> BrokerOperatorRequest -> IO BrokerResponse
+sendOperatorOrFail config request = sendWithTimeout (sendOperatorRequest (brokerOperatorSocketPath config) request)
+
+sendWithTimeout :: IO (Either String BrokerResponse) -> IO BrokerResponse
+sendWithTimeout action = do
+  result <- timeout 5000000 action
+  case result of
+    Nothing -> expectationFailure "broker request timed out" >> fail "unreachable"
+    Just (Left err) -> expectationFailure err >> fail "unreachable"
+    Just (Right response) -> pure response
+
+bindingFromSuccess :: BrokerResponse -> IO Value
+bindingFromSuccess response = case response of
+  BrokerSuccess (Aeson.Object objectValue) ->
+    case KM.lookup "binding" objectValue of
+      Just value@(Aeson.Object _) -> pure value
+      _ -> expectationFailure ("missing binding result: " ++ show response) >> fail "unreachable"
+  BrokerFailure code message -> expectationFailure ("broker error " ++ T.unpack code ++ ": " ++ T.unpack message) >> fail "unreachable"
+  BrokerSuccess value -> pure value
+
+publicationFromSuccess :: BrokerResponse -> IO Value
+publicationFromSuccess response = case response of
+  BrokerSuccess value@(Aeson.Object _) -> pure value
+  BrokerFailure code message -> expectationFailure ("broker error " ++ T.unpack code ++ ": " ++ T.unpack message) >> fail "unreachable"
+  BrokerSuccess value -> pure value
+
+publicationFieldFromLatest :: BrokerResponse -> IO Value
+publicationFieldFromLatest response = case response of
+  BrokerSuccess (Aeson.Object objectValue) ->
+    case KM.lookup "publication" objectValue of
+      Just value@(Aeson.Object _) -> pure value
+      _ -> expectationFailure ("missing publication result: " ++ show response) >> fail "unreachable"
+  BrokerFailure code message -> expectationFailure ("broker error " ++ T.unpack code ++ ": " ++ T.unpack message) >> fail "unreachable"
+  BrokerSuccess value -> pure value
+
+inspect :: BrokerConfig -> Text -> IO Value
+inspect config operationId = publicationFromSuccess =<< sendOperator config (OperatorInspectPublication operationId)
+
+listPublications :: BrokerConfig -> TaskId -> IO [Value]
+listPublications config tid = do
+  response <- sendOperator config (OperatorListPublications tid)
+  case response of
+    BrokerSuccess (Aeson.Object objectValue) ->
+      case KM.lookup "publications" objectValue of
+        Just (Aeson.Array values) -> pure (foldr (:) [] values)
+        _ -> expectationFailure ("missing publication list: " ++ show response) >> fail "unreachable"
+    BrokerFailure code message -> expectationFailure ("broker error " ++ T.unpack code ++ ": " ++ T.unpack message) >> fail "unreachable"
+    BrokerSuccess _ -> expectationFailure ("unexpected list response: " ++ show response) >> fail "unreachable"
+
+failureCode :: BrokerResponse -> Maybe Text
+failureCode response = case response of
+  BrokerFailure code _ -> Just code
+  BrokerSuccess _ -> Nothing
+
+fieldText :: Value -> Text -> Maybe Text
+fieldText (Aeson.Object objectValue) key = case KM.lookup (Key.fromText key) objectValue of
+  Just (Aeson.String value) -> Just value
+  _ -> Nothing
+fieldText _ _ = Nothing
+
+fieldInteger :: Value -> Text -> Maybe Integer
+fieldInteger (Aeson.Object objectValue) key = case KM.lookup (Key.fromText key) objectValue of
+  Just (Aeson.Number value) -> Just (round value)
+  _ -> Nothing
+fieldInteger _ _ = Nothing
+
+fieldMaybeInteger :: Value -> Text -> Maybe Integer
+fieldMaybeInteger = fieldInteger

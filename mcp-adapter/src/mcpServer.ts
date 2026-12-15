@@ -38,6 +38,14 @@ const resumeTaskSchema = z.object({
     .refine(isValidTaskId, "invalid task_id"),
 });
 
+const requestPublicationSchema = z.object({
+  task_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(isValidTaskId, "invalid task_id"),
+});
+
 function success(value: unknown): CallToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
@@ -97,6 +105,22 @@ export function createMcpServer(api: ApiClient): McpServer {
     async ({ task_id }) => {
       try {
         return success(await api.resumeTask(task_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "request_publication",
+    {
+      title: "Request publication",
+      description: "Request operator approval to publish a succeeded task to GitHub. This does not approve or write to GitHub.",
+      inputSchema: requestPublicationSchema,
+    },
+    async ({ task_id }) => {
+      try {
+        return success(await api.requestPublication(task_id));
       } catch (error) {
         return failure(error);
       }

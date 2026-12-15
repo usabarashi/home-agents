@@ -127,3 +127,13 @@ For an initial local run, use a documented temporary network path if needed and 
 - Which ingress implementation and identity provider does the infrastructure use?
 - Which MCP hostname and authentication flow does the client support?
 - Real Pi first, or an authenticated MCP smoke test with a fake Pi first?
+
+## GitHub App broker (ADR-0033, Proposed)
+
+`services.inner-loop.githubBroker` is default-off. When enabled it creates a dedicated
+broker user/group, state directory, request socket, and operator socket under
+`/run/inner-loop-github-broker`. The App private key is delivered only to the broker
+service via `LoadCredential` or `LoadCredentialEncrypted` from a root-owned source
+outside the Nix store. The API user is added to the broker group for socket access;
+`operatorUser` defaults to `root`. Publication remains disabled until ADR-0033 and
+the real GitHub ruleset/push/PR acceptance tests are accepted.

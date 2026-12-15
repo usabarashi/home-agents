@@ -57,8 +57,12 @@ spec = describe "metadata persistence" $ do
     reader <- SQLite.open path
     columns <- SQLite.query_ reader "SELECT name FROM pragma_table_info('attempts')" :: IO [SQLite.Only T.Text]
     map SQLite.fromOnly columns `shouldContain` ["prompt"]
+    taskColumns <- SQLite.query_ reader "SELECT name FROM pragma_table_info('tasks')" :: IO [SQLite.Only T.Text]
+    map SQLite.fromOnly taskColumns `shouldContain` ["repository_binding_json"]
+    taskColumns <- SQLite.query_ reader "SELECT name FROM pragma_table_info('tasks')" :: IO [SQLite.Only T.Text]
+    map SQLite.fromOnly taskColumns `shouldContain` ["repository_binding_json"]
     versions <- SQLite.query_ reader "SELECT value FROM schema_meta WHERE key = 'schema_version'" :: IO [SQLite.Only T.Text]
-    map SQLite.fromOnly versions `shouldBe` ["2"]
+    map SQLite.fromOnly versions `shouldBe` ["3"]
     migrated <- SQLite.query_ reader "SELECT attempt_id, prompt FROM attempts" :: IO [(T.Text, Maybe T.Text)]
     migrated `shouldBe` [("attempt-old", Nothing)]
     SQLite.close reader

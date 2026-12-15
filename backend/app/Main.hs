@@ -8,7 +8,7 @@ import Data.Maybe (isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnvWithPersistence, shutdownApp)
+import InnerLoop.API (ApiConfig (..), AppEnv, apiApp, newAppEnvWithPersistence, shutdownApp, startGitHubLeaseLoop)
 import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import InnerLoop.Repository (RepositoryPolicy (..))
 import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
@@ -19,6 +19,7 @@ import InnerLoop.Types (TaskState (Queued), attemptId, attemptIdText, attemptSta
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist, makeAbsolute)
 import System.Environment (lookupEnv)
+import Text.Read (readMaybe)
 import System.Exit (ExitCode (ExitSuccess), exitFailure)
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, stderr)
@@ -43,6 +44,7 @@ main = do
   repositories <- either (ioError . userError) pure . parseWriteRepositories =<< lookupEnv "INNER_LOOP_WRITE_REPOSITORIES"
   repositoryClone <- readRepositoryClone
   databasePath <- lookupEnv "INNER_LOOP_DATABASE"
+  githubBrokerSocket <- lookupEnv "INNER_LOOP_GITHUB_REQUEST_SOCKET"
   persistence <- traverse openDatabase databasePath
   store <- case persistence of
     Nothing -> newTVarIO emptyStore
@@ -101,7 +103,9 @@ main = do
           , runnerResumeStart = nspawnStartResume <$> helperSocket
           }
   runner <- newRunnerWithPersistence persistence runnerConfig store
-  env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories))
+  env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) (githubBrokerSocket >>= \value -> if null value then Nothing else Just value))
+  leaseSeconds <- readLeaseSeconds
+  when (isJustBroker githubBrokerSocket && leaseSeconds > 0) $ void (startGitHubLeaseLoop env leaseSeconds)
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 
@@ -142,6 +146,20 @@ warnIfNonLoopback host =
   if isLoopbackHost host
     then pure ()
     else hPutStrLn stderr "warning: INNER_LOOP_HOST is non-loopback; Host allowlisting is not authentication."
+
+readLeaseSeconds :: IO Int
+readLeaseSeconds = do
+  value <- lookupEnv "INNER_LOOP_GITHUB_LEASE_SECONDS"
+  case value of
+    Nothing -> pure 60
+    Just raw -> case readMaybe raw of
+      Just seconds | seconds >= 10 && seconds <= 3600 -> pure seconds
+      _ -> ioError (userError "INNER_LOOP_GITHUB_LEASE_SECONDS must be between 10 and 3600")
+
+isJustBroker :: Maybe String -> Bool
+isJustBroker value = case value of
+  Just text -> not (null text)
+  Nothing -> False
 
 lookupModel :: IO String
 lookupModel = do

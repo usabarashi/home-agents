@@ -51,8 +51,9 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0030](./0030-web-conversation-layout.md) | Web conversation layout | Accepted | (f) |
 | [0031](./0031-web-chat-logs-and-model-override.md) | Web chat logs and model override | Accepted | (f) |
 | [0032](./0032-web-task-urls.md) | Web task URLs | Accepted | (f) |
+| [0033](./0033-github-app-write-broker.md) | GitHub App write broker and publication approval | Proposed | GitHub App integration |
 
-ADR-0027 records the security-first scope review. Accepted entries are the current operating contract within that scope. ADR-0007 and ADR-0008 remain Proposed because infrastructure-owned ingress authentication and egress enforcement cannot be verified in the current environment.
+ADR-0027 records the security-first scope review. Accepted entries are the current operating contract within that scope. ADR-0007 and ADR-0008 remain Proposed because infrastructure-owned ingress authentication and egress enforcement cannot be verified in the current environment. ADR-0033 is Proposed; GitHub App integration and publication are not implemented, and publication remains disabled pending acceptance and real-environment verification.
 
 Add later ADRs when a phase needs them.
 

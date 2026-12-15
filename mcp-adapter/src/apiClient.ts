@@ -37,6 +37,7 @@ export interface ApiClient {
   resumeTask(taskId: string): Promise<ResumeTaskResponse>;
   listSessions(input: ListSessionsInput): Promise<unknown>;
   getSession(sessionId: string): Promise<unknown>;
+  requestPublication(taskId: string): Promise<unknown>;
 }
 
 export class ApiError extends Error {
@@ -136,6 +137,16 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
     },
     getSession(sessionId) {
       return request(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, "inner-loop API request timed out");
+    },
+    async requestPublication(taskId) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
+      return request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/publications`,
+        { method: "POST", body: "{}" },
+        "inner-loop API request timed out; publication request may have succeeded",
+      );
     },
   };
 }

@@ -26,6 +26,8 @@ module InnerLoop.Types
   , LogLevel (..)
   , LogEntry (..)
   , Attempt (..)
+  , TaskRepositoryCapability (..)
+  , TaskRepositoryBinding (..)
   , Task (..)
   , newTask
   , currentAttempt
@@ -316,12 +318,63 @@ data Attempt = Attempt
   }
   deriving stock (Eq, Show)
 
+data TaskRepositoryCapability = TaskRepositoryReadOnly | TaskRepositoryEditable
+  deriving stock (Eq, Show)
+
+data TaskRepositoryBinding = TaskRepositoryBinding
+  { taskBindingRepositoryUrl :: Text
+  , taskBindingRepositoryId :: Integer
+  , taskBindingOwnerId :: Integer
+  , taskBindingOwnerLogin :: Text
+  , taskBindingRepositoryName :: Text
+  , taskBindingInstallationId :: Maybe Integer
+  , taskBindingCapability :: TaskRepositoryCapability
+  , taskBindingDefaultBranch :: Text
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON TaskRepositoryBinding where
+  toJSON binding =
+    object
+      [ "repository_url" .= taskBindingRepositoryUrl binding
+      , "repository_id" .= taskBindingRepositoryId binding
+      , "owner_id" .= taskBindingOwnerId binding
+      , "owner_login" .= taskBindingOwnerLogin binding
+      , "repository_name" .= taskBindingRepositoryName binding
+      , "installation_id" .= taskBindingInstallationId binding
+      , "capability" .= capabilityText (taskBindingCapability binding)
+      , "default_branch" .= taskBindingDefaultBranch binding
+      ]
+
+instance FromJSON TaskRepositoryBinding where
+  parseJSON = withObject "TaskRepositoryBinding" $ \objectValue -> do
+    capability <- objectValue .: "capability"
+    parsedCapability <- case (capability :: Text) of
+      "editable" -> pure TaskRepositoryEditable
+      "read_only" -> pure TaskRepositoryReadOnly
+      _ -> fail "unknown repository capability"
+    TaskRepositoryBinding
+      <$> objectValue .: "repository_url"
+      <*> objectValue .: "repository_id"
+      <*> objectValue .: "owner_id"
+      <*> objectValue .: "owner_login"
+      <*> objectValue .: "repository_name"
+      <*> objectValue .:? "installation_id"
+      <*> pure parsedCapability
+      <*> objectValue .: "default_branch"
+
+capabilityText :: TaskRepositoryCapability -> Text
+capabilityText capability = case capability of
+  TaskRepositoryEditable -> "editable"
+  TaskRepositoryReadOnly -> "read_only"
+
 data Task = Task
   { taskId :: TaskId
   , taskSpec :: TaskSpec
   , taskClient :: ClientLabel
   , taskCreatedAt :: UTCTime
   , taskAttempts :: NonEmpty Attempt
+  , taskRepositoryBinding :: Maybe TaskRepositoryBinding
   }
   deriving stock (Eq, Show)
 
@@ -333,6 +386,7 @@ newTask tid aid client now spec =
     , taskClient = client
     , taskCreatedAt = now
     , taskAttempts = attempt :| []
+    , taskRepositoryBinding = Nothing
     }
   where
     attempt =
@@ -395,6 +449,7 @@ instance ToJSON Task where
       , "client" .= taskClient task
       , "created_at" .= taskCreatedAt task
       , "attempts" .= NE.toList (taskAttempts task)
+      , "repository_binding" .= taskRepositoryBinding task
       ]
 
 instance FromJSON Task where
@@ -409,6 +464,7 @@ instance FromJSON Task where
           <*> objectValue .: "client"
           <*> objectValue .: "created_at"
           <*> pure (first :| rest)
+          <*> (maybe Nothing id <$> objectValue .:? "repository_binding")
 
 data SessionAttempt = SessionAttempt
   { sessionAttemptId :: AttemptId

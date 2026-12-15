@@ -25,15 +25,18 @@ module InnerLoop.API
   , Health (..)
   , ErrorResponse (..)
   , maxRequestBodyBytes
+  , startGitHubLeaseLoop
   , shutdownApp
   ) where
 
-import Control.Concurrent (ThreadId, killThread, myThreadId, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, killThread, myThreadId, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, registerDelay, retry, writeTVar)
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (filterM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value, encode, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecode, encode, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson.Types (Parser, parseEither)
+import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
@@ -50,6 +53,8 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import InnerLoop.Container (ContainerRequest (..), encodeContainerRequest)
+import InnerLoop.GitHub (RepositoryCapability (..), parseRepositoryUrl)
+import InnerLoop.GitHub.Broker (BrokerOperatorRequest, BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
 import InnerLoop.Container.Resume (ClaimPhase)
 import InnerLoop.Persistence
 import InnerLoop.PiSession
@@ -60,7 +65,7 @@ import InnerLoop.Store
 import InnerLoop.Types
 import InnerLoop.Workspace
 import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory, removeDirectoryRecursive)
-import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status404, status409, status413, status500, status501, status503, statusCode, statusMessage)
+import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestMethod, responseLBS, setRequestBodyChunks)
 import Servant
 import System.FilePath ((</>), takeExtension)
@@ -103,6 +108,7 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "files" :> QueryParam "path" Text :> Get '[JSON] WorkspaceListing
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> QueryParam "path" Text :> Get '[JSON] WorkspaceFileResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> ReqBody '[JSON] SaveFileRequest :> Put '[JSON] SaveFileResponse
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "publications" :> ReqBody '[JSON] Value :> Verb 'POST 202 '[JSON] Value
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
     :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
     :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
@@ -325,6 +331,7 @@ data ApiConfig = ApiConfig
   { apiPort :: Int
   , apiAllowedHosts :: [BS.ByteString]
   , apiRepositoryPolicy :: RepositoryPolicy
+  , apiGitHubBrokerSocket :: Maybe FilePath
   }
   deriving stock (Eq, Show)
 
@@ -446,6 +453,7 @@ apiServer env =
     :<|> filesHandler env
     :<|> fileHandler env
     :<|> saveFileHandler env
+    :<|> publicationHandler env
     :<|> logsHandler env
     :<|> sessionsHandler env
     :<|> sessionHandler env
@@ -524,8 +532,33 @@ withTaskRoot env tid action =
                       else pure (Left (status404, "workspace_missing", "task workspace is missing"))
 
 
+revalidateTaskRepository :: AppEnv -> Task -> IO (Either (Status, Text, Text) ())
+revalidateTaskRepository env task =
+  case taskRepositoryBinding task of
+    Nothing -> pure (Right ())
+    Just _ ->
+      case apiGitHubBrokerSocket (envApiConfig env) of
+        Nothing -> pure (Right ())
+        Just socketPath -> do
+          response <- sendBrokerOrFailure socketPath (BrokerRevalidateRepository (taskId task))
+          pure $ case response of
+            Left err -> Left err
+            Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+            Right (BrokerSuccess _) -> Right ()
+
 withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
-withEditableWorkspace env tid action =
+withEditableWorkspace env tid action = do
+  store <- readTVarIO (envStore env)
+  case getTask tid store of
+    Right task -> do
+      revalidated <- revalidateTaskRepository env task
+      case revalidated of
+        Left err -> pure (Left err)
+        Right () -> withEditableWorkspaceUnlocked env tid action
+    Left _ -> withEditableWorkspaceUnlocked env tid action
+
+withEditableWorkspaceUnlocked :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
+withEditableWorkspaceUnlocked env tid action =
   withTaskWorkspaceLock env tid $ do
     store <- readTVarIO (envStore env)
     case getTask tid store of
@@ -543,7 +576,6 @@ withEditableWorkspace env tid action =
                 if live
                   then pure (Left (status409, "task_not_editable", "task still has a live runner"))
                   else withTaskRoot env tid action
-
 
 workspaceFailure :: WorkspaceError -> (Status, Text, Text)
 workspaceFailure err = case err of
@@ -588,26 +620,122 @@ insertTaskIfAccepting env task =
                 void (discardPersistedTask persistence (envStore env) task)
               pure (Just False)
 
+decodeBrokerBinding :: TaskId -> BrokerResponse -> Either (Status, Text, Text) TaskRepositoryBinding
+decodeBrokerBinding tid response = case response of
+  BrokerFailure code message -> Left (brokerFailureStatus code, code, message)
+  BrokerSuccess result -> case parseEither (withObject "binding" parseBindingFields) result of
+    Left _ -> Left (status502, "github_invalid_response", "GitHub broker returned an invalid repository binding")
+    Right binding -> Right binding
+  where
+    parseBindingFields objectValue = do
+      taskIdTextValue <- objectValue .: "task_id" :: Parser Text
+      if taskIdTextValue /= taskIdText tid
+        then fail "binding task id mismatch"
+        else pure ()
+      repositoryUrl <- objectValue .: "repository_url"
+      repositoryId <- objectValue .: "repository_id"
+      ownerId <- objectValue .: "owner_id"
+      ownerLogin <- objectValue .: "owner_login"
+      repositoryNameValue <- objectValue .: "repository_name"
+      installationIdValue <- objectValue .:? "installation_id"
+      capabilityTextValue <- objectValue .: "capability" :: Parser Text
+      capability <- case capabilityTextValue of
+        "editable" -> pure TaskRepositoryEditable
+        "read_only" -> pure TaskRepositoryReadOnly
+        _ -> fail "unknown capability"
+      defaultBranch <- objectValue .: "default_branch"
+      pure
+        TaskRepositoryBinding
+          { taskBindingRepositoryUrl = repositoryUrl
+          , taskBindingRepositoryId = repositoryId
+          , taskBindingOwnerId = ownerId
+          , taskBindingOwnerLogin = ownerLogin
+          , taskBindingRepositoryName = repositoryNameValue
+          , taskBindingInstallationId = installationIdValue
+          , taskBindingCapability = capability
+          , taskBindingDefaultBranch = defaultBranch
+          }
+
+brokerFailureStatus :: Text -> Status
+brokerFailureStatus code = case code of
+  "invalid_repository_url" -> status400
+  "invalid_request" -> status400
+  "repository_not_editable" -> status409
+  "publication_not_found" -> status404
+  "binding_missing" -> status404
+  "workspace_exists" -> status409
+  "github_repository_denied" -> status403
+  "github_policy_error" -> status403
+  "github_app_identity_mismatch" -> status403
+  "github_unavailable" -> status503
+  "github_invalid_response" -> status502
+  "github_jwt_failed" -> status502
+  "github_transport_failed" -> status502
+  "github_checkout_failed" -> status502
+  "github_checkout_unavailable" -> status503
+  _ -> status500
+
+sendBrokerOrFailure :: FilePath -> BrokerRequest -> IO (Either (Status, Text, Text) BrokerResponse)
+sendBrokerOrFailure socketPath request = do
+  result <- sendBrokerRequest socketPath request
+  pure $ case result of
+    Left _ -> Left (status503, "github_broker_unavailable", "GitHub broker is unavailable")
+    Right response -> Right response
+
+prepareGitHubTaskRepository ::
+  AppEnv ->
+  FilePath ->
+  TaskId ->
+  Maybe Text ->
+  IO (Either (Status, Text, Text) (FilePath, Maybe TaskRepositoryBinding))
+prepareGitHubTaskRepository env socketPath tid repositoryValue =
+  case repositoryValue of
+    Nothing -> pure (Right (envWorkspaceRoot env, Nothing))
+    Just rawUrl ->
+      case parseRepositoryUrl rawUrl of
+        Left _ -> pure (Left (status400, "invalid_repository_url", "repository must be a canonical GitHub URL"))
+        Right _ -> do
+          resolved <- sendBrokerOrFailure socketPath (BrokerResolveRepository tid rawUrl)
+          case resolved >>= decodeBrokerBinding tid of
+            Left err -> pure (Left err)
+            Right binding -> do
+              checked <- sendBrokerOrFailure socketPath (BrokerCheckoutRepository tid)
+              case checked of
+                Left err -> pure (Left err)
+                Right (BrokerFailure code message) -> pure (Left (brokerFailureStatus code, code, message))
+                Right (BrokerSuccess _) -> do
+                  let cwd = envWorkspaceRoot env </> T.unpack (taskIdText tid)
+                  exists <- doesDirectoryExist cwd
+                  if exists
+                    then pure (Right (cwd, Just binding))
+                    else pure (Left (status502, "github_checkout_failed", "checked out workspace is missing"))
+
 startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
 startPrepared env request client now tid aid = mask $ \restore -> do
   prepared <- restore $
-    case startRepository request of
+    case apiGitHubBrokerSocket (envApiConfig env) of
+      Just socketPath -> prepareGitHubTaskRepository env socketPath tid (startRepository request)
       Nothing ->
-        prepareRepository
-          (apiRepositoryPolicy (envApiConfig env))
-          (envWorkspaceRoot env)
-          tid
-          Nothing
-      Just _ ->
-        withRepositorySlot env $
-          prepareRepository
-            (apiRepositoryPolicy (envApiConfig env))
-            (envWorkspaceRoot env)
-            tid
-            (startRepository request)
+        let legacyResult result = case result of
+              Left err -> Left (repositoryErrorStatus err, repositoryErrorCode err, repositoryErrorText err)
+              Right cwd -> Right (cwd, Nothing)
+        in case startRepository request of
+          Nothing ->
+            legacyResult <$> prepareRepository
+              (apiRepositoryPolicy (envApiConfig env))
+              (envWorkspaceRoot env)
+              tid
+              Nothing
+          Just _ ->
+            legacyResult <$> withRepositorySlot env
+              (prepareRepository
+                (apiRepositoryPolicy (envApiConfig env))
+                (envWorkspaceRoot env)
+                tid
+                (startRepository request))
   case prepared of
-    Left err -> pure (Left (repositoryErrorStatus err, repositoryErrorCode err, repositoryErrorText err))
-    Right cwd -> do
+    Left err -> pure (Left err)
+    Right (cwd, repositoryBinding) -> do
       owned <- newIORef False
       inserted <- newIORef False
       let cleanup =
@@ -626,15 +754,23 @@ startPrepared env request client now tid aid = mask $ \restore -> do
                 forM_ (envPersistence env) $ \persistence ->
                   void (deletePersistedTask persistence (envStore env) tid)
               _ -> pure ()
+          repositoryField =
+            case repositoryBinding of
+              Just binding -> Just (taskBindingRepositoryUrl binding)
+              Nothing -> startRepository request
           spec =
             TaskSpec
               { taskPrompt = startPrompt request
-              , taskRepository = startRepository request
+              , taskRepository = repositoryField
               , taskModel = startModel request
               , taskResources = startResources request
               , taskSessionFile = Nothing
               }
-          task = newTask tid aid client now spec
+          newTaskValue =
+            (newTask tid aid client now spec)
+              { taskRepositoryBinding = repositoryBinding
+              }
+          task = newTaskValue
           run = do
             insertResult <- insertTaskIfAccepting env task
             case insertResult of
@@ -685,6 +821,12 @@ startHandler env request clientHeader = do
   case startResources request >>= resourcePolicyError of
     Nothing -> pure ()
     Just message -> throwApiError status400 "invalid_request" message
+  case (apiGitHubBrokerSocket (envApiConfig env), startRepository request) of
+    (Just _, Just rawUrl) ->
+      case parseRepositoryUrl rawUrl of
+        Left _ -> throwApiError status400 "invalid_repository_url" "repository must be a canonical GitHub URL"
+        Right _ -> pure ()
+    _ -> pure ()
   when (isJust (startRepository request) && isJust (startResearchRepository request)) $
     throwApiError status400 "invalid_request" "repository and research_repository are mutually exclusive"
   when (isJust (startResearchRepository request)) $
@@ -798,8 +940,15 @@ saveResponse file =
     }
 
 resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePrepared env tid aid client now prompt model =
-  withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
+resumePrepared env tid aid client now prompt model = do
+  store <- readTVarIO (envStore env)
+  case getTask tid store of
+    Right task -> do
+      revalidated <- revalidateTaskRepository env task
+      case revalidated of
+        Left err -> pure (Left err)
+        Right () -> withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
+    Left _ -> withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
 
 resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
 resumePreparedUnlocked env tid aid client now prompt model = do
@@ -1081,21 +1230,33 @@ repositoryErrorCode RepositoryBusy = "repository_busy"
 statusHandler :: AppEnv -> Text -> Handler TaskStatus
 statusHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
-  result <- liftIO $ atomically $ do
-    store <- readTVar (envStore env)
+  result <- liftIO $ do
+    store <- readTVarIO (envStore env)
     case getTask tid store of
-      Left _ -> pure (Left ())
-      Right taskValue ->
-        case logsFor tid store of
-          Left _ -> pure (Left ())
-          Right entries -> pure (Right (taskStatus taskValue (recentLogs entries)))
+      Left _ -> pure (Left (status404, "task_not_found", "task not found"))
+      Right taskValue -> do
+        revalidated <- revalidateTaskRepository env taskValue
+        case revalidated of
+          Left err -> pure (Left err)
+          Right () ->
+            pure $ case logsFor tid store of
+              Left _ -> Left (status500, "internal_error", "internal server error")
+              Right entries -> Right (taskStatus taskValue (recentLogs entries))
   case result of
-    Left () -> throwApiError status404 "task_not_found" "task not found"
+    Left (status, code, message) -> throwApiError status code message
     Right status -> pure status
 
 cancelHandler :: AppEnv -> Text -> Handler (Union CancelResponses)
 cancelHandler env rawTaskId = do
   tid <- parseTaskId rawTaskId
+  taskCheck <- liftIO $ do
+    store <- readTVarIO (envStore env)
+    case getTask tid store of
+      Left _ -> pure (Left (status404, "task_not_found", "task not found"))
+      Right taskValue -> revalidateTaskRepository env taskValue
+  case taskCheck of
+    Left (status, code, message) -> throwApiError status code message
+    Right () -> pure ()
   result <- liftIO $ cancelTask (envRunner env) tid
   case result of
     Left (RunnerTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
@@ -1118,10 +1279,65 @@ cancelHandler env rawTaskId = do
             Cancelled -> pure (inject (I (WithStatus response :: WithStatus 200 CancelTaskResponse)))
             _ -> pure (inject (I (WithStatus response :: WithStatus 202 CancelTaskResponse)))
 
+publicationHandler :: AppEnv -> Text -> Value -> Handler Value
+publicationHandler env rawTaskId body = do
+  tid <- parseTaskId rawTaskId
+  case body of
+    Object objectValue
+      | KM.null objectValue -> pure ()
+    _ -> throwApiError status400 "invalid_request" "publication request body must be an empty object"
+  socketPath <- case apiGitHubBrokerSocket (envApiConfig env) of
+    Nothing -> throwApiError status503 "publication_unavailable" "publication broker is not configured"
+    Just path -> pure path
+  store <- liftIO $ readTVarIO (envStore env)
+  task <- case getTask tid store of
+    Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
+    Right value -> pure value
+  case taskRepositoryBinding task of
+    Just binding
+      | taskBindingCapability binding == TaskRepositoryEditable -> pure ()
+    _ -> throwApiError status409 "repository_not_editable" "task repository is not editable"
+  result <-
+    liftIO $
+      withTaskWorkspaceLock env tid $ do
+        live <- runnerHasLiveTask (envRunner env) tid
+        if live
+          then pure (Left (status409, "task_not_publishable", "task still has a live runner"))
+          else do
+            currentStore <- readTVarIO (envStore env)
+            case getTask tid currentStore of
+              Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+              Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+              Right currentTask
+                | attemptState (currentAttempt currentTask) /= Succeeded ->
+                    pure (Left (status409, "task_not_publishable", "only a succeeded task can be published"))
+                | otherwise -> do
+                    revalidated <- revalidateTaskRepository env currentTask
+                    case revalidated of
+                      Left err -> pure (Left err)
+                      Right () -> do
+                        response <- sendBrokerOrFailure socketPath (BrokerRequestPublication tid (attemptId (currentAttempt currentTask)))
+                        pure $ case response of
+                          Left err -> Left err
+                          Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+                          Right (BrokerSuccess value) -> Right value
+  case result of
+    Left (status, code, message) -> throwApiError status code message
+    Right value -> pure value
+
 logsHandler :: AppEnv -> Text -> Maybe Text -> Maybe Int -> Handler LogsResponse
 logsHandler env rawTaskId sinceText limit = do
   tid <- parseTaskId rawTaskId
   since <- parseLogCursor sinceText
+  taskCheck <- liftIO $ do
+    store <- readTVarIO (envStore env)
+    case getTask tid store of
+      Left _ -> pure (Left (status404, "task_not_found", "task not found"))
+      Right taskValue -> revalidateTaskRepository env taskValue
+  case taskCheck of
+    Left (status, code, message) -> throwApiError status code message
+    Right () -> pure ()
   when (maybe False (\value -> value <= 0 || value > maxLogLimit) limit) $
     throwApiError status400 "invalid_request" "invalid log limit"
   entries <- liftIO $ atomically $ logsFor tid <$> readTVar (envStore env)
@@ -1169,16 +1385,27 @@ sessionsHandler env limit cursor = do
   case result of
     Left (StoreTaskNotFound _) -> throwApiError status400 "invalid_cursor" "session cursor not found"
     Left _ -> throwApiError status500 "internal_error" "internal server error"
-    Right (tasks, nextCursor) ->
+    Right (tasks, nextCursor) -> do
+      authorized <- liftIO $ filterM (\taskValue -> do
+        revalidated <- revalidateTaskRepository env taskValue
+        pure (either (const False) (const True) revalidated)) tasks
       pure
         SessionsResponse
-          { sessionItems = map taskSessionSummary tasks
+          { sessionItems = map taskSessionSummary authorized
           , sessionsNextCursor = fmap taskIdText nextCursor
           }
 
 sessionHandler :: AppEnv -> Text -> Handler SessionDetail
 sessionHandler env rawSessionId = do
   tid <- parseSessionId rawSessionId
+  taskCheck <- liftIO $ do
+    store <- readTVarIO (envStore env)
+    case getTask tid store of
+      Left _ -> pure (Left (status404, "session_not_found", "session not found"))
+      Right taskValue -> revalidateTaskRepository env taskValue
+  case taskCheck of
+    Left (status, code, message) -> throwApiError status code message
+    Right () -> pure ()
   result <- liftIO $ atomically $ do
     store <- readTVar (envStore env)
     pure $ do
@@ -1263,6 +1490,27 @@ validModel model =
 lastMay :: [a] -> Maybe a
 lastMay [] = Nothing
 lastMay values = Just (last values)
+
+startGitHubLeaseLoop :: AppEnv -> Int -> IO ThreadId
+startGitHubLeaseLoop env seconds =
+  forkIO $ loop
+  where
+    interval = max 1 seconds * 1000000
+    loop = do
+      threadDelay interval
+      accepting <- readTVarIO (envAccepting env)
+      if not accepting
+        then pure ()
+        else do
+          store <- readTVarIO (envStore env)
+          let activeTasks = filter (\taskValue -> not (isTerminal (attemptState (currentAttempt taskValue))) && taskRepositoryBinding taskValue /= Nothing) (getTasks store)
+          mapM_ (checkTask) activeTasks
+          loop
+    checkTask taskValue = do
+      revalidated <- revalidateTaskRepository env taskValue
+      case revalidated of
+        Left _ -> void (cancelTask (envRunner env) (taskId taskValue))
+        Right () -> pure ()
 
 shutdownApp :: AppEnv -> IO ()
 shutdownApp env = do

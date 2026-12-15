@@ -1,0 +1,444 @@
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE ForeignFunctionInterface #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+module InnerLoop.GitHub.Snapshot
+  ( BaseFile (..)
+  , SnapshotFile (..)
+  , SnapshotChange (..)
+  , Snapshot (..)
+  , SnapshotError (..)
+  , snapshotErrorText
+  , maxSnapshotFileBytes
+  , maxSnapshotFiles
+  , maxSnapshotTotalBytes
+  , collectSnapshot
+  , materializeSnapshot
+  , collectBaseFiles
+  , loadMaterializedSnapshot
+  ) where
+
+import Control.Exception (IOException, bracket, mask, try, catch)
+import Control.Monad (forM, unless, when)
+import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson.Types (parseEither)
+import Data.Bits ((.&.))
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
+import qualified Data.Text as T
+import Data.Text (Text)
+import qualified Data.Aeson.KeyMap as KM
+import qualified Data.Text.Encoding as TE
+import Data.List (sortOn)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Foreign.C.Error (Errno (..), eLOOP, eNOENT, eNOTDIR, throwErrnoIfMinus1_)
+import Foreign.C.String (CString)
+import Foreign.C.Types (CChar, CInt (..), CSize (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.Storable (peek)
+import GHC.IO.Exception (ioe_errno)
+import InnerLoop.GitHub.Sha256 (sha256Hex)
+import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, doesPathExist, removePathForcibly, renameDirectory)
+import System.FilePath (isAbsolute, splitDirectories, (</>))
+import System.IO (IOMode (ReadMode), withBinaryFile)
+import System.IO.Error (isEOFError)
+import System.Posix.Files (FileStatus, fileMode, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount, setFileMode)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, dup, openFd, openFdAt)
+import qualified System.Posix.IO.ByteString as PIO
+import System.Posix.Process (getProcessID)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import System.Posix.Types (Fd)
+
+foreign import ccall unsafe "inner_loop_list_dir"
+  c_list_dir :: CInt -> Ptr CSize -> CSize -> Ptr CInt -> IO (Ptr CChar)
+
+foreign import ccall unsafe "inner_loop_free"
+  c_list_dir_free :: Ptr CChar -> IO ()
+
+maxSnapshotFileBytes, maxSnapshotFiles, maxSnapshotTotalBytes, maxSnapshotPathBytes, maxSnapshotPathComponents :: Int
+maxSnapshotFileBytes = 1024 * 1024
+maxSnapshotFiles = 5000
+maxSnapshotTotalBytes = 16 * 1024 * 1024
+maxSnapshotPathBytes = 4096
+maxSnapshotPathComponents = 64
+
+data BaseFile = BaseFile
+  { baseExecutable :: Bool
+  , baseDigest :: Text
+  }
+  deriving stock (Eq, Show)
+
+data SnapshotFile = SnapshotFile
+  { snapshotPath :: Text
+  , snapshotExecutable :: Bool
+  , snapshotDigest :: Text
+  , snapshotContent :: BS.ByteString
+  }
+  deriving stock (Eq, Show)
+
+data SnapshotChange = SnapshotAdded Text | SnapshotModified Text | SnapshotDeleted Text
+  deriving stock (Eq, Show)
+
+data Snapshot = Snapshot
+  { snapshotFiles :: [SnapshotFile]
+  , snapshotDeletions :: [Text]
+  , snapshotChanges :: [SnapshotChange]
+  , snapshotDigestValue :: Text
+  }
+  deriving stock (Eq, Show)
+
+data SnapshotError
+  = SnapshotUnsafePath Text
+  | SnapshotUnsupportedEntry Text
+  | SnapshotTooManyFiles
+  | SnapshotFileTooLarge Text
+  | SnapshotTotalTooLarge
+  | SnapshotWorkflowChange Text
+  | SnapshotForbiddenFile Text
+  | SnapshotMissingIncludedFile Text
+  | SnapshotUnreadable Text
+  | SnapshotStorageFailed Text
+  deriving stock (Eq, Show)
+
+snapshotErrorText :: SnapshotError -> Text
+snapshotErrorText err = case err of
+  SnapshotUnsafePath path -> "unsafe snapshot path: " <> path
+  SnapshotUnsupportedEntry path -> "unsupported workspace entry: " <> path
+  SnapshotTooManyFiles -> "too many workspace files"
+  SnapshotFileTooLarge path -> "workspace file too large: " <> path
+  SnapshotTotalTooLarge -> "workspace snapshot is too large"
+  SnapshotWorkflowChange path -> "workflow changes are not allowed: " <> path
+  SnapshotForbiddenFile path -> "forbidden publication file: " <> path
+  SnapshotMissingIncludedFile path -> "included file is missing: " <> path
+  SnapshotUnreadable path -> "cannot read workspace file: " <> path
+  SnapshotStorageFailed message -> "cannot store snapshot: " <> message
+
+data Collected = Collected
+  { collectedFiles :: Map Text (Bool, Text, BS.ByteString)
+  }
+
+collectSnapshot :: FilePath -> Map Text BaseFile -> Set Text -> IO (Either SnapshotError Snapshot)
+collectSnapshot workspaceRoot baseFiles inclusionManifest =
+  withRoot workspaceRoot $ \rootFd -> do
+    collected <- collectDirectory rootFd [] 0
+    case collected of
+      Left err -> pure (Left err)
+      Right files -> pure (buildSnapshot baseFiles inclusionManifest files)
+
+collectDirectory :: Fd -> [Text] -> Int -> IO (Either SnapshotError (Map Text (Bool, Text, BS.ByteString)))
+collectDirectory directoryFd parentComponents totalSize = do
+  listed <- listDirectoryNames directoryFd
+  case listed of
+    Left err -> pure (Left err)
+    Right names -> go names Map.empty totalSize
+  where
+    go [] files size
+      | size > maxSnapshotTotalBytes = pure (Left SnapshotTotalTooLarge)
+      | otherwise = pure (Right files)
+    go (name : rest) files size
+      | Map.size files >= maxSnapshotFiles = pure (Left SnapshotTooManyFiles)
+      | otherwise =
+          case validateComponent name of
+            Left err -> pure (Left err)
+            Right () ->
+              let relative = parentComponents <> [name]
+               in if T.toLower name == ".git"
+                    then
+                      if null parentComponents
+                        then go rest files size
+                        else pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
+                    else do
+                      opened <- try (openFdAt (Just directoryFd) (T.unpack name) ReadOnly defaultFileFlags {nofollow = True, nonBlock = True}) :: IO (Either IOException Fd)
+                      case opened of
+                        Left _ -> pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
+                        Right entryFd -> bracket (pure entryFd) closeFd $ \fd -> do
+                          statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+                          case statusResult of
+                            Left _ -> pure (Left (SnapshotUnreadable (T.intercalate "/" relative)))
+                            Right status
+                              | isDirectory status ->
+                                  if T.toLower name == ".git"
+                                    then pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
+                                    else do
+                                      nested <- collectDirectory fd relative size
+                                      case nested of
+                                        Left err -> pure (Left err)
+                                        Right nestedFiles -> go rest (Map.union nestedFiles files) (sum (map (\(_, _, bytes) -> BS.length bytes) (Map.elems nestedFiles)))
+                              | isRegularFile status && linkCount status == 1 -> do
+                                  let pathText = T.intercalate "/" relative
+                                  if BS.length (TE.encodeUtf8 pathText) > 4096
+                                    then pure (Left (SnapshotUnsafePath pathText))
+                                    else do
+                                      bytesResult <- readBoundedFd fd (maxSnapshotFileBytes + 1)
+                                      case bytesResult of
+                                        Left _ -> pure (Left (SnapshotUnreadable pathText))
+                                        Right bytes
+                                          | BS.length bytes > maxSnapshotFileBytes -> pure (Left (SnapshotFileTooLarge pathText))
+                                          | otherwise -> do
+                                              let executable = fileMode status .&. 0o111 /= 0
+                                                  digest = T.pack (sha256Hex bytes)
+                                                  nextFiles = Map.insert pathText (executable, digest, bytes) files
+                                              if BS.length bytes + size > maxSnapshotTotalBytes
+                                                then pure (Left SnapshotTotalTooLarge)
+                                                else go rest nextFiles (size + BS.length bytes)
+                              | otherwise -> pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
+
+buildSnapshot :: Map Text BaseFile -> Set Text -> Map Text (Bool, Text, BS.ByteString) -> Either SnapshotError Snapshot
+buildSnapshot baseFiles inclusionManifest workspaceFiles = do
+  mapM_ validateIncluded (Set.toList inclusionManifest)
+  let deleted = Map.keys (Map.difference baseFiles workspaceFiles)
+      newCandidates = Map.filterWithKey (\path _ -> not (Map.member path baseFiles)) workspaceFiles
+      includedNew = Map.filterWithKey (\path _ -> Set.member path inclusionManifest) newCandidates
+      changedBase =
+        [ path
+        | (path, original) <- Map.toList baseFiles
+        , Just (executable, digest, _) <- [Map.lookup path workspaceFiles]
+        , executable /= baseExecutable original || digest /= baseDigest original
+        ]
+  mapM_ validateWorkflowDeletion deleted
+  mapM_ validateWorkflowPath (Map.keys newCandidates)
+  mapM_ validateWorkflowChange changedBase
+  let additions = Map.keys includedNew
+      modified = changedBase
+      allFiles =
+        Map.union
+          (Map.filterWithKey (\path _ -> Map.member path baseFiles) workspaceFiles)
+          includedNew
+      manifestLines =
+        sortOn id
+          [ "file\t" <> path <> "\t" <> (if executable then "100755" else "100644") <> "\t" <> digest
+          | (path, (executable, digest, _)) <- Map.toList allFiles
+          ]
+          ++ sortOn id ["delete\t" <> path | path <- deleted]
+      digestText = T.pack (sha256Hex (TE.encodeUtf8 (T.unlines manifestLines)))
+  pure
+    Snapshot
+      { snapshotFiles =
+          [ SnapshotFile path executable digest bytes
+          | (path, (executable, digest, bytes)) <- Map.toList allFiles
+          ]
+      , snapshotDeletions = deleted
+      , snapshotChanges = map SnapshotAdded additions ++ map SnapshotModified modified ++ map SnapshotDeleted deleted
+      , snapshotDigestValue = digestText
+      }
+  where
+    validateIncluded path =
+      case Map.lookup path workspaceFiles of
+        Nothing -> Left (SnapshotMissingIncludedFile path)
+        Just _ -> validateForbidden path >> validateWorkflowPath path
+    validateWorkflowPath path =
+      if isWorkflowPath path then Left (SnapshotWorkflowChange path) else Right ()
+    validateWorkflowChange path =
+      if isWorkflowPath path then Left (SnapshotWorkflowChange path) else Right ()
+    validateWorkflowDeletion path =
+      if isWorkflowPath path then Left (SnapshotWorkflowChange path) else Right ()
+    validateForbidden path
+      | forbiddenPath path = Left (SnapshotForbiddenFile path)
+      | otherwise = Right ()
+    isWorkflowPath path = ".github/workflows/" `T.isPrefixOf` T.toLower path
+    forbiddenPath path =
+      let base = T.toLower (last (T.splitOn "/" path))
+       in base == ".env"
+            || ".env." `T.isPrefixOf` base
+            || ".pem" `T.isSuffixOf` base
+            || ".key" `T.isSuffixOf` base
+            || "id_rsa" `T.isPrefixOf` base
+
+collectBaseFiles :: FilePath -> IO (Either SnapshotError (Map Text BaseFile))
+collectBaseFiles workspaceRoot =
+  withRoot workspaceRoot $ \rootFd -> do
+    collected <- collectDirectory rootFd [] 0
+    pure $ case collected of
+      Left err -> Left err
+      Right files ->
+        Right
+          ( Map.map
+              (\(executable, digest, _) -> BaseFile executable digest)
+              files
+          )
+
+materializeSnapshot :: FilePath -> Snapshot -> IO (Either SnapshotError FilePath)
+materializeSnapshot snapshotRoot snapshot = do
+  createResult <- try (createDirectoryIfMissing True snapshotRoot) :: IO (Either IOException ())
+  case createResult of
+    Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+    Right () -> do
+      permissions <- try (setFileMode snapshotRoot 0o700) :: IO (Either IOException ())
+      case permissions of
+        Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+        Right () -> do
+          pid <- getProcessID
+          now <- getPOSIXTime
+          let digest = snapshotDigestValue snapshot
+              target = snapshotRoot </> T.unpack digest
+              temp = snapshotRoot </> (".tmp-" <> T.unpack digest <> "-" <> show pid <> "-" <> show (floor (now * 1000000) :: Integer))
+          exists <- doesPathExist target
+          if exists
+            then pure (Right target)
+            else do
+              created <- try (createDirectory temp) :: IO (Either IOException ())
+              case created of
+                Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+                Right () -> do
+                  written <- (writeSnapshot temp snapshot >>= pure) `catch` (\(err :: IOException) -> pure (Left (SnapshotStorageFailed (T.pack (show err)))))
+                  case written of
+                    Left err -> do
+                      _ <- try (removePathForcibly temp) :: IO (Either IOException ())
+                      pure (Left err)
+                    Right () -> do
+                      renamed <- try (renameDirectory temp target) :: IO (Either IOException ())
+                      case renamed of
+                        Right () -> pure (Right target)
+                        Left err -> do
+                          targetNow <- doesPathExist target
+                          _ <- try (removePathForcibly temp) :: IO (Either IOException ())
+                          if targetNow then pure (Right target) else pure (Left (SnapshotStorageFailed (T.pack (show err))))
+
+writeSnapshot :: FilePath -> Snapshot -> IO (Either SnapshotError ())
+writeSnapshot directory snapshot = do
+  let filesDirectory = directory </> "files"
+      manifestPath = directory </> "manifest.json"
+  createDirectoryIfMissing True filesDirectory
+  _ <- try (setFileMode filesDirectory 0o700) :: IO (Either IOException ())
+  mapM_ (writeSnapshotFile filesDirectory) (snapshotFiles snapshot)
+  let manifest =
+        object
+          [ "snapshot_digest" .= snapshotDigestValue snapshot
+          , "files"
+              .= [ object
+                     [ "path" .= snapshotPath file
+                     , "digest" .= snapshotDigest file
+                     , "executable" .= snapshotExecutable file
+                     , "size" .= BS.length (snapshotContent file)
+                     ]
+                 | file <- snapshotFiles snapshot
+                 ]
+          , "deletions" .= snapshotDeletions snapshot
+          ]
+  BL.writeFile manifestPath (encode manifest)
+  _ <- try (setFileMode manifestPath 0o400) :: IO (Either IOException ())
+  pure (Right ())
+  where
+    writeSnapshotFile root file = do
+      let parts = T.splitOn "/" (snapshotPath file)
+      case mapM_ validateComponent parts of
+        Left err -> ioError (userError (T.unpack (snapshotErrorText err)))
+        Right () -> do
+          let components = parts
+              parentParts = init components
+              name = last components
+              parentPath = root </> joinParts (map T.unpack parentParts)
+              targetPath = parentPath </> T.unpack name
+          createDirectoryIfMissing True parentPath
+          BS.writeFile targetPath (snapshotContent file)
+          setFileMode targetPath (if snapshotExecutable file then 0o500 else 0o400)
+    joinParts [] = ""
+    joinParts parts = foldr1 (</>) parts
+
+loadMaterializedSnapshot :: FilePath -> Text -> IO (Either SnapshotError Snapshot)
+loadMaterializedSnapshot snapshotRoot digest
+  | not (T.isPrefixOf "snapshot-root" (T.pack (show snapshotRoot))) && T.any (\c -> c == '/' || c == '.' || c == '\NUL') digest = pure (Left (SnapshotUnsafePath digest))
+  | T.length digest /= 64 || not (T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) digest) = pure (Left (SnapshotUnsafePath digest))
+  | otherwise = do
+      let base = snapshotRoot </> T.unpack digest
+          manifestPath = base </> "manifest.json"
+      exists <- doesFileExist manifestPath
+      if not exists
+        then pure (Left (SnapshotStorageFailed "snapshot manifest missing"))
+        else do
+          raw <- try (BS.readFile manifestPath) :: IO (Either IOException BS.ByteString)
+          case raw of
+            Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+            Right bytes -> case eitherDecodeStrict' bytes of
+              Left _ -> pure (Left (SnapshotStorageFailed "snapshot manifest invalid"))
+              Right (Object objectValue) -> do
+                case (objectValue KM.!? "snapshot_digest", objectValue KM.!? "files", objectValue KM.!? "deletions") of
+                  (Just (String manifestDigest), Just (Array fileValues), Just (Array deletionValues)) -> do
+                    if manifestDigest /= digest
+                      then pure (Left (SnapshotStorageFailed "snapshot digest mismatch"))
+                      else do
+                        let deletionTexts = [value | String value <- foldr (:) [] deletionValues]
+                        decoded <- forM (foldr (:) [] fileValues) (decodeMaterializedFile base)
+                        pure $ case sequence decoded of
+                          Left err -> Left err
+                          Right files -> Right (Snapshot files deletionTexts [] digest)
+                  _ -> pure (Left (SnapshotStorageFailed "snapshot manifest fields missing"))
+              Right _ -> pure (Left (SnapshotStorageFailed "snapshot manifest invalid"))
+  where
+    decodeMaterializedFile base value =
+      case parseEitherValue value of
+        Left err -> pure (Left err)
+        Right (pathText, fileDigest, executable, expectedSize) ->
+          case mapM_ validateComponent (T.splitOn "/" pathText) of
+            Left err -> pure (Left err)
+            Right () -> do
+              let filePath = base </> "files" </> T.unpack pathText
+              bytesResult <- try (BS.readFile filePath) :: IO (Either IOException BS.ByteString)
+              pure $ case bytesResult of
+                Left err -> Left (SnapshotUnreadable (T.pack (show err)))
+                Right bytes
+                  | BS.length bytes /= expectedSize -> Left (SnapshotStorageFailed "snapshot file size mismatch")
+                  | T.pack (sha256Hex bytes) /= fileDigest -> Left (SnapshotStorageFailed "snapshot file digest mismatch")
+                  | otherwise -> Right (SnapshotFile pathText executable fileDigest bytes)
+    parseEitherValue value =
+      case parseEither (withObject "snapshot_file" $ \objectValue -> do
+        pathText <- objectValue .: "path"
+        fileDigest <- objectValue .: "digest"
+        executable <- objectValue .: "executable"
+        expectedSize <- objectValue .: "size"
+        pure (pathText, fileDigest, executable, expectedSize)) value of
+        Left _ -> Left (SnapshotStorageFailed "snapshot file entry invalid")
+        Right parsed -> Right parsed
+
+validateComponent :: Text -> Either SnapshotError ()
+validateComponent component
+  | T.null component || component == "." || component == ".." || T.any (== '\NUL') component = Left (SnapshotUnsafePath component)
+  | BS.length (TE.encodeUtf8 component) > 255 = Left (SnapshotUnsafePath component)
+  | otherwise = Right ()
+
+listDirectoryNames :: Fd -> IO (Either SnapshotError [Text])
+listDirectoryNames fd = mask $ \restore -> do
+  copied <- try (dup fd) :: IO (Either IOException Fd)
+  case copied of
+    Left _ -> pure (Left (SnapshotUnreadable "directory"))
+    Right copiedFd -> do
+      names <- alloca $ \lengthPtr ->
+        alloca $ \overflowPtr -> do
+          pointer <- c_list_dir (fromIntegral copiedFd) lengthPtr (fromIntegral (maxSnapshotFiles + 1)) overflowPtr
+          if pointer == nullPtr
+            then pure (Left (SnapshotUnreadable "directory"))
+            else bracket (pure pointer) c_list_dir_free $ \ptr -> restore $ do
+              lengthValue <- peek lengthPtr
+              overflowed <- peek overflowPtr
+              bytes <- BS.packCStringLen (ptr, fromIntegral lengthValue)
+              if overflowed /= 0
+                then pure (Left SnapshotTooManyFiles)
+                else pure (Right [name | raw <- filter (not . BS.null) (BS.split 0 bytes), Right name <- [TE.decodeUtf8' raw]])
+      pure names
+
+readBoundedFd :: Fd -> Int -> IO (Either IOException BS.ByteString)
+readBoundedFd fd limit = go 0 []
+  where
+    go total chunks
+      | total >= limit = pure (Right (BS.concat (reverse chunks)))
+      | otherwise = do
+          chunkResult <- try (PIO.fdRead fd (fromIntegral (limit - total))) :: IO (Either IOException BS.ByteString)
+          case chunkResult of
+            Left err
+              | isEOFError err -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> pure (Left err)
+            Right chunk
+              | BS.null chunk -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> go (total + BS.length chunk) (chunk : chunks)
+
+withRoot :: FilePath -> (Fd -> IO (Either SnapshotError a)) -> IO (Either SnapshotError a)
+withRoot root action =
+  mask $ \restore -> do
+    opened <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
+    case opened of
+      Left _ -> pure (Left (SnapshotUnreadable "workspace root"))
+      Right fd -> bracket (pure fd) closeFd (restore . action)

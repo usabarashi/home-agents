@@ -2,7 +2,7 @@
 
 A thin Node.js 22 + TypeScript adapter in front of the HTTP API.
 
-The MCP adapter is a thin Node.js 22 + TypeScript layer under `mcp-adapter/`. It exposes `start_task`, `get_status`, `resume_task`, `list_sessions`, and `get_session` over Streamable HTTP.
+The MCP adapter is a thin Node.js 22 + TypeScript layer under `mcp-adapter/`. It exposes `start_task`, `get_status`, `resume_task`, `request_publication`, `list_sessions`, and `get_session` over Streamable HTTP. `request_publication` only creates a pending operator-approval request; it never approves or writes to GitHub. With the GitHub broker path, `start_task.repository` is an optional canonical GitHub URL.
 
 ```sh
 cd mcp-adapter
