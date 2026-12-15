@@ -41,6 +41,15 @@ function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     async getPublicationStatus(taskId, operationId) {
       return { task_id: taskId, operation_id: operationId, state: "snapshot_ready" };
     },
+    async getPullRequestCi(taskId) {
+      return { task_id: taskId, head_sha: "b".repeat(40), complete: true, state: "success" };
+    },
+    async requestPullRequestMerge(taskId, mergeMethod) {
+      return { operation_id: `merge-${taskId}-1`, state: "awaiting_approval", merge_method: mergeMethod ?? "merge" };
+    },
+    async getPullRequestMergeStatus(taskId, operationId) {
+      return { task_id: taskId, operation_id: operationId, state: "awaiting_approval" };
+    },
     ...overrides,
   };
 }
@@ -64,8 +73,25 @@ test("exposes the task and session tools", async () => {
     const result = await client.listTools();
     assert.deepEqual(
       result.tools.map((tool) => tool.name).sort(),
-      ["get_publication_status", "get_session", "get_status", "list_sessions", "request_publication", "resume_task", "start_task"],
+      ["get_publication_status", "get_pull_request_ci", "get_pull_request_merge_status", "get_session", "get_status", "list_sessions", "request_publication", "request_pull_request_merge", "resume_task", "start_task"],
     );
+  });
+});
+
+test("gets pull request CI evidence for a task", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const result = await client.callTool({
+      name: "get_pull_request_ci",
+      arguments: { task_id: "task-1" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(content[0].text), {
+      task_id: "task-1",
+      head_sha: "b".repeat(40),
+      complete: true,
+      state: "success",
+    });
   });
 });
 

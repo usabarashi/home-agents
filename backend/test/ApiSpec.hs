@@ -34,7 +34,7 @@ import InnerLoop.Runner
 import InnerLoop.StateMachine (TaskEvent (..))
 import InnerLoop.Store (appendLogMessage, applyTaskEvent, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
 import InnerLoop.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status403, status413, status500, status501, status503, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status403, status413, status500, status501, status502, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
@@ -122,6 +122,7 @@ spec = describe "HTTP API" $ do
             , taskBindingInstallationId = Just 70
             , taskBindingCapability = TaskRepositoryEditable
             , taskBindingDefaultBranch = "main"
+            , taskBindingPullRequest = Nothing
             }
         spec = TaskSpec "legacy" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing
         task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec) {taskRepositoryBinding = Just binding}
@@ -153,6 +154,160 @@ spec = describe "HTTP API" $ do
     tasks <- getTasks <$> readTVarIO (envStore env)
     tasks `shouldBe` []
     doesFileExist (gatewayDirectoryFor env </> "git-args.log") `shouldReturn` False
+
+  it "starts a read-only task bound to an existing pull request through the gateway" $ withGatewayApi $ \env -> do
+    let gatewayDirectory = gatewayDirectoryFor env
+        headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :: Text
+        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :: Text
+    writeFile (gatewayDirectory </> "pull-response.status") "200"
+    writeFile
+      (gatewayDirectory </> "pull-response.body")
+      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"open\",\"merged\":false,\"draft\":true,"
+          <> "\"base_ref\":\"main\",\"base_sha\":\"" <> T.unpack baseSha <> "\",\"head_repository_id\":9001,"
+          <> "\"head_ref\":\"renovate/scala-deps\",\"head_sha\":\"" <> T.unpack headSha <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
+      )
+    writeFile (gatewayDirectory </> "git-revparse-sha") (T.unpack headSha <> "\n")
+    response <-
+      startTask env
+        ( object
+            [ "prompt" .= ("review pull request" :: Text)
+            , "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)
+            , "pull_request" .= (7 :: Integer)
+            ]
+        )
+    simpleStatus response `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+    statusValue <- getTaskStatus env tid
+    case statusValue of
+      Object objectValue -> case KM.lookup "repository_binding" objectValue of
+        Nothing -> expectationFailure "missing repository binding"
+        Just bindingValue -> do
+          case fromJSON bindingValue of
+            Error err -> expectationFailure err
+            Success binding -> do
+              taskBindingCapability binding `shouldBe` TaskRepositoryReadOnly
+              taskBindingInstallationId binding `shouldBe` Nothing
+              fmap taskPullRequestNumber (taskBindingPullRequest binding) `shouldBe` Just 7
+              fmap taskPullRequestHeadSha (taskBindingPullRequest binding) `shouldBe` Just headSha
+              fmap taskPullRequestBaseSha (taskBindingPullRequest binding) `shouldBe` Just baseSha
+      _ -> expectationFailure "invalid task status"
+    calls <- lines <$> readFile (gatewayDirectory </> "git-calls.log")
+    any (isInfixOf " init --quiet ") calls `shouldBe` True
+    any (isInfixOf " fetch --quiet --depth=1 --no-tags -- https://127.0.0.1:18443/git/ExampleOrg/Project.git refs/pull/7/head") calls `shouldBe` True
+    any (isInfixOf (" checkout --quiet --detach " <> T.unpack headSha)) calls `shouldBe` True
+    editResponse <- putPath env ("/v1/tasks/" <> taskIdText tid <> "/file") (object ["path" .= ("README" :: Text), "content" .= ("changed" :: Text), "expected_content" .= ("ok\n" :: Text)])
+    simpleStatus editResponse `shouldBe` conflict409
+
+  it "validates pull_request task input and fails closed on pull request mismatch" $ withGatewayApi $ \env -> do
+    let gatewayDirectory = gatewayDirectoryFor env
+    missingRepository <- startTask env (object ["prompt" .= ("hello" :: Text), "pull_request" .= (7 :: Integer)])
+    simpleStatus missingRepository `shouldBe` badRequest400
+    invalidNumber <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (0 :: Integer)])
+    simpleStatus invalidNumber `shouldBe` badRequest400
+    writeFile (gatewayDirectory </> "pull-response.status") "409"
+    writeFile (gatewayDirectory </> "pull-response.body") "{\"error\":{\"code\":\"pull_request_changed\"}}"
+    changed <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (7 :: Integer)])
+    simpleStatus changed `shouldBe` conflict409
+    changedBody <- decodeBody changed
+    errorCode changedBody `shouldBe` "pull_request_changed"
+    writeFile (gatewayDirectory </> "pull-response.status") "200"
+    writeFile
+      (gatewayDirectory </> "pull-response.body")
+      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"open\",\"merged\":false,\"draft\":false,\"base_ref\":\"main\",\"base_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+          <> "\"head_repository_id\":9999,\"head_ref\":\"fork\",\"head_sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
+      )
+    mismatch <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (7 :: Integer)])
+    simpleStatus mismatch `shouldBe` status502
+    mismatchBody <- decodeBody mismatch
+    errorCode mismatchBody `shouldBe` "github_invalid_response"
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    tasks `shouldBe` []
+
+  it "rejects pull_request tasks when no gateway is configured" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (7 :: Integer)])
+    simpleStatus response `shouldBe` conflict409
+    body <- decodeBody response
+    errorCode body `shouldBe` "pull_request_unavailable"
+
+  it "returns gateway CI evidence for a pull request task and rejects non-PR tasks" $ withGatewayApi $ \env -> do
+    let gatewayDirectory = gatewayDirectoryFor env
+        headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :: Text
+        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :: Text
+    writeFile (gatewayDirectory </> "pull-response.status") "200"
+    writeFile
+      (gatewayDirectory </> "pull-response.body")
+      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"open\",\"merged\":false,\"draft\":true,"
+          <> "\"base_ref\":\"main\",\"base_sha\":\"" <> T.unpack baseSha <> "\",\"head_repository_id\":9001,"
+          <> "\"head_ref\":\"renovate/scala-deps\",\"head_sha\":\"" <> T.unpack headSha <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
+      )
+    writeFile (gatewayDirectory </> "git-revparse-sha") (T.unpack headSha <> "\n")
+    started <- startTask env (object ["prompt" .= ("review" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (7 :: Integer)])
+    simpleStatus started `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody started
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    writeFile (gatewayDirectory </> "ci-response.status") "200"
+    writeFile
+      (gatewayDirectory </> "ci-response.body")
+      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"head_sha\":\"" <> T.unpack headSha <> "\",\"complete\":true,\"state\":\"success\",\"reason\":null,"
+          <> "\"check_runs\":[{\"id\":11,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_sha\":\"" <> T.unpack headSha <> "\",\"app_id\":15368,\"app_slug\":\"github-actions\"}],\"statuses\":[]}"
+      )
+    response <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/pull-request-ci")
+    simpleStatus response `shouldBe` ok200
+    body <- decodeBody response
+    case fromJSON body of
+      Error err -> expectationFailure err
+      Success evidence -> do
+        ciState evidence `shouldBe` "success"
+        ciHeadSha evidence `shouldBe` headSha
+        length (ciCheckRuns evidence) `shouldBe` 1
+    requestLog <- readFile (gatewayDirectory </> "curl-stdin.log")
+    requestLog `shouldContain` "\"head_sha\""
+    writeFile (gatewayDirectory </> "ci-response.status") "409"
+    writeFile (gatewayDirectory </> "ci-response.body") "{\"error\":{\"code\":\"pull_request_changed\"}}"
+    changed <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/pull-request-ci")
+    simpleStatus changed `shouldBe` conflict409
+    changedBody <- decodeBody changed
+    errorCode changedBody `shouldBe` "pull_request_changed"
+
+    plain <- startTask env (object ["prompt" .= ("plain" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)])
+    simpleStatus plain `shouldBe` accepted202
+    StartTaskResponse plainTid <- decodeBody plain
+    waitForTerminal env plainTid `shouldReturn` "succeeded"
+    missing <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText plainTid) <> "/pull-request-ci")
+    simpleStatus missing `shouldBe` conflict409
+    missingBody <- decodeBody missing
+    errorCode missingBody `shouldBe` "pull_request_unavailable"
+
+  it "validates pull request merge requests and reports unavailable without a broker" $ withGatewayApi $ \env -> do
+    let gatewayDirectory = gatewayDirectoryFor env
+        headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :: Text
+        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :: Text
+    writeFile (gatewayDirectory </> "pull-response.status") "200"
+    writeFile
+      (gatewayDirectory </> "pull-response.body")
+      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"open\",\"merged\":false,\"draft\":true,"
+          <> "\"base_ref\":\"main\",\"base_sha\":\"" <> T.unpack baseSha <> "\",\"head_repository_id\":9001,"
+          <> "\"head_ref\":\"renovate/scala-deps\",\"head_sha\":\"" <> T.unpack headSha <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
+      )
+    writeFile (gatewayDirectory </> "git-revparse-sha") (T.unpack headSha <> "\n")
+    started <- startTask env (object ["prompt" .= ("review" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (7 :: Integer)])
+    simpleStatus started `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody started
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    invalid <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/pull-request-merges") (object ["merge_method" .= ("bogus" :: Text)])
+    simpleStatus invalid `shouldBe` badRequest400
+    invalidBody <- decodeBody invalid
+    errorCode invalidBody `shouldBe` "invalid_merge_method"
+    unavailable <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/pull-request-merges") (object ["merge_method" .= ("squash" :: Text)])
+    simpleStatus unavailable `shouldBe` status503
+    unavailableBody <- decodeBody unavailable
+    errorCode unavailableBody `shouldBe` "pull_request_merge_unavailable"
+    statusResponse <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/pull-request-merges/merge-task-1-1")
+    simpleStatus statusResponse `shouldBe` status503
+    statusBody <- decodeBody statusResponse
+    errorCode statusBody `shouldBe` "pull_request_merge_unavailable"
 
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])
@@ -1211,8 +1366,36 @@ withGatewayApi action =
           , "set -eu"
           , "printf '%s\\n' \"$@\" > " <> shellQuote (gatewayDirectory </> "curl-args.log")
           , "cat > " <> shellQuote (gatewayDirectory </> "curl-stdin.log")
-          , "cat " <> shellQuote (gatewayDirectory </> "response.body")
-          , "printf '\\n%s' \"$(cat " <> shellQuote (gatewayDirectory </> "response.status") <> ")\""
+          , "url=\"\""
+          , "previous=\"\""
+          , "for argument in \"$@\"; do"
+          , "  if [ \"$previous\" = \"--url\" ]; then url=\"$argument\"; fi"
+          , "  previous=\"$argument\""
+          , "done"
+          , "case \"$url\" in"
+          , "  */v1/pull-requests/inspect)"
+          , "    if [ -f " <> shellQuote (gatewayDirectory </> "pull-response.body") <> " ]; then"
+          , "      cat " <> shellQuote (gatewayDirectory </> "pull-response.body")
+          , "      printf '\\n%s' \"$(cat " <> shellQuote (gatewayDirectory </> "pull-response.status") <> ")\""
+          , "    else"
+          , "      cat " <> shellQuote (gatewayDirectory </> "response.body")
+          , "      printf '\\n%s' \"$(cat " <> shellQuote (gatewayDirectory </> "response.status") <> ")\""
+          , "    fi"
+          , "    ;;"
+          , "  */v1/pull-requests/ci)"
+          , "    if [ -f " <> shellQuote (gatewayDirectory </> "ci-response.body") <> " ]; then"
+          , "      cat " <> shellQuote (gatewayDirectory </> "ci-response.body")
+          , "      printf '\\n%s' \"$(cat " <> shellQuote (gatewayDirectory </> "ci-response.status") <> ")\""
+          , "    else"
+          , "      cat " <> shellQuote (gatewayDirectory </> "response.body")
+          , "      printf '\\n%s' \"$(cat " <> shellQuote (gatewayDirectory </> "response.status") <> ")\""
+          , "    fi"
+          , "    ;;"
+          , "  *)"
+          , "    cat " <> shellQuote (gatewayDirectory </> "response.body")
+          , "    printf '\\n%s' \"$(cat " <> shellQuote (gatewayDirectory </> "response.status") <> ")\""
+          , "    ;;"
+          , "esac"
           ]
       )
     writeFile
@@ -1221,8 +1404,25 @@ withGatewayApi action =
           [ "#!/bin/sh"
           , "set -eu"
           , "printf '%s\\n' \"$@\" > " <> shellQuote (gatewayDirectory </> "git-args.log")
+          , "printf '%s\\n' \"$*\" >> " <> shellQuote (gatewayDirectory </> "git-calls.log")
           , "last=\"\""
           , "for arg in \"$@\"; do last=\"$arg\"; done"
+          , "case \" $* \" in"
+          , "  *\" init \"*)"
+          , "    mkdir -p \"$last/.git\""
+          , "    exit 0"
+          , "    ;;"
+          , "  *\" fetch \"*)"
+          , "    exit 0"
+          , "    ;;"
+          , "  *\" rev-parse FETCH_HEAD \"*)"
+          , "    cat " <> shellQuote (gatewayDirectory </> "git-revparse-sha")
+          , "    exit 0"
+          , "    ;;"
+          , "  *\" checkout \"*)"
+          , "    exit 0"
+          , "    ;;"
+          , "esac"
           , "mkdir -p \"$last\""
           , "printf 'ok\\n' > \"$last/README\""
           ]

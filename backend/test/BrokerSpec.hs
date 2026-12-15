@@ -20,7 +20,7 @@ import Data.Time.Clock (UTCTime (..))
 import InnerLoop.GitHub
 import InnerLoop.GitHub.Broker
 import InnerLoop.GitHub.BrokerStore
-import InnerLoop.Types (AttemptId, TaskId, mkAttemptId, mkTaskId)
+import InnerLoop.Types (AttemptId, MergeExecutionResult (..), PullRequestMergeTarget (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -53,6 +53,122 @@ spec = describe "GitHub App broker sockets" $ do
       fieldText latest "operation_id" `shouldBe` fieldText publication "operation_id"
       missingFailure <- sendRequestOrFail config (BrokerGetPublication "publication-missing-1")
       failureCode missingFailure `shouldBe` Just "publication_not_found"
+
+  it "resolves a pull request as a read-only binding and rejects publication" $ do
+    let pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+        actions =
+          defaultActions
+            { brokerResolvePullRequest = \_ _ number ->
+                if number == 7
+                  then do
+                    resolved <- brokerResolveRepository defaultActions taskOne (either (error . show) id (parseRepositoryUrl "https://github.com/example/private"))
+                    pure ((, pullRequest) <$> resolved)
+                  else pure (Left "pull_request_not_found")
+            }
+    withBroker actions $ \config -> withRunningBroker config $ \_ -> do
+      binding <- bindingFromSuccess =<< sendRequest config (BrokerResolvePullRequest taskOne "https://github.com/example/private" 7)
+      fieldText binding "capability" `shouldBe` Just "read_only"
+      fieldMaybeInteger binding "installation_id" `shouldBe` Nothing
+      case binding of
+        Aeson.Object bindingObject -> case KM.lookup "pull_request" bindingObject of
+          Nothing -> expectationFailure "missing pull_request binding"
+          Just pullValue -> case fromJSON pullValue of
+            Aeson.Error err -> expectationFailure err
+            Aeson.Success value -> do
+              fieldInteger value "pull_request_number" `shouldBe` Just 7
+              fieldText value "head_ref" `shouldBe` Just "renovate/scala-deps"
+              fieldText value "head_sha" `shouldBe` Just "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        _ -> expectationFailure "invalid binding value"
+      publicationFailure <- sendRequestOrFail config (BrokerRequestPublication taskOne attemptOne)
+      failureCode publicationFailure `shouldBe` Just "repository_not_editable"
+      storedResponse <- sendRequest config (BrokerGetBinding taskOne)
+      case storedResponse of
+        BrokerSuccess stored -> stored `shouldBe` binding
+        other -> expectationFailure ("unexpected binding response: " ++ show other)
+      missing <- sendRequestOrFail config (BrokerResolvePullRequest taskOne "https://github.com/example/private" 8)
+      failureCode missing `shouldBe` Just "pull_request_not_found"
+
+  it "requests, approves, and executes a gateway pull request merge asynchronously" $ do
+    let mergeSha = "cccccccccccccccccccccccccccccccccccccccc"
+        policyDigest = T.replicate 64 "a"
+        pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+        binding =
+          RepositoryBinding
+            { bindingTaskId = taskOne
+            , bindingRepositoryUrl = "https://github.com/example/private"
+            , bindingRepositoryId = 9001
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "private"
+            , bindingInstallationId = Nothing
+            , bindingCapability = RepositoryReadOnly
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Just pullRequest
+            , bindingCreatedAt = t0
+            , bindingUpdatedAt = t0
+            }
+        actions =
+          defaultActions
+            { brokerVerifyMerge = \target ->
+                pure $
+                  if mergeTargetRepositoryId target == 9001
+                    && mergeTargetPullRequestNumber target == 7
+                    && mergeTargetHeadSha target == taskPullRequestHeadSha pullRequest
+                    && mergeTargetMethod target == "squash"
+                    then Right policyDigest
+                    else Left "merge_pr_mismatch"
+            , brokerExecuteMerge = \record -> pure (Right (MergeExecutionMerged mergeSha))
+            }
+    withBrokerMode GatewayPublicationMode actions $ \config -> do
+      upsertBinding (brokerStore config) binding `shouldReturn` Right ()
+      withRunningBroker config $ \_ -> do
+        missingTask <- sendRequest config (BrokerRequestMerge taskTwo attemptOne "squash")
+        failureCode missingTask `shouldBe` Just "binding_missing"
+        requested <- mergeFromSuccess =<< sendRequest config (BrokerRequestMerge taskOne attemptOne "squash")
+        fieldText requested "state" `shouldBe` Just "awaiting_approval"
+        fieldText requested "merge_method" `shouldBe` Just "squash"
+        let operationId = maybe "" id (fieldText requested "operation_id")
+            digest = maybe "" id (fieldText requested "payload_digest")
+        operationId `shouldBe` "merge-task-1-1"
+        replay <- mergeFromSuccess =<< sendRequest config (BrokerRequestMerge taskOne attemptOne "squash")
+        fieldText replay "operation_id" `shouldBe` Just operationId
+        wrongApproval <- sendOperator config (OperatorApproveMerge operationId "bbbb")
+        failureCode wrongApproval `shouldBe` Just "invalid_approval"
+        approved <- mergeFromSuccess =<< sendOperator config (OperatorApproveMerge operationId digest)
+        fieldText approved "state" `shouldBe` Just "approved"
+        merged <- waitForMergeState config operationId "merged"
+        fieldText merged "merge_commit_sha" `shouldBe` Just mergeSha
+        stored <- getMergeOperation (brokerStore config) operationId
+        case stored of
+          Left err -> expectationFailure (show err)
+          Right (Just record) -> do
+            mergeState record `shouldBe` MergeMerged
+            mergeCommitSha record `shouldBe` Just mergeSha
+          Right Nothing -> expectationFailure "merge operation missing"
+        listResult <- sendOperator config (OperatorListMerges taskOne)
+        case listResult of
+          BrokerSuccess value -> case fieldValue value "merges" of
+            Just (Aeson.Array values) -> length values `shouldBe` 1
+            _ -> expectationFailure "missing merges list"
+          other -> expectationFailure ("unexpected list response: " ++ show other)
 
   it "allows operator inspection, digest-bound approval, and rejection only on the operator socket" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do
@@ -284,6 +400,11 @@ defaultActions =
                 , resolvedRepositoryDefaultBranch = "main"
                 }
           _ -> Left "repository_not_authorized"
+    , brokerResolvePullRequest = \_ _ _ -> pure (Left "pull_request_unavailable")
+    , brokerPullRequestCi = \_ -> pure (Left "pull_request_unavailable")
+    , brokerVerifyMerge = \_ -> pure (Left "pull_request_merge_unavailable")
+    , brokerExecuteMerge = \_ -> pure (Left "pull_request_merge_unavailable")
+    , brokerReconcileMerge = \_ -> pure (Left "pull_request_merge_unavailable")
     , brokerCheckoutRepository = \_ binding -> pure (if bindingCapability binding == RepositoryEditable then Right () else Left "checkout_failed")
     , brokerPreparePublication = \_ -> pure (Right ())
     , brokerPrepareCommit = \_ -> pure (Right ())
@@ -349,6 +470,7 @@ seedEditable config tid = do
           , bindingInstallationId = Just 70
           , bindingCapability = RepositoryEditable
           , bindingDefaultBranch = "main"
+          , bindingPullRequest = Nothing
           , bindingCreatedAt = t0
           , bindingUpdatedAt = t0
           }
@@ -406,6 +528,29 @@ sendWithTimeout action = do
     Nothing -> expectationFailure "broker request timed out" >> fail "unreachable"
     Just (Left err) -> expectationFailure err >> fail "unreachable"
     Just (Right response) -> pure response
+
+mergeFromSuccess :: BrokerResponse -> IO Value
+mergeFromSuccess response = case response of
+  BrokerSuccess value -> pure value
+  BrokerFailure code message -> expectationFailure ("broker error " ++ T.unpack code ++ ": " ++ T.unpack message) >> fail "unreachable"
+
+waitForMergeState :: BrokerConfig -> Text -> Text -> IO Value
+waitForMergeState config operationId expected = go (100 :: Int)
+  where
+    go 0 = expectationFailure "merge state did not settle" >> fail "timeout"
+    go remaining = do
+      response <- sendRequest config (BrokerGetMerge operationId)
+      case response of
+        BrokerSuccess value
+          | fieldText value "state" == Just expected -> pure value
+          | fieldText value "state" `elem` map Just ["failed", "outcome_unknown", "rejected"] ->
+              expectationFailure ("merge ended in unexpected state: " ++ show value) >> fail "unexpected"
+          | otherwise -> threadDelay 50000 >> go (remaining - 1)
+        BrokerFailure _ _ -> threadDelay 50000 >> go (remaining - 1)
+
+fieldValue :: Value -> Text -> Maybe Value
+fieldValue (Aeson.Object objectValue) key = KM.lookup (Key.fromText key) objectValue
+fieldValue _ _ = Nothing
 
 bindingFromSuccess :: BrokerResponse -> IO Value
 bindingFromSuccess response = case response of

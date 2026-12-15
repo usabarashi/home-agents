@@ -2,15 +2,16 @@
 
 - Status: **Proposed**
 - Date: 2026-12-15
-- Source: User request to reconsider GitHub authentication using the Ubie cloud-agent egress proxy design, with current single-host physical constraints
+- Source: User request to reconsider GitHub authentication using the Ubie cloud-agent egress proxy design
 - Deciders: User (on acceptance)
 
 > This ADR reconsiders the credential custody and egress boundary in this
 > repository. It does not accept an implementation or change ADR-0033's
 > publication semantics. Publication remains disabled while ADR-0033 and this
 > ADR are Proposed. The current stop point is a **split-ready, middleware-first
-> design**; no independent proxy host is required now, and no current service
-> authentication is changed by this ADR.
+> design**; the design does not require an independent trust-domain deployment
+> as its starting point, and no current service authentication is changed by
+> this ADR.
 
 ## Context
 
@@ -22,32 +23,27 @@ is not merely central storage: the execution environment may request an
 operation, but must not possess credentials that authorize arbitrary
 operations.
 
-The current inner-loop deployment does not meet that boundary:
+The current deployment does not meet that boundary:
 
-- The API, local Pi runner, and GitHub App broker run on the same single NixOS
-  host. The broker holds a GitHub App private key and mints installation tokens.
-  A sandbox or local-runner escape to host privilege can reach the broker key
-  and tokens.
-- Several services on that host manage GitHub credentials independently. These
-  include the inner-loop broker, a Temporal AI-agent token minter whose
-  installation token is injected into ephemeral runner environments, a
-  security-review token path, a drift-detection token minter, and a
-  self-hosted CI/runner App. App private keys are copied to multiple service
-  credential paths and installation tokens are written to files or process
-  environments.
-- The Temporal broker's credential injection places a GitHub token in the
-  sandbox environment. Prompt-injected code can read and exfiltrate it; the
-  current implementation documents this as an accepted residual risk.
+- Execution environments and credential-bearing services share a trust
+  domain. Credential brokers hold GitHub App private keys and mint installation
+  tokens; an escape from an execution environment to that domain can reach
+  those keys and tokens.
+- Several services manage GitHub credentials independently, with App private
+  keys and installation tokens delivered through multiple service credential
+  paths and process environments. Some paths inject tokens into sandbox
+  environments, where prompt-injected code can read and exfiltrate them; that
+  deployment documents this as an accepted residual risk.
 - ADR-0004 originally delegated GitHub credential delivery to an egress proxy,
   while ADR-0033 amended delivery to a host-local broker. ADR-0008 (task egress
   isolation) remains Proposed and no enforceable sandbox egress boundary is
   deployed.
-- Multiple services currently need GitHub read access, and inner-loop separately
-  needs operator-approved publication. Copying App keys or token-minter code
-  into each service does not scale and expands the credential blast radius.
-- Physical constraints prevent deploying a separate proxy host/VM right now.
-  The design must nevertheless allow a future move to an independent proxy
-  without redesigning consumers or changing their protocol.
+- Multiple services need GitHub read access, and inner-loop separately needs
+  operator-approved publication. Copying App keys or token-minter code into
+  each service does not scale and expands the credential blast radius.
+- Deployment in a separate trust domain may not be immediately possible, but
+  the design must allow a future move to an independent proxy without
+  redesigning consumers or changing their protocol.
 
 ## Confirmed constraints
 
@@ -61,14 +57,14 @@ The current inner-loop deployment does not meet that boundary:
 - The existing App permissions and installation-selection constraints remain
   least-privilege boundaries; centralizing custody must not merge materially
   different privileges into one omnipotent App.
-- A separate UID, container, or network namespace on the same execution host
+- A separate UID, container, or network namespace within the same trust domain
   improves defense in depth but does not protect against compromise of that
-  host. Only a separate trust domain (host, VM, or external service with
+  domain. Only a separate trust domain (host, VM, or external service with
   independently managed secrets and networking) can claim that boundary.
-- The current deployment must be able to stop at a split-ready design without
-  procuring independent hardware now. Same-host/co-located gateway deployment
-  may be an intermediate implementation step, but must not be described as
-  isolated production.
+- The design must be able to start at a split-ready contract without requiring a
+  separate trust domain immediately. A co-located gateway deployment may be an
+  intermediate implementation step, but must not be described as isolated
+  production.
 - Prefer an existing gateway/middleware for authentication, routing, streaming,
   observability, and policy enforcement; implement only the small GitHub-specific
   adapter behind its extension interface.
@@ -127,8 +123,8 @@ Execution domain
 - The existing Haskell broker's signing/token-minting logic is a candidate to
   reuse in the adapter after dependency extraction; it is not the proxy layer.
 - A separate fixed-upstream **Cloudflare Worker** is an alternative candidate if
-  external hosting is preferred, because it needs no new physical device.
-  Do not add GitHub App keys to the existing arbitrary-destination forward
+  external hosting is preferred because it does not require a separate local
+  gateway deployment. Do not add GitHub App keys to the existing arbitrary-destination forward
   proxy: arbitrary forwarding and credential injection are different trust
   boundaries. A Worker must be a dedicated fixed-upstream gateway; free-plan
   CPU/streaming limits and Git smart HTTP behavior require measurement before
@@ -275,13 +271,62 @@ other ambiguous outcome leaves upstream state unknown, reconcile the exact
 upstream state before any retry rather than re-executing blindly. Publication
 stays disabled by default until this boundary is implemented and accepted.
 
+#### Authorization boundary and trust assumptions for write expansion
+
+The gateway is the final enforcement point for GitHub authority. The broker and
+task-side components may decide whether an operation should be requested, but
+the gateway independently authorizes the concrete repository, ref, object, and
+operation against its configured policy. A consumer's own allowlist, naming
+convention, or local approval record is not the security boundary.
+
+Keep two classes of checks separate:
+
+- **Operation invariants owned by inner-loop**: immutable snapshot, path
+  normalization, content identity, commit/tree construction, approval state,
+  and reconciliation. For example, a draft-PR creation operation still requests
+  a draft PR.
+- **Permission and policy decisions owned by the gateway**: repository/ref/action
+  allowlists, whether a branch may be created or updated, whether a PR may be
+  merged, whether workflow paths may change, and what CI/mergeability evidence
+  is required. Duplicated inner-loop permission checks (for example rejecting
+  `.github/workflows/**` solely as an authorization rule, or hardcoding
+  `gateway-enforced-create-only` and one branch namespace as the only possible
+  operation) must be removed only after the gateway enforces the equivalent rule
+  across every write path. Relying only on GitHub App permissions is
+  insufficient when a path or operation can be reached through another route.
+
+The current co-located prototype treats the broker as a trusted approval
+requester: mTLS authenticates the broker workload, and the broker's operator
+socket records human approval. mTLS does not prove human approval, and a
+compromised broker can request any operation the gateway policy permits. If
+resistance to broker compromise is required, approval authority must be
+independent of the broker (for example an operator-signed, digest-bound
+approval verified by the gateway), with single-use and replay enforcement in
+that trusted domain. Do not introduce a general capability platform or
+signed-request system unless that threat model is required.
+
+Write policy is configured per action and repository scope rather than
+hardcoded as one publication mode; an arbitrary GitHub API proxy and a custom
+policy language are not required. Merge authorization must be revalidated by
+the gateway at execution time: it must fetch PR state, mergeability, and
+required check results from GitHub for the approved head SHA rather than trust
+broker observations, and bind approval to immutable repository ID, PR number,
+head repository ID, head SHA, base ref and base SHA, operation, and merge
+method. Unknown, incomplete, failed, or stale checks and base movement deny the
+operation. GitHub's merge API with an expected head SHA does not make base
+changes or CI status changes atomic; without repository rulesets that residual
+TOCTOU risk must be documented and treated as requiring re-evaluation and
+reapproval on base change. Workflow-change prohibition must be enforced by the
+gateway over actual changed paths/content on every write path before the
+inner-loop snapshot duplicate is removed.
+
 ### 5. Assurance levels and stop point
 
 | Level | State | Guarantee |
 | --- | --- | --- |
 | `current-local` | Current deployment | Per-service credential management; not isolated production |
 | `split-ready-design` | **This stop point** | Future split contracts and responsibilities defined; runtime guarantees unchanged |
-| `co-located-gateway` | Future same-host implementation | Credential aggregation and reduced direct sandbox token distribution; not resistant to host compromise |
+| `co-located-gateway` | Co-located deployment in a shared trust domain | Credential aggregation and reduced direct sandbox token distribution; not resistant to shared trust-domain compromise |
 | `isolated-production` | Future independent deployment | Independently managed secrets/authorization and verified default-deny execution egress |
 
 Independent deployment reduces direct reusable-key exposure; a compromised
@@ -307,32 +352,88 @@ credential, or administrative capability accessible from that domain can
 bypass the gateway policy for protected resources. Unrelated workloads may
 remain unmigrated only where their privileges cannot undermine that policy.
 
-### Implementation status (co-located read-only prototype)
+#### Interim co-located operation
 
-Driven by a later explicit user request, the first co-located read-only
-prototype is implemented in the infrastructure repository: Nginx terminates
-mTLS with an exact client subject CN workload identity, and a small
-reverse-proxy GitHub adapter resolves allowlisted repositories and proxies
-read-only Git smart HTTP while holding the read-only App key and cached
-installation tokens. Nginx was selected for this host because it is existing
-host middleware with an available cached package; Envoy remains the ADR
-candidate, but its pinned nixpkgs source dependency failed to build in the
-current remote-build environment. inner-loop
-implements the consumer contract as `services.inner-loop.githubGateway` /
-`INNER_LOOP_GITHUB_GATEWAY_URL` with read-only bindings, gateway Git clone,
-fail-closed revalidation, and disabled publication; legacy `public-read-only`
-and prompt-only modes remain available when no gateway is configured.
+A co-located deployment at the `co-located-gateway` level is acceptable only as
+an explicit, scope-limited intermediate risk acceptance, not as
+`isolated-production` or as a guarantee against shared trust-domain compromise.
+Until the migration criteria above are met:
+
+- Limit write-capable App installation and gateway publication policy to the
+  specifically intended repository or repositories; keep unrelated repositories
+  on read-only credentials. Do not add repositories to a write-capable
+  installation merely for convenience.
+- Keep publication and merge default-off, human-approved through the dedicated
+  operator boundary, single-use, and scoped to the approved object; do not add
+  automatic merge or admin/ruleset bypass. AI/tasks cannot self-approve.
+- Give the workspace only read-only repository access through the gateway and
+  never give GitHub credentials to the task. Keep the gateway client key
+  accessible only to the broker service user.
+- Treat the local runner as a trusted-local-workspace exception. Do not run
+  untrusted public-repository code on it, and apply the strongest available
+  OS/container/network restrictions until per-task isolation and default-deny
+  execution egress exist. Lack of those restrictions remains an explicit risk,
+  especially for effects outside GitHub.
+- Record the reduced assurance and migration plan, monitor/audit writes, and
+  re-evaluate or stop write expansion if a host compromise or policy bypass is
+  suspected. Expansion to merge or existing-PR updates still requires the
+  gateway policy, independent execution-time validation, ADR revision, and
+  negative tests described in ADR-0033 §4.1.
+
+### Implementation status (co-located gateway prototype)
+
+Driven by a later explicit user request, the first co-located prototype is
+implemented in the infrastructure repository: Nginx terminates mTLS with an
+exact client subject CN workload identity, and a small reverse-proxy GitHub
+adapter resolves allowlisted repositories and proxies read-only Git smart HTTP
+while holding the GitHub App key and cached installation tokens. Nginx was
+selected for this host because it is existing host middleware with an available
+cached package; Envoy remains the ADR candidate, but its pinned nixpkgs source
+dependency failed to build in the current remote-build environment. A later
+step added `githubBroker.mode = "gateway-publication"`: the broker keeps
+bindings, immutable snapshot capture, local commit preparation, operator
+approval, publication state, and reconciliation, but holds only a broker-only
+gateway mTLS key and delegates typed create-only draft-PR execution to the
+gateway. The gateway mints write tokens only inside that typed path and persists
+publication request digests/idempotency state; no generic push route exists.
+Legacy `public-read-only`, prompt-only, and API-direct `githubGateway` modes
+remain separate.
+
+For the current personal private test repository without GitHub rulesets, the
+gateway publication policy is explicitly the reduced
+`gateway-enforced-create-only` mode (new branch under the task namespace, base
+ref default branch, draft PR only, no branch update/force-push/delete). This is
+not equivalent to ruleset-backed publication and does not satisfy the ADR-0033
+acceptance bar. The current policy mode, branch namespace, and workflow-path
+rejection in inner-loop snapshot checks are temporary prototype restrictions,
+not the intended final authorization boundary; the write-expansion design
+above requires moving permission and workflow policy enforcement into the
+gateway and validating it with negative tests before expanding operations.
+
+A later prototype step added read-only pull request Tasks bound to a fixed PR
+identity and head SHA (`refs/pull/<n>/head` checkout after SHA verification),
+typed CI evidence via separate repository-scoped checks/statuses read tokens,
+explicit per-repository action policy with required merge checks, workflow-path
+immutability enforced from the parent Git tree and complete PR file list, and an
+operator-approved merge operation with gateway verify/execute, persisted
+idempotency/outcome-unknown state with explicit operator reconciliation, and
+fail-closed permission/CI/base/head/workflow checks.
+Merge remains default-off per repository policy and is denied when the App lacks
+Checks: Read / Commit statuses: Read permissions or evidence is incomplete; the
+current deployment has not exercised a live merge. The inner-loop snapshot
+workflow rejection remains as defense in depth while existing-PR head updates
+are not implemented.
 
 This prototype intentionally uses the adapter-as-reverse-proxy variant rather
 than the preferred `ext_authz` gRPC candidate, so installation tokens never
 traverse back through the middleware front. It is `co-located-gateway`, not
-`isolated-production`: the adapter shares the existing read-only App with other
-services, certificates are runtime-generated, host compromise is not resisted,
-and network-enforced execution egress is not implemented. The inner-loop
-service and its local-runner task processes also share one Unix identity and
-can read the workload client key; per-task key isolation is not provided by
-this co-located local-runner prototype and requires a nspawn/independent
-runtime boundary. Publication remains disabled and ADR-0033/0034 remain
+`isolated-production`: the gateway App key is write-capable for the prototype,
+certificates are runtime-generated, host compromise is not resisted, and
+network-enforced execution egress is not implemented. The gateway client key is
+readable only by the broker service user, not the API/local-runner user;
+local-runner task processes still run as the API user and can ask the broker for
+permitted operations, so this is not per-task isolation. Publication remains
+limited to explicitly configured repositories and ADR-0033/0034 remain
 Proposed. The infrastructure implementation is deployed configuration only
 after the normal commit/build/deploy flow; this status note does not claim live
 activation or isolated assurance.
@@ -345,28 +446,31 @@ activation or isolated assurance.
 - Vault/OpenBao architecture or deployment (potential future key backend; not a
   gateway by itself)
 - Consumer migrations, local key retirement, network/firewall changes
-- GraphQL, Git push, and publication gateway implementation
-- Live deployment of the co-located prototype and changes to other services' GitHub authentication/publication deployment
+- GraphQL, generic Git push, and merge/update gateway operations
+- Changes to other services' GitHub authentication/publication deployment
 
 Future implementation stages:
 
 1. **Inventory and policy definition** — document every GitHub App, key copy,
    token file, consumer, and required operation; define policy schema and
    negative-test matrix.
-2. **Co-located read-only gateway prototype** — Envoy + GitHub adapter on the
-   current host (or dedicated Cloudflare Worker evaluation) with explicit Git
-   clone/fetch and allowlisted REST operations; labeled prototype/co-located.
-   The infrastructure repository now contains this co-located adapter/Envoy
-   configuration for inner-loop read-only access, but it has not been deployed
-   or smoke-tested against real GitHub credentials.
-3. **Independent deployment when infrastructure is available** — move the same
-   deployment unit to the independent trust domain without changing the
-   consumer contract.
+2. **Co-located gateway prototype** — Envoy/Nginx + GitHub adapter in a
+   co-located deployment (or dedicated Cloudflare Worker evaluation) with
+   explicit Git clone/fetch, allowlisted REST operations, and the reduced
+   prototype write path described above; labeled prototype/co-located. The
+   infrastructure repository now contains the Nginx/adapter prototype and it
+   has been smoke-tested; it remains `co-located-gateway`, not
+   `isolated-production`.
+3. **Independent trust-domain deployment** — move the same deployment unit to an
+   independent trust domain without changing the consumer contract.
 4. **Default-deny execution egress** — test DNS, IPv6, direct IPs, alternate
    protocols, host networking, and internal service exposure.
 5. **Publication migration** — move sensitive approval enforcement and write
    credentials to the trusted domain; enable explicit publication only after
-   acceptance and real-environment tests.
+   acceptance and real-environment tests. Read-only existing-PR checkout and
+   metadata/CI access can be evaluated first; merge and existing-PR update
+   support additionally require configurable gateway action policy, independent
+   execution-time validation, ADR revision, and negative tests.
 6. **Runner administration** — keep runner registration and GitHub Actions job
    credentials isolated from agent read/write identities.
 
@@ -387,10 +491,10 @@ Future implementation stages:
 
 - Multiple services can eventually share middleware infrastructure and policy
   while keeping per-service least-privilege GitHub permissions.
-- The design is not blocked on procuring an independent proxy host now; the
-  contract can be designed and prototyped co-located, then moved later.
-- A same-host gateway does not protect against host compromise; it is an
-  intermediate assurance level only.
+- The design can begin with a co-located prototype and move to an independent
+  trust domain later without changing the consumer contract.
+- A co-located gateway does not protect against compromise of its shared trust
+  domain; it is an intermediate assurance level only.
 - Multiple services' GitHub credential logic can be deleted after migration,
   removing injected sandbox tokens and duplicated PEM copies.
 - Gateway unavailability denies access; no local fallback credentials remain.
@@ -409,8 +513,8 @@ Future implementation stages:
    policy?
 3. What is the first read-only scope: REST operations, Git clone/fetch, or
    both? Is GraphQL needed at all?
-4. When independent hosting becomes available, which host/VM/external service
-   will hold the gateway and how are its secrets, backups, and network
+4. Which independent trust-domain deployment (host, VM, or external service)
+   will hold the gateway, and how are its secrets, backups, and network
    administered outside execution?
 5. Where does inner-loop publication approval authority live if execution-host
    compromise is in scope—controller moved to trusted domain or signed approval

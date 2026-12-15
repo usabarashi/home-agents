@@ -231,3 +231,103 @@ the same Unix identity, so a task process can read the workload client key and
 use the gateway's allowlisted read-only capability; this is not per-task
 workload isolation. A dedicated read-only GitHub App and an independently
 hosted gateway are prerequisites for stronger assurance.
+
+### Gateway-backed publication controller (`githubBroker.mode = "gateway-publication"`)
+
+For operator-approved draft PR publication without placing a GitHub App private
+key in the broker, `services.inner-loop.githubBroker.mode` also accepts
+`"gateway-publication"`. In this mode the broker still owns repository
+bindings, immutable snapshot capture, local commit/tree preparation (the parent
+commit is fetched through the gateway), publication/approval state, the operator
+socket, and reconciliation. It holds only a broker-scoped gateway mTLS client
+credential and calls typed gateway publication endpoints; it has no App key and
+no local token minting.
+
+```nix
+services.inner-loop.githubBroker = {
+  enable = true;
+  mode = "gateway-publication";
+  operatorUser = "root";
+  gatewayUrl = "https://127.0.0.1:18443";
+  gatewayCaFile = "/run/github-credential-gateway-certs/ca.crt";
+  gatewayClientCertificateFile = "/run/github-credential-gateway-certs/client.crt";
+  gatewayClientKeyFile = "/run/github-credential-gateway-certs/client.key";
+  gatewayPublicationRepositoryIds = [ 766979350 ];
+};
+```
+
+Gateway resolution returns read-only resolution metadata plus an explicit
+publication identity for gateway policy repos; the broker intersects that with
+`gatewayPublicationRepositoryIds` to create an editable binding with the real
+write installation ID. Other repos remain read-only. Snapshot rules (including
+workflow-change rejection and explicit inclusion manifest) are unchanged;
+approval remains a human operator CLI action bound to the snapshot digest and
+publication operation. Gateway execution uses immutable snapshot files and
+canonical commit metadata after approval, verifies the requested tree/commit,
+creates a new `inner-loop/<task-id>/<revision>` branch only if absent, opens a
+draft PR, and persists per-publication request digests for idempotent recovery.
+Generic Git push routes are not exposed.
+
+The current infrastructure prototype uses the explicit reduced policy
+`gateway-enforced-create-only` for a personal private repository without
+GitHub rulesets: base ref must equal the default branch, the destination branch
+must match the create-only task namespace, branch updates/force-push/deletion
+are rejected, and only draft PRs are created. This is weaker than ruleset-backed
+publication; it is not a substitute for ADR-0033 acceptance on protected
+repositories. Existing `githubGateway` (API-direct read-only) and
+`githubBroker.mode = "github-app"` modes remain separate; broker and API-direct
+gateway modes are mutually exclusive.
+
+### Read-only pull request Tasks, CI evidence, and approved merges
+
+With the gateway-backed broker, `POST /v1/tasks` / MCP `start_task` may include
+`pull_request` together with `repository`. The broker resolves the repository
+and fixed PR identity through `/v1/pull-requests/inspect`, stores a read-only
+binding with PR number/ID, base ref/SHA, head repository ID/ref/SHA, checks out
+`refs/pull/<n>/head` only after matching the bound head SHA, and returns the
+binding in task status. Later revalidation rejects PR head/base changes and
+identity changes. PR Tasks cannot publish or edit the workspace through the API.
+
+`GET /v1/tasks/{task_id}/pull-request-ci` (MCP `get_pull_request_ci`) asks the
+gateway for normalized check runs and legacy commit statuses for the fixed head
+SHA. The gateway uses separate read-only installation tokens for `checks:read`
+and `statuses:read`; missing permissions, incomplete pagination, malformed
+responses, and upstream failures never produce a success state and instead
+return explicit `unavailable`/incomplete evidence. The GitHub App must be
+granted Checks: Read and Commit statuses: Read for merge verification to
+succeed.
+
+`POST /v1/tasks/{task_id}/pull-request-merges` (MCP
+`request_pull_request_merge`) is accepted only for a succeeded PR Task. The
+broker calls gateway merge verification, which checks the repository action
+policy, allowed base ref, open/non-draft same-repository PR, exact bound base/head
+identities, current base ref SHA, complete PR file list for workflow-path
+immutability, mergeability, and required check runs matched by name and
+producing App ID (plus no pending/failing legacy statuses). The broker stores an
+`awaiting_approval` merge operation with a canonical payload digest that binds
+the operation/task/attempt/revision, repository, PR/head/base identities, merge
+method, and gateway policy digest. Human approval is required through the
+operator CLI/socket. The operator commands are:
+
+```sh
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect-merge merge-<task-id>-1
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve-merge merge-<task-id>-1 <payload-digest>
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject-merge merge-<task-id>-1
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list-merges <task-id>
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reconcile-merge merge-<task-id>-1
+```
+
+After approval an asynchronous broker worker claims the operation, calls the
+gateway execute endpoint, and persists `merged` with the merge commit SHA or a
+fail-closed error. The gateway persists operation intent/idempotency state,
+revalidates all preconditions immediately before mutation (including a fresh PR
+and base-ref check), binds the approved policy digest, rejects replayed/conflicting
+requests, and calls GitHub's merge API with the expected head SHA. Any lost or
+ambiguous upstream outcome is recorded as `outcome_unknown` and is never blindly
+retried; new merge operations for that PR are blocked until the operator runs
+`reconcile-merge`, which records the authoritative open/merged/closed PR state
+without attributing an external merge to the approved operation. Interrupted
+executing records are marked `outcome_unknown` on broker startup. GitHub's REST merge API does not make base movement or CI status changes
+atomic with the merge; without GitHub rulesets this residual TOCTOU risk remains
+documented, and merge support stays default-off (`merge_pull_request` action +
+non-empty required-check policy in the gateway allowlist).

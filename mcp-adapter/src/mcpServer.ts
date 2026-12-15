@@ -13,6 +13,7 @@ const startTaskSchema = z.object({
   prompt: z.string().min(1),
   repository: z.string().optional(),
   research_repository: z.string().optional(),
+  pull_request: z.number().int().positive().max(1000000000).optional(),
   model: z.string().optional(),
   resources: resourcesSchema.optional(),
 });
@@ -53,6 +54,14 @@ const getPublicationStatusSchema = z.object({
     .max(128)
     .refine(isValidTaskId, "invalid task_id"),
   operation_id: z.string().min(1).max(256),
+});
+
+const taskIdSchema = z.object({
+  task_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(isValidTaskId, "invalid task_id"),
 });
 
 function success(value: unknown): CallToolResult {
@@ -146,6 +155,68 @@ export function createMcpServer(api: ApiClient): McpServer {
     async ({ task_id, operation_id }) => {
       try {
         return success(await api.getPublicationStatus(task_id, operation_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_pull_request_ci",
+    {
+      title: "Get pull request CI",
+      description: "Return gateway-observed checks and commit statuses for the exact head commit of a task bound to a pull request.",
+      inputSchema: taskIdSchema,
+    },
+    async ({ task_id }) => {
+      try {
+        return success(await api.getPullRequestCi(task_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "request_pull_request_merge",
+    {
+      title: "Request pull request merge",
+      description: "Request operator approval to merge the pull request bound to a succeeded task. Verifies gateway policy and stores a pending merge operation; this does not merge.",
+      inputSchema: z.object({
+        task_id: z
+          .string()
+          .min(1)
+          .max(128)
+          .refine(isValidTaskId, "invalid task_id"),
+        merge_method: z.enum(["merge", "squash", "rebase"]).optional(),
+      }),
+    },
+    async ({ task_id, merge_method }) => {
+      try {
+        return success(await api.requestPullRequestMerge(task_id, merge_method));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_pull_request_merge_status",
+    {
+      title: "Get pull request merge status",
+      description: "Return the current state and metadata of a pull request merge operation.",
+      inputSchema: z.object({
+        task_id: z
+          .string()
+          .min(1)
+          .max(128)
+          .refine(isValidTaskId, "invalid task_id"),
+        operation_id: z.string().min(1).max(256),
+      }),
+    },
+    async ({ task_id, operation_id }) => {
+      try {
+        return success(await api.getPullRequestMergeStatus(task_id, operation_id));
       } catch (error) {
         return failure(error);
       }

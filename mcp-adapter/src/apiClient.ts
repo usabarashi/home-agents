@@ -4,6 +4,7 @@ export interface StartTaskInput {
   prompt: string;
   repository?: string;
   research_repository?: string;
+  pull_request?: number;
   model?: string;
   resources?: {
     cpu?: number;
@@ -39,6 +40,9 @@ export interface ApiClient {
   getSession(sessionId: string): Promise<unknown>;
   requestPublication(taskId: string): Promise<unknown>;
   getPublicationStatus(taskId: string, operationId: string): Promise<unknown>;
+  getPullRequestCi(taskId: string): Promise<unknown>;
+  requestPullRequestMerge(taskId: string, mergeMethod?: string): Promise<unknown>;
+  getPullRequestMergeStatus(taskId: string, operationId: string): Promise<unknown>;
 }
 
 export class ApiError extends Error {
@@ -155,6 +159,37 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       }
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/publications/${encodeURIComponent(operationId)}`,
+        { method: "GET" },
+        "inner-loop API request timed out",
+      );
+    },
+    getPullRequestCi(taskId) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
+      return request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-ci`,
+        { method: "GET" },
+        "inner-loop API request timed out",
+      );
+    },
+    requestPullRequestMerge(taskId, mergeMethod) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
+      const body = mergeMethod === undefined ? {} : { merge_method: mergeMethod };
+      return request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-merges`,
+        { method: "POST", body: JSON.stringify(body) },
+        "inner-loop API request timed out; merge request may have succeeded",
+      );
+    },
+    getPullRequestMergeStatus(taskId, operationId) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
+      return request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-merges/${encodeURIComponent(operationId)}`,
         { method: "GET" },
         "inner-loop API request timed out",
       );

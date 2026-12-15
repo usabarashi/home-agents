@@ -254,7 +254,10 @@ existing branch only and do not modify title, body, or draft state, so operator
 edits on GitHub are not overwritten. Initial approval covers the exact commit
 and PR-creation payload; update approval covers the commit and the target PR's
 identity and expected head/base. The broker does not merge, mark ready for
-review, request reviewers, or change labels.
+review, request reviewers, or change labels. An operator-approved merge of
+an existing PR, or Task checkout of an existing PR branch, is a separate
+extension described in §4.1 and is not enabled by this proposal or the current
+prototype.
 
 ### 4. Branch, ref, PR, and race handling
 
@@ -319,6 +322,67 @@ boundary and ADR-0027's default read-only policy; publication remains disabled
 while ADR-0033 is Proposed, and read-only does not make untrusted repository code
 safe on the trusted local runner.
 
+### 4.1 Existing pull-request tasks and operator-approved merge (proposed extension)
+
+This section is a proposed extension, not part of the currently accepted
+proposal or the implemented create-only gateway prototype. Do not enable
+existing-PR updates, merges, or Task checkout of existing PR branches until
+ADR-0033 and ADR-0034 are revised/accepted and the gateway policy and negative
+tests below are implemented.
+
+- **Read-only PR Task first.** Task creation may reference an existing pull
+  request only through a gateway-mediated contract that fixes the immutable
+  repository ID, PR number, base SHA, and head SHA. The workspace receives a
+  read-only checkout and PR metadata/CI results through typed gateway
+  operations; no GitHub credential enters the workspace. PR metadata, check
+  results, and logs are observations for the Task, not authorization.
+- **Gateway as final authorization point.** Whether a repository, ref, PR, or
+  operation is permitted is decided by configurable gateway policy, not by
+  inner-loop path checks or branch naming hardcodes. Inner-loop keeps snapshot
+  identity, path normalization, content identity, approval lifecycle, and
+  reconciliation invariants; permission checks there are removed only after
+  the gateway enforces the equivalent rule on every write path. Workflow-path
+  prohibition must be enforced by the gateway over actual changed files on
+  every write path; relying only on GitHub App permissions is insufficient.
+  Workflow updates remain out of scope for this extension.
+- **Operator-approved merge, never automatic.** Merging an existing PR requires
+  a fresh single-use operator approval bound to immutable repository ID, PR
+  number, head repository ID, head SHA, base ref, base SHA, operation, and merge
+  method. The gateway independently fetches PR state, mergeability, and required
+  check results from GitHub for that exact head SHA; unknown, incomplete,
+  failed, stale, or wrongly scoped checks deny the merge. It revalidates
+  immediately before calling GitHub, passes the expected head SHA to the merge
+  API, rejects admin/ruleset bypass, and treats any base movement or head change
+  as invalidating approval. GitHub's merge API does not make base movement or
+  CI changes atomic; without rulesets, that residual TOCTOU risk and the need
+  to re-evaluate on base change must be documented. Approval cannot be reused
+  for another PR, repository, SHA, or operation.
+- **Conflict and CI fixes.** A Task may fix conflicts or CI failures either by
+  creating a replacement PR through the existing create-only publication path
+  or, if separately enabled, by a normal push to the existing PR head restricted
+  to the allowed repository and bot-owned branch. Existing-PR head updates use
+  an expected-old-SHA compare-and-swap and fast-forward check, forbid force
+  push and direct default-branch pushes, require explicit operator approval,
+  and reconcile ambiguous upstream outcomes before retry. Do not add a generic
+  GitHub API proxy, custom policy language, or general capability platform.
+- **Staged enablement and acceptance tests.** Enable in order: (1) read-only PR
+  Task checkout and metadata/CI access; (2) configurable gateway operation
+  allowlist with deny tests; (3) operator-approved merge with SHA/CI/base
+  revalidation, first verified on one non-conflicting library-update PR; (4)
+  limited existing-PR head updates if needed. Required negative tests include:
+  a broker request for a disallowed operation is rejected by the gateway;
+  head/base changes after approval; failing/pending/missing checks; workflow
+  changes in an existing PR; replayed, concurrent, or cross-repository/PR
+  approvals; and ambiguous upstream state after a successful write. Enabling
+  merge requires revisiting the ruleset assumptions in §6 rather than granting
+  the App an admin bypass.
+- **Interim co-located deployment.** A co-located gateway used as an
+  intermediate step is acceptable only under the explicit scope and hardening
+  conditions in ADR-0034 ("Interim co-located operation"). It remains a
+  temporary reduced-assurance deployment, not `isolated-production`; the first
+  merge verification stays limited to a single simple library-update PR before
+  broader enablement.
+
 ### 5. Snapshot, files, and GitHub Actions boundary
 
 The broker ignores the workspace `.git` directory and never trusts workspace
@@ -361,8 +425,11 @@ publication for repositories where these conditions cannot be established.
 
 ### 6. Rulesets, merge control, and policy verification
 
-The broker never performs a merge. Publication requires verified GitHub-side
-controls for every target repository:
+Under the scope of this proposal, the broker never performs a merge; the
+separate extension in §4.1 requires its own acceptance and must revisit these
+ruleset assumptions so any permitted merge path is compatible with GitHub-side
+enforcement and does not rely on a bypass. Publication requires verified
+GitHub-side controls for every target repository:
 
 - base/default branch rules deny the App all update and merge paths, including
   when normal merge conditions would otherwise be satisfied;
@@ -458,7 +525,7 @@ same broker approval boundary and PR status/review loop integration.
 | Use 1Password at broker runtime | Avoids a key file, but gives the broker broader vault authentication capability; kept optional for operator provisioning/escrow only |
 | Plain broker-readable private-key file | Simple, but lacks unit-scoped credential delivery; systemd credentials narrow exposure |
 | Automatic push/PR on task success | Matches some agent products, but violates ADR-0027's human approval and explicit decision boundary; rejected |
-| Let the broker merge approved PRs | Out of scope; human-controlled merge remains required |
+| Automatic broker merge or merge without fresh operator approval | Rejected; ordinary human-controlled merge remains required. A separate operator-approved merge extension is proposed in §4.1 only after ADR revision and negative tests |
 
 ## Consequences
 

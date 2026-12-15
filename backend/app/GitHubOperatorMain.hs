@@ -22,6 +22,11 @@ data Command
   | CommandApprove Text Text
   | CommandReject Text
   | CommandInclude Text [Text]
+  | CommandInspectMerge Text
+  | CommandListMerges TaskId
+  | CommandApproveMerge Text Text
+  | CommandRejectMerge Text
+  | CommandReconcileMerge Text
 
 data Options = Options
   { optionsSocketPath :: Maybe FilePath
@@ -48,6 +53,11 @@ runCommand options = do
         CommandApprove operationId digest -> OperatorApprovePublication operationId digest
         CommandReject operationId -> OperatorRejectPublication operationId
         CommandInclude operationId paths -> OperatorIncludePublicationFiles operationId paths
+        CommandInspectMerge operationId -> OperatorInspectMerge operationId
+        CommandListMerges taskId -> OperatorListMerges taskId
+        CommandApproveMerge operationId digest -> OperatorApproveMerge operationId digest
+        CommandRejectMerge operationId -> OperatorRejectMerge operationId
+        CommandReconcileMerge operationId -> OperatorReconcileMerge operationId
   result <- sendOperatorRequest socketPath request
   case result of
     Left err -> die err
@@ -92,8 +102,14 @@ parseOptions envSocket = go Nothing
     parseCommand ("include" : operationId : paths)
       | null paths = Left "include requires at least one path"
       | otherwise = CommandInclude <$> validateToken "operation_id" operationId <*> mapM (validatePathArg "path") paths
+    parseCommand ["inspect-merge", operationId] = CommandInspectMerge <$> validateToken "operation_id" operationId
+    parseCommand ["list-merges", taskId] = CommandListMerges <$> validateTaskId taskId
+    parseCommand ["approve-merge", operationId, digest] =
+      CommandApproveMerge <$> validateToken "operation_id" operationId <*> validateDigest digest
+    parseCommand ["reject-merge", operationId] = CommandRejectMerge <$> validateToken "operation_id" operationId
+    parseCommand ["reconcile-merge", operationId] = CommandReconcileMerge <$> validateToken "operation_id" operationId
     parseCommand _ =
-      Left "usage: inner-loop-github-operator [--socket PATH] (inspect OP | list TASK | approve OP DIGEST | reject OP | include OP PATH...)"
+      Left "usage: inner-loop-github-operator [--socket PATH] (inspect OP | list TASK | approve OP DIGEST | reject OP | include OP PATH... | inspect-merge OP | list-merges TASK | approve-merge OP DIGEST | reject-merge OP | reconcile-merge OP)"
 
 validateTaskId :: String -> Either String TaskId
 validateTaskId raw =

@@ -219,9 +219,34 @@ in
     githubBroker = {
       enable = lib.mkEnableOption "the GitHub repository broker";
       mode = lib.mkOption {
-        type = lib.types.enum [ "github-app" "public-read-only" ];
+        type = lib.types.enum [ "github-app" "public-read-only" "gateway-publication" ];
         default = "github-app";
-        description = "Broker capability mode. public-read-only resolves and checks out public repositories anonymously without GitHub App credentials and disables publication.";
+        description = "Broker capability mode. public-read-only resolves public repositories anonymously; gateway-publication delegates reads and typed publication operations to the external credential gateway without holding a GitHub App key.";
+      };
+      gatewayUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "HTTPS base URL of the credential gateway used in gateway-publication mode.";
+      };
+      gatewayCaFile = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Runtime CA certificate path for gateway-publication mode.";
+      };
+      gatewayClientCertificateFile = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Runtime broker-only mTLS client certificate path for gateway-publication mode.";
+      };
+      gatewayClientKeyFile = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = "Runtime broker-only mTLS client private key path for gateway-publication mode.";
+      };
+      gatewayPublicationRepositoryIds = lib.mkOption {
+        type = lib.types.listOf lib.types.ints.positive;
+        default = [ ];
+        description = "Immutable repository IDs eligible for gateway publication in gateway-publication mode.";
       };
       appId = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.positive;
@@ -447,8 +472,13 @@ in
             && cfg.githubBroker.allowedInstallations == [ ]
             && cfg.githubBroker.privateKeyFile == null
             && cfg.githubBroker.privateKeyEncryptedFile == null
+            && cfg.githubBroker.gatewayUrl == ""
+            && cfg.githubBroker.gatewayCaFile == ""
+            && cfg.githubBroker.gatewayClientCertificateFile == ""
+            && cfg.githubBroker.gatewayClientKeyFile == ""
+            && cfg.githubBroker.gatewayPublicationRepositoryIds == [ ]
           );
-        message = "services.inner-loop.githubBroker public-read-only mode must not set appId, allowedInstallations, or App private keys.";
+        message = "services.inner-loop.githubBroker public-read-only mode must not set App or gateway publication settings.";
       }
       {
         assertion =
@@ -467,7 +497,7 @@ in
                 && lib.hasPrefix "/" value
                 && !lib.hasPrefix "/nix/store/" value;
             in
-            cfg.githubBroker.mode == "public-read-only"
+            cfg.githubBroker.mode != "github-app"
             || validKeyPath cfg.githubBroker.privateKeyFile
             || validKeyPath cfg.githubBroker.privateKeyEncryptedFile
           );
@@ -477,7 +507,7 @@ in
         assertion =
           !cfg.githubBroker.enable
           || (
-            cfg.githubBroker.mode == "public-read-only"
+            cfg.githubBroker.mode != "github-app"
             || (
               cfg.githubBroker.allowedInstallations != [ ]
               && builtins.all
@@ -507,9 +537,9 @@ in
           !cfg.githubBroker.enable
           || (
             cfg.githubBroker.user != cfg.user
-            && (cfg.githubBroker.mode != "github-app" || (cfg.githubBroker.operatorUser != cfg.user && cfg.githubBroker.user != cfg.githubBroker.operatorUser))
+            && (cfg.githubBroker.mode == "public-read-only" || (cfg.githubBroker.operatorUser != cfg.user && cfg.githubBroker.user != cfg.githubBroker.operatorUser))
           );
-        message = "services.inner-loop.githubBroker user, operatorUser (GitHub App mode), and API user must be distinct.";
+        message = "services.inner-loop.githubBroker user, operatorUser (when operator socket is enabled), and API user must be distinct.";
       }
       {
         assertion =
@@ -520,6 +550,55 @@ in
             && lib.hasPrefix "/run/" cfg.githubBroker.socketDirectory
           );
         message = "services.inner-loop.githubBroker.databasePath and socketDirectory must be absolute and socketDirectory must be under /run.";
+      }
+      {
+        assertion =
+          !cfg.githubBroker.enable
+          || cfg.githubBroker.mode != "gateway-publication"
+          || (
+            cfg.githubBroker.appId == null
+            && cfg.githubBroker.allowedInstallations == [ ]
+            && cfg.githubBroker.privateKeyFile == null
+            && cfg.githubBroker.privateKeyEncryptedFile == null
+            && cfg.githubBroker.gatewayUrl != ""
+            && cfg.githubBroker.gatewayCaFile != ""
+            && cfg.githubBroker.gatewayClientCertificateFile != ""
+            && cfg.githubBroker.gatewayClientKeyFile != ""
+            && cfg.githubBroker.gatewayPublicationRepositoryIds != [ ]
+          );
+        message = "services.inner-loop.githubBroker gateway-publication mode requires gateway settings/publication repository IDs and must not set local App credentials.";
+      }
+      {
+        assertion =
+          !cfg.githubBroker.enable
+          || cfg.githubBroker.mode != "gateway-publication"
+          || (
+            lib.hasPrefix "https://" cfg.githubBroker.gatewayUrl
+            && !(lib.hasSuffix "/" cfg.githubBroker.gatewayUrl)
+            && !(lib.hasInfix "@" cfg.githubBroker.gatewayUrl)
+            && !(lib.hasInfix "?" cfg.githubBroker.gatewayUrl)
+            && !(lib.hasInfix "#" cfg.githubBroker.gatewayUrl)
+            && !(lib.hasInfix " " cfg.githubBroker.gatewayUrl)
+            && !(lib.hasInfix "\t" cfg.githubBroker.gatewayUrl)
+          );
+        message = "services.inner-loop.githubBroker.gatewayUrl must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
+      }
+      {
+        assertion =
+          !cfg.githubBroker.enable
+          || cfg.githubBroker.mode != "gateway-publication"
+          || (
+            let
+              validRuntimeFile = value:
+                value != ""
+                && lib.hasPrefix "/" value
+                && !(lib.hasPrefix "/nix/store/" value);
+            in
+            validRuntimeFile cfg.githubBroker.gatewayCaFile
+            && validRuntimeFile cfg.githubBroker.gatewayClientCertificateFile
+            && validRuntimeFile cfg.githubBroker.gatewayClientKeyFile
+          );
+        message = "services.inner-loop.githubBroker gateway certificate paths must be absolute runtime paths outside the Nix store.";
       }
       {
         assertion = !(cfg.githubBroker.enable && cfg.githubGateway.enable);
@@ -584,6 +663,10 @@ in
     ]
     ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -"
     ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -"
+    ++ lib.optionals cfg.githubBroker.enable [
+      "z ${cfg.home} 0710 ${cfg.user} ${cfg.githubBroker.group} -"
+      "z ${cfg.workspaceRoot} 2770 ${cfg.user} ${cfg.githubBroker.group} -"
+    ]
     ++ lib.optional cfg.githubBroker.enable "d /var/lib/inner-loop-github-broker 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
     ++ lib.optional cfg.githubBroker.enable "d /var/lib/inner-loop-github-broker/state 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
     ++ lib.optional cfg.githubBroker.enable "d ${cfg.githubBroker.socketDirectory} 0750 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
@@ -676,7 +759,7 @@ in
             ""|*[!0-9]*) echo "cannot resolve inner-loop API user" >&2; exit 1 ;;
           esac
           export INNER_LOOP_GITHUB_REQUEST_UID="$request_uid"
-          ${lib.optionalString (cfg.githubBroker.mode == "github-app") ''
+          ${lib.optionalString (cfg.githubBroker.mode != "public-read-only") ''
             operator_uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.githubBroker.operatorUser})"
             case "$operator_uid" in
               ""|*[!0-9]*) echo "cannot resolve GitHub broker operator user" >&2; exit 1 ;;
@@ -699,7 +782,7 @@ in
         RestrictRealtime = true;
         RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
         LimitCORE = 0;
-        UMask = "0077";
+        UMask = "0007";
         ReadWritePaths = [
           cfg.githubBroker.socketDirectory
           (builtins.dirOf cfg.githubBroker.databasePath)
@@ -724,14 +807,23 @@ in
         INNER_LOOP_GITHUB_STATE_ROOT = "/var/lib/inner-loop-github-broker/state";
         INNER_LOOP_GITHUB_CURL = "${pkgs.curl}/bin/curl";
         INNER_LOOP_GITHUB_OPENSSL = "${pkgs.openssl}/bin/openssl";
-      } // lib.optionalAttrs (cfg.githubBroker.mode == "github-app") {
+      } // lib.optionalAttrs (cfg.githubBroker.mode != "public-read-only") {
         INNER_LOOP_GITHUB_OPERATOR_SOCKET = "${cfg.githubBroker.socketDirectory}/operator.sock";
+      } // lib.optionalAttrs (cfg.githubBroker.mode == "github-app") {
         INNER_LOOP_GITHUB_APP_ID = toString (if cfg.githubBroker.appId == null then 0 else cfg.githubBroker.appId);
         INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS = builtins.toJSON (map (entry: {
           installation_id = entry.installationId;
           account_id = entry.accountId;
           account_login = entry.accountLogin;
         }) cfg.githubBroker.allowedInstallations);
+      } // lib.optionalAttrs (cfg.githubBroker.mode == "gateway-publication") {
+        INNER_LOOP_GITHUB_GATEWAY_URL = cfg.githubBroker.gatewayUrl;
+        INNER_LOOP_GITHUB_GATEWAY_CA_FILE = cfg.githubBroker.gatewayCaFile;
+        INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubBroker.gatewayClientCertificateFile;
+        INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubBroker.gatewayClientKeyFile;
+        INNER_LOOP_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
+        INNER_LOOP_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
+        INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS = builtins.toJSON cfg.githubBroker.gatewayPublicationRepositoryIds;
       };
     };
 

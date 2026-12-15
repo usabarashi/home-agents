@@ -19,6 +19,7 @@ library
       InnerLoop.GitHub.BrokerStore
       InnerLoop.GitHub.Client
       InnerLoop.GitHub.Gateway
+      InnerLoop.GitHub.GatewayPublication
       InnerLoop.GitHub.Git
       InnerLoop.GitHub.Policy
       InnerLoop.GitHub.Process

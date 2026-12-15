@@ -266,6 +266,7 @@ seedEditable store tid =
         , bindingInstallationId = Just 70
         , bindingCapability = RepositoryEditable
         , bindingDefaultBranch = "main"
+        , bindingPullRequest = Nothing
         , bindingCreatedAt = t0
         , bindingUpdatedAt = t0
         }

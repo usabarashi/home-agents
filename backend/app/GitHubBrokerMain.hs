@@ -18,11 +18,13 @@ import InnerLoop.GitHub.Broker
 import InnerLoop.GitHub.BrokerStore
 import InnerLoop.GitHub.Checkout (checkoutHeadSha, cloneRepositoryCheckout)
 import InnerLoop.GitHub.Snapshot (collectBaseFiles, snapshotErrorText)
-import InnerLoop.Types (taskIdText)
+import InnerLoop.Types (MergeExecutionResult (..), PullRequestMergeTarget (..), TaskPullRequestBinding (..), taskIdText)
 import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
 import InnerLoop.GitHub.Client (githubClientErrorCode, mintRepositoryToken, resolvePublicRepository, resolveRepository)
 import InnerLoop.GitHub.Process (GitHubProcessConfig (..), newGitHubProcessClient)
 import InnerLoop.GitHub.BrokerRuntime (prepareProductionCommit, productionPublicationOps, productionRecoveryOps)
+import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..), gatewayClonePullRequest, gatewayCloneRepository, gatewayExecutePullRequestMerge, gatewayInspectPullRequest, gatewayPullRequestCi, gatewayReconcilePullRequestMerge, gatewayResolveRepositoryWithPublication, gatewayVerifyPullRequestMerge, validateGitHubGatewayConfig)
+import InnerLoop.GitHub.GatewayPublication (gatewayPrepareCommit, gatewayPublicationOps, gatewayRecoveryOps)
 import InnerLoop.GitHub.Publication (executeApprovedPublication, preparationFailureCode, preparePublicationSnapshot, recoverBrokerPublications, recoverInterruptedCaptures)
 import InnerLoop.GitHub.SnapshotProvider (prepareSnapshotProvider)
 import System.Directory (createDirectoryIfMissing, doesFileExist)
@@ -60,6 +62,8 @@ data BrokerAppConfig = BrokerAppConfig
   , configCurlPath :: FilePath
   , configOpenSSLPath :: FilePath
   , configPrivateKeyPath :: Maybe FilePath
+  , configGatewayConfig :: Maybe GitHubGatewayConfig
+  , configGatewayPublicationRepositoryIds :: Set Integer
   , configCheckoutRoot :: FilePath
   , configStateRoot :: FilePath
   }
@@ -106,10 +110,35 @@ main = do
                   pure (either Left Right saved)
 
         brokerModeValue = configBrokerMode config
+        gatewayConfigForMode = configGatewayConfig config
         resolveForMode repositoryUrl =
           case brokerModeValue of
-            PublicReadOnlyMode -> resolvePublicRepository client repositoryUrl
-            GitHubAppMode -> resolveRepository client repositoryUrl
+            PublicReadOnlyMode -> fmap (either (Left . githubClientErrorCode) Right) (resolvePublicRepository client repositoryUrl)
+            GitHubAppMode -> fmap (either (Left . githubClientErrorCode) Right) (resolveRepository client repositoryUrl)
+            GatewayPublicationMode -> case gatewayConfigForMode of
+              Just gatewayConfig ->
+                gatewayResolveRepositoryWithPublication
+                  gatewayConfig
+                  (configGatewayPublicationRepositoryIds config)
+                  repositoryUrl
+              Nothing -> pure (Left "github_unavailable")
+        gatewayCheckout tid binding =
+          case (gatewayConfigForMode, parseRepositoryUrl (bindingRepositoryUrl binding)) of
+            (Just gatewayConfig, Right parsed) -> do
+              cloned <- case bindingPullRequest binding of
+                Nothing -> gatewayCloneRepository gatewayConfig (configCheckoutRoot config) tid parsed
+                Just pullRequest ->
+                  gatewayClonePullRequest
+                    gatewayConfig
+                    (configCheckoutRoot config)
+                    tid
+                    parsed
+                    (taskPullRequestNumber pullRequest)
+                    (taskPullRequestHeadSha pullRequest)
+              case cloned of
+                Left code -> pure (Left code)
+                Right () -> captureBaseManifest tid
+            _ -> pure (Left "github_checkout_unavailable")
         brokerConfig =
           BrokerConfig
             { brokerStore = brokerStoreHandle
@@ -126,14 +155,88 @@ main = do
             , brokerMode = brokerModeValue
             , brokerActions =
                 BrokerActions
-                  { brokerResolveRepository = \_ repositoryUrl -> do
-                      resolved <- resolveForMode repositoryUrl
-                      pure $ case resolved of
-                        Left err -> Left (githubClientErrorCode err)
-                        Right resolution -> Right resolution
+                  { brokerResolveRepository = \_ repositoryUrl -> resolveForMode repositoryUrl
+                  , brokerResolvePullRequest = \_ repositoryUrl pullRequestNumber ->
+                      case (brokerModeValue, gatewayConfigForMode) of
+                        (GatewayPublicationMode, Just gatewayConfig) -> do
+                          resolved <- resolveForMode repositoryUrl
+                          case resolved of
+                            Left code -> pure (Left code)
+                            Right resolution -> do
+                              inspected <-
+                                gatewayInspectPullRequest
+                                  gatewayConfig
+                                  repositoryUrl
+                                  (resolvedRepositoryId resolution)
+                                  pullRequestNumber
+                              pure $ case inspected of
+                                Left code -> Left code
+                                Right pullRequest -> Right (resolution, pullRequest)
+                        _ -> pure (Left "pull_request_unavailable")
+                  , brokerPullRequestCi = \binding ->
+                      case (brokerModeValue, gatewayConfigForMode, parseRepositoryUrl (bindingRepositoryUrl binding), bindingPullRequest binding) of
+                        (GatewayPublicationMode, Just gatewayConfig, Right repositoryUrl, Just pullRequest) ->
+                          gatewayPullRequestCi
+                            gatewayConfig
+                            repositoryUrl
+                            (bindingRepositoryId binding)
+                            (taskPullRequestNumber pullRequest)
+                            (taskPullRequestHeadSha pullRequest)
+                        _ -> pure (Left "pull_request_unavailable")
+                  , brokerVerifyMerge = \target ->
+                      case (brokerModeValue, gatewayConfigForMode) of
+                        (GatewayPublicationMode, Just gatewayConfig) -> gatewayVerifyPullRequestMerge gatewayConfig target
+                        _ -> pure (Left "pull_request_merge_unavailable")
+                  , brokerExecuteMerge = \record -> do
+                      bindingResult <- getBinding brokerStoreHandle (mergeTaskId record)
+                      case (bindingResult, brokerModeValue, gatewayConfigForMode) of
+                        (Right (Just binding), GatewayPublicationMode, Just gatewayConfig)
+                          | bindingRepositoryId binding == mergeRepositoryId record
+                              && bindingCapability binding == RepositoryReadOnly
+                              && case bindingPullRequest binding of
+                                Just pullRequest ->
+                                  taskPullRequestNumber pullRequest == mergePullRequestNumber record
+                                    && taskPullRequestId pullRequest == mergePullRequestId record
+                                    && taskPullRequestHeadRepositoryId pullRequest == mergeHeadRepositoryId record
+                                    && taskPullRequestHeadSha pullRequest == mergeHeadSha record
+                                    && taskPullRequestBaseRef pullRequest == mergeBaseRef record
+                                    && taskPullRequestBaseSha pullRequest == mergeBaseSha record
+                                Nothing -> False ->
+                            do
+                              let target =
+                                    PullRequestMergeTarget
+                                      { mergeTargetRepositoryId = mergeRepositoryId record
+                                      , mergeTargetPullRequestNumber = mergePullRequestNumber record
+                                      , mergeTargetPullRequestId = mergePullRequestId record
+                                      , mergeTargetHeadRepositoryId = mergeHeadRepositoryId record
+                                      , mergeTargetHeadSha = mergeHeadSha record
+                                      , mergeTargetBaseRef = mergeBaseRef record
+                                      , mergeTargetBaseSha = mergeBaseSha record
+                                      , mergeTargetMethod = mergeMethod record
+                                      }
+                              result <-
+                                gatewayExecutePullRequestMerge
+                                  gatewayConfig
+                                  (mergeOperationId record)
+                                  (mergePolicyDigest record)
+                                  target
+                              pure $ case result of
+                                Left code -> Right (MergeExecutionDenied code)
+                                Right outcome -> Right outcome
+                        _ -> pure (Right (MergeExecutionDenied "pull_request_changed"))
+                  , brokerReconcileMerge = \record ->
+                      case (brokerModeValue, gatewayConfigForMode) of
+                        (GatewayPublicationMode, Just gatewayConfig) ->
+                          gatewayReconcilePullRequestMerge
+                            gatewayConfig
+                            (mergeOperationId record)
+                            (mergeRepositoryId record)
+                            (mergePullRequestNumber record)
+                        _ -> pure (Left "pull_request_merge_unavailable")
                   , brokerCheckoutRepository = \tid binding ->
                       case (brokerModeValue, bindingCapability binding, bindingInstallationId binding) of
                         (PublicReadOnlyMode, RepositoryEditable, _) -> pure (Left "repository_not_editable")
+                        (GatewayPublicationMode, _, _) -> gatewayCheckout tid binding
                         (_, RepositoryReadOnly, _) -> do
                           cloned <- cloneRepositoryCheckout "git" (configCheckoutRoot config) tid (bindingRepositoryUrl binding) Nothing
                           case cloned of
@@ -156,26 +259,55 @@ main = do
                         ops <- productionPublicationOps brokerStoreHandle client (configStateRoot config) (configAppId config)
                         result <- executeApprovedPublication brokerStoreHandle ops (publicationOperationId record)
                         pure (either Left (const (Right ())) result)
+                      GatewayPublicationMode -> \record ->
+                        case gatewayConfigForMode of
+                          Nothing -> pure (Left "github_unavailable")
+                          Just gatewayConfig -> do
+                            ops <- gatewayPublicationOps brokerStoreHandle gatewayConfig (configStateRoot config)
+                            result <- executeApprovedPublication brokerStoreHandle ops (publicationOperationId record)
+                            pure (either Left (const (Right ())) result)
                   , brokerRevalidateRepository = \binding ->
                       case parseRepositoryUrl (bindingRepositoryUrl binding) of
                         Left _ -> pure (Left "invalid_repository_url")
                         Right url -> do
                           resolved <- resolveForMode url
-                          pure $ case resolved of
-                            Left err -> Left (githubClientErrorCode err)
-                            Right resolution ->
-                              if resolvedRepositoryId resolution == bindingRepositoryId binding
-                                && resolvedRepositoryOwnerId resolution == bindingOwnerId binding
-                                && resolvedRepositoryOwnerLogin resolution == bindingOwnerLogin binding
-                                && resolvedRepositoryName resolution == bindingRepositoryName binding
-                                && resolvedRepositoryInstallationId resolution == bindingInstallationId binding
-                                && resolvedRepositoryCapability resolution == bindingCapability binding
-                                && resolvedRepositoryDefaultBranch resolution == bindingDefaultBranch binding
-                                then Right ()
-                                else Left "repository_identity_changed"
+                          case resolved of
+                            Left err -> pure (Left err)
+                            Right resolution -> do
+                              let identityMatches =
+                                    resolvedRepositoryId resolution == bindingRepositoryId binding
+                                      && resolvedRepositoryOwnerId resolution == bindingOwnerId binding
+                                      && resolvedRepositoryOwnerLogin resolution == bindingOwnerLogin binding
+                                      && resolvedRepositoryName resolution == bindingRepositoryName binding
+                                      && resolvedRepositoryDefaultBranch resolution == bindingDefaultBranch binding
+                                  capabilityMatches =
+                                    case bindingPullRequest binding of
+                                      Just _ -> bindingCapability binding == RepositoryReadOnly
+                                      Nothing ->
+                                        resolvedRepositoryInstallationId resolution == bindingInstallationId binding
+                                          && resolvedRepositoryCapability resolution == bindingCapability binding
+                              if not (identityMatches && capabilityMatches)
+                                then pure (Left "repository_identity_changed")
+                                else case bindingPullRequest binding of
+                                  Nothing -> pure (Right ())
+                                  Just pullRequest ->
+                                    case (brokerModeValue, gatewayConfigForMode) of
+                                      (GatewayPublicationMode, Just gatewayConfig) -> do
+                                        inspected <-
+                                          gatewayInspectPullRequest
+                                            gatewayConfig
+                                            url
+                                            (resolvedRepositoryId resolution)
+                                            (taskPullRequestNumber pullRequest)
+                                        pure $ case inspected of
+                                          Left code -> Left code
+                                          Right current
+                                            | current == pullRequest -> Right ()
+                                            | otherwise -> Left "pull_request_changed"
+                                      _ -> pure (Left "pull_request_unavailable")
                   , brokerPreparePublication = case brokerModeValue of
                       PublicReadOnlyMode -> \_ -> pure (Left "repository_not_editable")
-                      GitHubAppMode -> prepareCapture
+                      _ -> prepareCapture
                   , brokerPrepareCommit = case brokerModeValue of
                       PublicReadOnlyMode -> \_ -> pure (Left "publication_unavailable")
                       GitHubAppMode -> \record -> do
@@ -188,6 +320,18 @@ main = do
                               Left err -> pure (Left (brokerStoreErrorText err))
                               Right Nothing -> pure (Left "binding_missing")
                               Right (Just binding) -> prepareProductionCommit brokerStoreHandle client (configStateRoot config) record binding
+                      GatewayPublicationMode -> \record -> do
+                        now <- getCurrentTime
+                        case publicationExpiresAt record of
+                          Just expiresAt | now >= expiresAt -> pure (Left "approval_expired")
+                          _ -> do
+                            bindingResult <- getBinding brokerStoreHandle (publicationTaskId record)
+                            case (bindingResult, gatewayConfigForMode) of
+                              (Left err, _) -> pure (Left (brokerStoreErrorText err))
+                              (Right Nothing, _) -> pure (Left "binding_missing")
+                              (Right (Just _), Nothing) -> pure (Left "github_unavailable")
+                              (Right (Just binding), Just gatewayConfig) ->
+                                gatewayPrepareCommit brokerStoreHandle gatewayConfig (configStateRoot config) record binding
                   }
             }
         prepareCapture record = do
@@ -216,7 +360,11 @@ main = do
     startupNow <- getCurrentTime
     interrupted <- recoverInterruptedCaptures brokerStoreHandle startupNow
     either (die . T.unpack) pure interrupted
-    recoveryOps <- productionRecoveryOps client (configStateRoot config)
+    recoveryOps <-
+      case (configBrokerMode config, configGatewayConfig config) of
+        (GatewayPublicationMode, Just gatewayConfig) -> gatewayRecoveryOps gatewayConfig (configStateRoot config)
+        (GatewayPublicationMode, Nothing) -> die "gateway publication mode requires gateway configuration"
+        _ -> productionRecoveryOps client (configStateRoot config)
     recovered <- recoverBrokerPublications brokerStoreHandle recoveryOps
     either (die . T.unpack) pure recovered
     started <- startGitHubBroker brokerConfig
@@ -254,7 +402,8 @@ brokerModeFromEnv env =
     Nothing -> Right GitHubAppMode
     Just "github-app" -> Right GitHubAppMode
     Just "public-read-only" -> Right PublicReadOnlyMode
-    Just _ -> Left "INNER_LOOP_GITHUB_BROKER_MODE must be github-app or public-read-only"
+    Just "gateway-publication" -> Right GatewayPublicationMode
+    Just _ -> Left "INNER_LOOP_GITHUB_BROKER_MODE must be github-app, public-read-only, or gateway-publication"
 
 parseConfigEnv :: [(String, String)] -> Either String BrokerAppConfig
 parseConfigEnv env = do
@@ -298,6 +447,8 @@ parseConfigEnv env = do
           , configCurlPath = curlPath
           , configOpenSSLPath = openSSLPath
           , configPrivateKeyPath = Just privateKeyPath
+          , configGatewayConfig = Nothing
+          , configGatewayPublicationRepositoryIds = Set.empty
           , configCheckoutRoot = checkoutRoot
           , configStateRoot = stateRoot
           }
@@ -320,10 +471,74 @@ parseConfigEnv env = do
           , configCurlPath = curlPath
           , configOpenSSLPath = openSSLPath
           , configPrivateKeyPath = Nothing
+          , configGatewayConfig = Nothing
+          , configGatewayPublicationRepositoryIds = Set.empty
+          , configCheckoutRoot = checkoutRoot
+          , configStateRoot = stateRoot
+          }
+    GatewayPublicationMode -> do
+      operatorSocketPath <- requireAbsolutePath env "INNER_LOOP_GITHUB_OPERATOR_SOCKET"
+      operatorUid <- requirePositiveIntegerAllowZero env "INNER_LOOP_GITHUB_OPERATOR_UID"
+      if requestUid == operatorUid
+        then Left "request and operator UIDs must be distinct"
+        else Right ()
+      rejectGatewayModeLocalApp env "INNER_LOOP_GITHUB_APP_ID"
+      rejectGatewayModeLocalApp env "INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS"
+      rejectGatewayModeLocalApp env "INNER_LOOP_GITHUB_PRIVATE_KEY_PATH"
+      gatewayUrl <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_URL"
+      gatewayCa <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_CA_FILE"
+      gatewayCert <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE"
+      gatewayKey <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE"
+      let gatewayCurl = maybe "curl" id (lookup "INNER_LOOP_GITHUB_GATEWAY_CURL" env)
+          gatewayGit = maybe "git" id (lookup "INNER_LOOP_GITHUB_GATEWAY_GIT" env)
+      if null gatewayCurl || null gatewayGit
+        then Left "gateway curl and git paths must not be empty"
+        else Right ()
+      let gatewayConfig =
+            GitHubGatewayConfig
+              { gatewayBaseUrl = T.pack gatewayUrl
+              , gatewayCaFile = gatewayCa
+              , gatewayClientCertificateFile = gatewayCert
+              , gatewayClientKeyFile = gatewayKey
+              , gatewayCurlPath = gatewayCurl
+              , gatewayGitPath = gatewayGit
+              }
+      case validateGitHubGatewayConfig gatewayConfig of
+        Left err -> Left (T.unpack err)
+        Right () -> Right ()
+      publicationIds <- parsePublicationRepositoryIds env
+      pure
+        BrokerAppConfig
+          { configBrokerMode = GatewayPublicationMode
+          , configDatabasePath = databasePath
+          , configRequestSocketPath = requestSocketPath
+          , configOperatorSocketPath = operatorSocketPath
+          , configRequestUid = requestUid
+          , configOperatorUid = operatorUid
+          , configAppId = 0
+          , configAllowedInstallations = Set.empty
+          , configApiBaseUrl = apiBase
+          , configCurlPath = curlPath
+          , configOpenSSLPath = openSSLPath
+          , configPrivateKeyPath = Nothing
+          , configGatewayConfig = Just gatewayConfig
+          , configGatewayPublicationRepositoryIds = publicationIds
           , configCheckoutRoot = checkoutRoot
           , configStateRoot = stateRoot
           }
   where
+    rejectGatewayModeLocalApp vars name =
+      case lookup name vars of
+        Nothing -> Right ()
+        Just _ -> Left (name <> " must not be set in gateway-publication mode")
+    parsePublicationRepositoryIds vars = do
+      raw <- requireNonEmpty vars "INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS"
+      case eitherDecodeStrict' (TE.encodeUtf8 (T.pack raw)) :: Either String [Integer] of
+        Left err -> Left ("invalid INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS JSON: " <> err)
+        Right ids
+          | null ids -> Left "INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must not be empty"
+          | any (<= 0) ids -> Left "INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must be positive"
+          | otherwise -> Right (Set.fromList ids)
     rejectEnv vars name =
       case lookup name vars of
         Nothing -> Right ()

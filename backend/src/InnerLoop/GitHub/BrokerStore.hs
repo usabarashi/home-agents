@@ -17,6 +17,7 @@ module InnerLoop.GitHub.BrokerStore
   , getBinding
   , requestPublication
   , requestPublicationWithStatus
+  , requestPublicationWithStatusBranch
   , getPublication
   , getPublicationByTask
   , listPublicationsForTask
@@ -34,6 +35,23 @@ module InnerLoop.GitHub.BrokerStore
   , completePublicationCommit
   , resetPublicationSnapshot
   , listAllPublications
+  , MergeState (..)
+  , mergeStateToText
+  , parseMergeState
+  , MergeOperationRecord (..)
+  , mergeRecordDigest
+  , requestMergeOperation
+  , getMergeOperation
+  , getLatestMergeForTask
+  , listMergesForTask
+  , listAllMergeOperations
+  , approveMergeOperation
+  , rejectMergeOperation
+  , beginMergeExecution
+  , completeMergeOperation
+  , markMergeFailed
+  , markMergeOutcomeUnknown
+  , reconcileMergeOperation
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
@@ -45,12 +63,13 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Time (UTCTime, defaultTimeLocale, formatTime, parseTimeM)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, parseTimeM)
 import InnerLoop.GitHub
   ( RepositoryCapability (..)
   , taskBranchName
   )
-import InnerLoop.Types (AttemptId, TaskId, attemptIdText, mkAttemptId, mkTaskId, taskIdText)
+import InnerLoop.GitHub.Sha256 (sha256Hex)
+import InnerLoop.Types (AttemptId, MergeReconciliationResult (..), TaskId, TaskPullRequestBinding, attemptIdText, mkAttemptId, mkTaskId, taskIdText)
 import qualified Database.SQLite.Simple as SQLite
 import Database.SQLite.Simple.FromRow (FromRow (..), field)
 import Database.SQLite.Simple.ToField (ToField (..))
@@ -73,6 +92,8 @@ data BrokerStoreError
   | BrokerApprovalExpired Text
   | BrokerInvalidSnapshot Text
   | BrokerInvalidApproval Text
+  | BrokerMergeNotFound Text
+  | BrokerMergeInvalidState MergeOperationRecord
   deriving stock (Eq, Show)
 
 brokerStoreErrorText :: BrokerStoreError -> Text
@@ -91,6 +112,8 @@ brokerStoreErrorText err = case err of
   BrokerApprovalExpired operationId -> "publication approval expired: " <> operationId
   BrokerInvalidSnapshot message -> "invalid publication snapshot: " <> message
   BrokerInvalidApproval message -> "invalid publication approval: " <> message
+  BrokerMergeNotFound operationId -> "merge operation not found: " <> operationId
+  BrokerMergeInvalidState record -> "merge operation " <> mergeOperationId record <> " is in state " <> mergeStateToText (mergeState record)
 
 openBrokerStore :: FilePath -> IO (Either BrokerStoreError BrokerStore)
 openBrokerStore path = do
@@ -132,6 +155,7 @@ ensureBrokerSchema connection =
       \ installation_id INTEGER,\
       \ capability TEXT NOT NULL CHECK(capability IN ('editable','read_only')),\
       \ default_branch TEXT NOT NULL,\
+      \ pull_request_json TEXT,\
       \ created_at TEXT NOT NULL,\
       \ updated_at TEXT NOT NULL\
       \)"
@@ -188,9 +212,13 @@ ensureBrokerSchema connection =
         SQLite.execute_ connection "UPDATE broker_meta SET value = '2' WHERE key = 'schema_version'"
         migrateToThree connection
         migrateToFour connection
-      [SQLite.Only "2"] -> migrateToThree connection >> migrateToFour connection
-      [SQLite.Only "3"] -> migrateToFour connection
-      [SQLite.Only "4"] -> pure ()
+        migrateToFive connection
+        migrateToSix connection
+      [SQLite.Only "2"] -> migrateToThree connection >> migrateToFour connection >> migrateToFive connection >> migrateToSix connection
+      [SQLite.Only "3"] -> migrateToFour connection >> migrateToFive connection >> migrateToSix connection
+      [SQLite.Only "4"] -> migrateToFive connection >> migrateToSix connection
+      [SQLite.Only "5"] -> migrateToSix connection
+      [SQLite.Only "6"] -> pure ()
       _ -> fail "unsupported broker database schema version"
 
 migrateToThree :: SQLite.Connection -> IO ()
@@ -211,6 +239,48 @@ migrateToFour connection = do
   SQLite.execute_
     connection
     "CREATE UNIQUE INDEX IF NOT EXISTS publications_active_task_idx ON publications(task_id) WHERE state IN ('snapshot_pending','commit_pending','snapshot_ready','approved','consumed','pushed_pending_approval','post_write_verification_pending')"
+
+migrateToFive :: SQLite.Connection -> IO ()
+migrateToFive connection = do
+  columns <- SQLite.query_ connection "SELECT name FROM pragma_table_info('repository_bindings')" :: IO [SQLite.Only Text]
+  let hasColumn name = not (null [() | SQLite.Only value <- columns, value == name])
+  when (not (hasColumn "pull_request_json")) (SQLite.execute_ connection "ALTER TABLE repository_bindings ADD COLUMN pull_request_json TEXT")
+  SQLite.execute_ connection "UPDATE broker_meta SET value = '5' WHERE key = 'schema_version'"
+
+migrateToSix :: SQLite.Connection -> IO ()
+migrateToSix connection = do
+  SQLite.execute_
+    connection
+    "CREATE TABLE IF NOT EXISTS merge_operations (\
+    \ operation_id TEXT PRIMARY KEY,\
+    \ task_id TEXT NOT NULL,\
+    \ attempt_id TEXT NOT NULL,\
+    \ revision INTEGER NOT NULL CHECK(revision > 0),\
+    \ repository_id INTEGER NOT NULL,\
+    \ pull_request_number INTEGER NOT NULL,\
+    \ pull_request_id INTEGER NOT NULL,\
+    \ head_repository_id INTEGER NOT NULL,\
+    \ head_sha TEXT NOT NULL,\
+    \ base_ref TEXT NOT NULL,\
+    \ base_sha TEXT NOT NULL,\
+    \ merge_method TEXT NOT NULL,\
+    \ policy_digest TEXT NOT NULL,\
+    \ payload_digest TEXT NOT NULL,\
+    \ state TEXT NOT NULL,\
+    \ merge_commit_sha TEXT,\
+    \ operator_uid INTEGER,\
+    \ requested_at TEXT NOT NULL,\
+    \ approved_at TEXT,\
+    \ rejected_at TEXT,\
+    \ consumed_at TEXT,\
+    \ expires_at TEXT,\
+    \ error_code TEXT,\
+    \ UNIQUE(task_id, revision)\
+    \)"
+  SQLite.execute_ connection "CREATE INDEX IF NOT EXISTS merge_operations_task_idx ON merge_operations(task_id, revision)"
+  SQLite.execute_ connection "CREATE INDEX IF NOT EXISTS merge_operations_state_idx ON merge_operations(state)"
+  SQLite.execute_ connection "CREATE UNIQUE INDEX IF NOT EXISTS merge_operations_active_task_idx ON merge_operations(task_id) WHERE state IN ('awaiting_approval','approved','executing','outcome_unknown')"
+  SQLite.execute_ connection "UPDATE broker_meta SET value = '6' WHERE key = 'schema_version'"
 
 withTransaction :: SQLite.Connection -> IO a -> IO a
 withTransaction connection action =
@@ -248,6 +318,7 @@ data RepositoryBinding = RepositoryBinding
   , bindingInstallationId :: Maybe Integer
   , bindingCapability :: RepositoryCapability
   , bindingDefaultBranch :: Text
+  , bindingPullRequest :: Maybe TaskPullRequestBinding
   , bindingCreatedAt :: UTCTime
   , bindingUpdatedAt :: UTCTime
   }
@@ -348,6 +419,7 @@ instance SQLite.ToRow BindingWriteParameters where
     , toField (bindingInstallationId binding)
     , toField (capabilityText (bindingCapability binding))
     , toField (bindingDefaultBranch binding)
+    , toField (fmap (TE.decodeUtf8 . BL.toStrict . encode) (bindingPullRequest binding))
     , toField (encodeTime (bindingCreatedAt binding))
     , toField (encodeTime (bindingUpdatedAt binding))
     ]
@@ -359,14 +431,14 @@ upsertBinding store binding =
       (brokerStoreConnection store)
       "INSERT INTO repository_bindings(\
       \task_id, repository_url, repository_id, owner_id, owner_login, repository_name, \
-      \installation_id, capability, default_branch, created_at, updated_at) \
-      \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+      \installation_id, capability, default_branch, pull_request_json, created_at, updated_at) \
+      \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
       \ON CONFLICT(task_id) DO UPDATE SET \
       \repository_url = excluded.repository_url, repository_id = excluded.repository_id, \
       \owner_id = excluded.owner_id, owner_login = excluded.owner_login, \
       \repository_name = excluded.repository_name, installation_id = excluded.installation_id, \
       \capability = excluded.capability, default_branch = excluded.default_branch, \
-      \updated_at = excluded.updated_at"
+      \pull_request_json = excluded.pull_request_json, updated_at = excluded.updated_at"
       (BindingWriteParameters binding)
     pure (Right ())
 
@@ -384,7 +456,7 @@ getBinding store tid =
 selectBinding :: SQLite.Query
 selectBinding =
   "SELECT task_id, repository_url, repository_id, owner_id, owner_login, repository_name, \
-  \installation_id, capability, default_branch, created_at, updated_at \
+  \installation_id, capability, default_branch, pull_request_json, created_at, updated_at \
   \FROM repository_bindings WHERE task_id = ?"
 
 data BindingRow = BindingRow
@@ -397,6 +469,7 @@ data BindingRow = BindingRow
   , rowBindingInstallationId :: Maybe Integer
   , rowBindingCapability :: Text
   , rowBindingDefaultBranch :: Text
+  , rowBindingPullRequest :: Maybe Text
   , rowBindingCreatedAt :: Text
   , rowBindingUpdatedAt :: Text
   }
@@ -405,6 +478,7 @@ instance FromRow BindingRow where
   fromRow =
     BindingRow
       <$> field
+      <*> field
       <*> field
       <*> field
       <*> field
@@ -425,6 +499,12 @@ decodeBinding row = do
     other -> Left (BrokerStoreDecodeError ("unknown repository capability: " <> T.unpack other))
   createdAt <- decodeTime "repository_bindings.created_at" (rowBindingCreatedAt row)
   updatedAt <- decodeTime "repository_bindings.updated_at" (rowBindingUpdatedAt row)
+  pullRequest <- case rowBindingPullRequest row of
+    Nothing -> pure Nothing
+    Just raw ->
+      case eitherDecodeStrict' (TE.encodeUtf8 raw) :: Either String TaskPullRequestBinding of
+        Left err -> Left (BrokerStoreDecodeError ("invalid repository pull request binding: " <> err))
+        Right value -> pure (Just value)
   pure
     RepositoryBinding
       { bindingTaskId = tid
@@ -436,6 +516,7 @@ decodeBinding row = do
       , bindingInstallationId = rowBindingInstallationId row
       , bindingCapability = capability
       , bindingDefaultBranch = rowBindingDefaultBranch row
+      , bindingPullRequest = pullRequest
       , bindingCreatedAt = createdAt
       , bindingUpdatedAt = updatedAt
       }
@@ -459,6 +540,10 @@ requestPublication store now tid aid = fmap fst <$> requestPublicationWithStatus
 
 requestPublicationWithStatus :: BrokerStore -> UTCTime -> TaskId -> AttemptId -> IO (Either BrokerStoreError (PublicationRecord, Bool))
 requestPublicationWithStatus store now tid aid =
+  requestPublicationWithStatusBranch store now tid aid (\_ _ -> taskBranchName tid)
+
+requestPublicationWithStatusBranch :: BrokerStore -> UTCTime -> TaskId -> AttemptId -> (TaskId -> Integer -> Text) -> IO (Either BrokerStoreError (PublicationRecord, Bool))
+requestPublicationWithStatusBranch store now tid aid branchFor =
   withStore store $ do
     connection <- pure (brokerStoreConnection store)
     rows <- SQLite.query connection selectBinding (SQLite.Only (taskIdText tid))
@@ -484,6 +569,7 @@ requestPublicationWithStatus store now tid aid =
                     [] -> do
                       let nextRevision = maximum (0 : map publicationRevision records) + 1
                           operationId = "publication-" <> taskIdText tid <> "-" <> T.pack (show nextRevision)
+                          branchName = branchFor tid nextRevision
                           record =
                             PublicationRecord
                               { publicationOperationId = operationId
@@ -491,7 +577,7 @@ requestPublicationWithStatus store now tid aid =
                               , publicationAttemptId = aid
                               , publicationRepositoryId = bindingRepositoryId value
                               , publicationInstallationId = installation
-                              , publicationBranch = taskBranchName tid
+                              , publicationBranch = branchName
                               , publicationBaseRef = bindingDefaultBranch value
                               , publicationBaseSha = Nothing
                               , publicationParentSha = Nothing
@@ -795,6 +881,440 @@ withLockedPublication store operationId action =
         Left err -> pure (Left err)
         Right record -> action (brokerStoreConnection store) record
       _ -> pure (Left (BrokerStoreDecodeError ("duplicate publication id: " <> T.unpack operationId)))
+
+data MergeState
+  = MergeAwaitingApproval
+  | MergeApproved
+  | MergeExecuting
+  | MergeMerged
+  | MergeRejected
+  | MergeFailed
+  | MergeOutcomeUnknown
+  deriving stock (Eq, Show)
+
+mergeStateToText :: MergeState -> Text
+mergeStateToText state = case state of
+  MergeAwaitingApproval -> "awaiting_approval"
+  MergeApproved -> "approved"
+  MergeExecuting -> "executing"
+  MergeMerged -> "merged"
+  MergeRejected -> "rejected"
+  MergeFailed -> "failed"
+  MergeOutcomeUnknown -> "outcome_unknown"
+
+parseMergeState :: Text -> Maybe MergeState
+parseMergeState value = case value of
+  "awaiting_approval" -> Just MergeAwaitingApproval
+  "approved" -> Just MergeApproved
+  "executing" -> Just MergeExecuting
+  "merged" -> Just MergeMerged
+  "rejected" -> Just MergeRejected
+  "failed" -> Just MergeFailed
+  "outcome_unknown" -> Just MergeOutcomeUnknown
+  _ -> Nothing
+
+data MergeOperationRecord = MergeOperationRecord
+  { mergeOperationId :: Text
+  , mergeTaskId :: TaskId
+  , mergeAttemptId :: AttemptId
+  , mergeRevision :: Integer
+  , mergeRepositoryId :: Integer
+  , mergePullRequestNumber :: Integer
+  , mergePullRequestId :: Integer
+  , mergeHeadRepositoryId :: Integer
+  , mergeHeadSha :: Text
+  , mergeBaseRef :: Text
+  , mergeBaseSha :: Text
+  , mergeMethod :: Text
+  , mergePolicyDigest :: Text
+  , mergePayloadDigest :: Text
+  , mergeState :: MergeState
+  , mergeCommitSha :: Maybe Text
+  , mergeOperatorUid :: Maybe Integer
+  , mergeRequestedAt :: UTCTime
+  , mergeApprovedAt :: Maybe UTCTime
+  , mergeRejectedAt :: Maybe UTCTime
+  , mergeConsumedAt :: Maybe UTCTime
+  , mergeExpiresAt :: Maybe UTCTime
+  , mergeErrorCode :: Maybe Text
+  }
+  deriving stock (Eq, Show)
+
+mergeRecordDigest :: MergeOperationRecord -> Text
+mergeRecordDigest record =
+  T.pack
+    ( sha256Hex
+        ( TE.encodeUtf8
+            ( T.intercalate
+                "\n"
+                [ "operation_id=" <> mergeOperationId record
+                , "task_id=" <> taskIdText (mergeTaskId record)
+                , "attempt_id=" <> attemptIdText (mergeAttemptId record)
+                , "revision=" <> T.pack (show (mergeRevision record))
+                , "repository_id=" <> T.pack (show (mergeRepositoryId record))
+                , "pull_request_number=" <> T.pack (show (mergePullRequestNumber record))
+                , "pull_request_id=" <> T.pack (show (mergePullRequestId record))
+                , "head_repository_id=" <> T.pack (show (mergeHeadRepositoryId record))
+                , "head_sha=" <> mergeHeadSha record
+                , "base_ref=" <> mergeBaseRef record
+                , "base_sha=" <> mergeBaseSha record
+                , "merge_method=" <> mergeMethod record
+                , "policy_digest=" <> mergePolicyDigest record
+                ]
+            )
+        )
+    )
+
+requestMergeOperation :: BrokerStore -> UTCTime -> MergeOperationRecord -> IO (Either BrokerStoreError (MergeOperationRecord, Bool))
+requestMergeOperation store now candidate =
+  withStore store $ do
+    activeRows <-
+      SQLite.query
+        (brokerStoreConnection store)
+        "SELECT operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM merge_operations WHERE task_id = ? AND state IN ('awaiting_approval','approved','executing','outcome_unknown') ORDER BY revision DESC LIMIT 1"
+        (SQLite.Only (taskIdText (mergeTaskId candidate)))
+    case activeRows of
+      [row] -> case decodeMergeOperationRow row of
+        Left err -> pure (Left err)
+        Right existing -> pure (Right (existing, False))
+      [] -> do
+        revisionRows <-
+          SQLite.query
+            (brokerStoreConnection store)
+            "SELECT COALESCE(MAX(revision), 0) FROM merge_operations WHERE task_id = ?"
+            (SQLite.Only (taskIdText (mergeTaskId candidate)))
+        let revision = case revisionRows of
+              [SQLite.Only value] -> value + 1
+              _ -> 1
+            operationId = "merge-" <> taskIdText (mergeTaskId candidate) <> "-" <> T.pack (show revision)
+            withIdentity =
+              candidate
+                { mergeOperationId = operationId
+                , mergeRevision = revision
+                , mergeRequestedAt = now
+                , mergeState = MergeAwaitingApproval
+                , mergePayloadDigest = ""
+                }
+            record = withIdentity {mergePayloadDigest = mergeRecordDigest withIdentity}
+        SQLite.execute
+          (brokerStoreConnection store)
+          "INSERT INTO merge_operations(operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
+          (MergeInsertParameters record)
+        pure (Right (record, True))
+      _ -> pure (Left (BrokerStoreDecodeError "duplicate active merge operation"))
+
+getMergeOperation :: BrokerStore -> Text -> IO (Either BrokerStoreError (Maybe MergeOperationRecord))
+getMergeOperation store operationId =
+  withStore store $ do
+    rows <- SQLite.query (brokerStoreConnection store) selectMergeOperationById (SQLite.Only operationId)
+    pure $ case rows of
+      [] -> Right Nothing
+      [row] -> Just <$> decodeMergeOperationRow row
+      _ -> Left (BrokerStoreDecodeError ("duplicate merge operation id: " <> T.unpack operationId))
+
+getLatestMergeForTask :: BrokerStore -> TaskId -> IO (Either BrokerStoreError (Maybe MergeOperationRecord))
+getLatestMergeForTask store tid =
+  withStore store $ do
+    rows <- SQLite.query (brokerStoreConnection store) selectLatestMergeByTask (SQLite.Only (taskIdText tid))
+    pure $ case rows of
+      [] -> Right Nothing
+      [row] -> Just <$> decodeMergeOperationRow row
+      _ -> Left (BrokerStoreDecodeError "duplicate latest merge operation")
+
+listMergesForTask :: BrokerStore -> TaskId -> IO (Either BrokerStoreError [MergeOperationRecord])
+listMergesForTask store tid =
+  withStore store $ do
+    rows <- SQLite.query (brokerStoreConnection store) selectMergesByTask (SQLite.Only (taskIdText tid))
+    pure (traverse decodeMergeOperationRow rows)
+
+listAllMergeOperations :: BrokerStore -> IO (Either BrokerStoreError [MergeOperationRecord])
+listAllMergeOperations store =
+  withStore store $ do
+    rows <- SQLite.query_ (brokerStoreConnection store) selectAllMergeOperations
+    pure (traverse decodeMergeOperationRow rows)
+
+approveMergeOperation :: BrokerStore -> UTCTime -> Text -> Integer -> Text -> IO (Either BrokerStoreError MergeOperationRecord)
+approveMergeOperation store now operationId operatorUid expectedDigest =
+  withLockedMergeOperation store operationId $ \connection record ->
+    if mergeState record /= MergeAwaitingApproval
+      then pure (Left (BrokerMergeInvalidState record))
+      else if expectedDigest /= mergePayloadDigest record || expectedDigest /= mergeRecordDigest record
+        then pure (Left (BrokerInvalidApproval "merge approval digest does not match"))
+        else do
+          let updated =
+                record
+                  { mergeState = MergeApproved
+                  , mergeOperatorUid = Just operatorUid
+                  , mergeApprovedAt = Just now
+                  , mergeExpiresAt = Just (addUTCTime 3600 now)
+                  , mergeErrorCode = Nothing
+                  }
+          writeMergeOperation connection updated
+          pure (Right updated)
+
+rejectMergeOperation :: BrokerStore -> UTCTime -> Text -> Integer -> IO (Either BrokerStoreError MergeOperationRecord)
+rejectMergeOperation store now operationId operatorUid =
+  withLockedMergeOperation store operationId $ \connection record ->
+    if mergeState record /= MergeAwaitingApproval
+      then pure (Left (BrokerMergeInvalidState record))
+      else do
+        let updated =
+              record
+                { mergeState = MergeRejected
+                , mergeOperatorUid = Just operatorUid
+                , mergeRejectedAt = Just now
+                }
+        writeMergeOperation connection updated
+        pure (Right updated)
+
+reconcileMergeOperation :: BrokerStore -> UTCTime -> Text -> MergeReconciliationResult -> IO (Either BrokerStoreError MergeOperationRecord)
+reconcileMergeOperation store _now operationId result =
+  withLockedMergeOperation store operationId $ \connection record ->
+    if mergeState record /= MergeOutcomeUnknown && mergeState record /= MergeExecuting
+      then pure (Left (BrokerMergeInvalidState record))
+      else do
+        let updated = case result of
+              MergeReconciledMerged maybeSha ->
+                record
+                  { mergeState = MergeMerged
+                  , mergeCommitSha = maybeSha
+                  , mergeErrorCode = Nothing
+                  }
+              MergeReconciledOpen ->
+                record {mergeState = MergeFailed, mergeErrorCode = Just "reconciled_open"}
+              MergeReconciledClosed ->
+                record {mergeState = MergeFailed, mergeErrorCode = Just "reconciled_closed"}
+        writeMergeOperation connection updated
+        pure (Right updated)
+
+beginMergeExecution :: BrokerStore -> UTCTime -> Text -> IO (Either BrokerStoreError MergeOperationRecord)
+beginMergeExecution store now operationId =
+  withLockedMergeOperation store operationId $ \connection record ->
+    if mergeState record /= MergeApproved
+      then pure (Left (BrokerMergeInvalidState record))
+      else case mergeExpiresAt record of
+        Just expiresAt | now < expiresAt -> do
+          let updated =
+                record
+                  { mergeState = MergeExecuting
+                  , mergeConsumedAt = Just now
+                  , mergeErrorCode = Nothing
+                  }
+          writeMergeOperation connection updated
+          pure (Right updated)
+        _ -> do
+          let expired = record {mergeState = MergeFailed, mergeErrorCode = Just "approval_expired"}
+          writeMergeOperation connection expired
+          pure (Left (BrokerApprovalExpired operationId))
+
+completeMergeOperation :: BrokerStore -> UTCTime -> Text -> Text -> IO (Either BrokerStoreError MergeOperationRecord)
+completeMergeOperation store _now operationId mergeCommitShaValue
+  | not (validCommitValue mergeCommitShaValue) = pure (Left (BrokerInvalidApproval "merge commit SHA must be 40-character hex"))
+  | otherwise =
+      withLockedMergeOperation store operationId $ \connection record ->
+        if mergeState record /= MergeExecuting
+          then pure (Left (BrokerMergeInvalidState record))
+          else do
+            let updated =
+                  record
+                    { mergeState = MergeMerged
+                    , mergeCommitSha = Just mergeCommitShaValue
+                    , mergeErrorCode = Nothing
+                    }
+            writeMergeOperation connection updated
+            pure (Right updated)
+
+markMergeFailed :: BrokerStore -> UTCTime -> Text -> Text -> IO (Either BrokerStoreError MergeOperationRecord)
+markMergeFailed store _now operationId errorCode =
+  withLockedMergeOperation store operationId $ \connection record ->
+    if mergeState record /= MergeApproved && mergeState record /= MergeExecuting
+      then pure (Left (BrokerMergeInvalidState record))
+      else do
+        let updated = record {mergeState = MergeFailed, mergeErrorCode = Just errorCode}
+        writeMergeOperation connection updated
+        pure (Right updated)
+
+markMergeOutcomeUnknown :: BrokerStore -> UTCTime -> Text -> IO (Either BrokerStoreError MergeOperationRecord)
+markMergeOutcomeUnknown store _now operationId =
+  withLockedMergeOperation store operationId $ \connection record ->
+    if mergeState record /= MergeExecuting
+      then pure (Left (BrokerMergeInvalidState record))
+      else do
+        let updated = record {mergeState = MergeOutcomeUnknown, mergeErrorCode = Just "merge_outcome_unknown"}
+        writeMergeOperation connection updated
+        pure (Right updated)
+
+withLockedMergeOperation ::
+  BrokerStore ->
+  Text ->
+  (SQLite.Connection -> MergeOperationRecord -> IO (Either BrokerStoreError MergeOperationRecord)) ->
+  IO (Either BrokerStoreError MergeOperationRecord)
+withLockedMergeOperation store operationId action =
+  withStore store $ do
+    rows <- SQLite.query (brokerStoreConnection store) selectMergeOperationById (SQLite.Only operationId)
+    case rows of
+      [] -> pure (Left (BrokerMergeNotFound operationId))
+      [row] -> case decodeMergeOperationRow row of
+        Left err -> pure (Left err)
+        Right record -> action (brokerStoreConnection store) record
+      _ -> pure (Left (BrokerStoreDecodeError ("duplicate merge operation id: " <> T.unpack operationId)))
+
+validCommitValue :: Text -> Bool
+validCommitValue value = T.length value == 40 && T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) value
+
+newtype MergeInsertParameters = MergeInsertParameters MergeOperationRecord
+
+instance SQLite.ToRow MergeInsertParameters where
+  toRow (MergeInsertParameters record) =
+    [ toField (mergeOperationId record)
+    , toField (taskIdText (mergeTaskId record))
+    , toField (attemptIdText (mergeAttemptId record))
+    , toField (mergeRevision record)
+    , toField (mergeRepositoryId record)
+    , toField (mergePullRequestNumber record)
+    , toField (mergePullRequestId record)
+    , toField (mergeHeadRepositoryId record)
+    , toField (mergeHeadSha record)
+    , toField (mergeBaseRef record)
+    , toField (mergeBaseSha record)
+    , toField (mergeMethod record)
+    , toField (mergePolicyDigest record)
+    , toField (mergePayloadDigest record)
+    , toField (mergeStateToText (mergeState record))
+    , toField (encodeTime (mergeRequestedAt record))
+    ]
+
+newtype MergeUpdateParameters = MergeUpdateParameters MergeOperationRecord
+
+instance SQLite.ToRow MergeUpdateParameters where
+  toRow (MergeUpdateParameters record) =
+    [ toField (mergeStateToText (mergeState record))
+    , toField (mergeCommitSha record)
+    , toField (mergeOperatorUid record)
+    , toField (fmap encodeTime (mergeApprovedAt record))
+    , toField (fmap encodeTime (mergeRejectedAt record))
+    , toField (fmap encodeTime (mergeConsumedAt record))
+    , toField (fmap encodeTime (mergeExpiresAt record))
+    , toField (mergeErrorCode record)
+    , toField (mergeOperationId record)
+    ]
+
+writeMergeOperation :: SQLite.Connection -> MergeOperationRecord -> IO ()
+writeMergeOperation connection record =
+  SQLite.execute
+    connection
+    "UPDATE merge_operations SET state = ?, merge_commit_sha = ?, operator_uid = ?, approved_at = ?, rejected_at = ?, consumed_at = ?, expires_at = ?, error_code = ? WHERE operation_id = ?"
+    (MergeUpdateParameters record)
+
+data MergeRow = MergeRow
+  { mrowOperationId :: Text
+  , mrowTaskId :: Text
+  , mrowAttemptId :: Text
+  , mrowRevision :: Integer
+  , mrowRepositoryId :: Integer
+  , mrowPullRequestNumber :: Integer
+  , mrowPullRequestId :: Integer
+  , mrowHeadRepositoryId :: Integer
+  , mrowHeadSha :: Text
+  , mrowBaseRef :: Text
+  , mrowBaseSha :: Text
+  , mrowMethod :: Text
+  , mrowPolicyDigest :: Text
+  , mrowPayloadDigest :: Text
+  , mrowState :: Text
+  , mrowCommitSha :: Maybe Text
+  , mrowOperatorUid :: Maybe Integer
+  , mrowRequestedAt :: Text
+  , mrowApprovedAt :: Maybe Text
+  , mrowRejectedAt :: Maybe Text
+  , mrowConsumedAt :: Maybe Text
+  , mrowExpiresAt :: Maybe Text
+  , mrowErrorCode :: Maybe Text
+  }
+
+instance SQLite.FromRow MergeRow where
+  fromRow =
+    MergeRow
+      <$> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+      <*> field
+
+decodeMergeOperationRow :: MergeRow -> Either BrokerStoreError MergeOperationRecord
+decodeMergeOperationRow row = do
+  tid <- mkTaskIdOrDecode (mrowTaskId row)
+  aid <- mkAttemptIdOrDecode (mrowAttemptId row)
+  state <-
+    maybe
+      (Left (BrokerStoreDecodeError ("unknown merge state: " <> T.unpack (mrowState row))))
+      Right
+      (parseMergeState (mrowState row))
+  requestedAt <- decodeTime "merge_operations.requested_at" (mrowRequestedAt row)
+  approvedAt <- traverse (decodeTime "merge_operations.approved_at") (mrowApprovedAt row)
+  rejectedAt <- traverse (decodeTime "merge_operations.rejected_at") (mrowRejectedAt row)
+  consumedAt <- traverse (decodeTime "merge_operations.consumed_at") (mrowConsumedAt row)
+  expiresAt <- traverse (decodeTime "merge_operations.expires_at") (mrowExpiresAt row)
+  pure
+    MergeOperationRecord
+      { mergeOperationId = mrowOperationId row
+      , mergeTaskId = tid
+      , mergeAttemptId = aid
+      , mergeRevision = mrowRevision row
+      , mergeRepositoryId = mrowRepositoryId row
+      , mergePullRequestNumber = mrowPullRequestNumber row
+      , mergePullRequestId = mrowPullRequestId row
+      , mergeHeadRepositoryId = mrowHeadRepositoryId row
+      , mergeHeadSha = mrowHeadSha row
+      , mergeBaseRef = mrowBaseRef row
+      , mergeBaseSha = mrowBaseSha row
+      , mergeMethod = mrowMethod row
+      , mergePolicyDigest = mrowPolicyDigest row
+      , mergePayloadDigest = mrowPayloadDigest row
+      , mergeState = state
+      , mergeCommitSha = mrowCommitSha row
+      , mergeOperatorUid = mrowOperatorUid row
+      , mergeRequestedAt = requestedAt
+      , mergeApprovedAt = approvedAt
+      , mergeRejectedAt = rejectedAt
+      , mergeConsumedAt = consumedAt
+      , mergeExpiresAt = expiresAt
+      , mergeErrorCode = mrowErrorCode row
+      }
+
+selectMergeOperationById :: SQLite.Query
+selectMergeOperationById =
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM merge_operations WHERE operation_id = ?"
+
+selectLatestMergeByTask :: SQLite.Query
+selectLatestMergeByTask =
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM merge_operations WHERE task_id = ? ORDER BY revision DESC LIMIT 1"
+
+selectMergesByTask :: SQLite.Query
+selectMergesByTask =
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM merge_operations WHERE task_id = ? ORDER BY revision"
+
+selectAllMergeOperations :: SQLite.Query
+selectAllMergeOperations =
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM merge_operations ORDER BY requested_at, operation_id"
 
 isValidApproval :: PublicationRecord -> UTCTime -> Bool
 isValidApproval record now =

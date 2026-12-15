@@ -48,10 +48,11 @@ import InnerLoop.GitHub
   , parseRepositoryUrl
   , repositoryUrlKey
   , repositoryUrlText
+  , taskBranchName
   )
 import InnerLoop.GitHub.BrokerStore
 import InnerLoop.GitHub.Publication (preparationFailureCode)
-import InnerLoop.Types (AttemptId, TaskId, attemptIdText, mkAttemptId, mkTaskId, taskIdText)
+import InnerLoop.Types (AttemptId, MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCiEvidence, PullRequestMergeTarget (..), TaskId, TaskPullRequestBinding (..), attemptIdText, mkAttemptId, mkTaskId, taskIdText)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
@@ -62,11 +63,19 @@ import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
 import System.Timeout (timeout)
 
-data BrokerMode = GitHubAppMode | PublicReadOnlyMode
+data BrokerMode = GitHubAppMode | PublicReadOnlyMode | GatewayPublicationMode
   deriving stock (Eq, Show)
+
+brokerHasOperatorSocket :: BrokerMode -> Bool
+brokerHasOperatorSocket mode = mode /= PublicReadOnlyMode
 
 data BrokerActions = BrokerActions
   { brokerResolveRepository :: TaskId -> RepositoryUrl -> IO (Either Text RepositoryResolution)
+  , brokerResolvePullRequest :: TaskId -> RepositoryUrl -> Integer -> IO (Either Text (RepositoryResolution, TaskPullRequestBinding))
+  , brokerPullRequestCi :: RepositoryBinding -> IO (Either Text PullRequestCiEvidence)
+  , brokerVerifyMerge :: PullRequestMergeTarget -> IO (Either Text Text)
+  , brokerExecuteMerge :: MergeOperationRecord -> IO (Either Text MergeExecutionResult)
+  , brokerReconcileMerge :: MergeOperationRecord -> IO (Either Text MergeReconciliationResult)
   , brokerCheckoutRepository :: TaskId -> RepositoryBinding -> IO (Either Text ())
   , brokerPreparePublication :: PublicationRecord -> IO (Either Text ())
   , brokerPrepareCommit :: PublicationRecord -> IO (Either Text ())
@@ -96,11 +105,18 @@ data RunningBroker = RunningBroker
   , brokerWorkerThreads :: TVar (Map ThreadId ())
   , brokerSocketsToRemove :: [FilePath]
   , brokerPreparationWorker :: Maybe (ThreadId, MVar ())
+  , brokerPublicationWorker :: Maybe (ThreadId, MVar ())
+  , brokerMergeWorker :: Maybe (ThreadId, MVar ())
   , brokerStopAction :: IO ()
   }
 
 data BrokerRequest
   = BrokerResolveRepository TaskId Text
+  | BrokerResolvePullRequest TaskId Text Integer
+  | BrokerGetPullRequestCi TaskId
+  | BrokerRequestMerge TaskId AttemptId Text
+  | BrokerGetMerge Text
+  | BrokerGetLatestMerge TaskId
   | BrokerGetBinding TaskId
   | BrokerRequestPublication TaskId AttemptId
   | BrokerCheckoutRepository TaskId
@@ -115,6 +131,11 @@ data BrokerOperatorRequest
   | OperatorRejectPublication Text
   | OperatorListPublications TaskId
   | OperatorIncludePublicationFiles Text [Text]
+  | OperatorInspectMerge Text
+  | OperatorApproveMerge Text Text
+  | OperatorRejectMerge Text
+  | OperatorListMerges TaskId
+  | OperatorReconcileMerge Text
   deriving stock (Eq, Show)
 
 data BrokerResponse = BrokerSuccess Value | BrokerFailure Text Text
@@ -141,6 +162,27 @@ instance FromJSON BrokerRequest where
         BrokerResolveRepository
           <$> (objectValue .: "task_id" >>= parseTaskIdField)
           <*> objectValue .: "repository_url"
+      "resolve_pull_request" -> do
+        onlyKeys objectValue ["op", "task_id", "repository_url", "pull_request_number"]
+        BrokerResolvePullRequest
+          <$> (objectValue .: "task_id" >>= parseTaskIdField)
+          <*> objectValue .: "repository_url"
+          <*> objectValue .: "pull_request_number"
+      "get_pull_request_ci" -> do
+        onlyKeys objectValue ["op", "task_id"]
+        BrokerGetPullRequestCi <$> (objectValue .: "task_id" >>= parseTaskIdField)
+      "request_merge" -> do
+        onlyKeys objectValue ["op", "task_id", "attempt_id", "merge_method"]
+        BrokerRequestMerge
+          <$> (objectValue .: "task_id" >>= parseTaskIdField)
+          <*> (objectValue .: "attempt_id" >>= parseAttemptIdField)
+          <*> objectValue .: "merge_method"
+      "get_merge" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        BrokerGetMerge <$> objectValue .: "operation_id"
+      "get_latest_merge" -> do
+        onlyKeys objectValue ["op", "task_id"]
+        BrokerGetLatestMerge <$> (objectValue .: "task_id" >>= parseTaskIdField)
       "get_binding" -> do
         onlyKeys objectValue ["op", "task_id"]
         BrokerGetBinding <$> (objectValue .: "task_id" >>= parseTaskIdField)
@@ -167,6 +209,26 @@ instance ToJSON BrokerRequest where
   toJSON request = case request of
     BrokerResolveRepository tid url ->
       object ["op" .= ("resolve_repository" :: Text), "task_id" .= taskIdText tid, "repository_url" .= url]
+    BrokerResolvePullRequest tid url number ->
+      object
+        [ "op" .= ("resolve_pull_request" :: Text)
+        , "task_id" .= taskIdText tid
+        , "repository_url" .= url
+        , "pull_request_number" .= number
+        ]
+    BrokerGetPullRequestCi tid ->
+      object ["op" .= ("get_pull_request_ci" :: Text), "task_id" .= taskIdText tid]
+    BrokerRequestMerge tid aid mergeMethod ->
+      object
+        [ "op" .= ("request_merge" :: Text)
+        , "task_id" .= taskIdText tid
+        , "attempt_id" .= attemptIdText aid
+        , "merge_method" .= mergeMethod
+        ]
+    BrokerGetMerge operationId ->
+      object ["op" .= ("get_merge" :: Text), "operation_id" .= operationId]
+    BrokerGetLatestMerge tid ->
+      object ["op" .= ("get_latest_merge" :: Text), "task_id" .= taskIdText tid]
     BrokerGetBinding tid ->
       object ["op" .= ("get_binding" :: Text), "task_id" .= taskIdText tid]
     BrokerRequestPublication tid aid ->
@@ -192,6 +254,16 @@ instance ToJSON BrokerOperatorRequest where
       object ["op" .= ("list_publications" :: Text), "task_id" .= taskIdText tid]
     OperatorIncludePublicationFiles operationId paths ->
       object ["op" .= ("include_publication_files" :: Text), "operation_id" .= operationId, "paths" .= paths]
+    OperatorInspectMerge operationId ->
+      object ["op" .= ("inspect_merge" :: Text), "operation_id" .= operationId]
+    OperatorApproveMerge operationId digest ->
+      object ["op" .= ("approve_merge" :: Text), "operation_id" .= operationId, "payload_digest" .= digest]
+    OperatorRejectMerge operationId ->
+      object ["op" .= ("reject_merge" :: Text), "operation_id" .= operationId]
+    OperatorListMerges tid ->
+      object ["op" .= ("list_merges" :: Text), "task_id" .= taskIdText tid]
+    OperatorReconcileMerge operationId ->
+      object ["op" .= ("reconcile_merge" :: Text), "operation_id" .= operationId]
 
 instance FromJSON BrokerOperatorRequest where
   parseJSON = withObject "BrokerOperatorRequest" $ \objectValue -> do
@@ -216,6 +288,23 @@ instance FromJSON BrokerOperatorRequest where
         OperatorIncludePublicationFiles
           <$> objectValue .: "operation_id"
           <*> objectValue .: "paths"
+      "inspect_merge" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        OperatorInspectMerge <$> objectValue .: "operation_id"
+      "approve_merge" -> do
+        onlyKeys objectValue ["op", "operation_id", "payload_digest"]
+        OperatorApproveMerge
+          <$> objectValue .: "operation_id"
+          <*> objectValue .: "payload_digest"
+      "reject_merge" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        OperatorRejectMerge <$> objectValue .: "operation_id"
+      "list_merges" -> do
+        onlyKeys objectValue ["op", "task_id"]
+        OperatorListMerges <$> (objectValue .: "task_id" >>= parseTaskIdField)
+      "reconcile_merge" -> do
+        onlyKeys objectValue ["op", "operation_id"]
+        OperatorReconcileMerge <$> objectValue .: "operation_id"
       _ -> fail "unknown operator request operation"
 
 onlyKeys :: KM.KeyMap Value -> [Key.Key] -> Parser ()
@@ -254,6 +343,116 @@ handleBrokerRequest config request = case request of
                 pure $ case result of
                   Left err -> storeFailure err
                   Right () -> success (object ["binding" .= bindingValue stored])
+  BrokerResolvePullRequest tid rawUrl pullRequestNumber ->
+    case parseRepositoryUrl rawUrl of
+      Left err -> pure (failure "invalid_repository_url" (T.pack (show err)))
+      Right parsed -> do
+        resolved <- brokerResolvePullRequest (brokerActions config) tid parsed pullRequestNumber
+        case resolved of
+          Left code -> pure (failure code "pull request resolution failed")
+          Right (resolution, pullRequest) ->
+            case bindingFromResolutionWithPullRequest tid parsed resolution pullRequest of
+              Left (code, message) -> pure (failure code message)
+              Right binding -> do
+                now <- brokerNow (brokerActions config)
+                let stored = binding {bindingCreatedAt = now, bindingUpdatedAt = now}
+                result <- upsertBinding (brokerStore config) stored
+                pure $ case result of
+                  Left err -> storeFailure err
+                  Right () -> success (object ["binding" .= bindingValue stored])
+  BrokerGetPullRequestCi tid -> do
+    bindingResult <- getBinding (brokerStore config) tid
+    case bindingResult of
+      Left err -> pure (storeFailure err)
+      Right Nothing -> pure (storeFailure (BrokerBindingMissing tid))
+      Right (Just binding) ->
+        case bindingPullRequest binding of
+          Nothing -> pure (failure "pull_request_unavailable" "task is not bound to a pull request")
+          Just _ -> do
+            checked <- brokerPullRequestCi (brokerActions config) binding
+            pure $ case checked of
+              Left code -> failure code "pull request CI inspection failed"
+              Right evidence -> success (toJSON evidence)
+  BrokerRequestMerge tid aid mergeMethod ->
+    if brokerMode config == PublicReadOnlyMode
+      then pure (failure "pull_request_merge_unavailable" "pull request merge is disabled in public read-only mode")
+      else
+        if mergeMethod /= "merge" && mergeMethod /= "squash" && mergeMethod /= "rebase"
+          then pure (failure "invalid_merge_method" "merge_method must be merge, squash, or rebase")
+          else do
+            bindingResult <- getBinding (brokerStore config) tid
+            case bindingResult of
+              Left err -> pure (storeFailure err)
+              Right Nothing -> pure (storeFailure (BrokerBindingMissing tid))
+              Right (Just binding) ->
+                case bindingPullRequest binding of
+                  Nothing -> pure (failure "pull_request_unavailable" "task is not bound to a pull request")
+                  Just pullRequest -> do
+                    latestResult <- getLatestMergeForTask (brokerStore config) tid
+                    case latestResult of
+                      Left err -> pure (storeFailure err)
+                      Right (Just existing)
+                        | mergeState existing `elem` [MergeAwaitingApproval, MergeApproved, MergeExecuting, MergeOutcomeUnknown] ->
+                            pure (success (mergeValue existing))
+                      _ -> do
+                        let target =
+                              PullRequestMergeTarget
+                                { mergeTargetRepositoryId = bindingRepositoryId binding
+                                , mergeTargetPullRequestNumber = taskPullRequestNumber pullRequest
+                                , mergeTargetPullRequestId = taskPullRequestId pullRequest
+                                , mergeTargetHeadRepositoryId = taskPullRequestHeadRepositoryId pullRequest
+                                , mergeTargetHeadSha = taskPullRequestHeadSha pullRequest
+                                , mergeTargetBaseRef = taskPullRequestBaseRef pullRequest
+                                , mergeTargetBaseSha = taskPullRequestBaseSha pullRequest
+                                , mergeTargetMethod = mergeMethod
+                                }
+                        verified <- brokerVerifyMerge (brokerActions config) target
+                        case verified of
+                          Left code -> pure (failure code "pull request merge verification failed")
+                          Right policyDigest -> do
+                            now <- brokerNow (brokerActions config)
+                            let candidate =
+                                  MergeOperationRecord
+                                    { mergeOperationId = ""
+                                    , mergeTaskId = tid
+                                    , mergeAttemptId = aid
+                                    , mergeRevision = 0
+                                    , mergeRepositoryId = bindingRepositoryId binding
+                                    , mergePullRequestNumber = taskPullRequestNumber pullRequest
+                                    , mergePullRequestId = taskPullRequestId pullRequest
+                                    , mergeHeadRepositoryId = taskPullRequestHeadRepositoryId pullRequest
+                                    , mergeHeadSha = taskPullRequestHeadSha pullRequest
+                                    , mergeBaseRef = taskPullRequestBaseRef pullRequest
+                                    , mergeBaseSha = taskPullRequestBaseSha pullRequest
+                                    , mergeMethod = mergeMethod
+                                    , mergePolicyDigest = policyDigest
+                                    , mergePayloadDigest = ""
+                                    , mergeState = MergeAwaitingApproval
+                                    , mergeCommitSha = Nothing
+                                    , mergeOperatorUid = Nothing
+                                    , mergeRequestedAt = now
+                                    , mergeApprovedAt = Nothing
+                                    , mergeRejectedAt = Nothing
+                                    , mergeConsumedAt = Nothing
+                                    , mergeExpiresAt = Nothing
+                                    , mergeErrorCode = Nothing
+                                    }
+                            stored <- requestMergeOperation (brokerStore config) now candidate
+                            pure $ case stored of
+                              Left err -> storeFailure err
+                              Right (record, _) -> success (mergeValue record)
+  BrokerGetMerge operationId -> do
+    result <- getMergeOperation (brokerStore config) operationId
+    pure $ case result of
+      Left err -> storeFailure err
+      Right Nothing -> failure "merge_not_found" "merge operation not found"
+      Right (Just record) -> success (mergeValue record)
+  BrokerGetLatestMerge tid -> do
+    result <- getLatestMergeForTask (brokerStore config) tid
+    pure $ case result of
+      Left err -> storeFailure err
+      Right Nothing -> success (object ["merge" .= (Nothing :: Maybe Value)])
+      Right (Just record) -> success (object ["merge" .= mergeValue record])
   BrokerGetBinding tid -> do
     result <- getBinding (brokerStore config) tid
     pure $ case result of
@@ -264,7 +463,11 @@ handleBrokerRequest config request = case request of
       then pure (failure "repository_not_editable" "publication is disabled in public read-only mode")
       else do
     now <- brokerNow (brokerActions config)
-    result <- requestPublicationWithStatus (brokerStore config) now tid aid
+    let branchFor taskIdValue revision =
+          case brokerMode config of
+            GatewayPublicationMode -> "inner-loop/" <> taskIdText taskIdValue <> "/" <> T.pack (show revision)
+            _ -> taskBranchName taskIdValue
+    result <- requestPublicationWithStatusBranch (brokerStore config) now tid aid branchFor
     case result of
       Left err -> pure (storeFailure err)
       Right (record, created)
@@ -320,6 +523,43 @@ handleOperatorRequest :: BrokerConfig -> Integer -> BrokerOperatorRequest -> IO 
 handleOperatorRequest config operatorUid request
   | brokerMode config == PublicReadOnlyMode = pure (failure "publication_unavailable" "publication is disabled in public read-only mode")
   | otherwise = case request of
+  OperatorReconcileMerge operationId -> do
+    existing <- getMergeOperation (brokerStore config) operationId
+    case existing of
+      Left err -> pure (storeFailure err)
+      Right Nothing -> pure (failure "merge_not_found" "merge operation not found")
+      Right (Just record)
+        | mergeState record /= MergeOutcomeUnknown && mergeState record /= MergeExecuting ->
+            pure (storeFailure (BrokerMergeInvalidState record))
+        | otherwise -> do
+            reconciled <- brokerReconcileMerge (brokerActions config) record
+            case reconciled of
+              Left code -> pure (failure code "merge reconciliation failed")
+              Right result -> do
+                now <- brokerNow (brokerActions config)
+                updated <- reconcileMergeOperation (brokerStore config) now operationId result
+                pure $ either storeFailure (success . mergeValue) updated
+  OperatorInspectMerge operationId -> do
+    result <- getMergeOperation (brokerStore config) operationId
+    pure $ case result of
+      Left err -> storeFailure err
+      Right Nothing -> failure "merge_not_found" "merge operation not found"
+      Right (Just record) -> success (mergeValue record)
+  OperatorApproveMerge operationId expectedDigest -> do
+    now <- brokerNow (brokerActions config)
+    result <- approveMergeOperation (brokerStore config) now operationId operatorUid expectedDigest
+    pure $ case result of
+      Left err -> storeFailure err
+      Right approved -> success (mergeValue approved)
+  OperatorRejectMerge operationId -> do
+    now <- brokerNow (brokerActions config)
+    result <- rejectMergeOperation (brokerStore config) now operationId operatorUid
+    pure $ either storeFailure (success . mergeValue) result
+  OperatorListMerges tid -> do
+    result <- listMergesForTask (brokerStore config) tid
+    pure $ case result of
+      Left err -> storeFailure err
+      Right records -> success (object ["merges" .= map mergeValue records])
   OperatorInspectPublication operationId -> do
     result <- getPublication (brokerStore config) operationId
     pure $ either storeFailure (success . publicationValue) result
@@ -337,13 +577,16 @@ handleOperatorRequest config operatorUid request
             result <- approvePublication (brokerStore config) now operationId operatorUid
             case result of
               Left err -> pure (storeFailure err)
-              Right approved -> do
-                executed <- brokerExecutePublication (brokerActions config) approved
-                case executed of
-                  Left code -> pure (failure code "publication execution failed")
-                  Right () -> do
-                    refreshed <- getPublication (brokerStore config) operationId
-                    pure (either storeFailure (success . publicationValue) refreshed)
+              Right approved ->
+                if brokerMode config == GatewayPublicationMode
+                  then pure (success (publicationValue approved))
+                  else do
+                    executed <- brokerExecutePublication (brokerActions config) approved
+                    case executed of
+                      Left code -> pure (failure code "publication execution failed")
+                      Right () -> do
+                        refreshed <- getPublication (brokerStore config) operationId
+                        pure (either storeFailure (success . publicationValue) refreshed)
   OperatorRejectPublication operationId -> do
     now <- brokerNow (brokerActions config)
     result <- rejectPublication (brokerStore config) now operationId operatorUid
@@ -382,6 +625,23 @@ handleOperatorRequest config operatorUid request
                         refreshed <- getPublication (brokerStore config) operationId
                         pure (either storeFailure (success . publicationValue) refreshed)
 
+bindingFromResolutionWithPullRequest ::
+  TaskId ->
+  RepositoryUrl ->
+  RepositoryResolution ->
+  TaskPullRequestBinding ->
+  Either (Text, Text) RepositoryBinding
+bindingFromResolutionWithPullRequest tid parsed resolution pullRequest =
+  case bindingFromResolution tid parsed readOnlyResolution of
+    Left err -> Left err
+    Right binding -> Right binding {bindingPullRequest = Just pullRequest}
+  where
+    readOnlyResolution =
+      resolution
+        { resolvedRepositoryCapability = RepositoryReadOnly
+        , resolvedRepositoryInstallationId = Nothing
+        }
+
 bindingFromResolution ::
   TaskId ->
   RepositoryUrl ->
@@ -410,6 +670,7 @@ bindingFromResolution tid parsed resolution
           , bindingInstallationId = installation
           , bindingCapability = capability
           , bindingDefaultBranch = resolvedRepositoryDefaultBranch resolution
+          , bindingPullRequest = Nothing
           , bindingCreatedAt = epochPlaceholder
           , bindingUpdatedAt = epochPlaceholder
           }
@@ -444,6 +705,8 @@ storeFailure err = case err of
   BrokerApprovalExpired _ -> failure "approval_expired" (brokerStoreErrorText err)
   BrokerInvalidSnapshot _ -> failure "invalid_snapshot" (brokerStoreErrorText err)
   BrokerInvalidApproval _ -> failure "invalid_approval" (brokerStoreErrorText err)
+  BrokerMergeNotFound _ -> failure "merge_not_found" (brokerStoreErrorText err)
+  BrokerMergeInvalidState _ -> failure "merge_invalid_state" (brokerStoreErrorText err)
   BrokerStoreOpenError _ -> failure "broker_unavailable" "broker database is unavailable"
   BrokerStoreQueryError _ -> failure "broker_unavailable" "broker database operation failed"
   BrokerStoreDecodeError _ -> failure "broker_unavailable" "broker metadata is invalid"
@@ -459,6 +722,74 @@ failPreparation config record code = do
       (publicationPreparationGeneration record)
       (preparationFailureCode code)
   pure ()
+
+publicationWorker :: BrokerConfig -> IO ()
+publicationWorker config = loop
+  where
+    loop = do
+      result <- listAllPublications (brokerStore config)
+      case result of
+        Left _ -> pure ()
+        Right records -> mapM_ executeOne [record | record <- records, publicationState record == PublicationApproved]
+      threadDelay 100000
+      loop
+
+    executeOne record = do
+      outcome <-
+        try (brokerExecutePublication (brokerActions config) record) :: IO (Either SomeException (Either Text ()))
+      case outcome of
+        Left exception ->
+          case fromException exception :: Maybe SomeAsyncException of
+            Just _ -> throwIO exception
+            Nothing -> do
+              now <- brokerNow (brokerActions config)
+              _ <- markPublicationFailed (brokerStore config) now (publicationOperationId record) "execution_failed"
+              pure ()
+        Right _ -> pure ()
+
+mergeWorker :: BrokerConfig -> IO ()
+mergeWorker config = loop
+  where
+    loop = do
+      result <- listAllMergeOperations (brokerStore config)
+      case result of
+        Left _ -> pure ()
+        Right records -> mapM_ executeOne [record | record <- records, mergeState record == MergeApproved]
+      threadDelay 100000
+      loop
+
+    executeOne record = do
+      now <- brokerNow (brokerActions config)
+      begun <- beginMergeExecution (brokerStore config) now (mergeOperationId record)
+      case begun of
+        Left _ -> pure ()
+        Right active -> do
+          outcome <-
+            try (brokerExecuteMerge (brokerActions config) active) :: IO (Either SomeException (Either Text MergeExecutionResult))
+          case outcome of
+            Left exception ->
+              case fromException exception :: Maybe SomeAsyncException of
+                Just _ -> throwIO exception
+                Nothing -> do
+                  now' <- brokerNow (brokerActions config)
+                  _ <- markMergeOutcomeUnknown (brokerStore config) now' (mergeOperationId active)
+                  pure ()
+            Right (Right (MergeExecutionMerged mergeCommitShaValue)) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- completeMergeOperation (brokerStore config) now' (mergeOperationId active) mergeCommitShaValue
+              pure ()
+            Right (Right MergeExecutionOutcomeUnknown) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- markMergeOutcomeUnknown (brokerStore config) now' (mergeOperationId active)
+              pure ()
+            Right (Right (MergeExecutionDenied code)) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- markMergeFailed (brokerStore config) now' (mergeOperationId active) code
+              pure ()
+            Right (Left code) -> do
+              now' <- brokerNow (brokerActions config)
+              _ <- markMergeFailed (brokerStore config) now' (mergeOperationId active) code
+              pure ()
 
 preparationWorker :: BrokerConfig -> IO ()
 preparationWorker config = loop
@@ -494,6 +825,7 @@ bindingValue binding =
     , "installation_id" .= bindingInstallationId binding
     , "capability" .= capabilityText (bindingCapability binding)
     , "default_branch" .= bindingDefaultBranch binding
+    , "pull_request" .= bindingPullRequest binding
     , "created_at" .= formatTimeValue (bindingCreatedAt binding)
     , "updated_at" .= formatTimeValue (bindingUpdatedAt binding)
     ]
@@ -532,6 +864,34 @@ publicationValue record =
     , "error_code" .= publicationErrorCode record
     ]
 
+mergeValue :: MergeOperationRecord -> Value
+mergeValue record =
+  object
+    [ "operation_id" .= mergeOperationId record
+    , "task_id" .= taskIdText (mergeTaskId record)
+    , "attempt_id" .= attemptIdText (mergeAttemptId record)
+    , "revision" .= mergeRevision record
+    , "repository_id" .= mergeRepositoryId record
+    , "pull_request_number" .= mergePullRequestNumber record
+    , "pull_request_id" .= mergePullRequestId record
+    , "head_repository_id" .= mergeHeadRepositoryId record
+    , "head_sha" .= mergeHeadSha record
+    , "base_ref" .= mergeBaseRef record
+    , "base_sha" .= mergeBaseSha record
+    , "merge_method" .= mergeMethod record
+    , "policy_digest" .= mergePolicyDigest record
+    , "payload_digest" .= mergePayloadDigest record
+    , "state" .= mergeStateToText (mergeState record)
+    , "merge_commit_sha" .= mergeCommitSha record
+    , "operator_uid" .= mergeOperatorUid record
+    , "requested_at" .= formatTimeValue (mergeRequestedAt record)
+    , "approved_at" .= fmap formatTimeValue (mergeApprovedAt record)
+    , "rejected_at" .= fmap formatTimeValue (mergeRejectedAt record)
+    , "consumed_at" .= fmap formatTimeValue (mergeConsumedAt record)
+    , "expires_at" .= fmap formatTimeValue (mergeExpiresAt record)
+    , "error_code" .= mergeErrorCode record
+    ]
+
 formatTimeValue :: UTCTime -> Text
 formatTimeValue = T.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ"
 
@@ -550,7 +910,7 @@ data ListenerSpec = ListenerSpec
 
 prepareListeners :: BrokerConfig -> IO (Either String [(Socket, ListenerSpec)])
 prepareListeners config = do
-  if brokerMode config == GitHubAppMode && brokerRequestSocketPath config == brokerOperatorSocketPath config
+  if brokerHasOperatorSocket (brokerMode config) && brokerRequestSocketPath config == brokerOperatorSocketPath config
     then pure (Left "request and operator sockets must be distinct")
     else do
       if brokerRequireProtectedDirectory config
@@ -568,7 +928,7 @@ prepareListeners config = do
             ListenerSpec (brokerOperatorSocketPath cfg) (brokerOperatorAllowedUid cfg) (brokerOperatorSocketOwner cfg)
           specs =
             requestListener
-              : [operatorListener | brokerMode cfg == GitHubAppMode]
+              : [operatorListener | brokerHasOperatorSocket (brokerMode cfg)]
       results <- mapM bindListener specs
       pure (sequence results)
 
@@ -650,8 +1010,23 @@ removeSocketPath :: FilePath -> IO ()
 removeSocketPath path =
   (removeFile path `catch` (\(_ :: IOException) -> pure ()))
 
+recoverInterruptedMerges :: BrokerConfig -> IO ()
+recoverInterruptedMerges config = do
+  result <- listAllMergeOperations (brokerStore config)
+  case result of
+    Left _ -> pure ()
+    Right records ->
+      mapM_
+        (\record ->
+          when (mergeState record == MergeExecuting) $ do
+            now <- brokerNow (brokerActions config)
+            _ <- markMergeOutcomeUnknown (brokerStore config) now (mergeOperationId record)
+            pure ())
+        records
+
 startGitHubBroker :: BrokerConfig -> IO (Either String RunningBroker)
 startGitHubBroker config = do
+  recoverInterruptedMerges config
   listenersResult <- prepareListeners config
   case listenersResult of
     Left err -> pure (Left err)
@@ -666,10 +1041,24 @@ startGitHubBroker config = do
             pure threadId
       threads <- mapM startListener listeners
       preparationWorkerHandle <-
-        if brokerMode config == GitHubAppMode
+        if brokerMode config /= PublicReadOnlyMode
           then do
             done <- newEmptyMVar
             threadId <- forkFinally (preparationWorker config) (\_ -> putMVar done ())
+            pure (Just (threadId, done))
+          else pure Nothing
+      publicationWorkerHandle <-
+        if brokerMode config == GatewayPublicationMode
+          then do
+            done <- newEmptyMVar
+            threadId <- forkFinally (publicationWorker config) (\_ -> putMVar done ())
+            pure (Just (threadId, done))
+          else pure Nothing
+      mergeWorkerHandle <-
+        if brokerMode config == GatewayPublicationMode
+          then do
+            done <- newEmptyMVar
+            threadId <- forkFinally (mergeWorker config) (\_ -> putMVar done ())
             pure (Just (threadId, done))
           else pure Nothing
       pure
@@ -679,8 +1068,16 @@ startGitHubBroker config = do
               , brokerWorkerThreads = workers
               , brokerSocketsToRemove = map (listenerPath . snd) listeners
               , brokerPreparationWorker = preparationWorkerHandle
+              , brokerPublicationWorker = publicationWorkerHandle
+              , brokerMergeWorker = mergeWorkerHandle
               , brokerStopAction = do
                   case preparationWorkerHandle of
+                    Nothing -> pure ()
+                    Just (threadId, done) -> killThread threadId >> takeMVar done
+                  case publicationWorkerHandle of
+                    Nothing -> pure ()
+                    Just (threadId, done) -> killThread threadId >> takeMVar done
+                  case mergeWorkerHandle of
                     Nothing -> pure ()
                     Just (threadId, done) -> killThread threadId >> takeMVar done
                   mapM_ killThread threads

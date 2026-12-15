@@ -56,7 +56,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import InnerLoop.Container (ContainerRequest (..), encodeContainerRequest)
 import InnerLoop.GitHub (RepositoryCapability (..), RepositoryResolution (..), RepositoryUrl (..), parseRepositoryUrl, repositoryUrlText)
 import InnerLoop.GitHub.Broker (BrokerOperatorRequest, BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
-import InnerLoop.GitHub.Gateway (GitHubGatewayConfig, gatewayCloneRepository, gatewayResolveRepository)
+import InnerLoop.GitHub.Gateway (GitHubGatewayConfig, gatewayClonePullRequest, gatewayCloneRepository, gatewayInspectPullRequest, gatewayPullRequestCi, gatewayResolveRepository)
 import InnerLoop.Container.Resume (ClaimPhase)
 import InnerLoop.Persistence
 import InnerLoop.PiSession
@@ -112,6 +112,9 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> ReqBody '[JSON] SaveFileRequest :> Put '[JSON] SaveFileResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "publications" :> ReqBody '[JSON] Value :> Verb 'POST 202 '[JSON] Value
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "publications" :> Capture "operation_id" Text :> Get '[JSON] Value
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-ci" :> Get '[JSON] PullRequestCiEvidence
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-merges" :> ReqBody '[JSON] Value :> Verb 'POST 202 '[JSON] Value
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "pull-request-merges" :> Capture "operation_id" Text :> Get '[JSON] Value
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
     :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
     :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
@@ -120,6 +123,7 @@ data StartTaskRequest = StartTaskRequest
   { startPrompt :: Text
   , startRepository :: Maybe Text
   , startResearchRepository :: Maybe Text
+  , startPullRequest :: Maybe Integer
   , startModel :: Maybe Text
   , startResources :: Maybe Resources
   }
@@ -131,6 +135,7 @@ instance FromJSON StartTaskRequest where
       <$> objectValue .: "prompt"
       <*> objectValue .:? "repository"
       <*> objectValue .:? "research_repository"
+      <*> objectValue .:? "pull_request"
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
 
@@ -464,6 +469,9 @@ apiServer env =
     :<|> saveFileHandler env
     :<|> publicationHandler env
     :<|> publicationStatusHandler env
+    :<|> pullRequestCiHandler env
+    :<|> pullRequestMergeRequestHandler env
+    :<|> pullRequestMergeStatusHandler env
     :<|> logsHandler env
     :<|> sessionsHandler env
     :<|> sessionHandler env
@@ -560,11 +568,26 @@ revalidateTaskRepository env task =
             Left _ -> pure (Left (status400, "invalid_repository_url", "repository binding URL is invalid"))
             Right repositoryUrl -> do
               resolved <- gatewayResolveRepository gatewayConfig repositoryUrl
-              pure $ case resolved of
-                Left code -> Left (brokerFailureStatus code, code, "GitHub gateway repository is no longer authorized")
+              case resolved of
+                Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway repository is no longer authorized"))
                 Right resolution
-                  | gatewayResolutionMatchesBinding binding resolution -> Right ()
-                  | otherwise -> Left (status403, "repository_identity_changed", "repository binding no longer matches the gateway resolution")
+                  | not (gatewayResolutionMatchesBinding binding resolution) ->
+                      pure (Left (status403, "repository_identity_changed", "repository binding no longer matches the gateway resolution"))
+                  | otherwise ->
+                      case taskBindingPullRequest binding of
+                        Nothing -> pure (Right ())
+                        Just pullRequest -> do
+                          inspected <-
+                            gatewayInspectPullRequest
+                              gatewayConfig
+                              repositoryUrl
+                              (resolvedRepositoryId resolution)
+                              (taskPullRequestNumber pullRequest)
+                          pure $ case inspected of
+                            Left code -> Left (brokerFailureStatus code, code, "GitHub pull request binding is no longer valid")
+                            Right current
+                              | current == pullRequest -> Right ()
+                              | otherwise -> Left (status409, "pull_request_changed", "GitHub pull request changed since the task was bound")
 
 gatewayResolutionMatchesBinding :: TaskRepositoryBinding -> RepositoryResolution -> Bool
 gatewayResolutionMatchesBinding binding resolution =
@@ -572,10 +595,13 @@ gatewayResolutionMatchesBinding binding resolution =
     && resolvedRepositoryOwnerId resolution == taskBindingOwnerId binding
     && resolvedRepositoryOwnerLogin resolution == taskBindingOwnerLogin binding
     && resolvedRepositoryName resolution == taskBindingRepositoryName binding
-    && resolvedRepositoryInstallationId resolution == taskBindingInstallationId binding
-    && resolvedRepositoryCapability resolution == RepositoryReadOnly
-    && taskBindingCapability binding == TaskRepositoryReadOnly
     && resolvedRepositoryDefaultBranch resolution == taskBindingDefaultBranch binding
+    && taskBindingCapability binding == TaskRepositoryReadOnly
+    && case taskBindingPullRequest binding of
+      Just _ -> True
+      Nothing ->
+        resolvedRepositoryInstallationId resolution == taskBindingInstallationId binding
+          && resolvedRepositoryCapability resolution == RepositoryReadOnly
 
 withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
 withEditableWorkspace env tid action = do
@@ -703,6 +729,7 @@ decodeBrokerBinding tid response = case response of
         "read_only" -> pure TaskRepositoryReadOnly
         _ -> fail "unknown capability"
       defaultBranch <- objectValue .: "default_branch"
+      pullRequest <- objectValue .:? "pull_request" :: Parser (Maybe TaskPullRequestBinding)
       pure
         TaskRepositoryBinding
           { taskBindingRepositoryUrl = repositoryUrl
@@ -713,6 +740,7 @@ decodeBrokerBinding tid response = case response of
           , taskBindingInstallationId = installationIdValue
           , taskBindingCapability = capability
           , taskBindingDefaultBranch = defaultBranch
+          , taskBindingPullRequest = pullRequest
           }
 
 brokerFailureStatus :: Text -> Status
@@ -721,6 +749,35 @@ brokerFailureStatus code = case code of
   "invalid_request" -> status400
   "repository_not_editable" -> status409
   "repository_identity_changed" -> status403
+  "invalid_pull_request" -> status400
+  "pull_request_unavailable" -> status409
+  "pull_request_not_found" -> status404
+  "pull_request_denied" -> status403
+  "pull_request_changed" -> status409
+  "pull_request_mismatch" -> status403
+  "invalid_merge_method" -> status400
+  "pull_request_merge_unavailable" -> status409
+  "merge_not_found" -> status404
+  "merge_invalid_state" -> status409
+  "merge_policy_denied" -> status403
+  "workflow_change_denied" -> status403
+  "merge_permission_denied" -> status403
+  "merge_policy_changed" -> status409
+  "merge_pr_mismatch" -> status409
+  "merge_base_changed" -> status409
+  "merge_head_changed" -> status409
+  "merge_pr_not_ready" -> status409
+  "merge_not_ready" -> status409
+  "merge_ci_unavailable" -> status409
+  "merge_ci_pending" -> status409
+  "merge_ci_failed" -> status409
+  "merge_evidence_incomplete" -> status409
+  "merge_replay_mismatch" -> status409
+  "merge_failed" -> status409
+  "merge_outcome_unknown" -> status409
+  "merge_reconciliation_required" -> status409
+  "merge_in_progress" -> status409
+  "approval_expired" -> status409
   "publication_unavailable" -> status409
   "publication_preparing" -> status409
   "snapshot_failed" -> status409
@@ -753,16 +810,22 @@ prepareGitHubTaskRepository ::
   GitHubAccess ->
   TaskId ->
   Maybe Text ->
+  Maybe Integer ->
   IO (Either (Status, Text, Text) (FilePath, Maybe TaskRepositoryBinding))
-prepareGitHubTaskRepository env access tid repositoryValue =
+prepareGitHubTaskRepository env access tid repositoryValue pullRequestValue =
   case repositoryValue of
-    Nothing -> pure (Right (envWorkspaceRoot env, Nothing))
+    Nothing
+      | isJust pullRequestValue -> pure (Left (status400, "invalid_request", "pull_request requires repository"))
+      | otherwise -> pure (Right (envWorkspaceRoot env, Nothing))
     Just rawUrl ->
       case parseRepositoryUrl rawUrl of
         Left _ -> pure (Left (status400, "invalid_repository_url", "repository must be a canonical GitHub URL"))
         Right parsed -> case access of
           GitHubAccessBroker socketPath -> do
-            resolved <- sendBrokerOrFailure socketPath (BrokerResolveRepository tid rawUrl)
+            resolved <- case pullRequestValue of
+              Nothing -> sendBrokerOrFailure socketPath (BrokerResolveRepository tid rawUrl)
+              Just pullRequestNumber ->
+                sendBrokerOrFailure socketPath (BrokerResolvePullRequest tid rawUrl pullRequestNumber)
             case resolved >>= decodeBrokerBinding tid of
               Left err -> pure (Left err)
               Right binding -> do
@@ -776,11 +839,29 @@ prepareGitHubTaskRepository env access tid repositoryValue =
             case resolved of
               Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway repository resolution failed"))
               Right resolution -> do
-                checkoutResult <- gatewayCloneRepository gatewayConfig (envWorkspaceRoot env) tid parsed
-                case checkoutResult of
-                  Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway checkout failed"))
-                  Right () -> done tid (gatewayBinding parsed resolution)
-          GitHubAccessDisabled -> pure (Left (status503, "github_broker_unavailable", "GitHub access is not configured"))
+                inspected <- case pullRequestValue of
+                  Nothing -> pure (Right Nothing)
+                  Just pullRequestNumber ->
+                    fmap Just <$> gatewayInspectPullRequest gatewayConfig parsed (resolvedRepositoryId resolution) pullRequestNumber
+                case inspected of
+                  Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway pull request inspection failed"))
+                  Right pullRequestBinding -> do
+                    checkoutResult <- case pullRequestBinding of
+                      Nothing -> gatewayCloneRepository gatewayConfig (envWorkspaceRoot env) tid parsed
+                      Just pullRequest ->
+                        gatewayClonePullRequest
+                          gatewayConfig
+                          (envWorkspaceRoot env)
+                          tid
+                          parsed
+                          (taskPullRequestNumber pullRequest)
+                          (taskPullRequestHeadSha pullRequest)
+                    case checkoutResult of
+                      Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway checkout failed"))
+                      Right () -> done tid (gatewayBinding parsed resolution pullRequestBinding)
+          GitHubAccessDisabled
+            | isJust pullRequestValue -> pure (Left (status409, "pull_request_unavailable", "pull request checkout is not available without a GitHub gateway"))
+            | otherwise -> pure (Left (status503, "github_broker_unavailable", "GitHub access is not configured"))
   where
     done taskId binding = do
       let cwd = envWorkspaceRoot env </> T.unpack (taskIdText taskId)
@@ -789,8 +870,8 @@ prepareGitHubTaskRepository env access tid repositoryValue =
         then pure (Right (cwd, Just binding))
         else pure (Left (status502, "github_checkout_failed", "checked out workspace is missing"))
 
-gatewayBinding :: RepositoryUrl -> RepositoryResolution -> TaskRepositoryBinding
-gatewayBinding parsed resolution =
+gatewayBinding :: RepositoryUrl -> RepositoryResolution -> Maybe TaskPullRequestBinding -> TaskRepositoryBinding
+gatewayBinding parsed resolution pullRequest =
   TaskRepositoryBinding
     { taskBindingRepositoryUrl = repositoryUrlText parsed
     , taskBindingRepositoryId = resolvedRepositoryId resolution
@@ -800,6 +881,7 @@ gatewayBinding parsed resolution =
     , taskBindingInstallationId = Nothing
     , taskBindingCapability = TaskRepositoryReadOnly
     , taskBindingDefaultBranch = resolvedRepositoryDefaultBranch resolution
+    , taskBindingPullRequest = pullRequest
     }
 
 startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
@@ -824,7 +906,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
                 (envWorkspaceRoot env)
                 tid
                 (startRepository request))
-      access -> prepareGitHubTaskRepository env access tid (startRepository request)
+      access -> prepareGitHubTaskRepository env access tid (startRepository request) (startPullRequest request)
   case prepared of
     Left err -> pure (Left err)
     Right (cwd, repositoryBinding) -> do
@@ -913,9 +995,19 @@ startHandler env request clientHeader = do
   case startResources request >>= resourcePolicyError of
     Nothing -> pure ()
     Just message -> throwApiError status400 "invalid_request" message
-  case (apiGitHubAccess (envApiConfig env), startRepository request) of
-    (GitHubAccessDisabled, _) -> pure ()
-    (_, Just rawUrl) ->
+  case startPullRequest request of
+    Nothing -> pure ()
+    Just pullRequestNumber
+      | pullRequestNumber <= 0 || pullRequestNumber > 1000000000 ->
+          throwApiError status400 "invalid_request" "invalid pull_request"
+      | otherwise -> pure ()
+  when (isJust (startPullRequest request) && not (isJust (startRepository request))) $
+    throwApiError status400 "invalid_request" "pull_request requires repository"
+  case (apiGitHubAccess (envApiConfig env), startRepository request, startPullRequest request) of
+    (GitHubAccessDisabled, _, Just _) ->
+      throwApiError status409 "pull_request_unavailable" "pull request checkout is not available without a GitHub gateway"
+    (GitHubAccessDisabled, _, Nothing) -> pure ()
+    (_, Just rawUrl, _) ->
       case parseRepositoryUrl rawUrl of
         Left _ -> throwApiError status400 "invalid_repository_url" "repository must be a canonical GitHub URL"
         Right _ -> pure ()
@@ -939,12 +1031,28 @@ parseClientHeader clientHeader =
     Left _ -> throwApiError status400 "invalid_request" "invalid client label"
     Right label -> pure label
 
+rejectActiveMergeForTask :: AppEnv -> TaskId -> Handler ()
+rejectActiveMergeForTask env tid = case apiGitHubAccess (envApiConfig env) of
+  GitHubAccessBroker socketPath -> do
+    result <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetLatestMerge tid)
+    case result of
+      Right (BrokerSuccess value) -> case parseEither (withObject "latest merge" (\objectValue -> objectValue .: "merge" :: Parser (Maybe Value))) value of
+        Right (Just mergeValue) -> case parseEither (withObject "merge" (\objectValue -> objectValue .: "state" :: Parser Text)) mergeValue of
+          Right stateText
+            | stateText `elem` ["awaiting_approval", "approved", "executing", "outcome_unknown"] ->
+                throwApiError status409 "merge_pending" "pending pull request merge must complete or be rejected before changing the task attempt"
+          _ -> pure ()
+        _ -> pure ()
+      _ -> pure ()
+  _ -> pure ()
+
 resumePromptText :: Text
 resumePromptText = "Continue the previous task from where it stopped."
 
 resumeHandler :: AppEnv -> Text -> Maybe Text -> Handler ResumeTaskResponse
 resumeHandler env rawTaskId clientHeader = do
   tid <- parseTaskId rawTaskId
+  rejectActiveMergeForTask env tid
   client <- parseClientHeader clientHeader
   unless (runnerResumeSupported (runnerConfig (envRunner env))) $
     throwApiError status501 "resume_unavailable" "resume is not supported by this runner"
@@ -959,6 +1067,7 @@ resumeHandler env rawTaskId clientHeader = do
 messageHandler :: AppEnv -> Text -> MessageTaskRequest -> Maybe Text -> Handler ResumeTaskResponse
 messageHandler env rawTaskId request clientHeader = do
   tid <- parseTaskId rawTaskId
+  rejectActiveMergeForTask env tid
   client <- parseClientHeader clientHeader
   let prompt = messagePrompt request
   when (T.null (T.strip prompt)) $
@@ -1451,6 +1560,141 @@ publicationStatusHandler env rawTaskId rawOperationId = do
       case parseEither (withObject "publication" (\objectValue -> objectValue .: "task_id")) value :: Either String Text of
         Right publicationTaskId | publicationTaskId == taskIdText tid -> pure value
         _ -> throwApiError status404 "publication_not_found" "publication not found"
+
+pullRequestCiHandler :: AppEnv -> Text -> Handler PullRequestCiEvidence
+pullRequestCiHandler env rawTaskId = do
+  tid <- parseTaskId rawTaskId
+  store <- liftIO $ readTVarIO (envStore env)
+  task <-
+    case getTask tid store of
+      Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+      Left _ -> throwApiError status500 "internal_error" "internal server error"
+      Right value -> pure value
+  binding <-
+    case taskRepositoryBinding task of
+      Nothing -> throwApiError status409 "pull_request_unavailable" "task is not bound to a repository"
+      Just value -> pure value
+  pullRequest <-
+    case taskBindingPullRequest binding of
+      Nothing -> throwApiError status409 "pull_request_unavailable" "task is not bound to a pull request"
+      Just value -> pure value
+  result <- liftIO $
+    case apiGitHubAccess (envApiConfig env) of
+      GitHubAccessBroker socketPath -> do
+        response <- sendBrokerOrFailure socketPath (BrokerGetPullRequestCi tid)
+        pure $ case response of
+          Left err -> Left err
+          Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+          Right (BrokerSuccess value) ->
+            case eitherDecode (encode value) :: Either String PullRequestCiEvidence of
+              Left _ -> Left (status502, "github_invalid_response", "GitHub broker returned invalid pull request CI evidence")
+              Right evidence -> Right evidence
+      GitHubAccessGateway gatewayConfig ->
+        case parseRepositoryUrl (taskBindingRepositoryUrl binding) of
+          Left _ -> pure (Left (status400, "invalid_repository_url", "repository binding URL is invalid"))
+          Right parsed -> do
+            checked <-
+              gatewayPullRequestCi
+                gatewayConfig
+                parsed
+                (taskBindingRepositoryId binding)
+                (taskPullRequestNumber pullRequest)
+                (taskPullRequestHeadSha pullRequest)
+            pure $ case checked of
+              Left code -> Left (brokerFailureStatus code, code, "GitHub gateway pull request CI inspection failed")
+              Right evidence -> Right evidence
+      GitHubAccessDisabled ->
+        pure (Left (status409, "pull_request_unavailable", "pull request CI is not available without a GitHub gateway"))
+  case result of
+    Left (status, code, message) -> throwApiError status code message
+    Right evidence -> pure evidence
+
+mergeBrokerSocket :: AppEnv -> Handler FilePath
+mergeBrokerSocket env = case apiGitHubAccess (envApiConfig env) of
+  GitHubAccessBroker path -> pure path
+  GitHubAccessGateway _ -> throwApiError status503 "pull_request_merge_unavailable" "pull request merge is not available through the read-only GitHub gateway"
+  GitHubAccessDisabled -> throwApiError status503 "pull_request_merge_unavailable" "GitHub broker is not configured"
+
+parseMergeMethod :: Value -> Handler Text
+parseMergeMethod body = case body of
+  Object objectValue
+    | KM.null objectValue -> pure "merge"
+    | KM.size objectValue == 1 ->
+        case KM.lookup "merge_method" objectValue of
+          Just (String method)
+            | method == "merge" || method == "squash" || method == "rebase" -> pure method
+          _ -> throwApiError status400 "invalid_merge_method" "merge_method must be merge, squash, or rebase"
+  _ -> throwApiError status400 "invalid_request" "merge request body must contain only merge_method"
+
+pullRequestMergeRequestHandler :: AppEnv -> Text -> Value -> Handler Value
+pullRequestMergeRequestHandler env rawTaskId body = do
+  tid <- parseTaskId rawTaskId
+  mergeMethod <- parseMergeMethod body
+  socketPath <- mergeBrokerSocket env
+  store <- liftIO $ readTVarIO (envStore env)
+  task <-
+    case getTask tid store of
+      Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+      Left _ -> throwApiError status500 "internal_error" "internal server error"
+      Right value -> pure value
+  case taskRepositoryBinding task of
+    Just binding
+      | isJust (taskBindingPullRequest binding) -> pure ()
+    _ -> throwApiError status409 "pull_request_unavailable" "task is not bound to a pull request"
+  result <-
+    liftIO $
+      withTaskWorkspaceLock env tid $ do
+        live <- runnerHasLiveTask (envRunner env) tid
+        if live
+          then pure (Left (status409, "task_not_publishable", "task still has a live runner"))
+          else do
+            currentStore <- readTVarIO (envStore env)
+            case getTask tid currentStore of
+              Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+              Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+              Right currentTask
+                | attemptState (currentAttempt currentTask) /= Succeeded ->
+                    pure (Left (status409, "task_not_publishable", "only a succeeded task can request a pull request merge"))
+                | otherwise -> do
+                    revalidated <- revalidateTaskRepository env currentTask
+                    case revalidated of
+                      Left err -> pure (Left err)
+                      Right () -> do
+                        response <-
+                          sendBrokerOrFailure
+                            socketPath
+                            (BrokerRequestMerge tid (attemptId (currentAttempt currentTask)) mergeMethod)
+                        pure $ case response of
+                          Left err -> Left err
+                          Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+                          Right (BrokerSuccess value) -> Right value
+  case result of
+    Left (status, code, message) -> throwApiError status code message
+    Right value -> pure value
+
+pullRequestMergeStatusHandler :: AppEnv -> Text -> Text -> Handler Value
+pullRequestMergeStatusHandler env rawTaskId rawOperationId = do
+  tid <- parseTaskId rawTaskId
+  operationId <- parsePublicationOperationId rawOperationId
+  socketPath <- mergeBrokerSocket env
+  store <- liftIO $ readTVarIO (envStore env)
+  task <-
+    case getTask tid store of
+      Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+      Left _ -> throwApiError status500 "internal_error" "internal server error"
+      Right value -> pure value
+  case taskRepositoryBinding task of
+    Just binding
+      | isJust (taskBindingPullRequest binding) -> pure ()
+    _ -> throwApiError status409 "pull_request_unavailable" "task is not bound to a pull request"
+  response <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetMerge operationId)
+  case response of
+    Left (status, code, message) -> throwApiError status code message
+    Right (BrokerFailure code message) -> throwApiError (brokerFailureStatus code) code message
+    Right (BrokerSuccess value) ->
+      case parseEither (withObject "merge" (\objectValue -> objectValue .: "task_id")) value :: Either String Text of
+        Right mergeTaskIdValue | mergeTaskIdValue == taskIdText tid -> pure value
+        _ -> throwApiError status404 "merge_not_found" "merge operation not found"
 
 parsePublicationOperationId :: Text -> Handler Text
 parsePublicationOperationId raw

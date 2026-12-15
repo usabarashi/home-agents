@@ -9,9 +9,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
+import Data.Time (addUTCTime)
 import InnerLoop.GitHub (RepositoryCapability (..))
 import InnerLoop.GitHub.BrokerStore
-import InnerLoop.Types (AttemptId, TaskId, mkAttemptId, mkTaskId)
+import InnerLoop.Types (AttemptId, TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
@@ -26,6 +27,22 @@ spec = describe "GitHub App broker store" $ do
     upsertBinding store updated `shouldReturn` Right ()
     getBinding store taskOne `shouldReturn` Right (Just updated)
     getBinding store taskTwo `shouldReturn` Right Nothing
+
+  it "persists pull request identity in read-only repository bindings" $ withBrokerStore $ \store -> do
+    let pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = T.replicate 40 "a"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = T.replicate 40 "b"
+            }
+        binding = (readOnlyBinding taskOne t0) {bindingPullRequest = Just pullRequest}
+    upsertBinding store binding `shouldReturn` Right ()
+    getBinding store taskOne `shouldReturn` Right (Just binding)
+    requestPublication store t0 taskOne attemptOne `shouldReturn` Left (BrokerRepositoryNotEditable taskOne)
 
   it "creates one active request per task and increments revisions after terminal rejection" $ withBrokerStore $ \store -> do
     seedBinding store (editableBinding taskOne attemptOne t0)
@@ -51,6 +68,72 @@ spec = describe "GitHub App broker store" $ do
             publicationRevision next `shouldBe` 2
             listPublicationsForTask store taskOne `shouldReturn` Right [rejectedRecord, next]
 
+  it "manages merge operations with payload-bound approvals, expiry, and outcome states" $ withBrokerStore $ \store -> do
+    let policyDigest = T.replicate 64 "a"
+        mergeSha = T.replicate 40 "c"
+        base = MergeOperationRecord
+          { mergeOperationId = ""
+          , mergeTaskId = taskOne
+          , mergeAttemptId = attemptOne
+          , mergeRevision = 0
+          , mergeRepositoryId = 9001
+          , mergePullRequestNumber = 7
+          , mergePullRequestId = 700
+          , mergeHeadRepositoryId = 9001
+          , mergeHeadSha = T.replicate 40 "b"
+          , mergeBaseRef = "main"
+          , mergeBaseSha = T.replicate 40 "a"
+          , mergeMethod = "squash"
+          , mergePolicyDigest = policyDigest
+          , mergePayloadDigest = ""
+          , mergeState = MergeAwaitingApproval
+          , mergeCommitSha = Nothing
+          , mergeOperatorUid = Nothing
+          , mergeRequestedAt = t0
+          , mergeApprovedAt = Nothing
+          , mergeRejectedAt = Nothing
+          , mergeConsumedAt = Nothing
+          , mergeExpiresAt = Nothing
+          , mergeErrorCode = Nothing
+          }
+    requested <- rightOrFail (requestMergeOperation store t0 base)
+    let (record, created) = requested
+    created `shouldBe` True
+    mergeOperationId record `shouldBe` "merge-task-1-1"
+    mergeRevision record `shouldBe` 1
+    mergePayloadDigest record `shouldBe` mergeRecordDigest record
+    (existing, createdAgain) <- rightOrFail (requestMergeOperation store t1 base)
+    createdAgain `shouldBe` False
+    mergeOperationId existing `shouldBe` mergeOperationId record
+    approveMergeOperation store t1 (mergeOperationId record) 501 "wrong" `shouldReturn` Left (BrokerInvalidApproval "merge approval digest does not match")
+    approved <- rightOrFail (approveMergeOperation store t1 (mergeOperationId record) 501 (mergePayloadDigest record))
+    mergeState approved `shouldBe` MergeApproved
+    mergeApprovedAt approved `shouldBe` Just t1
+    mergeExpiresAt approved `shouldBe` Just (addUTCTime 3600 t1)
+    beginOne <- newEmptyMVar
+    beginTwo <- newEmptyMVar
+    _ <- forkIO (beginMergeExecution store t2 (mergeOperationId record) >>= putMVar beginOne)
+    _ <- forkIO (beginMergeExecution store t2 (mergeOperationId record) >>= putMVar beginTwo)
+    firstBegin <- takeMVar beginOne
+    secondBegin <- takeMVar beginTwo
+    length (filter isRight [firstBegin, secondBegin]) `shouldBe` 1
+    length (filter isLeft [firstBegin, secondBegin]) `shouldBe` 1
+    executing <- case filter isRight [firstBegin, secondBegin] of
+      [Right value] -> pure value
+      _ -> expectationFailure "expected one merge execution claim" >> fail "unreachable"
+    mergeState executing `shouldBe` MergeExecuting
+    mergeConsumedAt executing `shouldBe` Just t2
+    completed <- rightOrFail (completeMergeOperation store t2 (mergeOperationId record) mergeSha)
+    mergeState completed `shouldBe` MergeMerged
+    mergeCommitSha completed `shouldBe` Just mergeSha
+    second <- rightOrFail (requestMergeOperation store t1 base)
+    mergeOperationId (fst second) `shouldBe` "merge-task-1-2"
+    mergeRevision (fst second) `shouldBe` 2
+    approvedSecond <- rightOrFail (approveMergeOperation store t1 (mergeOperationId (fst second)) 501 (mergePayloadDigest (fst second)))
+    mergeExpiresAt approvedSecond `shouldBe` Just (addUTCTime 3600 t1)
+    beginMergeExecution store (addUTCTime 4000 t1) (mergeOperationId (fst second)) `shouldReturn` Left (BrokerApprovalExpired (mergeOperationId (fst second)))
+    latest <- rightOrFail (getLatestMergeForTask store taskOne)
+    latest `shouldSatisfy` maybe False (\value -> mergeState value == MergeFailed && mergeErrorCode value == Just "approval_expired")
   it "rejects publication requests for missing and read-only bindings" $ withBrokerStore $ \store -> do
     requestPublication store t0 taskOne attemptOne `shouldReturn` Left (BrokerBindingMissing taskOne)
     seedBinding store (readOnlyBinding taskOne t0)
@@ -274,6 +357,7 @@ editableBinding tid _ now =
     , bindingInstallationId = Just 70
     , bindingCapability = RepositoryEditable
     , bindingDefaultBranch = "main"
+    , bindingPullRequest = Nothing
     , bindingCreatedAt = now
     , bindingUpdatedAt = now
     }
