@@ -166,3 +166,12 @@ GitHub configuration. Switching a deployment from `github-app` to
 `public-read-only` does not turn existing editable bindings or pending publications
 into read-only writes: editable bindings fail revalidation and publication is
 rejected.
+
+The host-local broker is a trusted-local/development arrangement: its key and
+tokens run on the same host as task execution. ADR-0034 (Proposed) reconsiders
+GitHub credential custody and proposes a middleware-first, split-ready
+credential-aware egress gateway contract. It permits a co-located gateway
+prototype on the current host and later relocation to an independent trust
+domain when infrastructure is available; independent proxy hardware is not
+required now. Publication remains disabled until an accepted boundary is
+implemented.

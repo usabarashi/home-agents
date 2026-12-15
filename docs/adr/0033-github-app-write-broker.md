@@ -2,6 +2,7 @@
 
 - Status: **Proposed**
 - Date: 2026-12-15
+- Credential-custody reconsideration: [ADR-0034](./0034-credential-aware-egress-and-trust-domains.md)
 - Source: User request for a custom GitHub App to control editable repositories and publication
 - Deciders: User (on acceptance)
 
