@@ -264,16 +264,11 @@ spec = describe "external GitHub credential gateway consumer" $ do
             { updateOperationId = "update-task-1-1"
             , updateRepositoryId = 9001
             , updatePullRequestNumber = 7
-            , updatePullRequestId = 700
-            , updateHeadRepositoryId = 9001
-            , updateHeadRef = "renovate/scala-deps"
             , updateExpectedHeadSha = T.replicate 40 "a"
-            , updateBaseRef = "main"
-            , updateBaseSha = T.replicate 40 "b"
             , updateTreeSha = T.replicate 40 "c"
             , updateCommitMessage = "inner-loop: update pull request\n\nOperation: update-task-1-1"
             }
-        additions = [("scala/build.sbt", "Zml4ZWQK")]
+        additions = [("scala/build.sbt", "Zml4ZWQK", "100644")]
         deletions = ["scala/old.scala"]
     writeResponse fixture 200 ("{\"ok\":true,\"policy_digest\":\"" <> T.unpack policyDigest <> "\"}")
     verified <- gatewayVerifyPullRequestUpdate (fixtureConfig fixture) target additions deletions
@@ -281,24 +276,24 @@ spec = describe "external GitHub credential gateway consumer" $ do
     args <- lines <$> readFile (fixtureDirectory fixture </> "curl-args.log")
     args `shouldContain` ["--url", "https://127.0.0.1:18443/v1/pull-requests/update-head/verify"]
     body <- readFile (fixtureDirectory fixture </> "curl-stdin.log")
-    body `shouldContain` "\"head_ref\":\"renovate/scala-deps\""
+    body `shouldContain` "\"expected_head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
     body `shouldContain` "\"deletions\":[\"scala/old.scala\"]"
     writeResponse fixture 200 ("{\"ok\":true,\"state\":\"completed\",\"new_commit_sha\":\"" <> T.unpack newCommit <> "\",\"tree_sha\":\"" <> T.unpack (T.replicate 40 "c") <> "\"}")
-    executed <- gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions
+    executed <- gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions
     executed `shouldBe` Right (PullRequestUpdateCompleted newCommit)
     args <- lines <$> readFile (fixtureDirectory fixture </> "curl-args.log")
     args `shouldContain` ["--url", "https://127.0.0.1:18443/v1/pull-requests/update-head/execute"]
     body <- readFile (fixtureDirectory fixture </> "curl-stdin.log")
-    body `shouldContain` "\"policy_digest\""
+    body `shouldContain` "\"operation_id\":\"update-task-1-1\""
     body `shouldNotContain` "ghs_"
     writeResponse fixture 409 "{\"error\":{\"code\":\"update_outcome_unknown\"}}"
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
     writeResponse fixture 409 "{\"error\":{\"code\":\"update_policy_denied\"}}"
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Left "update_policy_denied"
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Left "update_policy_denied"
     writeResponse fixture 500 "{}"
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
     setFakeCurlFailure fixture
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
     gatewayVerifyPullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Left "github_unavailable"
     removePathForcibly (fixtureDirectory fixture </> "curl-fail")
     writeResponse fixture 200 ("{\"ok\":true,\"state\":\"reconciled_succeeded\",\"applied\":true,\"new_commit_sha\":\"" <> T.unpack newCommit <> "\"}")

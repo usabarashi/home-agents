@@ -246,28 +246,12 @@ main = do
                         _ -> pure (Left "pull_request_update_unavailable")
                   , brokerExecutePullRequestUpdate = \record ->
                       case (brokerModeValue, gatewayConfigForMode) of
-                        (GatewayPublicationMode, Just gatewayConfig) -> do
-                          bindingResult <- getBinding brokerStoreHandle (pruTaskId record)
-                          case bindingResult of
-                            Right (Just binding)
-                              | bindingRepositoryId binding == pruRepositoryId record
-                                  && bindingCapability binding == RepositoryReadOnly
-                                  && case bindingPullRequest binding of
-                                    Just pullRequest ->
-                                      taskPullRequestNumber pullRequest == pruPullRequestNumber record
-                                        && taskPullRequestId pullRequest == pruPullRequestId record
-                                        && taskPullRequestHeadRepositoryId pullRequest == pruHeadRepositoryId record
-                                        && taskPullRequestHeadRef pullRequest == pruHeadRef record
-                                        && taskPullRequestHeadSha pullRequest == pruExpectedHeadSha record
-                                        && taskPullRequestBaseRef pullRequest == pruBaseRef record
-                                        && taskPullRequestBaseSha pullRequest == pruBaseSha record
-                                    Nothing -> False ->
-                                  executePullRequestUpdate
-                                    gatewayConfig
-                                    (configStateRoot config)
-                                    (configCheckoutRoot config)
-                                    record
-                            _ -> pure (Left "pull_request_changed")
+                        (GatewayPublicationMode, Just gatewayConfig) ->
+                          executePullRequestUpdate
+                            gatewayConfig
+                            (configStateRoot config)
+                            (configCheckoutRoot config)
+                            record
                         _ -> pure (Left "pull_request_update_unavailable")
                   , brokerReconcilePullRequestUpdate = \record ->
                       case (brokerModeValue, gatewayConfigForMode) of

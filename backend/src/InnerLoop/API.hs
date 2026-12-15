@@ -787,7 +787,6 @@ brokerFailureStatus code = case code of
   "pull_request_base_changed" -> status409
   "pull_request_not_open" -> status409
   "update_evidence_incomplete" -> status409
-  "executable_update_unsupported" -> status409
   "empty_update" -> status409
   "base_manifest_mismatch" -> status409
   "update_permission_denied" -> status403

@@ -76,7 +76,7 @@ data BrokerActions = BrokerActions
   , brokerVerifyMerge :: PullRequestMergeTarget -> IO (Either Text Text)
   , brokerExecuteMerge :: MergeOperationRecord -> IO (Either Text MergeExecutionResult)
   , brokerReconcileMerge :: MergeOperationRecord -> IO (Either Text MergeReconciliationResult)
-  , brokerPreparePullRequestUpdate :: TaskId -> PullRequestUpdateRecord -> RepositoryBinding -> IO (Either Text (Text, Text, Text))
+  , brokerPreparePullRequestUpdate :: TaskId -> PullRequestUpdateRecord -> RepositoryBinding -> IO (Either Text (Text, Text))
   , brokerExecutePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateExecutionResult)
   , brokerReconcilePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateReconciliationResult)
   , brokerCheckoutRepository :: TaskId -> RepositoryBinding -> IO (Either Text ())
@@ -1101,7 +1101,7 @@ updatePreparationWorker config = loop
                 | bindingMatchesUpdate record binding ->
                     brokerPreparePullRequestUpdate (brokerActions config) (pruTaskId record) record binding
                 | otherwise -> pure (Left "pull_request_changed")
-          ) :: IO (Either SomeException (Either Text (Text, Text, Text)))
+          ) :: IO (Either SomeException (Either Text (Text, Text)))
       case outcome of
         Left exception ->
           if isJust (fromException exception :: Maybe SomeAsyncException)
@@ -1113,14 +1113,13 @@ updatePreparationWorker config = loop
         Right (Left code) -> do
           _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) (boundedErrorCode code)
           pure ()
-        Right (Right (snapshotDigestValue, treeShaValue, policyDigestValue)) -> do
+        Right (Right (snapshotDigestValue, treeShaValue)) -> do
           completed <-
             completePullRequestUpdatePreparation
               (brokerStore config)
               (pruOperationId record)
               snapshotDigestValue
               treeShaValue
-              policyDigestValue
           case completed of
             Left _ -> do
               _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) "preparation_failed"
@@ -1258,16 +1257,10 @@ updateValue record =
     , "repository_id" .= pruRepositoryId record
     , "installation_id" .= pruInstallationId record
     , "pull_request_number" .= pruPullRequestNumber record
-    , "pull_request_id" .= pruPullRequestId record
-    , "head_repository_id" .= pruHeadRepositoryId record
-    , "head_ref" .= pruHeadRef record
     , "expected_head_sha" .= pruExpectedHeadSha record
-    , "base_ref" .= pruBaseRef record
-    , "base_sha" .= pruBaseSha record
     , "snapshot_digest" .= pruSnapshotDigest record
     , "tree_sha" .= pruTreeSha record
     , "payload_digest" .= pruPayloadDigest record
-    , "policy_digest" .= pruPolicyDigest record
     , "state" .= updateStateToText (pruState record)
     , "new_commit_sha" .= pruNewCommitSha record
     , "operator_uid" .= pruOperatorUid record

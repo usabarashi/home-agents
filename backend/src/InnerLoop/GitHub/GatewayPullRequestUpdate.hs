@@ -23,7 +23,6 @@ import InnerLoop.GitHub.Gateway
   , gatewayExecutePullRequestUpdate
   , gatewayFetchParentCommit
   , gatewayReconcilePullRequestUpdate
-  , gatewayVerifyPullRequestUpdate
   )
 import InnerLoop.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initCleanRepo)
 import InnerLoop.GitHub.Snapshot (BaseFile (..), Snapshot (..), SnapshotFile (..), collectSnapshot, loadMaterializedSnapshot, materializeSnapshot, snapshotErrorText)
@@ -39,7 +38,7 @@ preparePullRequestUpdate ::
   FilePath ->
   RepositoryBinding ->
   PullRequestUpdateRecord ->
-  IO (Either Text (Text, Text, Text))
+  IO (Either Text (Text, Text))
 preparePullRequestUpdate config stateRoot checkoutRoot binding record = do
   manifestResult <- loadBaseManifest stateRoot (pruTaskId record)
   case manifestResult of
@@ -50,25 +49,19 @@ preparePullRequestUpdate config stateRoot checkoutRoot binding record = do
           snapshotResult <- collectSnapshot (checkoutRoot </> T.unpack (taskIdText (pruTaskId record))) (manifestFiles manifest) Set.empty
           case snapshotResult of
             Left err -> pure (Left ("snapshot_failed:" <> snapshotErrorText err))
-            Right snapshot -> do
-              case buildDelta snapshot manifest of
-                Left err -> pure (Left err)
-                Right (additions, deletions) -> do
-                  materialized <- materializeSnapshot (stateRoot </> "snapshots") snapshot
-                  case materialized of
-                    Left err -> pure (Left ("snapshot_storage_failed:" <> snapshotErrorText err))
-                    Right _ -> case parseRepositoryUrlBinding (bindingRepositoryUrl binding) of
-                      Left err -> pure (Left err)
-                      Right repositoryUrl -> do
-                        treeResult <- computeExpectedTreeSha config stateRoot repositoryUrl record snapshot
-                        case treeResult of
-                          Left err -> pure (Left err)
-                          Right treeSha -> do
-                            let target = recordTarget record treeSha
-                            verified <- gatewayVerifyPullRequestUpdate config target additions deletions
-                            pure $ case verified of
-                              Left code -> Left code
-                              Right policyDigest -> Right (snapshotDigestValue snapshot, treeSha, policyDigest)
+            Right snapshot -> case buildDelta snapshot manifest of
+              Left err -> pure (Left err)
+              Right _ -> do
+                materialized <- materializeSnapshot (stateRoot </> "snapshots") snapshot
+                case materialized of
+                  Left err -> pure (Left ("snapshot_storage_failed:" <> snapshotErrorText err))
+                  Right _ -> case parseRepositoryUrlBinding (bindingRepositoryUrl binding) of
+                    Left err -> pure (Left err)
+                    Right repositoryUrl -> do
+                      treeResult <- computeExpectedTreeSha config stateRoot repositoryUrl record snapshot
+                      pure $ case treeResult of
+                        Left err -> Left err
+                        Right treeSha -> Right (snapshotDigestValue snapshot, treeSha)
 
 executePullRequestUpdate ::
   GitHubGatewayConfig ->
@@ -88,7 +81,6 @@ executePullRequestUpdate config stateRoot _checkoutRoot record = do
         gatewayExecutePullRequestUpdate
           config
           (recordTarget record (pruTreeSha record))
-          (pruPolicyDigest record)
           additions
           deletions
 
@@ -105,12 +97,7 @@ recordTarget record treeSha =
     { updateOperationId = pruOperationId record
     , updateRepositoryId = pruRepositoryId record
     , updatePullRequestNumber = pruPullRequestNumber record
-    , updatePullRequestId = pruPullRequestId record
-    , updateHeadRepositoryId = pruHeadRepositoryId record
-    , updateHeadRef = pruHeadRef record
     , updateExpectedHeadSha = pruExpectedHeadSha record
-    , updateBaseRef = pruBaseRef record
-    , updateBaseSha = pruBaseSha record
     , updateTreeSha = treeSha
     , updateCommitMessage = pruCommitMessage record
     }
@@ -154,7 +141,7 @@ computeExpectedTreeSha config stateRoot repositoryUrl record snapshot = do
       _ <- try (removePathForcibly path) :: IO (Either IOException ())
       pure ()
 
-buildDelta :: Snapshot -> BaseManifest -> Either Text ([(Text, Text)], [Text])
+buildDelta :: Snapshot -> BaseManifest -> Either Text ([(Text, Text, Text)], [Text])
 buildDelta snapshot manifest =
   let baseMap = manifestFiles manifest
       files = sortOn snapshotPath (snapshotFiles snapshot)
@@ -169,21 +156,18 @@ buildDelta snapshot manifest =
                 || baseDigest base /= snapshotDigest file
         ]
       deleted = sort (Map.keys (Map.difference baseMap snapshotPaths))
-      modeUnsupported file =
-        snapshotExecutable file
-          || case Map.lookup (snapshotPath file) baseMap of
-            Just base -> baseExecutable base /= snapshotExecutable file
-            Nothing -> False
-   in if any modeUnsupported changed
-        then Left "executable_update_unsupported"
+   in if null changed && null deleted
+        then Left "empty_update"
         else
-          if null changed && null deleted
-            then Left "empty_update"
-            else
-              Right
-                ( [(snapshotPath file, base64EncodeBytes (snapshotContent file)) | file <- changed]
-                , deleted
+          Right
+            ( [ ( snapshotPath file
+                , base64EncodeBytes (snapshotContent file)
+                , if snapshotExecutable file then "100755" else "100644"
                 )
+              | file <- changed
+              ]
+            , deleted
+            )
 
 parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of

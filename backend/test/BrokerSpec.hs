@@ -205,11 +205,11 @@ spec = describe "GitHub App broker sockets" $ do
             { brokerPreparePullRequestUpdate = \_ record _ -> do
                 pure $
                   if pruExpectedHeadSha record == headSha && pruHeadRef record == "renovate/scala-deps"
-                    then Right ("snap-update-1", T.replicate 40 "c", policyDigest)
+                    then Right ("snap-update-1", T.replicate 40 "c")
                     else Left "pull_request_mismatch"
             , brokerExecutePullRequestUpdate = \record -> do
                 pure $
-                  if pruTreeSha record == T.replicate 40 "c" && pruPolicyDigest record == policyDigest
+                  if pruTreeSha record == T.replicate 40 "c"
                     then Right (PullRequestUpdateCompleted newCommit)
                     else Left "pull_request_changed"
             }
@@ -219,7 +219,7 @@ spec = describe "GitHub App broker sockets" $ do
         requested <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
         fieldText requested "state" `shouldBe` Just "preparing"
         fieldText requested "operation_id" `shouldBe` Just "update-task-1-1"
-        fieldText requested "head_ref" `shouldBe` Just "renovate/scala-deps"
+        fieldInteger requested "pull_request_number" `shouldBe` Just 7
         let operationId = maybe "" id (fieldText requested "operation_id")
         replay <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
         fieldText replay "operation_id" `shouldBe` Just operationId

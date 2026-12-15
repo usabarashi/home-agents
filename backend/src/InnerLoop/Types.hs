@@ -492,12 +492,7 @@ data PullRequestUpdateTarget = PullRequestUpdateTarget
   { updateOperationId :: Text
   , updateRepositoryId :: Integer
   , updatePullRequestNumber :: Integer
-  , updatePullRequestId :: Integer
-  , updateHeadRepositoryId :: Integer
-  , updateHeadRef :: Text
   , updateExpectedHeadSha :: Text
-  , updateBaseRef :: Text
-  , updateBaseSha :: Text
   , updateTreeSha :: Text
   , updateCommitMessage :: Text
   }

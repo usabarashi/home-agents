@@ -1509,16 +1509,10 @@ pullRequestUpdateDigest record =
                 , "repository_id=" <> T.pack (show (pruRepositoryId record))
                 , "installation_id=" <> T.pack (show (pruInstallationId record))
                 , "pull_request_number=" <> T.pack (show (pruPullRequestNumber record))
-                , "pull_request_id=" <> T.pack (show (pruPullRequestId record))
-                , "head_repository_id=" <> T.pack (show (pruHeadRepositoryId record))
-                , "head_ref=" <> pruHeadRef record
                 , "expected_head_sha=" <> pruExpectedHeadSha record
-                , "base_ref=" <> pruBaseRef record
-                , "base_sha=" <> pruBaseSha record
                 , "snapshot_digest=" <> pruSnapshotDigest record
                 , "tree_sha=" <> pruTreeSha record
                 , "commit_message=" <> pruCommitMessage record
-                , "policy_digest=" <> pruPolicyDigest record
                 ]
             )
         )
@@ -1723,7 +1717,6 @@ instance SQLite.ToRow UpdateUpdateParameters where
     , toField (pruSnapshotDigest record)
     , toField (pruTreeSha record)
     , toField (pruPayloadDigest record)
-    , toField (pruPolicyDigest record)
     , toField (pruOperationId record)
     ]
 
@@ -1731,7 +1724,7 @@ writeUpdate :: SQLite.Connection -> PullRequestUpdateRecord -> IO ()
 writeUpdate connection record =
   SQLite.execute
     connection
-    "UPDATE pull_request_updates SET state = ?, new_commit_sha = ?, operator_uid = ?, approved_at = ?, rejected_at = ?, consumed_at = ?, expires_at = ?, error_code = ?, snapshot_digest = ?, tree_sha = ?, payload_digest = ?, policy_digest = ? WHERE operation_id = ?"
+    "UPDATE pull_request_updates SET state = ?, new_commit_sha = ?, operator_uid = ?, approved_at = ?, rejected_at = ?, consumed_at = ?, expires_at = ?, error_code = ?, snapshot_digest = ?, tree_sha = ?, payload_digest = ? WHERE operation_id = ?"
     (UpdateUpdateParameters record)
 
 data UpdateRow = UpdateRow
@@ -1893,11 +1886,10 @@ requestPullRequestUpdateOperation store now candidate =
         pure (Right (record, True))
       _ -> pure (Left (BrokerStoreDecodeError "duplicate active pull request update"))
 
-completePullRequestUpdatePreparation :: BrokerStore -> Text -> Text -> Text -> Text -> IO (Either BrokerStoreError PullRequestUpdateRecord)
-completePullRequestUpdatePreparation store operationId snapshotDigestValue treeShaValue policyDigestValue
+completePullRequestUpdatePreparation :: BrokerStore -> Text -> Text -> Text -> IO (Either BrokerStoreError PullRequestUpdateRecord)
+completePullRequestUpdatePreparation store operationId snapshotDigestValue treeShaValue
   | T.null snapshotDigestValue || T.length snapshotDigestValue > 128 = pure (Left (BrokerInvalidSnapshot "update snapshot digest is invalid"))
   | not (validCommitValue treeShaValue) = pure (Left (BrokerInvalidSnapshot "update tree SHA must be 40-character hex"))
-  | not (validDigest policyDigestValue) || T.length policyDigestValue /= 64 = pure (Left (BrokerInvalidApproval "update policy digest must be 64-character hex"))
   | otherwise =
       withLockedUpdate store operationId $ \connection record ->
         if pruState record /= UpdatePreparing
@@ -1907,7 +1899,6 @@ completePullRequestUpdatePreparation store operationId snapshotDigestValue treeS
                   record
                     { pruSnapshotDigest = snapshotDigestValue
                     , pruTreeSha = treeShaValue
-                    , pruPolicyDigest = policyDigestValue
                     }
                 updated =
                   withDigests

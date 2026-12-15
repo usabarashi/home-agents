@@ -295,6 +295,27 @@ Keep two classes of checks separate:
   across every write path. Relying only on GitHub App permissions is
   insufficient when a path or operation can be reached through another route.
 
+Consequently, the Task, API, and broker are not allowed to carry
+parallel GitHub authorization logic. They may retain only client-owned state:
+the immutable Task snapshot and its digest, local checkout provenance, the
+target repository/PR number, the expected old head SHA, the operation intent,
+and operator approval state. They must not independently decide whether a
+PR branch, workflow path, file mode, CI check, base SHA, head SHA, or merge
+method is acceptable by re-fetching GitHub state outside the gateway. For
+existing-PR head updates the broker prepares the snapshot and expected tree
+locally without a gateway verify call; the gateway resolves the PR identity,
+head/base refs, branch policy, workflow paths, modes, and current head at
+execution. Client approval digests bind the local snapshot, expected tree,
+commit message, repository/PR number, and expected old head, not
+gateway-resolved GitHub metadata or policy digests. Mode changes are rejected
+by the gateway, not by the client preparing the delta. The gateway still
+revalidates all policy at execute time, so configuration changes between
+approval and execution are evaluated against the current gateway policy.
+Merge approval retains the operator-visible immutable PR/head/base/method
+target as approval identity, not as permission enforcement; the gateway
+independently resolves and revalidates PR state, CI, files, workflow paths,
+and mergeability before merging.
+
 The current co-located prototype treats the broker as a trusted approval
 requester: mTLS authenticates the broker workload, and the broker's operator
 socket records human approval. mTLS does not prove human approval, and a
@@ -442,7 +463,9 @@ fail-closed permission/CI/base/head/workflow checks.
 Merge remains default-off per repository policy and is denied when the App lacks
 Checks: Read / Commit statuses: Read permissions or evidence is incomplete; the
 current deployment has not exercised a live merge. The inner-loop snapshot
-workflow rejection remains as defense in depth. A further step adds
+workflow rejection was removed from the Task snapshot layer and file-mode
+rejection was removed from the broker update preparation layer so the gateway
+is the single enforcement point. A further step adds
 operator-approved existing-PR head updates through GitHub GraphQL
 `createCommitOnBranch` with `expectedHeadOid`, binding approval to the fixed PR
 identity, old head/base SHA, expected tree SHA, snapshot digest and gateway

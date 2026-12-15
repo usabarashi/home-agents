@@ -653,11 +653,11 @@ parseReconcileResponse = withObject "gateway merge reconcile" $ \objectValue -> 
 gatewayVerifyPullRequestUpdate ::
   GitHubGatewayConfig ->
   PullRequestUpdateTarget ->
-  [(Text, Text)] ->
+  [(Text, Text, Text)] ->
   [Text] ->
   IO (Either Text Text)
 gatewayVerifyPullRequestUpdate config target additions deletions
-  | not (validUpdateTarget target) || null (additions <> [(path, "") | path <- deletions]) =
+  | not (validUpdateTarget target) || null (additions <> [(path, "", "") | path <- deletions]) =
       pure (Left "invalid_update_request")
   | otherwise =
       case validateGitHubGatewayConfig config of
@@ -682,23 +682,17 @@ gatewayVerifyPullRequestUpdate config target additions deletions
 gatewayExecutePullRequestUpdate ::
   GitHubGatewayConfig ->
   PullRequestUpdateTarget ->
-  Text ->
-  [(Text, Text)] ->
+  [(Text, Text, Text)] ->
   [Text] ->
   IO (Either Text PullRequestUpdateExecutionResult)
-gatewayExecutePullRequestUpdate config target policyDigest additions deletions
-  | not (validUpdateTarget target) || not (validGatewayDigest policyDigest) || null (additions <> [(path, "") | path <- deletions]) =
+gatewayExecutePullRequestUpdate config target additions deletions
+  | not (validUpdateTarget target) || null (additions <> [(path, "", "") | path <- deletions]) =
       pure (Left "invalid_update_request")
   | otherwise =
       case validateGitHubGatewayConfig config of
         Left _ -> pure (Left "github_unavailable")
         Right () -> do
-          let value = updateRequestJson target additions deletions
-              withDigest =
-                case value of
-                  Object objectValue -> Object (KM.insert "policy_digest" (String policyDigest) objectValue)
-                  other -> other
-              payload = BL.toStrict (Aeson.encode withDigest)
+          let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
           response <- gatewayPostJson config 60 "/v1/pull-requests/update-head/execute" payload
           pure $ case response of
             Left _ -> Right PullRequestUpdateOutcomeUnknown
@@ -766,21 +760,16 @@ gatewayReconcilePullRequestUpdate config operationId repositoryId pullRequestNum
                 then Left "github_unavailable"
                 else Left (updateGatewayErrorCode status body)
 
-updateRequestJson :: PullRequestUpdateTarget -> [(Text, Text)] -> [Text] -> Value
+updateRequestJson :: PullRequestUpdateTarget -> [(Text, Text, Text)] -> [Text] -> Value
 updateRequestJson target additions deletions =
   object
     [ "operation_id" .= updateOperationId target
     , "repository_id" .= updateRepositoryId target
     , "pull_request_number" .= updatePullRequestNumber target
-    , "pull_request_id" .= updatePullRequestId target
-    , "head_repository_id" .= updateHeadRepositoryId target
-    , "head_ref" .= updateHeadRef target
     , "expected_head_sha" .= updateExpectedHeadSha target
-    , "base_ref" .= updateBaseRef target
-    , "base_sha" .= updateBaseSha target
     , "tree_sha" .= updateTreeSha target
     , "commit_message" .= updateCommitMessage target
-    , "additions" .= [object ["path" .= path, "content" .= content] | (path, content) <- additions]
+    , "additions" .= [object ["path" .= path, "content" .= content, "mode" .= mode] | (path, content, mode) <- additions]
     , "deletions" .= deletions
     ]
 
@@ -791,12 +780,7 @@ validUpdateTarget target =
     && updateRepositoryId target > 0
     && updatePullRequestNumber target > 0
     && updatePullRequestNumber target <= 1000000000
-    && updatePullRequestId target > 0
-    && updateHeadRepositoryId target > 0
-    && validGatewayBranch (updateHeadRef target)
     && validGatewaySha40 (updateExpectedHeadSha target)
-    && validGatewayBranch (updateBaseRef target)
-    && validGatewaySha40 (updateBaseSha target)
     && validGatewaySha40 (updateTreeSha target)
     && not (T.null (updateCommitMessage target))
     && T.length (updateCommitMessage target) <= 65536
