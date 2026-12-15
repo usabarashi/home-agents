@@ -1077,7 +1077,7 @@ rejectActiveMergeForTask env tid = case apiGitHubAccess (envApiConfig env) of
               Right (Just updateValue) ->
                 case parseEither (withObject "update" (\objectValue -> objectValue .: "state" :: Parser Text)) updateValue of
                   Right stateText
-                    | stateText `elem` ["awaiting_approval", "approved", "executing", "outcome_unknown"] ->
+                    | stateText `elem` ["preparing", "awaiting_approval", "approved", "executing", "outcome_unknown"] ->
                         throwApiError status409 "update_pending" "pending pull request update must complete or be rejected before changing the task attempt"
                   _ -> pure ()
               _ -> pure ()

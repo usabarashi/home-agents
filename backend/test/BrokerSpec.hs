@@ -217,14 +217,15 @@ spec = describe "GitHub App broker sockets" $ do
       upsertBinding (brokerStore config) binding `shouldReturn` Right ()
       withRunningBroker config $ \_ -> do
         requested <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
-        fieldText requested "state" `shouldBe` Just "awaiting_approval"
+        fieldText requested "state" `shouldBe` Just "preparing"
         fieldText requested "operation_id" `shouldBe` Just "update-task-1-1"
         fieldText requested "head_ref" `shouldBe` Just "renovate/scala-deps"
-        fieldText requested "snapshot_digest" `shouldBe` Just "snap-update-1"
         let operationId = maybe "" id (fieldText requested "operation_id")
-            digest = maybe "" id (fieldText requested "payload_digest")
         replay <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
         fieldText replay "operation_id" `shouldBe` Just operationId
+        awaiting <- waitForUpdateState config operationId "awaiting_approval"
+        fieldText awaiting "snapshot_digest" `shouldBe` Just "snap-update-1"
+        let digest = maybe "" id (fieldText awaiting "payload_digest")
         wrongApproval <- sendOperator config (OperatorApprovePullRequestUpdate operationId "bbbb")
         failureCode wrongApproval `shouldBe` Just "invalid_approval"
         approved <- mergeFromSuccess =<< sendOperator config (OperatorApprovePullRequestUpdate operationId digest)
@@ -238,6 +239,65 @@ spec = describe "GitHub App broker sockets" $ do
             pruState record `shouldBe` UpdateCompleted
             pruNewCommitSha record `shouldBe` Just newCommit
           Right Nothing -> expectationFailure "update operation missing"
+
+  it "accepts update request while preparation is pending and records preparation failure" $ do
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    let headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = baseSha
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = headSha
+            }
+        binding =
+          RepositoryBinding
+            { bindingTaskId = taskOne
+            , bindingRepositoryUrl = "https://github.com/example/private"
+            , bindingRepositoryId = 9001
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "private"
+            , bindingInstallationId = Nothing
+            , bindingCapability = RepositoryReadOnly
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Just pullRequest
+            , bindingCreatedAt = t0
+            , bindingUpdatedAt = t0
+            }
+        actions =
+          defaultActions
+            { brokerPreparePullRequestUpdate = \_ _ _ -> do
+                putMVar entered ()
+                takeMVar release
+                pure (Left "github_unavailable")
+            }
+    withBrokerMode GatewayPublicationMode actions $ \config -> do
+      upsertBinding (brokerStore config) binding `shouldReturn` Right ()
+      withRunningBroker config $ \_ -> do
+        requested <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
+        let operationId = maybe "" id (fieldText requested "operation_id")
+        fieldText requested "state" `shouldBe` Just "preparing"
+        fieldText requested "operation_id" `shouldBe` Just "update-task-1-1"
+        timeout 5000000 (takeMVar entered) `shouldReturn` Just ()
+        replay <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
+        fieldText replay "operation_id" `shouldBe` Just operationId
+        approveWhilePreparing <- sendOperator config (OperatorApprovePullRequestUpdate operationId "bbbb")
+        failureCode approveWhilePreparing `shouldBe` Just "update_invalid_state"
+        putMVar release ()
+        failed <- waitForUpdateState config operationId "preparation_failed"
+        fieldText failed "error_code" `shouldBe` Just "github_unavailable"
+        retry <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
+        fieldText retry "operation_id" `shouldBe` Just "update-task-1-2"
+        fieldText retry "state" `shouldBe` Just "preparing"
+        putMVar release ()
+        _ <- waitForUpdateState config "update-task-1-2" "preparation_failed"
+        pure ()
 
   it "allows operator inspection, digest-bound approval, and rejection only on the operator socket" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do

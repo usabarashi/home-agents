@@ -342,17 +342,23 @@ non-empty required-check policy in the gateway allowlist).
 ### Existing pull request head updates
 
 For a Task bound to an existing pull request, MCP `request_pull_request_update`
-(or `POST /v1/tasks/{id}/pull-request-updates`) prepares a snapshot of existing
-file modifications/deletions, computes the expected tree SHA, and asks the
-gateway `POST /v1/pull-requests/update-head/verify` to validate the configured
+(or `POST /v1/tasks/{id}/pull-request-updates`) durably creates an operation in
+`preparing` state and returns immediately (idempotently returning an existing
+active operation if the request is retried). A broker background preparation
+worker then captures a snapshot of existing file modifications/deletions,
+computes the expected tree SHA, and asks the gateway
+`POST /v1/pull-requests/update-head/verify` to validate the configured
 `update_pull_request_head` action, allowed bot branch patterns (for example
 `renovate/*`, `update/main/*`, `dependabot/*`), exact PR/head/base identity,
 the expected old head SHA, current tree/parent identity, and that existing PR
-files and the proposed delta do not touch `.github/workflows/**`. The broker
-stores an immutable `awaiting_approval` operation with a payload digest bound
-to the task/attempt/revision, PR identity, head branch, old head SHA, base
-SHA, snapshot digest, expected tree SHA, commit message, and gateway policy
-digest. Human approval is required via the operator CLI (`inspect-update`,
+files and the proposed delta do not touch `.github/workflows/**`. On success
+the operation atomically becomes `awaiting_approval` with a payload digest bound
+to the task/attempt/revision, PR identity, head branch, old head SHA, base SHA,
+snapshot digest, expected tree SHA, commit message, and gateway policy digest;
+preparation errors become `preparation_failed` with a bounded error code and a
+new revision can be requested. `preparing` operations are never approvable, and
+interrupted preparation resumes after broker restart. Poll
+`get_pull_request_update_status` instead of waiting on the request call. Human approval is required via the operator CLI (`inspect-update`,
 `list-updates`, `approve-update`, `reject-update`, `reconcile-update`).
 
 After approval the broker worker atomically claims the operation and calls

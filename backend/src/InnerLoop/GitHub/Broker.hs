@@ -22,7 +22,7 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDela
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
-import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, onException, throwIO, try)
+import Control.Exception (AsyncException, IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, onException, throwIO, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (Parser)
@@ -111,6 +111,7 @@ data RunningBroker = RunningBroker
   , brokerPublicationWorker :: Maybe (ThreadId, MVar ())
   , brokerMergeWorker :: Maybe (ThreadId, MVar ())
   , brokerUpdateWorker :: Maybe (ThreadId, MVar ())
+  , brokerUpdatePreparationWorker :: Maybe (ThreadId, MVar ())
   , brokerStopAction :: IO ()
   }
 
@@ -525,77 +526,41 @@ handleBrokerRequest config request = case request of
             case bindingPullRequest binding of
               Nothing -> pure (failure "pull_request_unavailable" "task is not bound to a pull request")
               Just pullRequest -> do
-                latestResult <- getLatestPullRequestUpdate (brokerStore config) tid
-                case latestResult of
-                  Left err -> pure (storeFailure err)
-                  Right (Just existing)
-                    | pruState existing `elem` [UpdateAwaitingApproval, UpdateApproved, UpdateExecuting, UpdateOutcomeUnknown] ->
-                        pure (success (updateValue existing))
-                  _ -> do
-                    existingList <- listPullRequestUpdatesForTask (brokerStore config) tid
-                    case existingList of
-                      Left err -> pure (storeFailure err)
-                      Right records -> do
-                        now <- brokerNow (brokerActions config)
-                        let revision = maximum (0 : map pruRevision records) + 1
-                            operationId = "update-" <> taskIdText tid <> "-" <> T.pack (show revision)
-                            commitMessage =
-                              "inner-loop: update pull request "
-                                <> T.pack (show (taskPullRequestNumber pullRequest))
-                                <> " from task "
-                                <> taskIdText tid
-                                <> " revision "
-                                <> T.pack (show revision)
-                                <> "\n\nTask: "
-                                <> taskIdText tid
-                                <> "\nOperation: "
-                                <> operationId
-                                <> "\n"
-                            candidate =
-                              PullRequestUpdateRecord
-                                { pruOperationId = operationId
-                                , pruTaskId = tid
-                                , pruAttemptId = aid
-                                , pruRevision = revision
-                                , pruRepositoryId = bindingRepositoryId binding
-                                , pruInstallationId = maybe 0 id (bindingInstallationId binding)
-                                , pruPullRequestNumber = taskPullRequestNumber pullRequest
-                                , pruPullRequestId = taskPullRequestId pullRequest
-                                , pruHeadRepositoryId = taskPullRequestHeadRepositoryId pullRequest
-                                , pruHeadRef = taskPullRequestHeadRef pullRequest
-                                , pruExpectedHeadSha = taskPullRequestHeadSha pullRequest
-                                , pruBaseRef = taskPullRequestBaseRef pullRequest
-                                , pruBaseSha = taskPullRequestBaseSha pullRequest
-                                , pruSnapshotDigest = ""
-                                , pruTreeSha = ""
-                                , pruCommitMessage = commitMessage
-                                , pruPayloadDigest = ""
-                                , pruPolicyDigest = ""
-                                , pruState = UpdateAwaitingApproval
-                                , pruNewCommitSha = Nothing
-                                , pruOperatorUid = Nothing
-                                , pruRequestedAt = now
-                                , pruApprovedAt = Nothing
-                                , pruRejectedAt = Nothing
-                                , pruConsumedAt = Nothing
-                                , pruExpiresAt = Nothing
-                                , pruErrorCode = Nothing
-                                }
-                        prepared <- brokerPreparePullRequestUpdate (brokerActions config) tid candidate binding
-                        case prepared of
-                          Left code -> pure (failure code "pull request update preparation failed")
-                          Right (snapshotDigestValue, treeShaValue, policyDigestValue) -> do
-                            let withPrepared =
-                                  candidate
-                                    { pruSnapshotDigest = snapshotDigestValue
-                                    , pruTreeSha = treeShaValue
-                                    , pruPolicyDigest = policyDigestValue
-                                    }
-                                record = withPrepared {pruPayloadDigest = pullRequestUpdateDigest withPrepared}
-                            stored <- insertPullRequestUpdate (brokerStore config) now record
-                            pure $ case stored of
-                              Left err -> storeFailure err
-                              Right (saved, _) -> success (updateValue saved)
+                now <- brokerNow (brokerActions config)
+                let candidate =
+                      PullRequestUpdateRecord
+                        { pruOperationId = ""
+                        , pruTaskId = tid
+                        , pruAttemptId = aid
+                        , pruRevision = 0
+                        , pruRepositoryId = bindingRepositoryId binding
+                        , pruInstallationId = maybe 0 id (bindingInstallationId binding)
+                        , pruPullRequestNumber = taskPullRequestNumber pullRequest
+                        , pruPullRequestId = taskPullRequestId pullRequest
+                        , pruHeadRepositoryId = taskPullRequestHeadRepositoryId pullRequest
+                        , pruHeadRef = taskPullRequestHeadRef pullRequest
+                        , pruExpectedHeadSha = taskPullRequestHeadSha pullRequest
+                        , pruBaseRef = taskPullRequestBaseRef pullRequest
+                        , pruBaseSha = taskPullRequestBaseSha pullRequest
+                        , pruSnapshotDigest = ""
+                        , pruTreeSha = ""
+                        , pruCommitMessage = ""
+                        , pruPayloadDigest = ""
+                        , pruPolicyDigest = ""
+                        , pruState = UpdatePreparing
+                        , pruNewCommitSha = Nothing
+                        , pruOperatorUid = Nothing
+                        , pruRequestedAt = now
+                        , pruApprovedAt = Nothing
+                        , pruRejectedAt = Nothing
+                        , pruConsumedAt = Nothing
+                        , pruExpiresAt = Nothing
+                        , pruErrorCode = Nothing
+                        }
+                stored <- requestPullRequestUpdateOperation (brokerStore config) now candidate
+                pure $ case stored of
+                  Left err -> storeFailure err
+                  Right (record, _) -> success (updateValue record)
   BrokerGetPullRequestUpdate operationId -> do
     result <- getPullRequestUpdate (brokerStore config) operationId
     pure $ case result of
@@ -1027,6 +992,74 @@ updateWorker config = loop
               _ <- markPullRequestUpdateFailed (brokerStore config) now' (pruOperationId active) code
               pure ()
 
+updatePreparationWorker :: BrokerConfig -> IO ()
+updatePreparationWorker config = loop
+  where
+    loop = do
+      result <- listAllPullRequestUpdates (brokerStore config)
+      case result of
+        Left _ -> pure ()
+        Right records -> mapM_ prepareOne [record | record <- records, pruState record == UpdatePreparing]
+      threadDelay 100000
+      loop
+
+    prepareOne record = do
+      bindingResult <- getBinding (brokerStore config) (pruTaskId record)
+      outcome <-
+        try
+          ( case bindingResult of
+              Left err -> pure (Left (brokerStoreErrorText err))
+              Right Nothing -> pure (Left "binding_missing")
+              Right (Just binding)
+                | bindingMatchesUpdate record binding ->
+                    brokerPreparePullRequestUpdate (brokerActions config) (pruTaskId record) record binding
+                | otherwise -> pure (Left "pull_request_changed")
+          ) :: IO (Either SomeException (Either Text (Text, Text, Text)))
+      case outcome of
+        Left exception ->
+          if isJust (fromException exception :: Maybe SomeAsyncException)
+            || isJust (fromException exception :: Maybe AsyncException)
+            then throwIO exception
+            else do
+              _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) "preparation_failed"
+              pure ()
+        Right (Left code) -> do
+          _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) (boundedErrorCode code)
+          pure ()
+        Right (Right (snapshotDigestValue, treeShaValue, policyDigestValue)) -> do
+          completed <-
+            completePullRequestUpdatePreparation
+              (brokerStore config)
+              (pruOperationId record)
+              snapshotDigestValue
+              treeShaValue
+              policyDigestValue
+          case completed of
+            Left _ -> do
+              _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) "preparation_failed"
+              pure ()
+            Right _ -> pure ()
+
+    boundedErrorCode code
+      | T.null code = "preparation_failed"
+      | T.length code > 128 = T.take 128 code
+      | otherwise = code
+
+bindingMatchesUpdate :: PullRequestUpdateRecord -> RepositoryBinding -> Bool
+bindingMatchesUpdate record binding =
+  bindingRepositoryId binding == pruRepositoryId record
+    && bindingCapability binding == RepositoryReadOnly
+    && case bindingPullRequest binding of
+      Just pullRequest ->
+        taskPullRequestNumber pullRequest == pruPullRequestNumber record
+          && taskPullRequestId pullRequest == pruPullRequestId record
+          && taskPullRequestHeadRepositoryId pullRequest == pruHeadRepositoryId record
+          && taskPullRequestHeadRef pullRequest == pruHeadRef record
+          && taskPullRequestHeadSha pullRequest == pruExpectedHeadSha record
+          && taskPullRequestBaseRef pullRequest == pruBaseRef record
+          && taskPullRequestBaseSha pullRequest == pruBaseSha record
+      Nothing -> False
+
 preparationWorker :: BrokerConfig -> IO ()
 preparationWorker config = loop
   where
@@ -1350,6 +1383,13 @@ startGitHubBroker config = do
             threadId <- forkFinally (updateWorker config) (\_ -> putMVar done ())
             pure (Just (threadId, done))
           else pure Nothing
+      updatePreparationWorkerHandle <-
+        if brokerMode config == GatewayPublicationMode
+          then do
+            done <- newEmptyMVar
+            threadId <- forkFinally (updatePreparationWorker config) (\_ -> putMVar done ())
+            pure (Just (threadId, done))
+          else pure Nothing
       pure
         ( Right
             RunningBroker
@@ -1360,6 +1400,7 @@ startGitHubBroker config = do
               , brokerPublicationWorker = publicationWorkerHandle
               , brokerMergeWorker = mergeWorkerHandle
               , brokerUpdateWorker = updateWorkerHandle
+              , brokerUpdatePreparationWorker = updatePreparationWorkerHandle
               , brokerStopAction = do
                   case preparationWorkerHandle of
                     Nothing -> pure ()
@@ -1371,6 +1412,9 @@ startGitHubBroker config = do
                     Nothing -> pure ()
                     Just (threadId, done) -> killThread threadId >> takeMVar done
                   case updateWorkerHandle of
+                    Nothing -> pure ()
+                    Just (threadId, done) -> killThread threadId >> takeMVar done
+                  case updatePreparationWorkerHandle of
                     Nothing -> pure ()
                     Just (threadId, done) -> killThread threadId >> takeMVar done
                   mapM_ killThread threads
