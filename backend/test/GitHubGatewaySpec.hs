@@ -5,12 +5,21 @@ module GitHubGatewaySpec (spec) where
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (bracket)
+import qualified Data.ByteString.Char8 as BS8
 import Control.Monad (forM_, void)
 import Data.List (isInfixOf)
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (UTCTime (..))
 import InnerLoop.GitHub
+import InnerLoop.GitHub.BrokerStore (PullRequestUpdateRecord (..), UpdateState (..))
+import InnerLoop.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate)
+import InnerLoop.GitHub.Sha256 (sha256Hex)
+import InnerLoop.GitHub.Snapshot (BaseFile (..))
+import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
 import InnerLoop.GitHub.Gateway
-import InnerLoop.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCheckRun (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskPullRequestBinding (..), mkTaskId, taskIdText)
+import InnerLoop.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCheckRun (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskPullRequestBinding (..), mkAttemptId, mkTaskId, taskIdText)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -237,6 +246,63 @@ spec = describe "external GitHub credential gateway consumer" $ do
     writeResponse fixture 200 "{\"ok\":true,\"policy_digest\":\"short\"}"
     gatewayVerifyPullRequestMerge (fixtureConfig fixture) target `shouldReturn` Left "github_invalid_response"
 
+  it "rejects a prepared delta mismatch before calling the gateway" $ withGatewayFixture $ \fixture -> do
+    let stateRoot = fixtureDirectory fixture </> "update-state"
+        taskId = either (error . show) id (mkTaskId "task-update-mismatch")
+        attemptId = either (error . show) id (mkAttemptId "attempt-1")
+        snapshotDigest = T.replicate 64 "a"
+        snapshotDir = stateRoot </> "snapshots" </> T.unpack snapshotDigest
+        content = BS8.pack "fixed\n"
+        fileDigest = T.pack (sha256Hex content)
+        baseFileDigest = T.pack (sha256Hex (BS8.pack "old\n"))
+        baseManifest =
+          BaseManifest
+            { manifestTaskId = taskId
+            , manifestBaseSha = T.replicate 40 "b"
+            , manifestCapturedAt = UTCTime (fromGregorian 2026 12 15) 0
+            , manifestFiles = Map.singleton "scala/build.sbt" (BaseFile False baseFileDigest)
+            }
+        record =
+          PullRequestUpdateRecord
+            { pruOperationId = "update-task-update-mismatch-1"
+            , pruTaskId = taskId
+            , pruAttemptId = attemptId
+            , pruRevision = 1
+            , pruRepositoryId = 9001
+            , pruInstallationId = 0
+            , pruPullRequestNumber = 7
+            , pruPullRequestId = 700
+            , pruHeadRepositoryId = 9001
+            , pruHeadRef = "renovate/scala-deps"
+            , pruExpectedHeadSha = T.replicate 40 "b"
+            , pruBaseRef = "main"
+            , pruBaseSha = T.replicate 40 "a"
+            , pruSnapshotDigest = snapshotDigest
+            , pruTreeSha = T.replicate 40 "c"
+            , pruDeltaDigest = T.replicate 64 "f"
+            , pruCommitMessage = "inner-loop: update pull request\n\nOperation: update-task-update-mismatch-1"
+            , pruPayloadDigest = T.replicate 64 "e"
+            , pruPolicyDigest = ""
+            , pruState = UpdateApproved
+            , pruNewCommitSha = Nothing
+            , pruOperatorUid = Just 501
+            , pruRequestedAt = UTCTime (fromGregorian 2026 12 15) 0
+            , pruApprovedAt = Just (UTCTime (fromGregorian 2026 12 15) 10)
+            , pruRejectedAt = Nothing
+            , pruConsumedAt = Nothing
+            , pruExpiresAt = Nothing
+            , pruErrorCode = Nothing
+            }
+    rightOrFailTest (saveBaseManifest stateRoot baseManifest)
+    createDirectoryIfMissing True (snapshotDir </> "files" </> "scala")
+    BS8.writeFile (snapshotDir </> "files" </> "scala" </> "build.sbt") content
+    writeFile
+      (snapshotDir </> "manifest.json")
+      ( "{\"snapshot_digest\":\"" <> T.unpack snapshotDigest <> "\",\"files\":[{\"path\":\"scala/build.sbt\",\"digest\":\"" <> T.unpack fileDigest <> "\",\"executable\":false,\"size\":6}],\"deletions\":[]}" )
+    result <- executePullRequestUpdate (fixtureConfig fixture) stateRoot stateRoot record
+    result `shouldBe` Left "update_delta_changed"
+    doesFileExist (fixtureDirectory fixture </> "curl-args.log") `shouldReturn` False
+
   it "reconciles an ambiguous merge outcome explicitly without auto-retrying" $ withGatewayFixture $ \fixture -> do
     writeResponse fixture 200 "{\"ok\":true,\"state\":\"reconciled_merged\",\"merged\":true,\"merge_commit_sha\":\"cccccccccccccccccccccccccccccccccccccccc\",\"attribution\":\"unknown\"}"
     reconciled <- gatewayReconcilePullRequestMerge (fixtureConfig fixture) "merge-task-1-1" 9001 7
@@ -436,6 +502,13 @@ addJsonField key value body =
   case reverse body of
     '}' : rest -> reverse rest <> ",\"" <> key <> "\":\"" <> value <> "\"}"
     _ -> body
+
+rightOrFailTest :: Show a => IO (Either a b) -> IO b
+rightOrFailTest action = do
+  value <- action
+  case value of
+    Left err -> expectationFailure (show err) >> fail "unreachable"
+    Right result -> pure result
 
 isLeftText :: Either T.Text a -> Bool
 isLeftText value = case value of

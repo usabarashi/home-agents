@@ -5,6 +5,7 @@ module BrokerStoreSpec (spec) where
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Data.Either (isLeft, isRight)
+import qualified Database.SQLite.Simple as SQLite
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
@@ -155,6 +156,7 @@ spec = describe "GitHub App broker store" $ do
             , pruBaseSha = T.replicate 40 "a"
             , pruSnapshotDigest = "snap-1"
             , pruTreeSha = treeSha
+            , pruDeltaDigest = T.replicate 64 "d"
             , pruCommitMessage = "inner-loop: update pull request\n\nOperation: update-task-1-1\n"
             , pruPayloadDigest = ""
             , pruPolicyDigest = policyDigest
@@ -172,6 +174,8 @@ spec = describe "GitHub App broker store" $ do
     (inserted, created) <- rightOrFail (insertPullRequestUpdate store t0 record)
     created `shouldBe` True
     pruPayloadDigest inserted `shouldBe` pullRequestUpdateDigest record
+    pullRequestUpdateDigest (base {pruDeltaDigest = T.replicate 64 "e"})
+      `shouldNotBe` pruPayloadDigest inserted
     (existing, createdAgain) <- rightOrFail (insertPullRequestUpdate store t1 record)
     createdAgain `shouldBe` False
     pruOperationId existing `shouldBe` "update-task-1-1"
@@ -202,6 +206,70 @@ spec = describe "GitHub App broker store" $ do
     reconciled <- rightOrFail (reconcilePullRequestUpdate store t2 (pruOperationId reconciledRecord) (UpdateReconciledSucceeded newCommit))
     pruState reconciled `shouldBe` UpdateCompleted
     pruNewCommitSha reconciled `shouldBe` Just newCommit
+  it "canonicalizes pull request update delta digests without delimiter ambiguity" $ do
+    let additions = [("scala/build.sbt", "Zml4ZWQK", "100644"), ("README.md", "aGVsbG8=", "100644")]
+        deletions = ["old.scala"]
+    pullRequestUpdateDeltaDigest (reverse additions) deletions
+      `shouldBe` pullRequestUpdateDeltaDigest additions deletions
+    pullRequestUpdateDeltaDigest additions ["a\ndel=b"]
+      `shouldNotBe` pullRequestUpdateDeltaDigest additions ["a", "b"]
+
+  it "invalidates legacy v8 pending update approvals when delta digests are unavailable" $ withSystemTempDirectory "inner-loop-broker" $ \directory -> do
+    let path = directory </> "broker.db"
+        tid value = either (error . show) id (mkTaskId value)
+        record taskId operationId state =
+          PullRequestUpdateRecord
+            { pruOperationId = operationId
+            , pruTaskId = taskId
+            , pruAttemptId = attemptOne
+            , pruRevision = 1
+            , pruRepositoryId = 9001
+            , pruInstallationId = 0
+            , pruPullRequestNumber = 7
+            , pruPullRequestId = 700
+            , pruHeadRepositoryId = 9001
+            , pruHeadRef = "renovate/scala-deps"
+            , pruExpectedHeadSha = T.replicate 40 "b"
+            , pruBaseRef = "main"
+            , pruBaseSha = T.replicate 40 "a"
+            , pruSnapshotDigest = "snap-legacy"
+            , pruTreeSha = T.replicate 40 "c"
+            , pruDeltaDigest = T.replicate 64 "d"
+            , pruCommitMessage = "inner-loop: update pull request\n\nOperation: " <> operationId
+            , pruPayloadDigest = ""
+            , pruPolicyDigest = ""
+            , pruState = state
+            , pruNewCommitSha = Nothing
+            , pruOperatorUid = Nothing
+            , pruRequestedAt = t0
+            , pruApprovedAt = Nothing
+            , pruRejectedAt = Nothing
+            , pruConsumedAt = Nothing
+            , pruExpiresAt = Nothing
+            , pruErrorCode = Nothing
+            }
+        legacyAwaiting = record (tid "task-legacy-awaiting") "update-legacy-awaiting" UpdateAwaitingApproval
+        legacyApproved = record (tid "task-legacy-approved") "update-legacy-approved" UpdateApproved
+        legacyOutcome = record (tid "task-legacy-outcome") "update-legacy-outcome" UpdateOutcomeUnknown
+    store <- rightOrFail (openBrokerStore path)
+    _ <- rightOrFail (insertPullRequestUpdate store t0 legacyAwaiting)
+    _ <- rightOrFail (insertPullRequestUpdate store t0 legacyApproved)
+    _ <- rightOrFail (insertPullRequestUpdate store t0 legacyOutcome)
+    closeBrokerStore store
+    SQLite.withConnection path $ \connection -> do
+      SQLite.execute_ connection "ALTER TABLE pull_request_updates DROP COLUMN delta_digest"
+      SQLite.execute_ connection "UPDATE broker_meta SET value = '8' WHERE key = 'schema_version'"
+    reopened <- rightOrFail (openBrokerStore path)
+    awaiting <- rightOrFail (getPullRequestUpdate reopened "update-legacy-awaiting") >>= maybe (fail "missing awaiting update") pure
+    pruState awaiting `shouldBe` UpdatePreparationFailed
+    pruErrorCode awaiting `shouldBe` Just "legacy_delta_unavailable"
+    approved <- rightOrFail (getPullRequestUpdate reopened "update-legacy-approved") >>= maybe (fail "missing approved update") pure
+    pruState approved `shouldBe` UpdatePreparationFailed
+    pruErrorCode approved `shouldBe` Just "legacy_delta_unavailable"
+    outcome <- rightOrFail (getPullRequestUpdate reopened "update-legacy-outcome") >>= maybe (fail "missing outcome update") pure
+    pruState outcome `shouldBe` UpdateOutcomeUnknown
+    closeBrokerStore reopened
+
   it "rejects publication requests for missing and read-only bindings" $ withBrokerStore $ \store -> do
     requestPublication store t0 taskOne attemptOne `shouldReturn` Left (BrokerBindingMissing taskOne)
     seedBinding store (readOnlyBinding taskOne t0)

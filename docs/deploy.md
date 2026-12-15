@@ -382,7 +382,7 @@ For a Task bound to an existing pull request, MCP `request_pull_request_update`
 active operation if the request is retried). A broker background preparation
 worker then captures a snapshot of existing file modifications/deletions,
 computes the expected tree SHA, and asks the gateway
-`POST /v1/pull-requests/update-head/verify (gateway-owned preview; the broker no longer calls verify during preparation)` to validate the configured
+`POST /v1/pull-requests/update-head/verify (gateway-owned preparation validation; the broker calls it asynchronously and does not bind its policy digest)` to validate the configured
 `update_pull_request_head` action, allowed bot branch patterns (for example
 `renovate/*`, `update/main/*`, `dependabot/*`), exact PR/head/base identity,
 the expected old head SHA, current tree/parent identity, and that existing PR

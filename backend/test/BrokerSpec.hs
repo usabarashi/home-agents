@@ -1,10 +1,12 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module BrokerSpec (spec) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (bracket)
+import Data.Maybe (isJust)
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Aeson (Value, eitherDecodeStrict')
 import qualified Data.Aeson as Aeson
@@ -205,7 +207,7 @@ spec = describe "GitHub App broker sockets" $ do
             { brokerPreparePullRequestUpdate = \_ record _ -> do
                 pure $
                   if pruExpectedHeadSha record == headSha && pruHeadRef record == "renovate/scala-deps"
-                    then Right ("snap-update-1", T.replicate 40 "c")
+                    then Right ("snap-update-1", T.replicate 40 "c", T.replicate 64 "d")
                     else Left "pull_request_mismatch"
             , brokerExecutePullRequestUpdate = \record -> do
                 pure $
@@ -334,6 +336,10 @@ spec = describe "GitHub App broker sockets" $ do
                   }
             }
     seedEditable config taskOne
+    intent <- handleBrokerRequest config (BrokerSetPublicationIntent taskOne "create_draft_pr")
+    case intent of
+      BrokerSuccess _ -> pure ()
+      other -> expectationFailure ("unexpected intent response: " ++ show other)
     requested <- publicationFromSuccess =<< handleBrokerRequest config (BrokerRequestAutomaticPublication taskOne attemptOne)
     fieldText requested "state" `shouldBe` Just "snapshot_ready"
     fieldText requested "branch" `shouldBe` Just "inner-loop/task-1/1"
@@ -341,14 +347,106 @@ spec = describe "GitHub App broker sockets" $ do
       Just (Aeson.Array values) -> length values `shouldBe` 1
       _ -> expectationFailure "new files were not included automatically"
     let operationId = maybe "" id (fieldText requested "operation_id")
-    approved <- publicationFromSuccess =<< handleBrokerRequest config (BrokerAutoApprovePublication taskOne operationId)
+    approved <- publicationFromSuccess =<< handleBrokerRequest config (BrokerAutoApprovePublication taskOne attemptOne operationId)
     fieldText approved "state" `shouldBe` Just "approved"
     fieldMaybeInteger approved "operator_uid" `shouldBe` Nothing
-    unauthorized <- handleBrokerRequest config (BrokerAutoApprovePublication taskTwo operationId)
-    failureCode unauthorized `shouldBe` Just "publication_not_found"
+    unauthorized <- handleBrokerRequest config (BrokerAutoApprovePublication taskTwo attemptOne operationId)
+    failureCode unauthorized `shouldBe` Just "task_publication_unavailable"
     let nonGateway = config {brokerMode = GitHubAppMode}
     rejected <- handleBrokerRequest nonGateway (BrokerRequestAutomaticPublication taskOne attemptOne)
     failureCode rejected `shouldBe` Just "task_publication_unavailable"
+
+  it "requires a trusted automatic publication intent and never auto-approves manual publications" $ withBrokerMode GatewayPublicationMode defaultActions $ \config -> do
+    seedEditable config taskOne
+    withoutIntent <- handleBrokerRequest config (BrokerRequestAutomaticPublication taskOne attemptOne)
+    failureCode withoutIntent `shouldBe` Just "task_publication_unavailable"
+    advanceWithoutIntent <- handleBrokerRequest config (BrokerAdvanceAutomaticPublication taskOne attemptOne)
+    failureCode advanceWithoutIntent `shouldBe` Just "task_publication_unavailable"
+    manual <- publicationFromSuccess =<< handleBrokerRequest config (BrokerRequestPublication taskOne attemptOne)
+    let operationId = maybe "" id (fieldText manual "operation_id")
+    _ <- attachSnapshot config operationId "aa" t3
+    _ <- handleBrokerRequest config (BrokerSetPublicationIntent taskOne "create_draft_pr") >>= \case
+      BrokerSuccess _ -> pure ()
+      other -> expectationFailure ("unexpected intent response: " ++ show other)
+    autoApproved <- handleBrokerRequest config (BrokerAutoApprovePublication taskOne attemptOne operationId)
+    failureCode autoApproved `shouldBe` Just "invalid_approval"
+    stored <- getPublication (brokerStore config) operationId
+    case stored of
+      Left err -> expectationFailure (show err)
+      Right record -> publicationState record `shouldBe` PublicationSnapshotReady
+
+  it "does not auto-approve a ready snapshot from a different attempt" $ withBrokerMode GatewayPublicationMode defaultActions $ \baseConfig -> do
+    let attemptTwo = either (error . show) id (mkAttemptId "attempt-2")
+        config =
+          baseConfig
+            { brokerActions =
+                (brokerActions baseConfig)
+                  { brokerListNewWorkspaceFiles = \_ -> pure (Right [])
+                  , brokerPreparePublication = \record -> do
+                      captured <-
+                        recordPublicationSnapshot
+                          (brokerStore baseConfig)
+                          t1
+                          (publicationOperationId record)
+                          "aa"
+                          "bb"
+                          "base"
+                          (Just "parent")
+                          (Just "base")
+                          (Just "old")
+                          t3
+                      case captured of
+                        Left err -> pure (Left (brokerStoreErrorText err))
+                        Right _ -> do
+                          committed <-
+                            completePublicationCommit
+                              (brokerStore baseConfig)
+                              t2
+                              (publicationOperationId record)
+                              1
+                              (T.replicate 40 "c")
+                              (T.replicate 40 "d")
+                          pure (either (Left . brokerStoreErrorText) (const (Right ())) committed)
+                  }
+            }
+    seedEditable config taskOne
+    _ <- handleBrokerRequest config (BrokerSetPublicationIntent taskOne "create_draft_pr") >>= \case
+      BrokerSuccess _ -> pure ()
+      other -> expectationFailure ("unexpected intent response: " ++ show other)
+    ready <- publicationFromSuccess =<< handleBrokerRequest config (BrokerRequestAutomaticPublication taskOne attemptOne)
+    let operationId = maybe "" id (fieldText ready "operation_id")
+    mismatch <- handleBrokerRequest config (BrokerAdvanceAutomaticPublication taskOne attemptTwo)
+    failureCode mismatch `shouldBe` Just "publication_attempt_mismatch"
+    directMismatch <- handleBrokerRequest config (BrokerAutoApprovePublication taskOne attemptTwo operationId)
+    failureCode directMismatch `shouldBe` Just "publication_attempt_mismatch"
+    stored <- getPublication (brokerStore config) operationId
+    case stored of
+      Left err -> expectationFailure (show err)
+      Right record -> publicationState record `shouldBe` PublicationSnapshotReady
+
+  it "converges concurrent automatic publication starts for the same task to one operation" $ withBrokerMode GatewayPublicationMode defaultActions $ \config -> do
+    seedEditable config taskOne
+    _ <- handleBrokerRequest config (BrokerSetPublicationIntent taskOne "create_draft_pr") >>= \case
+      BrokerSuccess _ -> pure ()
+      other -> expectationFailure ("unexpected intent response: " ++ show other)
+    first <- newEmptyMVar
+    second <- newEmptyMVar
+    _ <- forkIO (handleBrokerRequest config (BrokerRequestAutomaticPublication taskOne attemptOne) >>= putMVar first)
+    _ <- forkIO (handleBrokerRequest config (BrokerRequestAutomaticPublication taskOne attemptOne) >>= putMVar second)
+    firstResponse <- takeMVar first
+    secondResponse <- takeMVar second
+    let firstOp = case firstResponse of
+          BrokerSuccess value -> fieldText value "operation_id"
+          _ -> Nothing
+        secondOp = case secondResponse of
+          BrokerSuccess value -> fieldText value "operation_id"
+          _ -> Nothing
+    firstOp `shouldSatisfy` isJust
+    firstOp `shouldBe` secondOp
+    publications <- listPublicationsForTask (brokerStore config) taskOne
+    case publications of
+      Left err -> expectationFailure (show err)
+      Right records -> length records `shouldBe` 1
 
   it "allows operator inspection, digest-bound approval, and rejection only on the operator socket" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do

@@ -772,6 +772,7 @@ brokerFailureStatus code = case code of
   "merge_replay_mismatch" -> status409
   "merge_failed" -> status409
   "merge_outcome_unknown" -> status409
+  "merge_rate_limited" -> status503
   "merge_reconciliation_required" -> status409
   "merge_in_progress" -> status409
   "approval_expired" -> status409
@@ -795,6 +796,8 @@ brokerFailureStatus code = case code of
   "update_reconciliation_required" -> status409
   "update_reconciliation_conflict" -> status409
   "update_failed" -> status409
+  "update_rate_limited" -> status503
+  "upstream_unavailable" -> status503
   "reconciled_not_applied" -> status409
   "publication_unavailable" -> status409
   "publication_preparing" -> status409
@@ -942,6 +945,21 @@ startPrepared env request client now tid aid = mask $ \restore -> do
           when (isJust (startRepository request)) $
             void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
           pure (Left (status409, "task_publication_unavailable", "repository is not editable for automatic publication"))
+        (Just mode, _, Just _) ->
+          case apiGitHubAccess (envApiConfig env) of
+            GitHubAccessBroker socketPath -> do
+              stored <- sendBrokerRequest socketPath (BrokerSetPublicationIntent tid mode)
+              case stored of
+                Left _ -> do
+                  when (isJust (startRepository request)) $
+                    void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+                  pure (Left (status503, "github_broker_unavailable", "GitHub broker is unavailable"))
+                Right (BrokerSuccess _) -> startWithBinding cwd repositoryBinding
+                Right (BrokerFailure code message) -> do
+                  when (isJust (startRepository request)) $
+                    void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+                  pure (Left (brokerFailureStatus code, code, message))
+            _ -> startWithBinding cwd repositoryBinding
         _ -> startWithBinding cwd repositoryBinding
   where
     startWithBinding cwd repositoryBinding = do

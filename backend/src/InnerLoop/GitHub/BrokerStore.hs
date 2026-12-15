@@ -18,6 +18,7 @@ module InnerLoop.GitHub.BrokerStore
   , requestPublication
   , requestPublicationWithStatus
   , requestPublicationWithStatusBranch
+  , requestAutomaticPublicationWithStatusBranch
   , getPublication
   , getPublicationByTask
   , listPublicationsForTask
@@ -57,6 +58,7 @@ module InnerLoop.GitHub.BrokerStore
   , parseUpdateState
   , PullRequestUpdateRecord (..)
   , pullRequestUpdateDigest
+  , pullRequestUpdateDeltaDigest
   , insertPullRequestUpdate
   , getPullRequestUpdate
   , getLatestPullRequestUpdate
@@ -74,12 +76,15 @@ module InnerLoop.GitHub.BrokerStore
   , markPullRequestUpdatePreparationFailed
   , setPublicationInclusionManifestBeforePrepare
   , autoApprovePublication
+  , setPublicationIntent
+  , getPublicationIntent
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (AsyncException, IOException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try)
 import Control.Monad (unless, when)
 import Data.Aeson (eitherDecodeStrict', encode)
+import Data.List (sort, sortOn)
 import qualified Data.ByteString.Lazy as BL
 import Data.Maybe (isJust)
 import Data.Text (Text)
@@ -242,13 +247,17 @@ ensureBrokerSchema connection =
         migrateToSix connection
         migrateToSeven connection
         migrateToEight connection
-      [SQLite.Only "2"] -> migrateToThree connection >> migrateToFour connection >> migrateToFive connection >> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection
-      [SQLite.Only "3"] -> migrateToFour connection >> migrateToFive connection >> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection
-      [SQLite.Only "4"] -> migrateToFive connection >> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection
-      [SQLite.Only "5"] -> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection
-      [SQLite.Only "6"] -> migrateToSeven connection >> migrateToEight connection
-      [SQLite.Only "7"] -> migrateToEight connection
-      [SQLite.Only "8"] -> pure ()
+        migrateToNine connection
+        migrateToTen connection
+      [SQLite.Only "2"] -> migrateToThree connection >> migrateToFour connection >> migrateToFive connection >> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
+      [SQLite.Only "3"] -> migrateToFour connection >> migrateToFive connection >> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
+      [SQLite.Only "4"] -> migrateToFive connection >> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
+      [SQLite.Only "5"] -> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
+      [SQLite.Only "6"] -> migrateToSeven connection >> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
+      [SQLite.Only "7"] -> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
+      [SQLite.Only "8"] -> migrateToNine connection
+      [SQLite.Only "9"] -> migrateToTen connection
+      [SQLite.Only "10"] -> pure ()
       _ -> fail "unsupported broker database schema version"
 
 migrateToThree :: SQLite.Connection -> IO ()
@@ -357,22 +366,36 @@ migrateToEight connection = do
   SQLite.execute_ connection "CREATE UNIQUE INDEX IF NOT EXISTS pull_request_updates_active_task_idx ON pull_request_updates(task_id) WHERE state IN ('preparing','awaiting_approval','approved','executing','outcome_unknown')"
   SQLite.execute_ connection "UPDATE broker_meta SET value = '8' WHERE key = 'schema_version'"
 
+migrateToNine :: SQLite.Connection -> IO ()
+migrateToNine connection = do
+  columns <- SQLite.query_ connection "SELECT name FROM pragma_table_info('pull_request_updates')" :: IO [SQLite.Only Text]
+  let hasColumn name = not (null [() | SQLite.Only value <- columns, value == name])
+  when (not (hasColumn "delta_digest")) (SQLite.execute_ connection "ALTER TABLE pull_request_updates ADD COLUMN delta_digest TEXT NOT NULL DEFAULT ''")
+  SQLite.execute_ connection "UPDATE pull_request_updates SET state = 'preparation_failed', error_code = 'legacy_delta_unavailable' WHERE delta_digest = '' AND state IN ('awaiting_approval','approved')"
+  SQLite.execute_ connection "UPDATE broker_meta SET value = '9' WHERE key = 'schema_version'"
+
+migrateToTen :: SQLite.Connection -> IO ()
+migrateToTen connection = do
+  SQLite.execute_ connection "CREATE TABLE IF NOT EXISTS publication_intents (task_id TEXT PRIMARY KEY, mode TEXT NOT NULL, updated_at TEXT NOT NULL)"
+  SQLite.execute_ connection "CREATE TABLE IF NOT EXISTS automatic_publications (operation_id TEXT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)"
+  SQLite.execute_ connection "UPDATE broker_meta SET value = '10' WHERE key = 'schema_version'"
+
 withTransaction :: SQLite.Connection -> IO a -> IO a
 withTransaction connection action =
   mask $ \restore -> do
     SQLite.execute_ connection "BEGIN IMMEDIATE"
     result <- restore action `onException` voidRollback connection
-    case result of
-      _ -> do
-        committed <- try (SQLite.execute_ connection "COMMIT") :: IO (Either IOException ())
-        case committed of
-          Left exception -> do
-            voidRollback connection
-            ioError exception
-          Right () -> pure result
+    committed <- try (SQLite.execute_ connection "COMMIT") :: IO (Either SomeException ())
+    case committed of
+      Right () -> pure result
+      Left exception -> do
+        voidRollback connection
+        case fromException exception of
+          Just async -> throwIO (async :: SomeAsyncException)
+          Nothing -> throwIO exception
   where
     voidRollback conn = do
-      _ <- try (SQLite.execute_ conn "ROLLBACK") :: IO (Either IOException ())
+      _ <- try (SQLite.execute_ conn "ROLLBACK") :: IO (Either SomeException ())
       pure ()
 
 withStore :: forall a. BrokerStore -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)
@@ -627,66 +650,89 @@ requestPublicationWithStatus store now tid aid =
 
 requestPublicationWithStatusBranch :: BrokerStore -> UTCTime -> TaskId -> AttemptId -> (TaskId -> Integer -> Text) -> IO (Either BrokerStoreError (PublicationRecord, Bool))
 requestPublicationWithStatusBranch store now tid aid branchFor =
-  withStore store $ do
-    connection <- pure (brokerStoreConnection store)
-    rows <- SQLite.query connection selectBinding (SQLite.Only (taskIdText tid))
-    binding <- case rows of
-      [] -> pure (Left (BrokerBindingMissing tid))
-      [row] -> pure (mapLeftLeft (decodeBinding row))
-      _ -> pure (Left (BrokerStoreDecodeError ("duplicate repository binding for task " <> T.unpack (taskIdText tid))))
-    case binding of
-      Left err -> pure (Left err)
-      Right value -> do
-        if bindingCapability value /= RepositoryEditable
-          then pure (Left (BrokerRepositoryNotEditable tid))
-          else case bindingInstallationId value of
-            Nothing -> pure (Left (BrokerRepositoryNotEditable tid))
-            Just installation -> do
-              existing <- SQLite.query connection selectPublicationsByTask (SQLite.Only (taskIdText tid))
-              decoded <- pure (traverse decodePublicationRow existing)
-              case decoded of
-                Left err -> pure (Left err)
-                Right records ->
-                  case filter (isActiveState . publicationState) records of
-                    active : _ -> pure (Right (active, False))
-                    [] -> do
-                      let nextRevision = maximum (0 : map publicationRevision records) + 1
-                          operationId = "publication-" <> taskIdText tid <> "-" <> T.pack (show nextRevision)
-                          branchName = branchFor tid nextRevision
-                          record =
-                            PublicationRecord
-                              { publicationOperationId = operationId
-                              , publicationTaskId = tid
-                              , publicationAttemptId = aid
-                              , publicationRepositoryId = bindingRepositoryId value
-                              , publicationInstallationId = installation
-                              , publicationBranch = branchName
-                              , publicationBaseRef = bindingDefaultBranch value
-                              , publicationBaseSha = Nothing
-                              , publicationParentSha = Nothing
-                              , publicationMergeBaseSha = Nothing
-                              , publicationExpectedOldSha = Nothing
-                              , publicationSnapshotDigest = Nothing
-                              , publicationPayloadDigest = Nothing
-                              , publicationRevision = nextRevision
-                              , publicationPreparationGeneration = 1
-                              , publicationInclusionManifest = []
-                              , publicationState = PublicationSnapshotPending
-                              , publicationPullRequestId = Nothing
-                              , publicationPullRequestNumber = Nothing
-                              , publicationCommitSha = Nothing
-                              , publicationTreeSha = Nothing
-                              , publicationOperatorUid = Nothing
-                              , publicationRequestedAt = now
-                              , publicationSnapshotAt = Nothing
-                              , publicationApprovedAt = Nothing
-                              , publicationRejectedAt = Nothing
-                              , publicationConsumedAt = Nothing
-                              , publicationExpiresAt = Nothing
-                              , publicationErrorCode = Nothing
-                              }
-                      insertPublication connection record
-                      pure (Right (record, True))
+  withStore store $ requestPublicationUnlocked store (brokerStoreConnection store) now tid aid branchFor False
+
+requestAutomaticPublicationWithStatusBranch :: BrokerStore -> UTCTime -> TaskId -> AttemptId -> (TaskId -> Integer -> Text) -> IO (Either BrokerStoreError (PublicationRecord, Bool))
+requestAutomaticPublicationWithStatusBranch store now tid aid branchFor =
+  withStore store $ requestPublicationUnlocked store (brokerStoreConnection store) now tid aid branchFor True
+
+requestPublicationUnlocked :: BrokerStore -> SQLite.Connection -> UTCTime -> TaskId -> AttemptId -> (TaskId -> Integer -> Text) -> Bool -> IO (Either BrokerStoreError (PublicationRecord, Bool))
+requestPublicationUnlocked store connection now tid aid branchFor automatic = do
+  automaticExisting <-
+    if automatic
+      then SQLite.query connection "SELECT operation_id FROM automatic_publications WHERE task_id = ?" (SQLite.Only (taskIdText tid)) :: IO [SQLite.Only Text]
+      else pure []
+  case automaticExisting of
+    [SQLite.Only existingOperationId] -> do
+      existing <- SQLite.query connection selectPublicationById (SQLite.Only existingOperationId)
+      pure $ case existing of
+        [row] -> fmap (\record -> (record, False)) (decodePublicationRow row)
+        [] -> Left (BrokerPublicationNotFound existingOperationId)
+        _ -> Left (BrokerStoreDecodeError ("duplicate publication id: " <> T.unpack existingOperationId))
+    _ -> do
+      rows <- SQLite.query connection selectBinding (SQLite.Only (taskIdText tid))
+      binding <- case rows of
+        [] -> pure (Left (BrokerBindingMissing tid))
+        [row] -> pure (mapLeftLeft (decodeBinding row))
+        _ -> pure (Left (BrokerStoreDecodeError ("duplicate repository binding for task " <> T.unpack (taskIdText tid))))
+      case binding of
+        Left err -> pure (Left err)
+        Right value -> do
+          if bindingCapability value /= RepositoryEditable
+            then pure (Left (BrokerRepositoryNotEditable tid))
+            else case bindingInstallationId value of
+              Nothing -> pure (Left (BrokerRepositoryNotEditable tid))
+              Just installation -> do
+                existing <- SQLite.query connection selectPublicationsByTask (SQLite.Only (taskIdText tid))
+                decoded <- pure (traverse decodePublicationRow existing)
+                case decoded of
+                  Left err -> pure (Left err)
+                  Right records ->
+                    case filter (isActiveState . publicationState) records of
+                      active : _ -> pure (Right (active, False))
+                      [] -> do
+                        let nextRevision = maximum (0 : map publicationRevision records) + 1
+                            operationId = "publication-" <> taskIdText tid <> "-" <> T.pack (show nextRevision)
+                            branchName = branchFor tid nextRevision
+                            record =
+                              PublicationRecord
+                                { publicationOperationId = operationId
+                                , publicationTaskId = tid
+                                , publicationAttemptId = aid
+                                , publicationRepositoryId = bindingRepositoryId value
+                                , publicationInstallationId = installation
+                                , publicationBranch = branchName
+                                , publicationBaseRef = bindingDefaultBranch value
+                                , publicationBaseSha = Nothing
+                                , publicationParentSha = Nothing
+                                , publicationMergeBaseSha = Nothing
+                                , publicationExpectedOldSha = Nothing
+                                , publicationSnapshotDigest = Nothing
+                                , publicationPayloadDigest = Nothing
+                                , publicationRevision = nextRevision
+                                , publicationPreparationGeneration = 1
+                                , publicationInclusionManifest = []
+                                , publicationState = PublicationSnapshotPending
+                                , publicationPullRequestId = Nothing
+                                , publicationPullRequestNumber = Nothing
+                                , publicationCommitSha = Nothing
+                                , publicationTreeSha = Nothing
+                                , publicationOperatorUid = Nothing
+                                , publicationRequestedAt = now
+                                , publicationSnapshotAt = Nothing
+                                , publicationApprovedAt = Nothing
+                                , publicationRejectedAt = Nothing
+                                , publicationConsumedAt = Nothing
+                                , publicationExpiresAt = Nothing
+                                , publicationErrorCode = Nothing
+                                }
+                        insertPublication connection record
+                        when automatic $
+                          SQLite.execute
+                            connection
+                            "INSERT INTO automatic_publications(operation_id, task_id, created_at) VALUES (?, ?, ?)"
+                            (operationId, taskIdText tid, encodeTime now)
+                        pure (Right (record, True))
 
 getPublication :: BrokerStore -> Text -> IO (Either BrokerStoreError PublicationRecord)
 getPublication store operationId =
@@ -773,10 +819,37 @@ setPublicationInclusionManifestBeforePrepare store operationId inclusionManifest
         writePublication connection updated
         pure (Right updated)
 
-autoApprovePublication :: BrokerStore -> UTCTime -> Text -> IO (Either BrokerStoreError PublicationRecord)
-autoApprovePublication store now operationId =
-  withLockedPublication store operationId $ \connection record ->
-    if publicationState record /= PublicationSnapshotReady
+setPublicationIntent :: BrokerStore -> UTCTime -> TaskId -> Text -> IO (Either BrokerStoreError ())
+setPublicationIntent store now tid mode =
+  withStore store $ do
+    rows <- SQLite.query (brokerStoreConnection store) "SELECT 1 FROM repository_bindings WHERE task_id = ?" (SQLite.Only (taskIdText tid)) :: IO [SQLite.Only Int]
+    case rows of
+      [] -> pure (Left (BrokerBindingMissing tid))
+      _ -> do
+        SQLite.execute
+          (brokerStoreConnection store)
+          "INSERT INTO publication_intents(task_id, mode, updated_at) VALUES (?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at"
+          (taskIdText tid, mode, encodeTime now)
+        pure (Right ())
+
+getPublicationIntent :: BrokerStore -> TaskId -> IO (Either BrokerStoreError (Maybe Text))
+getPublicationIntent store tid =
+  withStore store $ do
+    rows <- SQLite.query (brokerStoreConnection store) "SELECT mode FROM publication_intents WHERE task_id = ?" (SQLite.Only (taskIdText tid))
+    pure $ case rows of
+      [SQLite.Only mode] -> Right (Just mode)
+      [] -> Right Nothing
+      _ -> Left (BrokerStoreDecodeError "duplicate publication intent")
+
+autoApprovePublication :: BrokerStore -> UTCTime -> Text -> AttemptId -> IO (Either BrokerStoreError PublicationRecord)
+autoApprovePublication store now operationId expectedAttempt =
+  withLockedPublication store operationId $ \connection record -> do
+    automaticRows <- SQLite.query connection "SELECT 1 FROM automatic_publications WHERE operation_id = ? AND task_id = ?" (operationId, taskIdText (publicationTaskId record)) :: IO [SQLite.Only Int]
+    if null automaticRows
+      then pure (Left (BrokerInvalidApproval "automatic approval requires an automatic publication"))
+      else if publicationAttemptId record /= expectedAttempt
+      then pure (Left (BrokerInvalidApproval "automatic approval attempt mismatch"))
+      else if publicationState record /= PublicationSnapshotReady
       then pure (Left (BrokerInvalidState record PublicationSnapshotReady))
       else if not (isJust (publicationSnapshotDigest record)) || not (isJust (publicationCommitSha record)) || not (isJust (publicationTreeSha record)) || not (isValidApproval record now)
         then pure (Left (BrokerInvalidApproval "automatic approval requires a ready snapshot and commit before expiration"))
@@ -1480,6 +1553,7 @@ data PullRequestUpdateRecord = PullRequestUpdateRecord
   , pruBaseSha :: Text
   , pruSnapshotDigest :: Text
   , pruTreeSha :: Text
+  , pruDeltaDigest :: Text
   , pruCommitMessage :: Text
   , pruPayloadDigest :: Text
   , pruPolicyDigest :: Text
@@ -1512,11 +1586,24 @@ pullRequestUpdateDigest record =
                 , "expected_head_sha=" <> pruExpectedHeadSha record
                 , "snapshot_digest=" <> pruSnapshotDigest record
                 , "tree_sha=" <> pruTreeSha record
+                , "delta_digest=" <> pruDeltaDigest record
                 , "commit_message=" <> pruCommitMessage record
                 ]
             )
         )
     )
+
+pullRequestUpdateDeltaDigest :: [(Text, Text, Text)] -> [Text] -> Text
+pullRequestUpdateDeltaDigest additions deletions =
+  let encodeField value = T.pack (show (T.length value)) <> ":" <> value
+      encodeAddition (path, content, mode) = "A" <> encodeField path <> encodeField content <> encodeField mode
+      encodeDeletion path = "D" <> encodeField path
+      canonical =
+        T.concat
+          ( map encodeAddition (sortOn (\(path, content, mode) -> (path, content, mode)) additions)
+              <> map encodeDeletion (sort deletions)
+          )
+   in T.pack (sha256Hex (TE.encodeUtf8 canonical))
 
 insertPullRequestUpdate :: BrokerStore -> UTCTime -> PullRequestUpdateRecord -> IO (Either BrokerStoreError (PullRequestUpdateRecord, Bool))
 insertPullRequestUpdate store now candidate =
@@ -1524,7 +1611,7 @@ insertPullRequestUpdate store now candidate =
     activeRows <-
       SQLite.query
         (brokerStoreConnection store)
-        "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? AND state IN ('preparing','awaiting_approval','approved','executing','outcome_unknown') ORDER BY revision DESC LIMIT 1"
+        "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? AND state IN ('preparing','awaiting_approval','approved','executing','outcome_unknown') ORDER BY revision DESC LIMIT 1"
         (SQLite.Only (taskIdText (pruTaskId candidate)))
     case activeRows of
       [row] -> case decodeUpdateRow row of
@@ -1534,7 +1621,7 @@ insertPullRequestUpdate store now candidate =
         let withTime = candidate {pruRequestedAt = now}
         SQLite.execute
           (brokerStoreConnection store)
-          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
+          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
           (UpdateInsertParameters withTime)
         pure (Right (withTime, True))
       _ -> pure (Left (BrokerStoreDecodeError "duplicate active pull request update"))
@@ -1695,6 +1782,7 @@ instance SQLite.ToRow UpdateInsertParameters where
     , toField (pruBaseSha record)
     , toField (pruSnapshotDigest record)
     , toField (pruTreeSha record)
+    , toField (pruDeltaDigest record)
     , toField (pruCommitMessage record)
     , toField (pruPayloadDigest record)
     , toField (pruPolicyDigest record)
@@ -1716,6 +1804,7 @@ instance SQLite.ToRow UpdateUpdateParameters where
     , toField (pruErrorCode record)
     , toField (pruSnapshotDigest record)
     , toField (pruTreeSha record)
+    , toField (pruDeltaDigest record)
     , toField (pruPayloadDigest record)
     , toField (pruOperationId record)
     ]
@@ -1724,7 +1813,7 @@ writeUpdate :: SQLite.Connection -> PullRequestUpdateRecord -> IO ()
 writeUpdate connection record =
   SQLite.execute
     connection
-    "UPDATE pull_request_updates SET state = ?, new_commit_sha = ?, operator_uid = ?, approved_at = ?, rejected_at = ?, consumed_at = ?, expires_at = ?, error_code = ?, snapshot_digest = ?, tree_sha = ?, payload_digest = ? WHERE operation_id = ?"
+    "UPDATE pull_request_updates SET state = ?, new_commit_sha = ?, operator_uid = ?, approved_at = ?, rejected_at = ?, consumed_at = ?, expires_at = ?, error_code = ?, snapshot_digest = ?, tree_sha = ?, delta_digest = ?, payload_digest = ? WHERE operation_id = ?"
     (UpdateUpdateParameters record)
 
 data UpdateRow = UpdateRow
@@ -1743,6 +1832,7 @@ data UpdateRow = UpdateRow
   , urowBaseSha :: Text
   , urowSnapshotDigest :: Text
   , urowTreeSha :: Text
+  , urowDeltaDigest :: Text
   , urowCommitMessage :: Text
   , urowPayloadDigest :: Text
   , urowPolicyDigest :: Text
@@ -1763,7 +1853,7 @@ instance SQLite.FromRow UpdateRow where
       <$> field <*> field <*> field <*> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field <*> field <*> field <*> field
       <*> field <*> field <*> field <*> field <*> field <*> field <*> field
-      <*> field <*> field <*> field <*> field <*> field <*> field
+      <*> field <*> field <*> field <*> field <*> field <*> field <*> field
 
 decodeUpdateRow :: UpdateRow -> Either BrokerStoreError PullRequestUpdateRecord
 decodeUpdateRow row = do
@@ -1796,6 +1886,7 @@ decodeUpdateRow row = do
       , pruBaseSha = urowBaseSha row
       , pruSnapshotDigest = urowSnapshotDigest row
       , pruTreeSha = urowTreeSha row
+      , pruDeltaDigest = urowDeltaDigest row
       , pruCommitMessage = urowCommitMessage row
       , pruPayloadDigest = urowPayloadDigest row
       , pruPolicyDigest = urowPolicyDigest row
@@ -1812,19 +1903,19 @@ decodeUpdateRow row = do
 
 selectUpdateById :: SQLite.Query
 selectUpdateById =
-  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE operation_id = ?"
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE operation_id = ?"
 
 selectLatestUpdateByTask :: SQLite.Query
 selectLatestUpdateByTask =
-  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? ORDER BY revision DESC LIMIT 1"
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? ORDER BY revision DESC LIMIT 1"
 
 selectUpdatesByTask :: SQLite.Query
 selectUpdatesByTask =
-  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? ORDER BY revision"
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? ORDER BY revision"
 
 selectAllUpdates :: SQLite.Query
 selectAllUpdates =
-  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates ORDER BY requested_at, operation_id"
+  "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates ORDER BY requested_at, operation_id"
 
 requestPullRequestUpdateOperation :: BrokerStore -> UTCTime -> PullRequestUpdateRecord -> IO (Either BrokerStoreError (PullRequestUpdateRecord, Bool))
 requestPullRequestUpdateOperation store now candidate =
@@ -1832,7 +1923,7 @@ requestPullRequestUpdateOperation store now candidate =
     activeRows <-
       SQLite.query
         (brokerStoreConnection store)
-        "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? AND state IN ('preparing','awaiting_approval','approved','executing','outcome_unknown') ORDER BY revision DESC LIMIT 1"
+        "SELECT operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code FROM pull_request_updates WHERE task_id = ? AND state IN ('preparing','awaiting_approval','approved','executing','outcome_unknown') ORDER BY revision DESC LIMIT 1"
         (SQLite.Only (taskIdText (pruTaskId candidate)))
     case activeRows of
       [row] -> case decodeUpdateRow row of
@@ -1866,6 +1957,7 @@ requestPullRequestUpdateOperation store now candidate =
                 , pruRevision = revision
                 , pruSnapshotDigest = ""
                 , pruTreeSha = ""
+                , pruDeltaDigest = ""
                 , pruCommitMessage = commitMessage
                 , pruPayloadDigest = ""
                 , pruPolicyDigest = ""
@@ -1881,15 +1973,16 @@ requestPullRequestUpdateOperation store now candidate =
                 }
         SQLite.execute
           (brokerStoreConnection store)
-          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
+          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
           (UpdateInsertParameters record)
         pure (Right (record, True))
       _ -> pure (Left (BrokerStoreDecodeError "duplicate active pull request update"))
 
-completePullRequestUpdatePreparation :: BrokerStore -> Text -> Text -> Text -> IO (Either BrokerStoreError PullRequestUpdateRecord)
-completePullRequestUpdatePreparation store operationId snapshotDigestValue treeShaValue
+completePullRequestUpdatePreparation :: BrokerStore -> Text -> Text -> Text -> Text -> IO (Either BrokerStoreError PullRequestUpdateRecord)
+completePullRequestUpdatePreparation store operationId snapshotDigestValue treeShaValue deltaDigestValue
   | T.null snapshotDigestValue || T.length snapshotDigestValue > 128 = pure (Left (BrokerInvalidSnapshot "update snapshot digest is invalid"))
   | not (validCommitValue treeShaValue) = pure (Left (BrokerInvalidSnapshot "update tree SHA must be 40-character hex"))
+  | not (validDigest deltaDigestValue) || T.length deltaDigestValue /= 64 = pure (Left (BrokerInvalidApproval "update delta digest must be 64-character hex"))
   | otherwise =
       withLockedUpdate store operationId $ \connection record ->
         if pruState record /= UpdatePreparing
@@ -1899,6 +1992,7 @@ completePullRequestUpdatePreparation store operationId snapshotDigestValue treeS
                   record
                     { pruSnapshotDigest = snapshotDigestValue
                     , pruTreeSha = treeShaValue
+                    , pruDeltaDigest = deltaDigestValue
                     }
                 updated =
                   withDigests

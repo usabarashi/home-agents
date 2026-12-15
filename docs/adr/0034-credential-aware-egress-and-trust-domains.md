@@ -303,9 +303,12 @@ and operator approval state. They must not independently decide whether a
 PR branch, workflow path, file mode, CI check, base SHA, head SHA, or merge
 method is acceptable by re-fetching GitHub state outside the gateway. For
 existing-PR head updates the broker prepares the snapshot and expected tree
-locally without a gateway verify call; the gateway resolves the PR identity,
-head/base refs, branch policy, workflow paths, modes, and current head at
-execution. Client approval digests bind the local snapshot, expected tree,
+locally and uses the gateway only for authoritative preparation
+validation; the gateway resolves the PR identity, head/base refs, branch
+policy, workflow paths, modes, and current head. Approval binds a canonical
+delta digest, execution rejects a recomputed delta mismatch before any
+mutation, and the gateway rejects mode changes against the parent Git tree
+rather than trusting client-side mode checks. Client approval digests bind the local snapshot, expected tree,
 commit message, repository/PR number, and expected old head, not
 gateway-resolved GitHub metadata or policy digests. Mode changes are rejected
 by the gateway, not by the client preparing the delta. The gateway still
@@ -449,8 +452,10 @@ auto-approves the prepared publication under the configured gateway repository
 action policy, and the gateway remains the final enforcement point for
 create-only/workflow/branch constraints. This delegated write authority is
 limited to that explicit create-draft-PR Task flow and explicitly enabled
-repository policy; merge and existing-PR update approval semantics remain
-unchanged.
+repository policy; the broker persists the opt-in intent and automatic
+publication marker, rejects manual publications from automatic approval, and
+enforces task-once publication with attempt matching and exposed `attempt_id`;
+merge and existing-PR update approval semantics remain unchanged.
 
 A later prototype step added read-only pull request Tasks bound to a fixed PR
 identity and head SHA (`refs/pull/<n>/head` checkout after SHA verification),

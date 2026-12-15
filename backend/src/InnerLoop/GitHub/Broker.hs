@@ -76,7 +76,7 @@ data BrokerActions = BrokerActions
   , brokerVerifyMerge :: PullRequestMergeTarget -> IO (Either Text Text)
   , brokerExecuteMerge :: MergeOperationRecord -> IO (Either Text MergeExecutionResult)
   , brokerReconcileMerge :: MergeOperationRecord -> IO (Either Text MergeReconciliationResult)
-  , brokerPreparePullRequestUpdate :: TaskId -> PullRequestUpdateRecord -> RepositoryBinding -> IO (Either Text (Text, Text))
+  , brokerPreparePullRequestUpdate :: TaskId -> PullRequestUpdateRecord -> RepositoryBinding -> IO (Either Text (Text, Text, Text))
   , brokerExecutePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateExecutionResult)
   , brokerReconcilePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateReconciliationResult)
   , brokerCheckoutRepository :: TaskId -> RepositoryBinding -> IO (Either Text ())
@@ -128,9 +128,10 @@ data BrokerRequest
   | BrokerGetLatestPullRequestUpdate TaskId
   | BrokerGetBinding TaskId
   | BrokerRequestPublication TaskId AttemptId
+  | BrokerSetPublicationIntent TaskId Text
   | BrokerRequestAutomaticPublication TaskId AttemptId
   | BrokerAdvanceAutomaticPublication TaskId AttemptId
-  | BrokerAutoApprovePublication TaskId Text
+  | BrokerAutoApprovePublication TaskId AttemptId Text
   | BrokerCheckoutRepository TaskId
   | BrokerRevalidateRepository TaskId
   | BrokerGetPublication Text
@@ -219,6 +220,11 @@ instance FromJSON BrokerRequest where
         BrokerRequestPublication
           <$> (objectValue .: "task_id" >>= parseTaskIdField)
           <*> (objectValue .: "attempt_id" >>= parseAttemptIdField)
+      "set_publication_intent" -> do
+        onlyKeys objectValue ["op", "task_id", "mode"]
+        BrokerSetPublicationIntent
+          <$> (objectValue .: "task_id" >>= parseTaskIdField)
+          <*> objectValue .: "mode"
       "request_automatic_publication" -> do
         onlyKeys objectValue ["op", "task_id", "attempt_id"]
         BrokerRequestAutomaticPublication
@@ -230,9 +236,10 @@ instance FromJSON BrokerRequest where
           <$> (objectValue .: "task_id" >>= parseTaskIdField)
           <*> (objectValue .: "attempt_id" >>= parseAttemptIdField)
       "auto_approve_publication" -> do
-        onlyKeys objectValue ["op", "task_id", "operation_id"]
+        onlyKeys objectValue ["op", "task_id", "attempt_id", "operation_id"]
         BrokerAutoApprovePublication
           <$> (objectValue .: "task_id" >>= parseTaskIdField)
+          <*> (objectValue .: "attempt_id" >>= parseAttemptIdField)
           <*> objectValue .: "operation_id"
       "checkout_repository" -> do
         onlyKeys objectValue ["op", "task_id"]
@@ -286,12 +293,14 @@ instance ToJSON BrokerRequest where
       object ["op" .= ("get_binding" :: Text), "task_id" .= taskIdText tid]
     BrokerRequestPublication tid aid ->
       object ["op" .= ("request_publication" :: Text), "task_id" .= taskIdText tid, "attempt_id" .= attemptIdText aid]
+    BrokerSetPublicationIntent tid mode ->
+      object ["op" .= ("set_publication_intent" :: Text), "task_id" .= taskIdText tid, "mode" .= mode]
     BrokerRequestAutomaticPublication tid aid ->
       object ["op" .= ("request_automatic_publication" :: Text), "task_id" .= taskIdText tid, "attempt_id" .= attemptIdText aid]
     BrokerAdvanceAutomaticPublication tid aid ->
       object ["op" .= ("advance_automatic_publication" :: Text), "task_id" .= taskIdText tid, "attempt_id" .= attemptIdText aid]
-    BrokerAutoApprovePublication tid operationId ->
-      object ["op" .= ("auto_approve_publication" :: Text), "task_id" .= taskIdText tid, "operation_id" .= operationId]
+    BrokerAutoApprovePublication tid aid operationId ->
+      object ["op" .= ("auto_approve_publication" :: Text), "task_id" .= taskIdText tid, "attempt_id" .= attemptIdText aid, "operation_id" .= operationId]
     BrokerCheckoutRepository tid ->
       object ["op" .= ("checkout_repository" :: Text), "task_id" .= taskIdText tid]
     BrokerRevalidateRepository tid ->
@@ -569,6 +578,7 @@ handleBrokerRequest config request = case request of
                         , pruBaseSha = taskPullRequestBaseSha pullRequest
                         , pruSnapshotDigest = ""
                         , pruTreeSha = ""
+                        , pruDeltaDigest = ""
                         , pruCommitMessage = ""
                         , pruPayloadDigest = ""
                         , pruPolicyDigest = ""
@@ -628,36 +638,61 @@ handleBrokerRequest config request = case request of
                 refreshed <- getPublication (brokerStore config) (publicationOperationId record)
                 pure (either storeFailure (success . publicationValue) refreshed)
         | otherwise -> pure (success (publicationValue record))
-  BrokerRequestAutomaticPublication tid aid ->
-    if brokerMode config /= GatewayPublicationMode
-      then pure (failure "task_publication_unavailable" "automatic publication requires gateway-publication mode")
-      else startAutomaticPublication config tid aid
-  BrokerAdvanceAutomaticPublication tid aid ->
-    if brokerMode config /= GatewayPublicationMode
+  BrokerSetPublicationIntent tid mode -> do
+    if mode /= "create_draft_pr"
+      then pure (failure "invalid_request" "unsupported publication mode")
+      else if brokerMode config /= GatewayPublicationMode
       then pure (failure "task_publication_unavailable" "automatic publication requires gateway-publication mode")
       else do
+        bindingResult <- getBinding (brokerStore config) tid
+        case bindingResult of
+          Left err -> pure (storeFailure err)
+          Right Nothing -> pure (storeFailure (BrokerBindingMissing tid))
+          Right (Just binding)
+            | bindingCapability binding /= RepositoryEditable || isJust (bindingPullRequest binding) ->
+                pure (failure "repository_not_editable" "repository is not editable for automatic publication")
+            | otherwise -> do
+                now <- brokerNow (brokerActions config)
+                stored <- setPublicationIntent (brokerStore config) now tid mode
+                pure $ case stored of
+                  Left err -> storeFailure err
+                  Right () -> success (object ["task_id" .= taskIdText tid, "mode" .= mode])
+  BrokerRequestAutomaticPublication tid aid -> do
+    allowed <- automaticPublicationAllowed config tid
+    case allowed of
+      Left code -> pure (failure code "automatic publication intent is not enabled for this task")
+      Right () -> startAutomaticPublication config tid aid
+  BrokerAdvanceAutomaticPublication tid aid -> do
+    allowed <- automaticPublicationAllowed config tid
+    case allowed of
+      Left code -> pure (failure code "automatic publication intent is not enabled for this task")
+      Right () -> do
         latest <- getPublicationByTask (brokerStore config) tid
         case latest of
           Left err -> pure (storeFailure err)
           Right Nothing -> startAutomaticPublication config tid aid
           Right (Just record)
+            | publicationState record == PublicationSnapshotReady && publicationAttemptId record /= aid ->
+                pure (failure "publication_attempt_mismatch" "publication snapshot belongs to a different attempt")
             | publicationState record == PublicationSnapshotReady -> do
                 now <- brokerNow (brokerActions config)
-                approved <- autoApprovePublication (brokerStore config) now (publicationOperationId record)
+                approved <- autoApprovePublication (brokerStore config) now (publicationOperationId record) aid
                 pure $ either storeFailure (success . publicationValue) approved
             | otherwise -> pure (success (publicationValue record))
-  BrokerAutoApprovePublication tid operationId ->
-    if brokerMode config /= GatewayPublicationMode
-      then pure (failure "task_publication_unavailable" "automatic publication requires gateway-publication mode")
-      else do
+  BrokerAutoApprovePublication tid aid operationId -> do
+    allowed <- automaticPublicationAllowed config tid
+    case allowed of
+      Left code -> pure (failure code "automatic publication intent is not enabled for this task")
+      Right () -> do
         existing <- getPublication (brokerStore config) operationId
         case existing of
           Left err -> pure (storeFailure err)
           Right record
             | publicationTaskId record /= tid -> pure (failure "publication_not_found" "publication does not belong to task")
+            | publicationAttemptId record /= aid -> pure (failure "publication_attempt_mismatch" "publication snapshot belongs to a different attempt")
             | otherwise -> do
                 now <- brokerNow (brokerActions config)
-                result <- autoApprovePublication (brokerStore config) now operationId
+                result <- autoApprovePublication (brokerStore config) now operationId aid
                 pure $ either storeFailure (success . publicationValue) result
   BrokerCheckoutRepository tid -> do
     bindingResult <- getBinding (brokerStore config) tid
@@ -924,36 +959,58 @@ storeFailure err = case err of
   BrokerStoreQueryError _ -> failure "broker_unavailable" "broker database operation failed"
   BrokerStoreDecodeError _ -> failure "broker_unavailable" "broker metadata is invalid"
 
+automaticPublicationAllowed :: BrokerConfig -> TaskId -> IO (Either Text ())
+automaticPublicationAllowed config tid
+  | brokerMode config /= GatewayPublicationMode = pure (Left "task_publication_unavailable")
+  | otherwise = do
+      bindingResult <- getBinding (brokerStore config) tid
+      intentResult <- getPublicationIntent (brokerStore config) tid
+      pure $ case (bindingResult, intentResult) of
+        (Right (Just binding), Right (Just mode))
+          | mode == "create_draft_pr"
+              && bindingCapability binding == RepositoryEditable
+              && isNothing (bindingPullRequest binding) -> Right ()
+        _ -> Left "task_publication_unavailable"
+
 startAutomaticPublication :: BrokerConfig -> TaskId -> AttemptId -> IO BrokerResponse
 startAutomaticPublication config tid aid = do
-  now <- brokerNow (brokerActions config)
-  let branchFor taskIdValue revision = "inner-loop/" <> taskIdText taskIdValue <> "/" <> T.pack (show revision)
-  result <- requestPublicationWithStatusBranch (brokerStore config) now tid aid branchFor
-  case result of
-    Left err -> pure (storeFailure err)
-    Right (record, created)
-      | publicationState record == PublicationSnapshotPending && created -> do
-          discovered <- brokerListNewWorkspaceFiles (brokerActions config) tid
-          case discovered of
-            Left code -> do
-              failPreparation config record code
-              pure (failure (preparationFailureCode code) "automatic publication inclusion discovery failed")
-            Right newFiles -> do
-              updated <- setPublicationInclusionManifestBeforePrepare (brokerStore config) (publicationOperationId record) newFiles
-              case updated of
-                Left err -> pure (storeFailure err)
-                Right manifestRecord -> do
-                  prepared <-
-                    brokerPreparePublication (brokerActions config) manifestRecord
-                      `onException` failPreparation config manifestRecord "capture_interrupted"
-                  case prepared of
+  allowed <- automaticPublicationAllowed config tid
+  case allowed of
+    Left code -> pure (failure code "automatic publication intent is not enabled for this task")
+    Right () -> do
+      existing <- getPublicationByTask (brokerStore config) tid
+      case existing of
+        Left err -> pure (storeFailure err)
+        Right (Just record) -> pure (success (publicationValue record))
+        Right Nothing -> do
+          now <- brokerNow (brokerActions config)
+          let branchFor taskIdValue revision = "inner-loop/" <> taskIdText taskIdValue <> "/" <> T.pack (show revision)
+          result <- requestAutomaticPublicationWithStatusBranch (brokerStore config) now tid aid branchFor
+          case result of
+            Left err -> pure (storeFailure err)
+            Right (record, created)
+              | publicationState record == PublicationSnapshotPending && created -> do
+                  discovered <- brokerListNewWorkspaceFiles (brokerActions config) tid
+                  case discovered of
                     Left code -> do
-                      failPreparation config manifestRecord code
-                      pure (failure (preparationFailureCode code) "publication snapshot preparation failed")
-                    Right () -> do
-                      refreshed <- getPublication (brokerStore config) (publicationOperationId manifestRecord)
-                      pure (either storeFailure (success . publicationValue) refreshed)
-      | otherwise -> pure (success (publicationValue record))
+                      failPreparation config record code
+                      pure (failure (preparationFailureCode code) "automatic publication inclusion discovery failed")
+                    Right newFiles -> do
+                      updated <- setPublicationInclusionManifestBeforePrepare (brokerStore config) (publicationOperationId record) newFiles
+                      case updated of
+                        Left err -> pure (storeFailure err)
+                        Right manifestRecord -> do
+                          prepared <-
+                            brokerPreparePublication (brokerActions config) manifestRecord
+                              `onException` failPreparation config manifestRecord "capture_interrupted"
+                          case prepared of
+                            Left code -> do
+                              failPreparation config manifestRecord code
+                              pure (failure (preparationFailureCode code) "publication snapshot preparation failed")
+                            Right () -> do
+                              refreshed <- getPublication (brokerStore config) (publicationOperationId manifestRecord)
+                              pure (either storeFailure (success . publicationValue) refreshed)
+              | otherwise -> pure (success (publicationValue record))
 
 failPreparation :: BrokerConfig -> PublicationRecord -> Text -> IO ()
 failPreparation config record code = do
@@ -1101,7 +1158,7 @@ updatePreparationWorker config = loop
                 | bindingMatchesUpdate record binding ->
                     brokerPreparePullRequestUpdate (brokerActions config) (pruTaskId record) record binding
                 | otherwise -> pure (Left "pull_request_changed")
-          ) :: IO (Either SomeException (Either Text (Text, Text)))
+          ) :: IO (Either SomeException (Either Text (Text, Text, Text)))
       case outcome of
         Left exception ->
           if isJust (fromException exception :: Maybe SomeAsyncException)
@@ -1113,13 +1170,14 @@ updatePreparationWorker config = loop
         Right (Left code) -> do
           _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) (boundedErrorCode code)
           pure ()
-        Right (Right (snapshotDigestValue, treeShaValue)) -> do
+        Right (Right (snapshotDigestValue, treeShaValue, deltaDigestValue)) -> do
           completed <-
             completePullRequestUpdatePreparation
               (brokerStore config)
               (pruOperationId record)
               snapshotDigestValue
               treeShaValue
+              deltaDigestValue
           case completed of
             Left _ -> do
               _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) "preparation_failed"
