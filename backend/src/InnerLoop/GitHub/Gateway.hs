@@ -10,7 +10,7 @@ module InnerLoop.GitHub.Gateway
   ) where
 
 import Control.Exception (IOException, bracket, mask, try)
-import Control.Monad (void)
+import Data.Maybe (fromMaybe)
 import Data.Aeson
   ( Value (..)
   , eitherDecodeStrict'
@@ -35,12 +35,12 @@ import InnerLoop.GitHub
   , repositoryUrlKey
   )
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (createDirectoryIfMissing, doesPathExist, removePathForcibly)
+import System.Directory (createDirectory, createDirectoryIfMissing, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hClose)
-import System.Posix.Files (setFileCreationMask)
+import System.IO.Error (isAlreadyExistsError)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -194,37 +194,38 @@ gatewayCloneRepository config checkoutRoot tid requested =
     Right () -> do
       let target = checkoutRoot </> T.unpack (taskIdText tid)
           cloneUrl = gatewayBaseUrl config <> "/git/" <> repositoryOwner requested <> "/" <> repositoryName requested <> ".git"
-      createDirectoryIfMissing True checkoutRoot
-      exists <- doesPathExist target
-      if exists
-        then pure (Left "workspace_exists")
-        else do
-          environment <- gatewayGitEnvironment checkoutRoot
-          let configArgs =
-                [ "-c", "credential.helper="
-                , "-c", "core.askPass="
-                , "-c", "http.followRedirects=false"
-                , "-c", "core.sharedRepository=group"
-                , "-c", "protocol.allow=never"
-                , "-c", "protocol.https.allow=always"
-                , "-c", "http.sslVerify=true"
-                , "-c", "http.sslCAInfo=" <> gatewayCaFile config
-                , "-c", "http.sslCert=" <> gatewayClientCertificateFile config
-                , "-c", "http.sslKey=" <> gatewayClientKeyFile config
-                , "clone"
-                , "--depth=1"
-                , "--no-recurse-submodules"
-                , "--"
-                , T.unpack cloneUrl
-                , target
-                ]
-          result <-
-            try
-              ( bracket
-                  (setFileCreationMask 0o002)
-                  (\previousMask -> void (setFileCreationMask previousMask))
-                  (\_ ->
-                    bracket
+      preparedRoot <- try (createDirectoryIfMissing True checkoutRoot) :: IO (Either IOException ())
+      case preparedRoot of
+        Left _ -> pure (Left "github_checkout_failed")
+        Right () -> do
+          created <- try (createDirectory target) :: IO (Either IOException ())
+          case created of
+            Left err
+              | isAlreadyExistsError err -> pure (Left "workspace_exists")
+              | otherwise -> pure (Left "github_checkout_failed")
+            Right () -> do
+              environment <- gatewayGitEnvironment target
+              let configArgs =
+                    [ "-c", "credential.helper="
+                    , "-c", "core.askPass="
+                    , "-c", "http.followRedirects=false"
+                    , "-c", "core.sharedRepository=group"
+                    , "-c", "protocol.allow=never"
+                    , "-c", "protocol.https.allow=always"
+                    , "-c", "http.sslVerify=true"
+                    , "-c", "http.sslCAInfo=" <> gatewayCaFile config
+                    , "-c", "http.sslCert=" <> gatewayClientCertificateFile config
+                    , "-c", "http.sslKey=" <> gatewayClientKeyFile config
+                    , "clone"
+                    , "--depth=1"
+                    , "--no-recurse-submodules"
+                    , "--"
+                    , T.unpack cloneUrl
+                    , target
+                    ]
+              result <-
+                try
+                  ( bracket
                       ( createProcess
                           (proc (gatewayGitPath config) configArgs)
                             { cwd = Just checkoutRoot
@@ -244,40 +245,27 @@ gatewayCloneRepository config checkoutRoot tid requested =
                          waited <- timeout (120 * 1000000) (waitForProcess processHandle)
                          pure (maybe (ExitFailure 124) id waited)
                       )
-                  )
-              ) :: IO (Either IOException ExitCode)
-          case result of
-            Right ExitSuccess -> pure (Right ())
-            _ -> do
-              _ <- try (removePathForcibly target) :: IO (Either IOException ())
-              pure (Left "github_checkout_failed")
+                  ) :: IO (Either IOException ExitCode)
+              case result of
+                Right ExitSuccess -> pure (Right ())
+                _ -> do
+                  _ <- try (removePathForcibly target) :: IO (Either IOException ())
+                  pure (Left "github_checkout_failed")
 
 gatewayGitEnvironment :: FilePath -> IO [(String, String)]
-gatewayGitEnvironment checkoutRoot = do
+gatewayGitEnvironment homeDirectory = do
   current <- getEnvironment
-  let inherited = filter (\(key, _) -> key `elem` allowedInherited) current
+  let pathValue = fromMaybe "/usr/bin:/bin" (lookup "PATH" current)
   pure
-    ( inherited
-        ++ [ ("HOME", checkoutRoot)
-           , ("GIT_ALLOW_PROTOCOL", "https")
-           , ("GIT_CONFIG_NOSYSTEM", "1")
-           , ("GIT_CONFIG_GLOBAL", "/dev/null")
-           , ("GIT_TERMINAL_PROMPT", "0")
-           , ("GIT_ASKPASS", "/bin/false")
-           , ("SSH_ASKPASS", "/bin/false")
-           ]
-    )
-  where
-    allowedInherited =
-      [ "PATH"
-      , "TMPDIR"
-      , "LANG"
-      , "LC_ALL"
-      , "LC_CTYPE"
-      , "SSL_CERT_FILE"
-      , "SSL_CERT_DIR"
-      , "NIX_SSL_CERT_FILE"
-      ]
+    [ ("PATH", pathValue)
+    , ("HOME", homeDirectory)
+    , ("GIT_ALLOW_PROTOCOL", "https")
+    , ("GIT_CONFIG_NOSYSTEM", "1")
+    , ("GIT_CONFIG_GLOBAL", "/dev/null")
+    , ("GIT_TERMINAL_PROMPT", "0")
+    , ("GIT_ASKPASS", "/bin/false")
+    , ("SSH_ASKPASS", "/bin/false")
+    ]
 
 runGatewayCurl :: GitHubGatewayConfig -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
 runGatewayCurl config endpoint payload = do
@@ -358,18 +346,7 @@ runGatewayCurl config endpoint payload = do
 gatewayCurlEnvironment :: IO [(String, String)]
 gatewayCurlEnvironment = do
   current <- getEnvironment
-  pure (filter (\(key, _) -> key `elem` allowedInherited) current)
-  where
-    allowedInherited =
-      [ "PATH"
-      , "TMPDIR"
-      , "LANG"
-      , "LC_ALL"
-      , "LC_CTYPE"
-      , "SSL_CERT_FILE"
-      , "SSL_CERT_DIR"
-      , "NIX_SSL_CERT_FILE"
-      ]
+  pure [("PATH", fromMaybe "/usr/bin:/bin" (lookup "PATH" current))]
 
 parseCurlOutput :: BS.ByteString -> Either Text (Int, BS.ByteString)
 parseCurlOutput bytes =

@@ -324,10 +324,14 @@ than the preferred `ext_authz` gRPC candidate, so installation tokens never
 traverse back through Envoy. It is `co-located-gateway`, not
 `isolated-production`: the adapter shares the existing read-only App with other
 services, certificates are runtime-generated, host compromise is not resisted,
-and network-enforced execution egress is not implemented. Publication remains
-disabled and ADR-0033/0034 remain Proposed. The infrastructure implementation
-is deployed configuration only after the normal commit/build/deploy flow; this
-status note does not claim live activation or isolated assurance.
+and network-enforced execution egress is not implemented. The inner-loop
+service and its local-runner task processes also share one Unix identity and
+can read the workload client key; per-task key isolation is not provided by
+this co-located local-runner prototype and requires a nspawn/independent
+runtime boundary. Publication remains disabled and ADR-0033/0034 remain
+Proposed. The infrastructure implementation is deployed configuration only
+after the normal commit/build/deploy flow; this status note does not claim live
+activation or isolated assurance.
 
 ### 6. Deferred work (explicitly not started now)
 

@@ -2,6 +2,10 @@
 
 module GitHubGatewaySpec (spec) where
 
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (bracket)
+import Control.Monad (void)
 import qualified Data.Text as T
 import InnerLoop.GitHub
 import InnerLoop.GitHub.Gateway
@@ -9,7 +13,10 @@ import InnerLoop.Types (mkTaskId, taskIdText)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (setFileMode)
+import System.Posix.Files (setFileCreationMask, setFileMode)
+import System.Posix.Types (FileMode)
+import System.Posix.User (getEffectiveUserID)
+import System.Timeout (timeout)
 import Test.Hspec
 
 spec :: Spec
@@ -110,11 +117,32 @@ spec = describe "external GitHub credential gateway consumer" $ do
     gitEnv `shouldContain` "GIT_CONFIG_NOSYSTEM=1"
     gitEnv `shouldContain` "GIT_ALLOW_PROTOCOL=https"
     gitEnv `shouldContain` "GIT_TERMINAL_PROMPT=0"
+    gitEnv `shouldContain` ("HOME=" <> (checkoutRoot </> T.unpack (taskIdText taskId)))
     gitEnv `shouldNotContain` "https_proxy"
     gitEnv `shouldNotContain` "http_proxy"
+    gitEnv `shouldNotContain` "SSL_CERT_FILE="
+    gitEnv `shouldNotContain` "SSL_CERT_DIR="
+    gitEnv `shouldNotContain` "NIX_SSL_CERT_FILE="
+    gitEnv `shouldNotContain` "TMPDIR="
+    gitEnv `shouldNotContain` "LANG="
+    gitEnv `shouldNotContain` "GIT_CONFIG_COUNT="
     doesDirectoryExist (checkoutRoot </> T.unpack (taskIdText taskId)) `shouldReturn` True
     existing <- gatewayCloneRepository (fixtureConfig fixture) checkoutRoot taskId (requestedRepository "https://github.com/ExampleOrg/Project")
     existing `shouldBe` Left "workspace_exists"
+
+  it "does not report workspace_exists for a target creation failure" $ withGatewayFixture $ \fixture -> do
+    uid <- getEffectiveUserID
+    if uid == 0
+      then pendingWith "requires a non-root user to trigger a directory creation permission failure"
+      else do
+        let checkoutRoot = fixtureDirectory fixture </> "readonly-workspace"
+            taskId = either (error . show) id (mkTaskId "task-readonly")
+        createDirectoryIfMissing True checkoutRoot
+        setFileMode checkoutRoot 0o500
+        result <- gatewayCloneRepository (fixtureConfig fixture) checkoutRoot taskId (requestedRepository "https://github.com/ExampleOrg/Project")
+        setFileMode checkoutRoot 0o700
+        result `shouldBe` Left "github_checkout_failed"
+        doesDirectoryExist (checkoutRoot </> "task-readonly") `shouldReturn` False
 
   it "cleans the target and fails closed when the gateway clone fails" $ withGatewayFixture $ \fixture -> do
     setFakeGitFailure fixture
@@ -124,6 +152,62 @@ spec = describe "external GitHub credential gateway consumer" $ do
     result <- gatewayCloneRepository (fixtureConfig fixture) checkoutRoot taskId (requestedRepository "https://github.com/ExampleOrg/Project")
     result `shouldBe` Left "github_checkout_failed"
     doesDirectoryExist (checkoutRoot </> "task-failed") `shouldReturn` False
+
+  it "allows only one concurrent clone for the same task id without deleting the winner's workspace" $ withGatewayFixture $ \fixture -> do
+    let checkoutRoot = fixtureDirectory fixture </> "concurrent-workspace"
+        taskId = either (error . show) id (mkTaskId "task-concurrent")
+    createDirectoryIfMissing True checkoutRoot
+    resultOne <- newEmptyMVar
+    resultTwo <- newEmptyMVar
+    _ <- forkIO (gatewayCloneRepository (fixtureConfig fixture) checkoutRoot taskId (requestedRepository "https://github.com/ExampleOrg/Project") >>= putMVar resultOne)
+    _ <- forkIO (gatewayCloneRepository (fixtureConfig fixture) checkoutRoot taskId (requestedRepository "https://github.com/ExampleOrg/Project") >>= putMVar resultTwo)
+    first <- takeMVar resultOne
+    second <- takeMVar resultTwo
+    length (filter (== Right ()) [first, second]) `shouldBe` 1
+    length (filter (== Left "workspace_exists") [first, second]) `shouldBe` 1
+    doesDirectoryExist (checkoutRoot </> T.unpack (taskIdText taskId)) `shouldReturn` True
+
+  it "does not change the parent umask while cloning different tasks concurrently" $ withGatewayFixture $ \fixture -> do
+    writeFile (fixtureDirectory fixture </> "git-gate") "1"
+    let checkoutRoot = fixtureDirectory fixture </> "umask-workspace"
+        gateDirectory = fixtureDirectory fixture </> "git-gates"
+        taskOne = either (error . show) id (mkTaskId "task-umask-one")
+        taskTwo = either (error . show) id (mkTaskId "task-umask-two")
+        startedMarker taskId = gateDirectory </> ("started-" <> T.unpack (taskIdText taskId))
+        release taskId = do
+          createDirectoryIfMissing True gateDirectory
+          writeFile (gateDirectory </> ("release-" <> T.unpack (taskIdText taskId))) "1"
+        waitForMarker path = do
+          let loop = do
+                exists <- doesFileExist path
+                if exists then pure () else threadDelay 10000 >> loop
+          timeout 5000000 loop
+    createDirectoryIfMissing True checkoutRoot
+    bracket (setFileCreationMask 0o027) (\previous -> void (setFileCreationMask previous)) $ \_ -> do
+      resultOne <- newEmptyMVar
+      resultTwo <- newEmptyMVar
+      _ <- forkIO (gatewayCloneRepository (fixtureConfig fixture) checkoutRoot taskOne (requestedRepository "https://github.com/ExampleOrg/Project") >>= putMVar resultOne)
+      _ <- forkIO (gatewayCloneRepository (fixtureConfig fixture) checkoutRoot taskTwo (requestedRepository "https://github.com/ExampleOrg/Project") >>= putMVar resultTwo)
+      startedOne <- waitForMarker (startedMarker taskOne)
+      startedTwo <- waitForMarker (startedMarker taskTwo)
+      during <- readUmask
+      release taskOne
+      release taskTwo
+      first <- timeout 5000000 (takeMVar resultOne)
+      second <- timeout 5000000 (takeMVar resultTwo)
+      startedOne `shouldBe` Just ()
+      startedTwo `shouldBe` Just ()
+      during `shouldBe` 0o027
+      first `shouldBe` Just (Right ())
+      second `shouldBe` Just (Right ())
+      afterMask <- readUmask
+      afterMask `shouldBe` 0o027
+
+readUmask :: IO FileMode
+readUmask = do
+  previous <- setFileCreationMask 0
+  void (setFileCreationMask previous)
+  pure previous
 
 resolutionBody :: String
 resolutionBody =
@@ -190,6 +274,14 @@ withGatewayFixture action = withSystemTempDirectory "inner-loop-gateway" $ \dire
         , "if [ -f " <> shellQuote (directory </> "git-fail") <> " ]; then exit 1; fi"
         , "last=\"\""
         , "for arg in \"$@\"; do last=\"$arg\"; done"
+        , "if [ -f " <> shellQuote (directory </> "git-gate") <> " ]; then"
+        , "  mkdir -p " <> shellQuote (directory </> "git-gates")
+        , "  gate_name=\"${last##*/}\""
+        , "  touch " <> shellQuote (directory </> "git-gates") <> "/\"started-$gate_name\""
+        , "  attempts=0"
+        , "  while [ ! -f " <> shellQuote (directory </> "git-gates") <> "/\"release-$gate_name\" ] && [ \"$attempts\" -lt 500 ]; do sleep 0.01; attempts=$((attempts + 1)); done"
+        , "  [ -f " <> shellQuote (directory </> "git-gates") <> "/\"release-$gate_name\" ] || exit 1"
+        , "fi"
         , "mkdir -p \"$last\""
         , "printf 'ok\\n' > \"$last/README\""
         ]

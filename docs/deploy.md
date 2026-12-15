@@ -211,9 +211,12 @@ private key, operator socket, and publication workers are not configured.
 
 Canonical GitHub repository URLs are resolved as read-only bindings and cloned
 through the gateway with isolated Git configuration (no system/global config,
-no credential helper, no redirects, HTTPS only). Revalidation calls the gateway
-and fails closed on identity changes; a legacy editable binding from broker
-mode fails with `repository_identity_changed`, and pending local broker
+no credential helper, no redirects, HTTPS only, and no inherited SSL/proxy
+configuration). The gateway policy pins both resolve and Git paths to immutable
+repository IDs, so a renamed or replaced repository in the same path fails
+closed rather than checking out a different repository. Revalidation calls the
+gateway and fails closed on identity changes; a legacy editable binding from
+broker mode fails with `repository_identity_changed`, and pending local broker
 publications are never resumed by this mode. Publication endpoints return
 `503 publication_unavailable`; workspace edits remain rejected with
 `409 workspace_read_only`. Gateway outage, denied repositories, and invalid
