@@ -310,10 +310,14 @@ remain unmigrated only where their privileges cannot undermine that policy.
 ### Implementation status (co-located read-only prototype)
 
 Driven by a later explicit user request, the first co-located read-only
-prototype is implemented in the infrastructure repository: Envoy terminates
-mTLS with an exact workload URI SAN, and a small reverse-proxy GitHub adapter
-resolves allowlisted repositories and proxies read-only Git smart HTTP while
-holding the read-only App key and cached installation tokens. inner-loop
+prototype is implemented in the infrastructure repository: Nginx terminates
+mTLS with an exact client subject CN workload identity, and a small
+reverse-proxy GitHub adapter resolves allowlisted repositories and proxies
+read-only Git smart HTTP while holding the read-only App key and cached
+installation tokens. Nginx was selected for this host because it is existing
+host middleware with an available cached package; Envoy remains the ADR
+candidate, but its pinned nixpkgs source dependency failed to build in the
+current remote-build environment. inner-loop
 implements the consumer contract as `services.inner-loop.githubGateway` /
 `INNER_LOOP_GITHUB_GATEWAY_URL` with read-only bindings, gateway Git clone,
 fail-closed revalidation, and disabled publication; legacy `public-read-only`
@@ -321,7 +325,7 @@ and prompt-only modes remain available when no gateway is configured.
 
 This prototype intentionally uses the adapter-as-reverse-proxy variant rather
 than the preferred `ext_authz` gRPC candidate, so installation tokens never
-traverse back through Envoy. It is `co-located-gateway`, not
+traverse back through the middleware front. It is `co-located-gateway`, not
 `isolated-production`: the adapter shares the existing read-only App with other
 services, certificates are runtime-generated, host compromise is not resisted,
 and network-enforced execution egress is not implemented. The inner-loop

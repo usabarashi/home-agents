@@ -179,9 +179,9 @@ implemented.
 ## External GitHub credential gateway consumer (ADR-0034)
 
 `services.inner-loop.githubGateway` enables the consumer side of the external
-credential gateway contract. The concrete Envoy/adapter implementation is not
-owned by this repository; infrastructure deploys it and exposes a configurable
-HTTPS base URL. The API authenticates to it with a workload-identity mTLS
+credential gateway contract. The concrete middleware/adapter implementation is
+not owned by this repository; infrastructure deploys it and exposes a
+configurable HTTPS base URL. The API authenticates to it with a workload-identity mTLS
 client certificate and calls only the typed read-only resolve operation; fresh
 Git clone uses the gateway's read-only smart-HTTP URL. The current consumer does
 not refresh existing workspaces through the gateway; resume and retry reuse the
