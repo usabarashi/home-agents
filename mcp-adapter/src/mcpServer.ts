@@ -46,6 +46,15 @@ const requestPublicationSchema = z.object({
     .refine(isValidTaskId, "invalid task_id"),
 });
 
+const getPublicationStatusSchema = z.object({
+  task_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(isValidTaskId, "invalid task_id"),
+  operation_id: z.string().min(1).max(256),
+});
+
 function success(value: unknown): CallToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
@@ -115,12 +124,28 @@ export function createMcpServer(api: ApiClient): McpServer {
     "request_publication",
     {
       title: "Request publication",
-      description: "Request operator approval to publish a succeeded task to GitHub. This does not approve or write to GitHub.",
+      description: "Request operator approval to publish a succeeded task to GitHub. Captures an immutable snapshot and returns a pending publication operation; this does not approve or write to GitHub.",
       inputSchema: requestPublicationSchema,
     },
     async ({ task_id }) => {
       try {
         return success(await api.requestPublication(task_id));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "get_publication_status",
+    {
+      title: "Get publication status",
+      description: "Return the current state and metadata of a requested publication operation.",
+      inputSchema: getPublicationStatusSchema,
+    },
+    async ({ task_id, operation_id }) => {
+      try {
+        return success(await api.getPublicationStatus(task_id, operation_id));
       } catch (error) {
         return failure(error);
       }

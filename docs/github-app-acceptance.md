@@ -59,6 +59,17 @@ acceptance test for each before enabling publication:
 
 ## Publication and recovery checks
 
+- Publication request captures the snapshot synchronously and returns a
+  `commit_pending` operation without waiting for GitHub fetch/commit
+  preparation; `snapshot_ready` appears only after commit/tree persistence.
+- Broker restart resumes `commit_pending` preparation from the immutable
+  snapshot; interrupted `snapshot_pending` capture fails closed and is never
+  silently recaptured from the live workspace.
+- Workspace edits and resume/message requests are rejected with
+  `publication_preparing` while snapshot capture is in progress and are allowed
+  after the immutable snapshot is captured.
+- Inclusion manifest and preparation generation survive restart; a stale
+  worker cannot overwrite a newer generation or invalidate review binding.
 - Operator approval is required and single-use; approval expiry, workspace
   mutation, commit/tree mismatch, and base advancement invalidate it.
 - First publication creates a branch from the approved base SHA and a draft PR

@@ -23,7 +23,7 @@ import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
 import InnerLoop.GitHub.Client (githubClientErrorCode, mintRepositoryToken, resolveRepository)
 import InnerLoop.GitHub.Process (GitHubProcessConfig (..), newGitHubProcessClient)
 import InnerLoop.GitHub.BrokerRuntime (prepareProductionCommit, productionPublicationOps, productionRecoveryOps)
-import InnerLoop.GitHub.Publication (executeApprovedPublication, preparePublicationSnapshot, recoverBrokerPublications)
+import InnerLoop.GitHub.Publication (executeApprovedPublication, preparationFailureCode, preparePublicationSnapshot, recoverBrokerPublications, recoverInterruptedCaptures)
 import InnerLoop.GitHub.SnapshotProvider (prepareSnapshotProvider)
 import qualified Data.Set as Set
 import System.Directory (createDirectoryIfMissing, doesFileExist)
@@ -164,17 +164,26 @@ main = do
                                 && resolvedRepositoryDefaultBranch resolution == bindingDefaultBranch binding
                                 then Right ()
                                 else Left "repository_identity_changed"
-                  , brokerPreparePublication = \record -> prepareWithManifest record []
-                  , brokerPreparePublicationWithManifest = prepareWithManifest
+                  , brokerPreparePublication = prepareCapture
+                  , brokerPrepareCommit = \record -> do
+                      now <- getCurrentTime
+                      case publicationExpiresAt record of
+                        Just expiresAt | now >= expiresAt -> pure (Left "approval_expired")
+                        _ -> do
+                          bindingResult <- getBinding brokerStoreHandle (publicationTaskId record)
+                          case bindingResult of
+                            Left err -> pure (Left (brokerStoreErrorText err))
+                            Right Nothing -> pure (Left "binding_missing")
+                            Right (Just binding) -> prepareProductionCommit brokerStoreHandle client (configStateRoot config) record binding
                   }
             }
-        prepareWithManifest record manifestPaths = do
+        prepareCapture record = do
           now <- getCurrentTime
           bindingResult <- getBinding brokerStoreHandle (publicationTaskId record)
           case bindingResult of
             Left err -> pure (Left (brokerStoreErrorText err))
             Right Nothing -> pure (Left "binding_missing")
-            Right (Just binding) -> do
+            Right (Just _) -> do
               result <-
                 preparePublicationSnapshot
                   brokerStoreHandle
@@ -188,11 +197,12 @@ main = do
                       now
                       publication
                       bindingValue
-                      (Set.fromList manifestPaths))
+                      (Set.fromList (publicationInclusionManifest publication)))
                   (publicationOperationId record)
-              case result of
-                Left err -> pure (Left err)
-                Right ready -> prepareProductionCommit brokerStoreHandle client (configStateRoot config) ready binding
+              pure (either (Left . preparationFailureCode) (const (Right ())) result)
+    startupNow <- getCurrentTime
+    interrupted <- recoverInterruptedCaptures brokerStoreHandle startupNow
+    either (die . T.unpack) pure interrupted
     recoveryOps <- productionRecoveryOps client (configStateRoot config)
     recovered <- recoverBrokerPublications brokerStoreHandle recoveryOps
     either (die . T.unpack) pure recovered

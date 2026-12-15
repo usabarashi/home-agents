@@ -31,7 +31,12 @@ import System.FilePath ((</>))
 import System.Posix.Files (setFileMode)
 
 prepareProductionCommit :: BrokerStore -> GitHubClient -> FilePath -> PublicationRecord -> RepositoryBinding -> IO (Either Text ())
-prepareProductionCommit store client stateRoot record binding = do
+prepareProductionCommit store client stateRoot record binding
+  | publicationState record /= PublicationCommitPending = pure (Left "publication_not_commit_pending")
+  | bindingRepositoryId binding /= publicationRepositoryId record
+      || bindingInstallationId binding /= Just (publicationInstallationId record) =
+      pure (Left "repository_identity_mismatch")
+  | otherwise = do
   let installation = fromMaybe 0 (bindingInstallationId binding)
       owner = bindingOwnerLogin binding
       repositoryNameValue = bindingRepositoryName binding
@@ -79,7 +84,15 @@ prepareProductionCommit store client stateRoot record binding = do
                           case committed of
                             Left err -> pure (Left err)
                             Right commit -> do
-                              recorded <- recordPublicationCommit store (publicationRequestedAt record) (publicationOperationId record) (commitSha commit) (commitTreeSha commit)
+                              now <- getCurrentTime
+                              recorded <-
+                                completePublicationCommit
+                                  store
+                                  now
+                                  (publicationOperationId record)
+                                  (publicationPreparationGeneration record)
+                                  (commitSha commit)
+                                  (commitTreeSha commit)
                               pure (either (Left . brokerStoreErrorText) (const (Right ())) recorded)
   where
     cleanupWorkDir path = do

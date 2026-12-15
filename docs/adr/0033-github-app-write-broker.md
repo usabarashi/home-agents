@@ -179,8 +179,13 @@ The request body is empty or a strictly empty object. Unknown fields are
 rejected. The requester cannot supply title, body, commit message, branch,
 base, SHA, or approval data. An in-progress request for the same task is not
 duplicated, and publication state transitions are serialized. A success
-request creates only an immutable, approval-pending publication attempt; it
-does not write to GitHub.
+request captures and materializes an immutable workspace snapshot under the
+task workspace lock and creates a pending publication attempt; commit
+construction from that immutable snapshot runs asynchronously in the broker
+and must complete before the attempt becomes approvable. An interrupted snapshot
+capture fails closed instead of recapturing the live workspace; commit
+preparation resumes from the immutable snapshot after restart. It does not
+write to GitHub.
 
 Human approval and rejection are available only through an operator CLI or
 operator socket authenticated directly to the broker. A web UI approval

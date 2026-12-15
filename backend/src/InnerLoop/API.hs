@@ -109,6 +109,7 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> QueryParam "path" Text :> Get '[JSON] WorkspaceFileResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> ReqBody '[JSON] SaveFileRequest :> Put '[JSON] SaveFileResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "publications" :> ReqBody '[JSON] Value :> Verb 'POST 202 '[JSON] Value
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "publications" :> Capture "operation_id" Text :> Get '[JSON] Value
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
     :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
     :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
@@ -454,6 +455,7 @@ apiServer env =
     :<|> fileHandler env
     :<|> saveFileHandler env
     :<|> publicationHandler env
+    :<|> publicationStatusHandler env
     :<|> logsHandler env
     :<|> sessionsHandler env
     :<|> sessionHandler env
@@ -575,7 +577,30 @@ withEditableWorkspaceUnlocked env tid action =
                 live <- runnerHasLiveTask (envRunner env) tid
                 if live
                   then pure (Left (status409, "task_not_editable", "task still has a live runner"))
-                  else withTaskRoot env tid action
+                  else do
+                    captureCheck <- ensurePublicationCaptureComplete env task
+                    case captureCheck of
+                      Left err -> pure (Left err)
+                      Right () -> withTaskRoot env tid action
+
+ensurePublicationCaptureComplete :: AppEnv -> Task -> IO (Either (Status, Text, Text) ())
+ensurePublicationCaptureComplete env task =
+  case (apiGitHubBrokerSocket (envApiConfig env), taskRepositoryBinding task) of
+    (Just socketPath, Just _) -> do
+      response <- sendBrokerOrFailure socketPath (BrokerGetLatestPublication (taskId task))
+      pure $ case response of
+        Left err -> Left err
+        Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+        Right (BrokerSuccess value) ->
+          case parseEither (withObject "latest publication" (\objectValue -> objectValue .: "publication")) value :: Either String Value of
+            Left _ -> Left (status502, "github_invalid_response", "GitHub broker returned an invalid publication")
+            Right Null -> Right ()
+            Right publicationValue' ->
+              case parseEither (withObject "publication" (\objectValue -> objectValue .: "state")) publicationValue' :: Either String Text of
+                Left _ -> Left (status502, "github_invalid_response", "GitHub broker returned an invalid publication")
+                Right "snapshot_pending" -> Left (status409, "publication_preparing", "publication snapshot capture is in progress")
+                Right _ -> Right ()
+    _ -> pure (Right ())
 
 workspaceFailure :: WorkspaceError -> (Status, Text, Text)
 workspaceFailure err = case err of
@@ -663,6 +688,11 @@ brokerFailureStatus code = case code of
   "invalid_repository_url" -> status400
   "invalid_request" -> status400
   "repository_not_editable" -> status409
+  "publication_preparing" -> status409
+  "snapshot_failed" -> status409
+  "snapshot_storage_failed" -> status500
+  "preparation_failed" -> status500
+  "capture_interrupted" -> status503
   "publication_not_found" -> status404
   "binding_missing" -> status404
   "workspace_exists" -> status409
@@ -954,10 +984,16 @@ resumePrepared env tid aid client now prompt model = do
 
 resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
 resumePreparedUnlocked env tid aid client now prompt model = do
-  if helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt)
-    then pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
-    else do
-      resumePreparedWithPrompt env tid aid client now prompt model
+  store <- readTVarIO (envStore env)
+  captureCheck <- case getTask tid store of
+    Right task -> ensurePublicationCaptureComplete env task
+    Left _ -> pure (Right ())
+  case captureCheck of
+    Left err -> pure (Left err)
+    Right () ->
+      if helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt)
+        then pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
+        else resumePreparedWithPrompt env tid aid client now prompt model
 
 
 resumePreparedWithPrompt :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
@@ -1327,6 +1363,37 @@ publicationHandler env rawTaskId body = do
   case result of
     Left (status, code, message) -> throwApiError status code message
     Right value -> pure value
+
+publicationStatusHandler :: AppEnv -> Text -> Text -> Handler Value
+publicationStatusHandler env rawTaskId rawOperationId = do
+  tid <- parseTaskId rawTaskId
+  operationId <- parsePublicationOperationId rawOperationId
+  socketPath <- case apiGitHubBrokerSocket (envApiConfig env) of
+    Nothing -> throwApiError status503 "publication_unavailable" "publication broker is not configured"
+    Just path -> pure path
+  store <- liftIO $ readTVarIO (envStore env)
+  task <- case getTask tid store of
+    Left (StoreTaskNotFound _) -> throwApiError status404 "task_not_found" "task not found"
+    Left _ -> throwApiError status500 "internal_error" "internal server error"
+    Right value -> pure value
+  revalidated <- liftIO $ revalidateTaskRepository env task
+  case revalidated of
+    Left (status, code, message) -> throwApiError status code message
+    Right () -> pure ()
+  response <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetPublication operationId)
+  case response of
+    Left (status, code, message) -> throwApiError status code message
+    Right (BrokerFailure code message) -> throwApiError (brokerFailureStatus code) code message
+    Right (BrokerSuccess value) ->
+      case parseEither (withObject "publication" (\objectValue -> objectValue .: "task_id")) value :: Either String Text of
+        Right publicationTaskId | publicationTaskId == taskIdText tid -> pure value
+        _ -> throwApiError status404 "publication_not_found" "publication not found"
+
+parsePublicationOperationId :: Text -> Handler Text
+parsePublicationOperationId raw
+  | T.null raw || T.length raw > 256 || T.any (\c -> isControl c || isSpace c) raw =
+      throwApiError status400 "invalid_request" "invalid publication operation_id"
+  | otherwise = pure raw
 
 logsHandler :: AppEnv -> Text -> Maybe Text -> Maybe Int -> Handler LogsResponse
 logsHandler env rawTaskId sinceText limit = do

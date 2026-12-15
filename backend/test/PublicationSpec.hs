@@ -25,16 +25,42 @@ spec = describe "publication orchestration" $ do
     let prepare _ _ = do
           modifyIORef' preparations (+ 1)
           pure (Right (preparation t4))
-    ready <- rightOrFail (preparePublicationSnapshot store prepare (publicationOperationId record))
+    captured <- rightOrFail (preparePublicationSnapshot store prepare (publicationOperationId record))
+    publicationState captured `shouldBe` PublicationCommitPending
+    publicationBaseSha captured `shouldBe` Just "base-sha"
+    publicationSnapshotDigest captured `shouldBe` Just "aa"
+    publicationPayloadDigest captured `shouldBe` Just "bb"
+    publicationExpiresAt captured `shouldBe` Just t4
+    ready <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration captured) (T.replicate 40 "a") (T.replicate 40 "b"))
     publicationState ready `shouldBe` PublicationSnapshotReady
     publicationBaseSha ready `shouldBe` Just "base-sha"
-    publicationSnapshotDigest ready `shouldBe` Just "aa"
-    publicationPayloadDigest ready `shouldBe` Just "bb"
-    publicationExpiresAt ready `shouldBe` Just t4
     readIORef preparations `shouldReturn` 1
     rightOrFail (preparePublicationSnapshot store prepare (publicationOperationId record))
       `shouldReturn` ready
     readIORef preparations `shouldReturn` 1
+
+  it "marks capture failures as preparation failed" $ withOrchestrator $ \store _ -> do
+    seedEditable store taskOne
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    result <- preparePublicationSnapshot store (\_ _ -> pure (Left "snapshot_failed:unsafe snapshot path: ../bad")) (publicationOperationId record)
+    result `shouldBe` Left "snapshot_failed:unsafe snapshot path: ../bad"
+    loaded <- rightOrFail (getPublication store (publicationOperationId record))
+    publicationState loaded `shouldBe` PublicationPreparationFailed
+    publicationErrorCode loaded `shouldBe` Just "snapshot_failed"
+
+  it "fails interrupted captures and leaves commit pending work for recovery" $ withOrchestrator $ \store _ -> do
+    seedEditable store taskOne
+    seedEditable store taskTwo
+    interrupted <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    pendingCommit <- rightOrFail (requestPublication store t0 taskTwo attemptOne)
+    captured <- rightOrFail (preparePublicationSnapshot store (\_ _ -> pure (Right (preparation t4))) (publicationOperationId pendingCommit))
+    publicationState captured `shouldBe` PublicationCommitPending
+    rightOrFail (recoverInterruptedCaptures store t2) `shouldReturn` ()
+    loadedInterrupted <- rightOrFail (getPublication store (publicationOperationId interrupted))
+    publicationState loadedInterrupted `shouldBe` PublicationPreparationFailed
+    publicationErrorCode loadedInterrupted `shouldBe` Just "capture_interrupted"
+    loadedPending <- rightOrFail (getPublication store (publicationOperationId pendingCommit))
+    publicationState loadedPending `shouldBe` PublicationCommitPending
 
   it "executes policy check, push verification, PR creation, and completion in order" $ withOrchestrator $ \store callbacksRef -> do
     record <- approvedRecord store t4
@@ -204,7 +230,8 @@ approvedRecordFor store tid expiry = do
       Nothing
       Nothing
       expiry
-  _ <- rightOrFail (recordPublicationCommit store t1 (publicationOperationId record) (T.replicate 40 "a") (T.replicate 40 "b"))
+  captured <- rightOrFail (getPublication store (publicationOperationId record))
+  _ <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration captured) (T.replicate 40 "a") (T.replicate 40 "b"))
   _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501)
   pure record
 
@@ -261,7 +288,7 @@ approvedRecord store expiry = do
         Nothing
         Nothing
         expiry
-  _ <- rightOrFail (recordPublicationCommit store t1 (publicationOperationId record) (T.replicate 40 "a") (T.replicate 40 "b"))
+  _ <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration ready) (T.replicate 40 "a") (T.replicate 40 "b"))
   _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501)
   pure ready
 

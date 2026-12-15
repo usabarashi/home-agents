@@ -5,6 +5,8 @@ module InnerLoop.GitHub.Publication
   ( SnapshotPreparation (..)
   , PublicationOps (..)
   , preparePublicationSnapshot
+  , preparationFailureCode
+  , recoverInterruptedCaptures
   , executeApprovedPublication
   , RecoveryResult (..)
   , RecoveryOps (..)
@@ -30,6 +32,38 @@ data RecoveryOps = RecoveryOps
   , recoveryCheck :: RepositoryBinding -> PublicationRecord -> IO (Either Text RecoveryResult)
   , recoveryAudit :: BrokerAuditEvent -> IO (Either Text ())
   }
+
+preparationFailureCode :: Text -> Text
+preparationFailureCode code
+  | "snapshot_storage_failed" `T.isPrefixOf` code = "snapshot_storage_failed"
+  | "snapshot_failed" `T.isPrefixOf` code = "snapshot_failed"
+  | T.null code = "preparation_failed"
+  | T.length code <= 128 && T.all safeChar code = code
+  | otherwise = "preparation_failed"
+  where
+    safeChar c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':' || c == '.'
+
+recoverInterruptedCaptures :: BrokerStore -> UTCTime -> IO (Either Text ())
+recoverInterruptedCaptures store now = do
+  loaded <- listAllPublications store
+  case loaded of
+    Left err -> pure (Left (brokerStoreErrorText err))
+    Right records -> go records
+  where
+    go [] = pure (Right ())
+    go (record : rest)
+      | publicationState record /= PublicationSnapshotPending = go rest
+      | otherwise = do
+          result <-
+            markPublicationPreparationFailed
+              store
+              now
+              (publicationOperationId record)
+              (publicationPreparationGeneration record)
+              "capture_interrupted"
+          case result of
+            Left err -> pure (Left (brokerStoreErrorText err))
+            Right _ -> go rest
 
 recoverBrokerPublications :: BrokerStore -> RecoveryOps -> IO (Either Text ())
 recoverBrokerPublications store ops = do
@@ -125,19 +159,28 @@ preparePublicationSnapshot store prepare operationId = do
     Right record ->
       case publicationState record of
         PublicationSnapshotPending -> do
+          now <- getCurrentTime
+          let failCapture code = do
+                _ <-
+                  markPublicationPreparationFailed
+                    store
+                    now
+                    operationId
+                    (publicationPreparationGeneration record)
+                    (preparationFailureCode code)
+                pure (Left code)
           bindingResult <- getBinding store (publicationTaskId record)
           case bindingResult of
             Left err -> pure (Left (brokerStoreErrorText err))
-            Right Nothing -> pure (Left "binding_missing")
+            Right Nothing -> failCapture "binding_missing"
             Right (Just binding)
               | bindingRepositoryId binding /= publicationRepositoryId record
                   || bindingInstallationId binding /= Just (publicationInstallationId record) ->
-                  pure (Left "repository_identity_mismatch")
+                  failCapture "repository_identity_mismatch"
               | otherwise -> do
-                  now <- getCurrentTime
                   prepared <- prepare record binding
                   case prepared of
-                    Left code -> pure (Left code)
+                    Left code -> failCapture code
                     Right snapshotValue -> do
                       stored <-
                         recordPublicationSnapshot
@@ -151,7 +194,9 @@ preparePublicationSnapshot store prepare operationId = do
                           (prepareMergeBaseSha snapshotValue)
                           (prepareExpectedOldSha snapshotValue)
                           (prepareExpiresAt snapshotValue)
-                      pure (either (Left . brokerStoreErrorText) Right stored)
+                      case stored of
+                        Left err -> pure (Left (brokerStoreErrorText err))
+                        Right ready -> pure (Right ready)
         _ -> pure (Right record)
 
 executeApprovedPublication ::

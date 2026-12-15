@@ -2,8 +2,10 @@
 
 module BrokerSpec (spec) where
 
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (bracket)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Aeson (Value, eitherDecodeStrict')
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as Key
@@ -100,7 +102,7 @@ spec = describe "GitHub App broker sockets" $ do
     manifestsRef <- newIORef []
     let actions =
           defaultActions
-            { brokerPreparePublicationWithManifest = \_ paths -> modifyIORef' manifestsRef (++ [paths]) >> pure (Right ()) }
+            { brokerPreparePublication = \record -> modifyIORef' manifestsRef (++ [publicationInclusionManifest record]) >> pure (Right ()) }
     withBroker actions $ \config -> withRunningBroker config $ \_ -> do
       seedEditable config taskOne
       _ <- resolveTask config taskOne
@@ -113,7 +115,89 @@ spec = describe "GitHub App broker sockets" $ do
       failureCode invalidGit `shouldBe` Just "invalid_request"
       updated <- publicationFromSuccess =<< sendOperator config (OperatorIncludePublicationFiles operationId ["src/new.txt"])
       fieldText updated "state" `shouldBe` Just "snapshot_pending"
-      readIORef manifestsRef `shouldReturn` [["src/new.txt"]]
+      readIORef manifestsRef `shouldReturn` [[], ["src/new.txt"]]
+
+  it "returns commit_pending while commit preparation runs asynchronously" $ do
+    storeRef <- newIORef Nothing
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    let actions =
+          defaultActions
+            { brokerPreparePublication = \record -> do
+                Just store <- readIORef storeRef
+                _ <-
+                  recordPublicationSnapshot
+                    store
+                    t1
+                    (publicationOperationId record)
+                    "aa"
+                    "bb"
+                    "base"
+                    Nothing
+                    Nothing
+                    Nothing
+                    t3
+                pure (Right ())
+            , brokerPrepareCommit = \record -> do
+                Just store <- readIORef storeRef
+                putMVar entered ()
+                takeMVar release
+                result <-
+                  completePublicationCommit
+                    store
+                    t1
+                    (publicationOperationId record)
+                    (publicationPreparationGeneration record)
+                    (T.replicate 40 "a")
+                    (T.replicate 40 "b")
+                pure (either (Left . brokerStoreErrorText) (const (Right ())) result)
+            }
+    withBroker actions $ \config -> do
+      writeIORef storeRef (Just (brokerStore config))
+      withRunningBroker config $ \_ -> do
+        seedEditable config taskOne
+        _ <- resolveTask config taskOne
+        publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
+        let operationId = maybe "" id (fieldText publication "operation_id")
+        fieldText publication "state" `shouldBe` Just "commit_pending"
+        timeout 5000000 (takeMVar entered) `shouldReturn` Just ()
+        pending <- inspect config operationId
+        fieldText pending "state" `shouldBe` Just "commit_pending"
+        putMVar release ()
+        waitForPublicationState config operationId "snapshot_ready"
+
+  it "marks asynchronous commit failures as preparation failed" $ do
+    storeRef <- newIORef Nothing
+    let actions =
+          defaultActions
+            { brokerPreparePublication = \record -> do
+                Just store <- readIORef storeRef
+                _ <-
+                  recordPublicationSnapshot
+                    store
+                    t1
+                    (publicationOperationId record)
+                    "aa"
+                    "bb"
+                    "base"
+                    Nothing
+                    Nothing
+                    Nothing
+                    t3
+                pure (Right ())
+            , brokerPrepareCommit = \_ -> pure (Left "github_unavailable")
+            }
+    withBroker actions $ \config -> do
+      writeIORef storeRef (Just (brokerStore config))
+      withRunningBroker config $ \_ -> do
+        seedEditable config taskOne
+        _ <- resolveTask config taskOne
+        publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
+        let operationId = maybe "" id (fieldText publication "operation_id")
+        fieldText publication "state" `shouldBe` Just "commit_pending"
+        waitForPublicationState config operationId "preparation_failed"
+        loaded <- inspect config operationId
+        fieldText loaded "error_code" `shouldBe` Just "github_unavailable"
 
   it "creates socket files with restricted permissions and removes them on stop" $ withBroker defaultActions $ \config -> do
     running <- startOrFail config
@@ -139,7 +223,7 @@ spec = describe "GitHub App broker sockets" $ do
       _ <- resolveTask config taskOne
       publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
       let operationId = maybe "" id (fieldText publication "operation_id")
-      _ <- attachSnapshot config operationId "aa" t1
+      _ <- attachSnapshot config operationId "aa" t2
       operatorUid <- fromIntegral <$> getEffectiveUserID
       response <- handleOperatorRequest (config {brokerActions = (brokerActions config) {brokerNow = pure t2}}) operatorUid (OperatorApprovePublication operationId "aa")
       failureCode response `shouldBe` Just "invalid_approval"
@@ -187,7 +271,7 @@ defaultActions =
           _ -> Left "repository_not_authorized"
     , brokerCheckoutRepository = \_ binding -> pure (if bindingCapability binding == RepositoryEditable then Right () else Left "checkout_failed")
     , brokerPreparePublication = \_ -> pure (Right ())
-    , brokerPreparePublicationWithManifest = \_ _ -> pure (Right ())
+    , brokerPrepareCommit = \_ -> pure (Right ())
     , brokerRevalidateRepository = \_ -> pure (Right ())
     , brokerExecutePublication = \_ -> pure (Right ())
     , brokerNow = pure t0
@@ -257,7 +341,7 @@ resolveTask config tid =
 
 attachSnapshot :: BrokerConfig -> Text -> Text -> UTCTime -> IO PublicationRecord
 attachSnapshot config operationId digest expiry = do
-  ready <-
+  captured <-
     recordPublicationSnapshot
       (brokerStore config)
       t1
@@ -272,7 +356,14 @@ attachSnapshot config operationId digest expiry = do
       case result of
         Left err -> expectationFailure (show err) >> fail "unreachable"
         Right record -> pure record
-  committed <- recordPublicationCommit (brokerStore config) t1 operationId (T.replicate 40 "a") (T.replicate 40 "b")
+  committed <-
+    completePublicationCommit
+      (brokerStore config)
+      t1
+      operationId
+      (publicationPreparationGeneration captured)
+      (T.replicate 40 "a")
+      (T.replicate 40 "b")
   case committed of
     Left err -> expectationFailure (show err) >> fail "unreachable"
     Right record -> pure record
@@ -323,6 +414,16 @@ publicationFieldFromLatest response = case response of
 
 inspect :: BrokerConfig -> Text -> IO Value
 inspect config operationId = publicationFromSuccess =<< sendOperator config (OperatorInspectPublication operationId)
+
+waitForPublicationState :: BrokerConfig -> Text -> Text -> IO ()
+waitForPublicationState config operationId expected = go (50 :: Int)
+  where
+    go 0 = expectationFailure ("timed out waiting for publication state " ++ T.unpack expected) >> fail "unreachable"
+    go remaining = do
+      current <- inspect config operationId
+      if fieldText current "state" == Just expected
+        then pure ()
+        else threadDelay 100000 >> go (remaining - 1)
 
 listPublications :: BrokerConfig -> TaskId -> IO [Value]
 listPublications config tid = do

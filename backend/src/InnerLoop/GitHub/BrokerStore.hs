@@ -16,6 +16,7 @@ module InnerLoop.GitHub.BrokerStore
   , upsertBinding
   , getBinding
   , requestPublication
+  , requestPublicationWithStatus
   , getPublication
   , getPublicationByTask
   , listPublicationsForTask
@@ -28,18 +29,22 @@ module InnerLoop.GitHub.BrokerStore
   , markPublicationPushedPendingApproval
   , markPublicationConflict
   , markPublicationFailed
+  , markPublicationPreparationFailed
   , recordPublicationPullRequest
-  , recordPublicationCommit
+  , completePublicationCommit
   , resetPublicationSnapshot
   , listAllPublications
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (IOException, SomeException, mask, onException, try)
-import Control.Monad (when)
+import Control.Monad (unless, when)
+import Data.Aeson (eitherDecodeStrict', encode)
+import qualified Data.ByteString.Lazy as BL
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, defaultTimeLocale, formatTime, parseTimeM)
 import InnerLoop.GitHub
   ( RepositoryCapability (..)
@@ -160,6 +165,8 @@ ensureBrokerSchema connection =
       \ consumed_at TEXT,\
       \ expires_at TEXT,\
       \ error_code TEXT,\
+      \ preparation_generation INTEGER NOT NULL CHECK(preparation_generation > 0),\
+      \ inclusion_manifest_json TEXT NOT NULL,\
       \ UNIQUE(task_id, revision)\
       \)"
     SQLite.execute_
@@ -180,8 +187,10 @@ ensureBrokerSchema connection =
         when (not (hasColumn "pr_number")) (SQLite.execute_ connection "ALTER TABLE publications ADD COLUMN pr_number INTEGER")
         SQLite.execute_ connection "UPDATE broker_meta SET value = '2' WHERE key = 'schema_version'"
         migrateToThree connection
-      [SQLite.Only "2"] -> migrateToThree connection
-      [SQLite.Only "3"] -> pure ()
+        migrateToFour connection
+      [SQLite.Only "2"] -> migrateToThree connection >> migrateToFour connection
+      [SQLite.Only "3"] -> migrateToFour connection
+      [SQLite.Only "4"] -> pure ()
       _ -> fail "unsupported broker database schema version"
 
 migrateToThree :: SQLite.Connection -> IO ()
@@ -191,6 +200,17 @@ migrateToThree connection = do
   when (not (hasColumn "commit_sha")) (SQLite.execute_ connection "ALTER TABLE publications ADD COLUMN commit_sha TEXT")
   when (not (hasColumn "tree_sha")) (SQLite.execute_ connection "ALTER TABLE publications ADD COLUMN tree_sha TEXT")
   SQLite.execute_ connection "UPDATE broker_meta SET value = '3' WHERE key = 'schema_version'"
+
+migrateToFour :: SQLite.Connection -> IO ()
+migrateToFour connection = do
+  columns <- SQLite.query_ connection "SELECT name FROM pragma_table_info('publications')" :: IO [SQLite.Only Text]
+  let hasColumn name = not (null [() | SQLite.Only value <- columns, value == name])
+  when (not (hasColumn "preparation_generation")) (SQLite.execute_ connection "ALTER TABLE publications ADD COLUMN preparation_generation INTEGER NOT NULL DEFAULT 1")
+  when (not (hasColumn "inclusion_manifest_json")) (SQLite.execute_ connection "ALTER TABLE publications ADD COLUMN inclusion_manifest_json TEXT NOT NULL DEFAULT '[]'")
+  SQLite.execute_ connection "UPDATE broker_meta SET value = '4' WHERE key = 'schema_version'"
+  SQLite.execute_
+    connection
+    "CREATE UNIQUE INDEX IF NOT EXISTS publications_active_task_idx ON publications(task_id) WHERE state IN ('snapshot_pending','commit_pending','snapshot_ready','approved','consumed','pushed_pending_approval','post_write_verification_pending')"
 
 withTransaction :: SQLite.Connection -> IO a -> IO a
 withTransaction connection action =
@@ -235,7 +255,9 @@ data RepositoryBinding = RepositoryBinding
 
 data PublicationState
   = PublicationSnapshotPending
+  | PublicationCommitPending
   | PublicationSnapshotReady
+  | PublicationPreparationFailed
   | PublicationApproved
   | PublicationRejected
   | PublicationExpired
@@ -250,7 +272,9 @@ data PublicationState
 publicationStateToText :: PublicationState -> Text
 publicationStateToText state = case state of
   PublicationSnapshotPending -> "snapshot_pending"
+  PublicationCommitPending -> "commit_pending"
   PublicationSnapshotReady -> "snapshot_ready"
+  PublicationPreparationFailed -> "preparation_failed"
   PublicationApproved -> "approved"
   PublicationRejected -> "rejected"
   PublicationExpired -> "expired"
@@ -264,7 +288,9 @@ publicationStateToText state = case state of
 parsePublicationState :: Text -> Maybe PublicationState
 parsePublicationState text = case text of
   "snapshot_pending" -> Just PublicationSnapshotPending
+  "commit_pending" -> Just PublicationCommitPending
   "snapshot_ready" -> Just PublicationSnapshotReady
+  "preparation_failed" -> Just PublicationPreparationFailed
   "approved" -> Just PublicationApproved
   "rejected" -> Just PublicationRejected
   "expired" -> Just PublicationExpired
@@ -291,6 +317,8 @@ data PublicationRecord = PublicationRecord
   , publicationSnapshotDigest :: Maybe Text
   , publicationPayloadDigest :: Maybe Text
   , publicationRevision :: Integer
+  , publicationPreparationGeneration :: Integer
+  , publicationInclusionManifest :: [Text]
   , publicationState :: PublicationState
   , publicationPullRequestId :: Maybe Integer
   , publicationPullRequestNumber :: Maybe Integer
@@ -415,6 +443,7 @@ decodeBinding row = do
 activeStates :: [PublicationState]
 activeStates =
   [ PublicationSnapshotPending
+  , PublicationCommitPending
   , PublicationSnapshotReady
   , PublicationApproved
   , PublicationConsumed
@@ -426,7 +455,10 @@ isActiveState :: PublicationState -> Bool
 isActiveState state = state `elem` activeStates
 
 requestPublication :: BrokerStore -> UTCTime -> TaskId -> AttemptId -> IO (Either BrokerStoreError PublicationRecord)
-requestPublication store now tid aid =
+requestPublication store now tid aid = fmap fst <$> requestPublicationWithStatus store now tid aid
+
+requestPublicationWithStatus :: BrokerStore -> UTCTime -> TaskId -> AttemptId -> IO (Either BrokerStoreError (PublicationRecord, Bool))
+requestPublicationWithStatus store now tid aid =
   withStore store $ do
     connection <- pure (brokerStoreConnection store)
     rows <- SQLite.query connection selectBinding (SQLite.Only (taskIdText tid))
@@ -448,7 +480,7 @@ requestPublication store now tid aid =
                 Left err -> pure (Left err)
                 Right records ->
                   case filter (isActiveState . publicationState) records of
-                    active : _ -> pure (Right active)
+                    active : _ -> pure (Right (active, False))
                     [] -> do
                       let nextRevision = maximum (0 : map publicationRevision records) + 1
                           operationId = "publication-" <> taskIdText tid <> "-" <> T.pack (show nextRevision)
@@ -468,6 +500,8 @@ requestPublication store now tid aid =
                               , publicationSnapshotDigest = Nothing
                               , publicationPayloadDigest = Nothing
                               , publicationRevision = nextRevision
+                              , publicationPreparationGeneration = 1
+                              , publicationInclusionManifest = []
                               , publicationState = PublicationSnapshotPending
                               , publicationPullRequestId = Nothing
                               , publicationPullRequestNumber = Nothing
@@ -483,7 +517,7 @@ requestPublication store now tid aid =
                               , publicationErrorCode = Nothing
                               }
                       insertPublication connection record
-                      pure (Right record)
+                      pure (Right (record, True))
 
 getPublication :: BrokerStore -> Text -> IO (Either BrokerStoreError PublicationRecord)
 getPublication store operationId =
@@ -504,7 +538,7 @@ selectAllPublications :: SQLite.Query
 selectAllPublications =
   "SELECT operation_id, task_id, attempt_id, repository_id, installation_id, branch, base_ref, \
   \base_sha, parent_sha, merge_base_sha, expected_old_sha, snapshot_digest, payload_digest, \
-  \revision, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
+  \revision, preparation_generation, inclusion_manifest_json, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
   \consumed_at, expires_at, error_code \
   \FROM publications ORDER BY task_id, revision"
 
@@ -552,9 +586,10 @@ recordPublicationSnapshot store now operationId snapshotDigest payloadDigest bas
                     , publicationExpectedOldSha = expectedOldSha
                     , publicationSnapshotDigest = Just snapshotDigest
                     , publicationPayloadDigest = Just payloadDigest
-                    , publicationState = PublicationSnapshotReady
+                    , publicationState = PublicationCommitPending
                     , publicationSnapshotAt = Just now
                     , publicationExpiresAt = Just expiresAt
+                    , publicationErrorCode = Nothing
                     }
             writePublication connection updated
             pure (Right updated)
@@ -579,7 +614,7 @@ approvePublication store now operationId operatorUid =
 rejectPublication :: BrokerStore -> UTCTime -> Text -> Integer -> IO (Either BrokerStoreError PublicationRecord)
 rejectPublication store now operationId operatorUid =
   withLockedPublication store operationId $ \connection record -> do
-    if publicationState record `notElem` [PublicationSnapshotPending, PublicationSnapshotReady, PublicationApproved]
+    if publicationState record `notElem` [PublicationSnapshotPending, PublicationCommitPending, PublicationSnapshotReady, PublicationApproved]
       then pure (Left (BrokerInvalidState record PublicationSnapshotReady))
       else do
         let updated =
@@ -611,8 +646,8 @@ consumeApproval store now operationId =
             writePublication connection consumed
             pure (Right consumed)
 
-resetPublicationSnapshot :: BrokerStore -> UTCTime -> Text -> IO (Either BrokerStoreError PublicationRecord)
-resetPublicationSnapshot store _now operationId =
+resetPublicationSnapshot :: BrokerStore -> UTCTime -> Text -> [Text] -> IO (Either BrokerStoreError PublicationRecord)
+resetPublicationSnapshot store _now operationId inclusionManifest =
   withLockedPublication store operationId $ \connection record ->
     if publicationState record /= PublicationSnapshotReady
       then pure (Left (BrokerInvalidState record PublicationSnapshotReady))
@@ -627,26 +662,58 @@ resetPublicationSnapshot store _now operationId =
                 , publicationPayloadDigest = Nothing
                 , publicationCommitSha = Nothing
                 , publicationTreeSha = Nothing
+                , publicationPreparationGeneration = publicationPreparationGeneration record + 1
+                , publicationInclusionManifest = inclusionManifest
                 , publicationSnapshotAt = Nothing
                 , publicationExpiresAt = Nothing
                 , publicationState = PublicationSnapshotPending
+                , publicationErrorCode = Nothing
                 }
         writePublication connection updated
         pure (Right updated)
 
-recordPublicationCommit :: BrokerStore -> UTCTime -> Text -> Text -> Text -> IO (Either BrokerStoreError PublicationRecord)
-recordPublicationCommit store _now operationId commitShaValue treeShaValue
+completePublicationCommit :: BrokerStore -> UTCTime -> Text -> Integer -> Text -> Text -> IO (Either BrokerStoreError PublicationRecord)
+completePublicationCommit store now operationId expectedGeneration commitShaValue treeShaValue
   | not (validCommitValue commitShaValue) || not (validCommitValue treeShaValue) = pure (Left (BrokerInvalidSnapshot "commit and tree SHA must be 40-character hex"))
   | otherwise =
       withLockedPublication store operationId $ \connection record ->
-        if publicationState record /= PublicationSnapshotReady
-          then pure (Left (BrokerInvalidState record PublicationSnapshotReady))
-          else do
-            let updated = record {publicationCommitSha = Just commitShaValue, publicationTreeSha = Just treeShaValue}
-            writePublication connection updated
-            pure (Right updated)
+        if publicationState record /= PublicationCommitPending
+          then pure (Left (BrokerInvalidState record PublicationCommitPending))
+          else if publicationPreparationGeneration record /= expectedGeneration
+            then pure (Left (BrokerInvalidState record PublicationCommitPending))
+            else if not (isValidApproval record now)
+              then do
+                let expired = record {publicationState = PublicationExpired, publicationErrorCode = Just "preparation_expired"}
+                writePublication connection expired
+                pure (Left (BrokerApprovalExpired operationId))
+              else do
+                let updated =
+                      record
+                        { publicationCommitSha = Just commitShaValue
+                        , publicationTreeSha = Just treeShaValue
+                        , publicationState = PublicationSnapshotReady
+                        , publicationErrorCode = Nothing
+                        }
+                writePublication connection updated
+                pure (Right updated)
   where
     validCommitValue value = T.length value == 40 && T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) value
+
+markPublicationPreparationFailed :: BrokerStore -> UTCTime -> Text -> Integer -> Text -> IO (Either BrokerStoreError PublicationRecord)
+markPublicationPreparationFailed store _now operationId expectedGeneration reason =
+  withLockedPublication store operationId $ \connection record ->
+    if publicationState record /= PublicationSnapshotPending && publicationState record /= PublicationCommitPending
+      then pure (Left (BrokerInvalidState record PublicationPreparationFailed))
+      else if publicationPreparationGeneration record /= expectedGeneration
+        then pure (Left (BrokerInvalidState record PublicationPreparationFailed))
+        else do
+          let updated =
+                record
+                  { publicationState = PublicationPreparationFailed
+                  , publicationErrorCode = Just reason
+                  }
+          writePublication connection updated
+          pure (Right updated)
 
 beginPostWriteVerification :: BrokerStore -> UTCTime -> Text -> IO (Either BrokerStoreError PublicationRecord)
 beginPostWriteVerification store _now operationId =
@@ -759,6 +826,8 @@ instance SQLite.ToRow PublicationInsertParameters where
     , toField (publicationSnapshotDigest record)
     , toField (publicationPayloadDigest record)
     , toField (publicationRevision record)
+    , toField (publicationPreparationGeneration record)
+    , toField (encodeInclusionManifest (publicationInclusionManifest record))
     , toField (publicationStateToText (publicationState record))
     , toField (publicationPullRequestId record)
     , toField (publicationPullRequestNumber record)
@@ -784,6 +853,8 @@ instance SQLite.ToRow PublicationUpdateParameters where
     , toField (publicationExpectedOldSha record)
     , toField (publicationSnapshotDigest record)
     , toField (publicationPayloadDigest record)
+    , toField (publicationPreparationGeneration record)
+    , toField (encodeInclusionManifest (publicationInclusionManifest record))
     , toField (publicationStateToText (publicationState record))
     , toField (publicationPullRequestId record)
     , toField (publicationPullRequestNumber record)
@@ -806,9 +877,9 @@ insertPublication connection record =
     "INSERT INTO publications(\
     \operation_id, task_id, attempt_id, repository_id, installation_id, branch, base_ref, \
     \base_sha, parent_sha, merge_base_sha, expected_old_sha, snapshot_digest, payload_digest, \
-    \revision, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
+    \revision, preparation_generation, inclusion_manifest_json, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
     \consumed_at, expires_at, error_code) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     (PublicationInsertParameters record)
 
 writePublication :: SQLite.Connection -> PublicationRecord -> IO ()
@@ -817,7 +888,7 @@ writePublication connection record =
     connection
     "UPDATE publications SET \
     \base_sha = ?, parent_sha = ?, merge_base_sha = ?, expected_old_sha = ?, \
-    \snapshot_digest = ?, payload_digest = ?, state = ?, pr_id = ?, pr_number = ?, commit_sha = ?, tree_sha = ?, operator_uid = ?, \
+    \snapshot_digest = ?, payload_digest = ?, preparation_generation = ?, inclusion_manifest_json = ?, state = ?, pr_id = ?, pr_number = ?, commit_sha = ?, tree_sha = ?, operator_uid = ?, \
     \snapshot_at = ?, approved_at = ?, rejected_at = ?, consumed_at = ?, expires_at = ?, error_code = ? \
     \WHERE operation_id = ?"
     (PublicationUpdateParameters record)
@@ -826,7 +897,7 @@ selectPublicationById :: SQLite.Query
 selectPublicationById =
   "SELECT operation_id, task_id, attempt_id, repository_id, installation_id, branch, base_ref, \
   \base_sha, parent_sha, merge_base_sha, expected_old_sha, snapshot_digest, payload_digest, \
-  \revision, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
+  \revision, preparation_generation, inclusion_manifest_json, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
   \consumed_at, expires_at, error_code \
   \FROM publications WHERE operation_id = ?"
 
@@ -834,7 +905,7 @@ selectPublicationsByTask :: SQLite.Query
 selectPublicationsByTask =
   "SELECT operation_id, task_id, attempt_id, repository_id, installation_id, branch, base_ref, \
   \base_sha, parent_sha, merge_base_sha, expected_old_sha, snapshot_digest, payload_digest, \
-  \revision, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
+  \revision, preparation_generation, inclusion_manifest_json, state, pr_id, pr_number, commit_sha, tree_sha, operator_uid, requested_at, snapshot_at, approved_at, rejected_at, \
   \consumed_at, expires_at, error_code \
   \FROM publications WHERE task_id = ? ORDER BY revision"
 
@@ -853,6 +924,8 @@ data PublicationRow = PublicationRow
   , rowSnapshotDigest :: Maybe Text
   , rowPayloadDigest :: Maybe Text
   , rowRevision :: Integer
+  , rowPreparationGeneration :: Integer
+  , rowInclusionManifest :: Text
   , rowState :: Text
   , rowPrId :: Maybe Integer
   , rowPrNumber :: Maybe Integer
@@ -898,6 +971,8 @@ instance FromRow PublicationRow where
       <*> field
       <*> field
       <*> field
+      <*> field
+      <*> field
 decodePublicationRow :: PublicationRow -> Either BrokerStoreError PublicationRecord
 decodePublicationRow row = do
   tid <- mkTaskIdOrDecode (rowTaskId row)
@@ -913,6 +988,8 @@ decodePublicationRow row = do
   rejectedAt <- traverse (decodeTime "publications.rejected_at") (rowRejectedAt row)
   consumedAt <- traverse (decodeTime "publications.consumed_at") (rowConsumedAt row)
   expiresAt <- traverse (decodeTime "publications.expires_at") (rowExpiresAt row)
+  manifest <- decodeInclusionManifest (rowInclusionManifest row)
+  unless (rowPreparationGeneration row > 0) (Left (BrokerStoreDecodeError "invalid publication preparation generation"))
   pure
     PublicationRecord
       { publicationOperationId = rowOperationId row
@@ -929,6 +1006,8 @@ decodePublicationRow row = do
       , publicationSnapshotDigest = rowSnapshotDigest row
       , publicationPayloadDigest = rowPayloadDigest row
       , publicationRevision = rowRevision row
+      , publicationPreparationGeneration = rowPreparationGeneration row
+      , publicationInclusionManifest = manifest
       , publicationState = state
       , publicationPullRequestId = rowPrId row
       , publicationPullRequestNumber = rowPrNumber row
@@ -960,6 +1039,15 @@ capabilityText :: RepositoryCapability -> Text
 capabilityText capability = case capability of
   RepositoryEditable -> "editable"
   RepositoryReadOnly -> "read_only"
+
+encodeInclusionManifest :: [Text] -> Text
+encodeInclusionManifest = TE.decodeUtf8 . BL.toStrict . encode
+
+decodeInclusionManifest :: Text -> Either BrokerStoreError [Text]
+decodeInclusionManifest value =
+  case eitherDecodeStrict' (TE.encodeUtf8 value) :: Either String [Text] of
+    Left _ -> Left (BrokerStoreDecodeError "invalid publication inclusion manifest")
+    Right manifest -> Right manifest
 
 encodeTime :: UTCTime -> Text
 encodeTime = T.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ"

@@ -21,8 +21,8 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDela
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
-import Control.Exception (IOException, bracket, catch, finally, onException, try)
-import Control.Monad (unless, void)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, onException, throwIO, try)
+import Control.Monad (unless, void, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (Parser)
 import qualified Data.Aeson.Key as Key
@@ -49,6 +49,7 @@ import InnerLoop.GitHub
   , repositoryUrlText
   )
 import InnerLoop.GitHub.BrokerStore
+import InnerLoop.GitHub.Publication (preparationFailureCode)
 import InnerLoop.Types (AttemptId, TaskId, attemptIdText, mkAttemptId, mkTaskId, taskIdText)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
@@ -64,7 +65,7 @@ data BrokerActions = BrokerActions
   { brokerResolveRepository :: TaskId -> RepositoryUrl -> IO (Either Text RepositoryResolution)
   , brokerCheckoutRepository :: TaskId -> RepositoryBinding -> IO (Either Text ())
   , brokerPreparePublication :: PublicationRecord -> IO (Either Text ())
-  , brokerPreparePublicationWithManifest :: PublicationRecord -> [Text] -> IO (Either Text ())
+  , brokerPrepareCommit :: PublicationRecord -> IO (Either Text ())
   , brokerRevalidateRepository :: RepositoryBinding -> IO (Either Text ())
   , brokerExecutePublication :: PublicationRecord -> IO (Either Text ())
   , brokerNow :: IO UTCTime
@@ -254,14 +255,18 @@ handleBrokerRequest config request = case request of
       Right value -> success (maybe (object ["binding" .= (Nothing :: Maybe Value)]) bindingValue value)
   BrokerRequestPublication tid aid -> do
     now <- brokerNow (brokerActions config)
-    result <- requestPublication (brokerStore config) now tid aid
+    result <- requestPublicationWithStatus (brokerStore config) now tid aid
     case result of
       Left err -> pure (storeFailure err)
-      Right record
-        | publicationState record == PublicationSnapshotPending -> do
-            prepared <- brokerPreparePublication (brokerActions config) record
+      Right (record, created)
+        | publicationState record == PublicationSnapshotPending && created -> do
+            prepared <-
+              brokerPreparePublication (brokerActions config) record
+                `onException` failPreparation config record "capture_interrupted"
             case prepared of
-              Left code -> pure (failure code "publication snapshot preparation failed")
+              Left code -> do
+                failPreparation config record code
+                pure (failure (preparationFailureCode code) "publication snapshot preparation failed")
               Right () -> do
                 refreshed <- getPublication (brokerStore config) (publicationOperationId record)
                 pure (either storeFailure (success . publicationValue) refreshed)
@@ -336,16 +341,29 @@ handleOperatorRequest config operatorUid request = case request of
     if null paths || any (\path -> T.null path || T.any (\c -> c == '\NUL' || c == '\n' || c == '\r') path || T.isPrefixOf "/" path || ".." `elem` T.splitOn "/" path || ".git" `elem` map T.toLower (T.splitOn "/" path)) paths
       then pure (failure "invalid_request" "inclusion manifest paths are invalid")
       else do
-        reset <- resetPublicationSnapshot (brokerStore config) now operationId
-        case reset of
+        existing <- getPublication (brokerStore config) operationId
+        case existing of
           Left err -> pure (storeFailure err)
-          Right resetRecord -> do
-            prepared <- brokerPreparePublicationWithManifest (brokerActions config) resetRecord paths
-            case prepared of
-              Left code -> pure (failure code "publication snapshot preparation failed")
-              Right () -> do
-                refreshed <- getPublication (brokerStore config) operationId
-                pure (either storeFailure (success . publicationValue) refreshed)
+          Right record
+            | publicationState record `elem` [PublicationSnapshotPending, PublicationCommitPending] ->
+                pure (failure "publication_preparing" "publication preparation is in progress")
+            | publicationState record /= PublicationSnapshotReady ->
+                pure (storeFailure (BrokerInvalidState record PublicationSnapshotReady))
+            | otherwise -> do
+                reset <- resetPublicationSnapshot (brokerStore config) now operationId paths
+                case reset of
+                  Left err -> pure (storeFailure err)
+                  Right resetRecord -> do
+                    prepared <-
+                      brokerPreparePublication (brokerActions config) resetRecord
+                        `onException` failPreparation config resetRecord "capture_interrupted"
+                    case prepared of
+                      Left code -> do
+                        failPreparation config resetRecord code
+                        pure (failure (preparationFailureCode code) "publication snapshot preparation failed")
+                      Right () -> do
+                        refreshed <- getPublication (brokerStore config) operationId
+                        pure (either storeFailure (success . publicationValue) refreshed)
 
 bindingFromResolution ::
   TaskId ->
@@ -413,6 +431,40 @@ storeFailure err = case err of
   BrokerStoreQueryError _ -> failure "broker_unavailable" "broker database operation failed"
   BrokerStoreDecodeError _ -> failure "broker_unavailable" "broker metadata is invalid"
 
+failPreparation :: BrokerConfig -> PublicationRecord -> Text -> IO ()
+failPreparation config record code = do
+  now <- brokerNow (brokerActions config)
+  _ <-
+    markPublicationPreparationFailed
+      (brokerStore config)
+      now
+      (publicationOperationId record)
+      (publicationPreparationGeneration record)
+      (preparationFailureCode code)
+  pure ()
+
+preparationWorker :: BrokerConfig -> IO ()
+preparationWorker config = loop
+  where
+    loop = do
+      result <- listAllPublications (brokerStore config)
+      case result of
+        Left _ -> pure ()
+        Right records -> mapM_ prepareOne [record | record <- records, publicationState record == PublicationCommitPending]
+      threadDelay 100000
+      loop
+
+    prepareOne record = do
+      outcome <-
+        try (brokerPrepareCommit (brokerActions config) record) :: IO (Either SomeException (Either Text ()))
+      case outcome of
+        Left exception ->
+          case fromException exception :: Maybe SomeAsyncException of
+            Just _ -> throwIO exception
+            Nothing -> failPreparation config record "commit_failed"
+        Right (Right ()) -> pure ()
+        Right (Left code) -> failPreparation config record code
+
 bindingValue :: RepositoryBinding -> Value
 bindingValue binding =
   object
@@ -446,6 +498,8 @@ publicationValue record =
     , "snapshot_digest" .= publicationSnapshotDigest record
     , "payload_digest" .= publicationPayloadDigest record
     , "revision" .= publicationRevision record
+    , "preparation_generation" .= publicationPreparationGeneration record
+    , "inclusion_manifest" .= publicationInclusionManifest record
     , "state" .= publicationStateToText (publicationState record)
     , "pr_id" .= publicationPullRequestId record
     , "pr_number" .= publicationPullRequestNumber record
@@ -591,6 +645,7 @@ startGitHubBroker config = do
                   `finally` close listener
             pure threadId
       threads <- mapM startListener listeners
+      preparationThread <- forkIO (preparationWorker config)
       pure
         ( Right
             RunningBroker
@@ -598,6 +653,7 @@ startGitHubBroker config = do
               , brokerWorkerThreads = workers
               , brokerSocketsToRemove = map (listenerPath . snd) listeners
               , brokerStopAction = do
+                  killThread preparationThread
                   mapM_ killThread threads
                   current <- readTVarIO workers
                   mapM_ killThread (Map.keys current)

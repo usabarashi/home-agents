@@ -74,6 +74,10 @@ spec = describe "HTTP API" $ do
     simpleStatus unavailable `shouldBe` status503
     unavailableBody <- decodeBody unavailable
     errorCode unavailableBody `shouldBe` "publication_unavailable"
+    statusUnavailable <- getPath env "/v1/tasks/task-1/publications/publication-task-1-1"
+    simpleStatus statusUnavailable `shouldBe` status503
+    statusUnavailableBody <- decodeBody statusUnavailable
+    errorCode statusUnavailableBody `shouldBe` "publication_unavailable"
 
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])

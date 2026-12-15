@@ -62,7 +62,7 @@ spec = describe "GitHub App broker store" $ do
     ready <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
     approved <- rightOrFail (approveWithCommit store t2 (publicationOperationId record) 501)
     publicationState approved `shouldBe` PublicationApproved
-    publicationState ready `shouldBe` PublicationSnapshotReady
+    publicationState ready `shouldBe` PublicationCommitPending
     getPublicationByTask store taskOne `shouldReturn` Right (Just approved)
     requestPublication store t2 taskOne attemptOne `shouldReturn` Right approved
 
@@ -70,7 +70,7 @@ spec = describe "GitHub App broker store" $ do
     seedBinding store (editableBinding taskOne attemptOne t0)
     record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
     approveWithCommit store t1 (publicationOperationId record) 501
-      `shouldReturn` Left (BrokerInvalidState record PublicationSnapshotReady)
+      `shouldReturn` Left (BrokerInvalidState record PublicationCommitPending)
     recordPublicationSnapshot store t1 (publicationOperationId record) "not hex!" "bb" "base" Nothing Nothing Nothing t3
       `shouldReturn` Left (BrokerInvalidSnapshot "snapshot and payload digests must be non-empty bounded hex strings")
     rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
@@ -152,12 +152,44 @@ spec = describe "GitHub App broker store" $ do
     conflicted <- rightOrFail (markPublicationConflict store t2 (publicationOperationId record2) "head_changed")
     publicationState conflicted `shouldBe` PublicationConflict
 
-  it "requires an approved commit and tree before approval" $ withBrokerStore $ \store -> do
+  it "requires a completed commit before approval" $ withBrokerStore $ \store -> do
     seedBinding store (editableBinding taskOne attemptOne t0)
     record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
-    _ <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
+    captured <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
     approvePublication store t1 (publicationOperationId record) 501
-      `shouldReturn` Left (BrokerInvalidApproval "approval requires a ready snapshot and commit before its expiration")
+      `shouldReturn` Left (BrokerInvalidState captured PublicationSnapshotReady)
+
+  it "increments preparation generation on inclusion reset and fences stale workers" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    captured <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
+    let generationOne = publicationPreparationGeneration captured
+    ready <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) generationOne (T.replicate 40 "a") (T.replicate 40 "b"))
+    publicationState ready `shouldBe` PublicationSnapshotReady
+    reset <- rightOrFail (resetPublicationSnapshot store t2 (publicationOperationId record) ["src/new.txt"])
+    publicationState reset `shouldBe` PublicationSnapshotPending
+    publicationPreparationGeneration reset `shouldBe` generationOne + 1
+    publicationInclusionManifest reset `shouldBe` ["src/new.txt"]
+    publicationBaseSha reset `shouldBe` Nothing
+    publicationCommitSha reset `shouldBe` Nothing
+    expectLeft (completePublicationCommit store t2 (publicationOperationId record) generationOne (T.replicate 40 "a") (T.replicate 40 "b"))
+    expectLeft (markPublicationPreparationFailed store t2 (publicationOperationId record) generationOne "stale")
+    recaptured <- rightOrFail (recordPublicationSnapshot store t2 (publicationOperationId record) "cc" "dd" "base" Nothing Nothing Nothing t3)
+    publicationState recaptured `shouldBe` PublicationCommitPending
+    finalized <- rightOrFail (completePublicationCommit store t2 (publicationOperationId record) (publicationPreparationGeneration recaptured) (T.replicate 40 "c") (T.replicate 40 "d"))
+    publicationState finalized `shouldBe` PublicationSnapshotReady
+
+  it "records preparation failure only for the current generation" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    captured <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
+    failed <- rightOrFail (markPublicationPreparationFailed store t1 (publicationOperationId record) (publicationPreparationGeneration captured) "github_unavailable")
+    publicationState failed `shouldBe` PublicationPreparationFailed
+    publicationErrorCode failed `shouldBe` Just "github_unavailable"
+    expectLeft (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration captured) (T.replicate 40 "a") (T.replicate 40 "b"))
+    next <- rightOrFail (requestPublication store t2 taskOne attemptOne)
+    publicationOperationId next `shouldBe` "publication-task-1-2"
+    publicationRevision next `shouldBe` 2
 
   it "remembers snapshot bindings and operator identity" $ withBrokerStore $ \store -> do
     seedBinding store (editableBinding taskOne attemptOne t0)
@@ -194,10 +226,21 @@ expectRight action = action >>= \result -> result `shouldSatisfy` isRight
 
 approveWithCommit :: BrokerStore -> UTCTime -> Text -> Integer -> IO (Either BrokerStoreError PublicationRecord)
 approveWithCommit store now operationId uid = do
-  committed <- recordPublicationCommit store now operationId (T.replicate 40 "a") (T.replicate 40 "b")
-  case committed of
+  current <- getPublication store operationId
+  case current of
     Left err -> pure (Left err)
-    Right readyCommit -> approvePublication store now operationId uid
+    Right record -> do
+      committed <-
+        completePublicationCommit
+          store
+          now
+          operationId
+          (publicationPreparationGeneration record)
+          (T.replicate 40 "a")
+          (T.replicate 40 "b")
+      case committed of
+        Left err -> pure (Left err)
+        Right readyCommit -> approvePublication store now operationId uid
 
 rightOrFail :: Show a => IO (Either a b) -> IO b
 rightOrFail action = do
