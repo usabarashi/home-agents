@@ -22,8 +22,10 @@ The UI must not invent assistant prose or project descriptions.
 ## Confirmed constraints
 
 - The HTTP API remains the source of execution truth.
-- A project is a display grouping by repository allowlist ID. It is not a new
-  persisted resource and does not imply a shared workspace or session.
+- A project is a display grouping by repository value returned by the API
+  (canonical GitHub URL for broker/gateway tasks; allowlist ID for legacy
+  tasks). It is not a new persisted resource and does not imply a shared
+  workspace or session.
 - Tasks without a repository are grouped as `General`.
 - The composer targets the selected task only. It must not reuse a draft or a
   response across tasks.

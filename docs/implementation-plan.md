@@ -1,6 +1,12 @@
 # inner-loop implementation plan
 
-- Status: Draft proposal
+> Historical planning document. The repository has since been renamed to
+> `home-agents` and substantial implementation has landed; current behavior and
+> ADR statuses are documented in `README.md`, `docs/adr/README.md`, and the
+> operational guides. Milestone and layout sketches below are retained as the
+> original plan and are not the current implementation contract.
+
+- Status: Archived planning draft
 - Date: 2026-11-30
 - Brief: [`../inner-loop-implementation-prompt.md`](../inner-loop-implementation-prompt.md)
 - Purpose: Turn the staged plan in brief section 3.2 into work units, validation methods, and decision gates. Do not add requirements that are not in the brief. Mark undecided items as proposals and do not treat them as decisions.

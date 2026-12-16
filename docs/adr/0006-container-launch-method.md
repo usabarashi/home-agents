@@ -6,6 +6,8 @@
 - Deciders: User (on acceptance)
 
 > The container launch method is undecided. This ADR defines the comparison and the temporary seam for phase (b); it does not select `nixos-container` or a prebuilt `systemd-nspawn` template.
+>
+> Implementation status (current): the nspawn runner and root helper use a prebuilt container rootfs and one uniquely named transient systemd service per launch through the systemd D-Bus `StartTransientUnit` method; resume/retention/fence behavior is specified by ADR-0022.
 
 ## Context
 

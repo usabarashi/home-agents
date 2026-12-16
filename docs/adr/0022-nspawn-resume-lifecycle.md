@@ -17,7 +17,11 @@
 > without retry. An end-to-end NixOS test covers a completed task, a resume
 > into a replacement container, the retained session marker, and the
 > generation-specific unit `InvocationID`. Retention TTL cleanup is not
-> implemented.
+> implemented at the time of this ADR.
+>
+> Implementation status (current): retention inspection, explicit single-task
+> deletion/recovery, and audit/audit-prune commands are implemented by
+> ADR-0023 through ADR-0026. Automatic TTL deletion remains prohibited.
 
 ## Context
 

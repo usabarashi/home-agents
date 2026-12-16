@@ -6,6 +6,8 @@
 - Deciders: User (on acceptance)
 
 > The user confirmed the policy "read broadly, write narrowly" and that the boundary must be enforced outside the agent. The request fields, allowed hosts, authentication, and push behavior remain unconfirmed.
+>
+> Implementation status (current): the legacy allowlist checkout path remains for trusted local configurations. GitHub broker/gateway modes instead accept an optional canonical GitHub URL (`https://github.com/<owner>/<repo>`) and resolve/check out through the broker or gateway; `research_repository` is still rejected. GitHub writes/publication are available only through the default-off broker/gateway write paths behind explicit gateway policy and operator approval (ADR-0033/0034); checkout remains synchronous inside `POST /v1/tasks` with a 30-second repository slot wait.
 
 ## Context
 

@@ -58,7 +58,7 @@ Stop the API before making any changes. Do not restart it while the old writer
 may still be alive.
 
 ```sh
-systemctl stop inner-loop-api
+systemctl stop inner-loop
 ```
 
 After the API has stopped, re-read the helper launch and resume records and the
@@ -68,11 +68,13 @@ generation, claim state, or fence no longer matches the observation from step 1,
 or any required state cannot be confirmed, do not stop any unit or change
 anything else. Keep the task quarantined and restart the investigation.
 
-A read-only SQLite check can confirm the persisted attempt. Adjust the database
-path and schema if your deployment differs:
+A read-only SQLite check can confirm the persisted attempt.
+`/var/lib/inner-loop/state.db` is the NixOS module default
+(`services.inner-loop.databasePath`); adjust the path and schema if your
+deployment overrides `INNER_LOOP_DATABASE` or uses a different database:
 
 ```sh
-DATABASE=/var/lib/inner-loop/inner-loop.db
+DATABASE=/var/lib/inner-loop/state.db
 sqlite3 -readonly "$DATABASE" \
   "select attempt_id, state, step from attempts where task_id = '$TASK' order by ordinal desc limit 1;"
 ```

@@ -120,6 +120,20 @@ ADR-0007 and ADR-0008 remain Proposed because they depend on infrastructure-owne
 ingress authentication and egress enforcement that cannot be verified in the
 current environment.
 
+## Implementation status (later)
+
+The security-first decisions above remain the default posture. Later explicit
+requests implemented GitHub write paths behind default-off configuration:
+`githubBroker.enable = false` by default, `public-read-only` anonymous access,
+and `gateway-publication` through the external credential gateway (ADR-0033 /
+ADR-0034). Manual publication, merge, and existing-PR updates require operator
+approval, gateway action policy, and (for merge/update) additional policy;
+merge is never automatic. An explicit Task `publication.mode =
+"create_draft_pr"` intent auto-approves only its own persisted automatic
+publication after success. The legacy local GitHub App broker mode was removed,
+so inner-loop no longer holds GitHub App keys. Automatic TTL deletion, hosted
+stores, and production audit verification remain as stated above.
+
 ## Consequences
 
 - Implemented behavior and the documented contract now agree for the accepted

@@ -8,6 +8,10 @@
 > This ADR proposes a development-only task-creation form. It does not select a
 > production hosting path, authentication mechanism, repository/model policy, or
 > production write authorization.
+>
+> Implementation status (current): the runner clamps the effective execution
+> timeout to 86400 seconds while the HTTP API validation accepts a larger
+> positive value and no new API upper bound is imposed by this ADR.
 
 ## Context
 

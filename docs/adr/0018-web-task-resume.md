@@ -8,6 +8,11 @@
 > This ADR proposes a development-only resume action. It does not select a
 > production hosting path, authentication mechanism, or production write
 > authorization.
+>
+> Implementation status (current): local and nspawn resume are implemented
+> (ADR-0022), and the development web client supports resume and follow-up
+> instructions for both runners; the nspawn runner no longer returns
+> `501 resume_unavailable`.
 
 ## Context
 

@@ -137,8 +137,8 @@ broker group for socket access; `operatorUser` defaults to `root`.
 
 The broker has two explicit modes:
 
-- `mode = "gateway-publication"` (default): all GitHub reads and typed publication
-  operations are delegated to the external credential gateway configured with
+- `mode = "gateway-publication"` (default): all GitHub reads and typed write,
+  merge, and update operations are delegated to the external credential gateway configured with
   `gatewayUrl`, the mTLS CA/client certificate/client key runtime files, and
   `gatewayPublicationRepositoryIds`. No GitHub App private key or token minting
   lives in inner-loop; gateway repository/action/branch/workflow policy remains
@@ -158,14 +158,16 @@ GitHub configuration. Switching a deployment from `gateway-publication` to `publ
 turn existing editable bindings or pending publications into read-only writes:
 editable bindings fail revalidation and publication is rejected.
 
-The host-local broker is a trusted-local/development arrangement: its key and
-tokens run on the same host as task execution. ADR-0034 (Proposed) reconsiders
-GitHub credential custody and proposes a middleware-first, split-ready
-credential-aware egress gateway contract. It permits a co-located gateway
-prototype on the current host and later relocation to an independent trust
-domain when infrastructure is available; independent proxy hardware is not
-required now. Publication remains disabled until an accepted boundary is
-implemented.
+`public-read-only` has no GitHub credentials. `gateway-publication` holds
+only a broker-scoped mTLS client credential for the external gateway; GitHub
+App credentials and token minting remain outside inner-loop in the gateway
+deployment. Both modes share the current host trust domain unless the gateway
+is separately hosted; ADR-0034 (Proposed) defines the middleware-first,
+split-ready gateway contract for later relocation to an independent trust
+domain. ADR-0033 and ADR-0034 remain Proposed, but runtime write behavior is
+default-off and enabled only by explicit `githubBroker.enable = true`,
+`mode = "gateway-publication"`, gateway action policy, and operator approval
+(or an explicit Task `publication.mode = "create_draft_pr"` intent).
 
 ## External GitHub credential gateway consumer (ADR-0034)
 
@@ -175,9 +177,13 @@ not owned by this repository; infrastructure deploys it and exposes a
 configurable HTTPS base URL. The API authenticates to it with a workload-identity mTLS
 client certificate and calls only the typed read-only resolve operation; fresh
 Git clone uses the gateway's read-only smart-HTTP URL. The current consumer does
-not refresh existing workspaces through the gateway; resume and retry reuse the
-existing workspace after gateway revalidation. Credentials are never returned
-to the API or workspaces.
+not refresh existing workspaces through the gateway; fresh clone is used at
+task creation. While a task is active, the API lease loop periodically
+revalidates its repository binding through the gateway and cancels the task on
+identity or authorization failure (interval `INNER_LOOP_GITHUB_LEASE_SECONDS`,
+default 60); terminal-task resume/message/workspace paths are local and reuse
+the existing workspace without revalidating GitHub. Credentials are never
+returned to the API or workspaces.
 
 ```nix
 services.inner-loop.githubGateway = {
@@ -197,15 +203,15 @@ The corresponding runtime environment variables are
 `INNER_LOOP_GITHUB_GATEWAY_CURL` / `INNER_LOOP_GITHUB_GATEWAY_GIT`, and are
 mutually exclusive with `INNER_LOOP_GITHUB_REQUEST_SOCKET` (the local broker).
 Partial or invalid gateway settings fail startup; no legacy broker or direct
-GitHub fallback is attempted. In gateway mode the local broker service, App
-private key, operator socket, and publication workers are not configured.
+GitHub fallback is attempted. In gateway mode the local broker service,
+operator socket, and broker publication workers are not configured.
 
 Canonical GitHub repository URLs are resolved as read-only bindings and cloned
 through the gateway with isolated Git configuration (no system/global config,
 no credential helper, no redirects, HTTPS only, and no inherited SSL/proxy
 configuration). The gateway policy pins both resolve and Git paths to immutable
 repository IDs, so a renamed or replaced repository in the same path fails
-closed rather than checking out a different repository. Revalidation calls the
+closed rather than checking out a different repository. Active-task revalidation calls the
 gateway and fails closed on identity changes; a legacy editable binding from
 broker mode fails with `repository_identity_changed`, and pending local broker
 publications are never resumed by this mode. Publication endpoints return
@@ -250,24 +256,34 @@ services.inner-loop.githubBroker = {
 Gateway resolution returns read-only resolution metadata plus an explicit
 publication identity for gateway policy repos; the broker intersects that with
 `gatewayPublicationRepositoryIds` to create an editable binding with the real
-write installation ID. Other repos remain read-only. Snapshot collection accepts workflow changes and requires an explicit inclusion
-manifest; workflow-change rejection is enforced by the gateway on the write
-path. Approval remains a human operator CLI action bound to the snapshot digest
-and publication operation. Gateway execution uses immutable snapshot files and
+write installation ID. Other repos remain read-only. Snapshot collection accepts workflow changes; manual publications use an
+explicit inclusion manifest, while automatic `create_draft_pr` publication
+discovers new workspace files. Workflow-change rejection is enforced by the
+gateway on the write path. Manual publication approval remains a human operator
+CLI action bound to the snapshot digest and publication operation; the explicit
+autonomous Task flow below auto-approves only its own persisted automatic
+publication. Gateway execution uses immutable snapshot files and
 canonical commit metadata after approval, verifies the requested tree/commit,
 creates a new `inner-loop/<task-id>/<revision>` branch only if absent, opens a
 draft PR, and persists per-publication request digests for idempotent recovery.
 Generic Git push routes are not exposed.
 
-The current infrastructure prototype uses the explicit reduced policy
-`gateway-enforced-create-only` for a personal private repository without
-GitHub rulesets: base ref must equal the default branch, the destination branch
-must match the create-only task namespace, branch updates/force-push/deletion
-are rejected, and only draft PRs are created. This is weaker than ruleset-backed
-publication; it is not a substitute for ADR-0033 acceptance on protected
-repositories. Existing `githubGateway` (API-direct read-only) and
-`githubBroker.mode = "gateway-publication"` / `"public-read-only"` modes remain
-separate; broker and API-direct gateway settings are mutually exclusive.
+Publication execution routes are gated by explicit per-repository gateway
+`actions` (`read`, `create_draft_pr`, `merge_pull_request`,
+`update_pull_request_head`). The infrastructure prototype also uses the reduced
+policy label `gateway-enforced-create-only` and can restrict a repository
+without GitHub rulesets to create-only draft PRs: base ref must equal the
+default branch, the destination branch namespace is fixed, branch
+updates/force-push/deletion are rejected, and only draft PRs are created. When
+`merge_pull_request` or `update_pull_request_head` is enabled for a repository,
+those actions additionally require their configured merge policy (base refs and
+required checks) or update policy (allowed head branches), plus the necessary
+GitHub App permissions. Merge is default-off and the current deployment has not
+exercised a live merge. A reduced policy without rulesets is not a substitute
+for ADR-0033 acceptance on protected repositories. Existing `githubGateway`
+(API-direct read-only) and `githubBroker.mode = "gateway-publication"` /
+`"public-read-only"` modes remain separate; broker and API-direct gateway
+settings are mutually exclusive.
 
 ### Task/control-plane boundary after refactor
 
@@ -280,8 +296,11 @@ reference for existing PR workflows, not as live GitHub policy state. Workflow
 path prohibition is enforced by the gateway on every write path (publication
 parent tree, PR update delta/existing PR files, merge PR files), and the
 duplicate inner-loop snapshot workflow rejection was removed. Gateway
-publication metadata is validated through an explicit actions capability
-contract rather than a hardcoded policy-mode string. The API automatic
+resolution validates an explicit actions capability list (`read`,
+`create_draft_pr`, `merge_pull_request`, `update_pull_request_head`) instead of
+driving control flow from a hardcoded policy-mode string; bounded publication
+metadata (`app_id`, `installation_id`, `policy_mode`) remains non-authoritative
+metadata. The API automatic
 publication loop delegates progression to a single broker
 `advance_automatic_publication` request instead of interpreting gateway
 publication states itself.
@@ -299,7 +318,7 @@ the same snapshot path/forbidden/size rules), captures the immutable
 snapshot, and lets the normal gateway commit preparation reach
 `snapshot_ready`. The loop then auto-approves that exact operation (without
 impersonating a human operator UID) and the existing gateway publication worker
-executes the create-only draft-PR flow. The task status `publication` field
+executes the draft-PR flow. The task status `publication` field
 exposes the latest operation state, PR ID/number, and commit SHA. Failed,
 cancelled, or interrupted Tasks are never published automatically; merge and
 existing-PR update operations retain their operator-approval requirement.
@@ -311,8 +330,10 @@ With the gateway-backed broker, `POST /v1/tasks` / MCP `start_task` may include
 and fixed PR identity through `/v1/pull-requests/inspect`, stores a read-only
 binding with PR number/ID, base ref/SHA, head repository ID/ref/SHA, checks out
 `refs/pull/<n>/head` only after matching the bound head SHA, and returns the
-binding in task status. Later revalidation rejects PR head/base changes and
-identity changes. PR Tasks cannot publish or edit the workspace through the API.
+binding in task status. The active-task lease loop revalidates the repository binding identity; the
+fixed PR head/base identity is checked by gateway write operations (merge/update)
+at verify and execute time, and Task reads do not revalidate live PR head/base.
+PR Tasks cannot publish or edit the workspace through the API.
 
 `GET /v1/tasks/{task_id}/pull-request-ci` (MCP `get_pull_request_ci`) asks the
 gateway for normalized check runs and legacy commit statuses for the fixed head
