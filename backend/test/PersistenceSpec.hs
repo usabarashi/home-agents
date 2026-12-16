@@ -32,6 +32,20 @@ spec = describe "metadata persistence" $ do
     SQLite.execute_ old "INSERT INTO schema_meta(key, value) VALUES ('schema_version', '1')"
     SQLite.execute_
       old
+      "CREATE TABLE tasks (\
+      \ task_id TEXT PRIMARY KEY,\
+      \ prompt TEXT NOT NULL,\
+      \ repository_id TEXT,\
+      \ model TEXT,\
+      \ resources_json TEXT,\
+      \ client_label TEXT NOT NULL,\
+      \ created_at TEXT NOT NULL\
+      \)"
+    SQLite.execute_
+      old
+      "INSERT INTO tasks(task_id, prompt, repository_id, model, resources_json, client_label, created_at) VALUES ('task-old', 'old', NULL, NULL, NULL, 'test', '2026-12-10T00:00:00Z')"
+    SQLite.execute_
+      old
       "CREATE TABLE attempts (\
       \ attempt_id TEXT PRIMARY KEY,\
       \ task_id TEXT NOT NULL,\
@@ -57,11 +71,19 @@ spec = describe "metadata persistence" $ do
     reader <- SQLite.open path
     columns <- SQLite.query_ reader "SELECT name FROM pragma_table_info('attempts')" :: IO [SQLite.Only T.Text]
     map SQLite.fromOnly columns `shouldContain` ["prompt"]
+    taskColumns <- SQLite.query_ reader "SELECT name FROM pragma_table_info('tasks')" :: IO [SQLite.Only T.Text]
+    length (filter (== "repository_binding_json") (map SQLite.fromOnly taskColumns)) `shouldBe` 1
     versions <- SQLite.query_ reader "SELECT value FROM schema_meta WHERE key = 'schema_version'" :: IO [SQLite.Only T.Text]
-    map SQLite.fromOnly versions `shouldBe` ["2"]
+    map SQLite.fromOnly versions `shouldBe` ["3"]
     migrated <- SQLite.query_ reader "SELECT attempt_id, prompt FROM attempts" :: IO [(T.Text, Maybe T.Text)]
     migrated `shouldBe` [("attempt-old", Nothing)]
     SQLite.close reader
+    loaded <- loadPersistedStore persistence
+    case loaded of
+      Left err -> expectationFailure (show err)
+      Right store -> case getTask (either (error . show) id (mkTaskId "task-old")) store of
+        Left err -> expectationFailure (show err)
+        Right task -> attemptState (currentAttempt task) `shouldBe` Queued
     closePersistence persistence
 
   it "round-trips a terminal task and its attempts" $ withDatabase $ \persistence -> do

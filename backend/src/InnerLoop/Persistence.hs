@@ -116,7 +116,8 @@ ensureSchema connection =
       \ model TEXT,\
       \ resources_json TEXT,\
       \ client_label TEXT NOT NULL,\
-      \ created_at TEXT NOT NULL\
+      \ created_at TEXT NOT NULL,\
+      \ repository_binding_json TEXT\
       \)"
     SQLite.execute_
       connection
@@ -147,8 +148,18 @@ ensureSchema connection =
       [SQLite.Only version] | version == ("1" :: Text) -> do
         SQLite.execute_ connection "ALTER TABLE attempts ADD COLUMN prompt TEXT"
         SQLite.execute_ connection "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'"
-      [SQLite.Only version] | version == ("2" :: Text) -> pure ()
+        migrateToThree connection
+      [SQLite.Only version] | version == ("2" :: Text) -> migrateToThree connection
+      [SQLite.Only version] | version == ("3" :: Text) -> pure ()
       _ -> fail "unsupported database schema version"
+
+migrateToThree :: SQLite.Connection -> IO ()
+migrateToThree connection = do
+  columns <- SQLite.query_ connection "SELECT name FROM pragma_table_info('tasks')" :: IO [SQLite.Only Text]
+  let hasColumn = not (null [() | SQLite.Only name <- columns, name == "repository_binding_json"])
+  unless hasColumn $
+    SQLite.execute_ connection "ALTER TABLE tasks ADD COLUMN repository_binding_json TEXT"
+  SQLite.execute_ connection "UPDATE schema_meta SET value = '3' WHERE key = 'schema_version'"
 
 loadPersistedStore :: Persistence -> IO (Either PersistenceError Store)
 loadPersistedStore persistence =
@@ -194,7 +205,7 @@ loadPersistedTaskUnlocked persistence tid = do
 
 selectTasks :: SQLite.Query
 selectTasks =
-  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at \
+  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json \
   \FROM tasks ORDER BY created_at, task_id"
 
 selectAttempts :: SQLite.Query
@@ -205,7 +216,7 @@ selectAttempts =
 
 selectTaskById :: SQLite.Query
 selectTaskById =
-  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at \
+  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json \
   \FROM tasks WHERE task_id = ?"
 
 selectAttemptsByTask :: SQLite.Query
@@ -222,12 +233,14 @@ data TaskRow = TaskRow
   , rowResources :: Maybe Text
   , rowClient :: Text
   , rowCreatedAt :: Text
+  , rowRepositoryBinding :: Maybe Text
   }
 
 instance FromRow TaskRow where
   fromRow =
     TaskRow
       <$> field
+      <*> field
       <*> field
       <*> field
       <*> field
@@ -274,6 +287,7 @@ decodeTask attemptsByTask row = do
   clientValue <- either (Left . PersistenceDecodeError . T.unpack . taskErrorText) Right (mkClientLabel (rowClient row))
   createdAt <- decodeTime "tasks.created_at" (rowCreatedAt row)
   resources <- traverse (decodeJson "tasks.resources_json") (rowResources row)
+  repositoryBinding <- traverse (decodeJson "tasks.repository_binding_json") (rowRepositoryBinding row)
   attemptRows <- sortAttempts (Map.findWithDefault [] (rowTaskId row) attemptsByTask)
   attempts <- traverse decodeAttempt attemptRows
   case attempts of
@@ -293,6 +307,7 @@ decodeTask attemptsByTask row = do
           , taskClient = clientValue
           , taskCreatedAt = createdAt
           , taskAttempts = first :| rest
+          , taskRepositoryBinding = repositoryBinding
           }
 
 decodeAttempt :: AttemptRow -> Either PersistenceError Attempt
@@ -634,12 +649,12 @@ persistTaskUnlocked persistence task = do
     withTransactionSafe (persistenceConnection persistence) $ do
       SQLite.execute
         (persistenceConnection persistence)
-        "INSERT INTO tasks(task_id, prompt, repository_id, model, resources_json, client_label, created_at) \
-        \VALUES (?, ?, ?, ?, ?, ?, ?) \
+        "INSERT INTO tasks(task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json) \
+        \VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
         \ON CONFLICT(task_id) DO UPDATE SET \
         \prompt = excluded.prompt, repository_id = excluded.repository_id, model = excluded.model, \
         \resources_json = excluded.resources_json, client_label = excluded.client_label, \
-        \created_at = excluded.created_at"
+        \created_at = excluded.created_at, repository_binding_json = excluded.repository_binding_json"
         ( taskIdText (taskId task)
         , taskPrompt (taskSpec task)
         , taskRepository (taskSpec task)
@@ -647,6 +662,7 @@ persistTaskUnlocked persistence task = do
         , encodeMaybeJson (taskResources (taskSpec task))
         , clientLabelText (taskClient task)
         , encodeTime (taskCreatedAt task)
+        , encodeMaybeJson (taskRepositoryBinding task)
         )
       SQLite.execute
         (persistenceConnection persistence)

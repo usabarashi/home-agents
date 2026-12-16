@@ -35,6 +35,27 @@ function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     async getSession(sessionId) {
       return { session: { task_id: sessionId }, attempts: [], changed_files: [], log_cursor: "0" };
     },
+    async requestPublication(taskId) {
+      return { operation_id: `publication-${taskId}-1`, state: "commit_pending" };
+    },
+    async getPublicationStatus(taskId, operationId) {
+      return { task_id: taskId, operation_id: operationId, state: "snapshot_ready" };
+    },
+    async getPullRequestCi(taskId) {
+      return { task_id: taskId, head_sha: "b".repeat(40), complete: true, state: "success" };
+    },
+    async requestPullRequestMerge(taskId, mergeMethod) {
+      return { operation_id: `merge-${taskId}-1`, state: "awaiting_approval", merge_method: mergeMethod ?? "merge" };
+    },
+    async getPullRequestMergeStatus(taskId, operationId) {
+      return { task_id: taskId, operation_id: operationId, state: "awaiting_approval" };
+    },
+    async requestPullRequestUpdate(taskId) {
+      return { operation_id: `update-${taskId}-1`, state: "awaiting_approval" };
+    },
+    async getPullRequestUpdateStatus(taskId, operationId) {
+      return { task_id: taskId, operation_id: operationId, state: "awaiting_approval" };
+    },
     ...overrides,
   };
 }
@@ -58,8 +79,25 @@ test("exposes the task and session tools", async () => {
     const result = await client.listTools();
     assert.deepEqual(
       result.tools.map((tool) => tool.name).sort(),
-      ["get_session", "get_status", "list_sessions", "resume_task", "start_task"],
+      ["get_publication_status", "get_pull_request_ci", "get_pull_request_merge_status", "get_pull_request_update_status", "get_session", "get_status", "list_sessions", "request_publication", "request_pull_request_merge", "request_pull_request_update", "resume_task", "start_task"],
     );
+  });
+});
+
+test("gets pull request CI evidence for a task", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const result = await client.callTool({
+      name: "get_pull_request_ci",
+      arguments: { task_id: "task-1" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(content[0].text), {
+      task_id: "task-1",
+      head_sha: "b".repeat(40),
+      complete: true,
+      state: "success",
+    });
   });
 });
 
@@ -147,6 +185,22 @@ test("preserves session projections over MCP", async () => {
   });
 });
 
+test("gets publication status by task and operation ID", async () => {
+  await withMcpClient(fakeApi(), async (client) => {
+    const result = await client.callTool({
+      name: "get_publication_status",
+      arguments: { task_id: "task-1", operation_id: "publication-task-1-1" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(content[0].text), {
+      task_id: "task-1",
+      operation_id: "publication-task-1-1",
+      state: "snapshot_ready",
+    });
+  });
+});
+
 test("rejects invalid tool input", async () => {
   await withMcpClient(fakeApi(), async (client) => {
     const missingPrompt = await client.callTool({ name: "start_task", arguments: {} });
@@ -163,6 +217,8 @@ test("rejects invalid tool input", async () => {
     assert.equal(dotResumeId.isError, true);
     const surrogateResumeId = await client.callTool({ name: "resume_task", arguments: { task_id: "\uD800" } });
     assert.equal(surrogateResumeId.isError, true);
+    const missingOperationId = await client.callTool({ name: "get_publication_status", arguments: { task_id: "task-1" } });
+    assert.equal(missingOperationId.isError, true);
   });
 });
 
@@ -308,6 +364,23 @@ test("rejects mismatched resume responses and dot-segment IDs", async () => {
     return true;
   });
   assert.equal(called, false);
+});
+
+test("requests publication status with encoded IDs", async () => {
+  const requests: string[] = [];
+  const fakeFetch = (async (url: string | URL | Request) => {
+    requests.push(String(url));
+    return new Response(JSON.stringify({ operation_id: "publication-task-1-1", state: "snapshot_ready" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  const api = createApiClient(config, fakeFetch);
+  assert.deepEqual(await api.getPublicationStatus("task-1", "publication/task-1-1"), {
+    operation_id: "publication-task-1-1",
+    state: "snapshot_ready",
+  });
+  assert.deepEqual(requests, ["http://127.0.0.1:8080/v1/tasks/task-1/publications/publication%2Ftask-1-1"]);
 });
 
 test("requests sessions with pagination and encoded IDs", async () => {

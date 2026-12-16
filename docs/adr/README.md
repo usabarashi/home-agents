@@ -51,8 +51,10 @@ This directory records design decisions for inner-loop. Per the implementation b
 | [0030](./0030-web-conversation-layout.md) | Web conversation layout | Accepted | (f) |
 | [0031](./0031-web-chat-logs-and-model-override.md) | Web chat logs and model override | Accepted | (f) |
 | [0032](./0032-web-task-urls.md) | Web task URLs | Accepted | (f) |
+| [0033](./0033-github-app-write-broker.md) | GitHub App write broker and publication approval | Proposed | GitHub App integration |
+| [0034](./0034-credential-aware-egress-and-trust-domains.md) | Credential-aware GitHub egress and independent trust domains | Proposed | GitHub App integration / infrastructure |
 
-ADR-0027 records the security-first scope review. Accepted entries are the current operating contract within that scope. ADR-0007 and ADR-0008 remain Proposed because infrastructure-owned ingress authentication and egress enforcement cannot be verified in the current environment.
+ADR-0027 records the security-first scope review. Accepted entries are the current operating contract within that scope. ADR-0007 and ADR-0008 remain Proposed because infrastructure-owned ingress authentication and egress enforcement cannot be verified in the current environment. ADR-0033 is Proposed; the broker and gateway-prototype paths for PR checkout, create-only publication, operator-approved merge, and existing-PR updates are implemented behind deployment and gateway action policy (default-off), pending acceptance and real-environment verification. ADR-0034 is Proposed and reconsiders GitHub credential custody and the egress boundary; its middleware-first, split-ready contract is consumed by inner-loop as an external gateway mode, and a co-located Nginx/adapter prototype is implemented in the infrastructure repository, including a temporary reduced create-only publication path for smoke testing. Publication and merge/update paths stay Proposed/default-off; existing-PR update/merge use depends on deployment and gateway policy and the ADR acceptance conditions in ADR-0033 §4.1 and ADR-0034 §4. Temporary co-located operation is bounded by the explicit scope and hardening conditions in ADR-0034; it does not claim isolated production or per-task isolation and carries documented residual shared-trust-domain and egress risks.
 
 Add later ADRs when a phase needs them.
 

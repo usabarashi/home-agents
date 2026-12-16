@@ -40,6 +40,17 @@ import InnerLoop.StateMachine
 import InnerLoop.Store
 import InnerLoop.Types
 import InnerLoop.Workspace
+import qualified BrokerSpec
+import qualified BrokerStoreSpec
+import qualified GitHubClientSpec
+import qualified GitHubAuditSpec
+import qualified GitHubGitSpec
+import qualified PublicationSpec
+import qualified WorkspaceStateSpec
+import qualified GitHubProcessSpec
+import qualified GitHubGatewaySpec
+import qualified GitHubSnapshotSpec
+import qualified GitHubSpec
 import qualified PersistenceSpec
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive, removeFile)
 import System.Environment (getArgs, getExecutablePath, lookupEnv, setEnv, unsetEnv)
@@ -110,6 +121,17 @@ waitResumeLock directory = do
 runTests :: IO ()
 runTests = hspec $ do
   PersistenceSpec.spec
+  GitHubSpec.spec
+  GitHubClientSpec.spec
+  GitHubProcessSpec.spec
+  GitHubGatewaySpec.spec
+  GitHubSnapshotSpec.spec
+  GitHubAuditSpec.spec
+  GitHubGitSpec.spec
+  PublicationSpec.spec
+  WorkspaceStateSpec.spec
+  BrokerStoreSpec.spec
+  BrokerSpec.spec
 
   describe "workspace editing" $ do
     it "lists directories and reads UTF-8 text without changing line endings" $

@@ -11,6 +11,22 @@ library
       InnerLoop.Types
       InnerLoop.Audit
       InnerLoop.Config
+      InnerLoop.GitHub
+      InnerLoop.GitHub.Audit
+      InnerLoop.GitHub.Broker
+      InnerLoop.GitHub.Checkout
+      InnerLoop.GitHub.BrokerStore
+      InnerLoop.GitHub.Client
+      InnerLoop.GitHub.Gateway
+      InnerLoop.GitHub.GatewayPublication
+      InnerLoop.GitHub.GatewayPullRequestUpdate
+      InnerLoop.GitHub.Git
+      InnerLoop.GitHub.Process
+      InnerLoop.GitHub.Publication
+      InnerLoop.GitHub.Sha256
+      InnerLoop.GitHub.Snapshot
+      InnerLoop.GitHub.SnapshotProvider
+      InnerLoop.GitHub.WorkspaceState
       InnerLoop.PiSession
       InnerLoop.Container
       InnerLoop.Container.Helper
@@ -62,6 +78,17 @@ test-suite spec
   main-is: Spec.hs
   other-modules:
       PersistenceSpec
+      GitHubSpec
+      BrokerStoreSpec
+      BrokerSpec
+      GitHubClientSpec
+      GitHubProcessSpec
+      GitHubGatewaySpec
+      GitHubAuditSpec
+      GitHubGitSpec
+      PublicationSpec
+      WorkspaceStateSpec
+      GitHubSnapshotSpec
   build-depends:
       base
     , aeson
@@ -241,5 +268,35 @@ executable inner-loop-server
     , text
     , unix
     , warp
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable inner-loop-github-broker
+  hs-source-dirs: app
+  main-is: GitHubBrokerMain.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , inner-loop-api
+    , text
+    , time
+    , unix
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable inner-loop-github-operator
+  hs-source-dirs: app
+  main-is: GitHubOperatorMain.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , inner-loop-api
+    , text
+    , unix
   default-language: GHC2021
   ghc-options: -Wall -threaded

@@ -15,7 +15,7 @@ mkDerivation {
     stm text time unix wai
   ];
   executableHaskellDepends = [
-    aeson base bytestring containers directory stm text time unix warp
+    aeson base bytestring containers directory filepath stm text time unix warp
   ];
   testHaskellDepends = [
     aeson base bytestring containers dbus directory filepath hspec
