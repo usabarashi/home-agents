@@ -8,15 +8,15 @@ import Data.Maybe (isJust, isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.API (ApiConfig (..), AppEnv, GitHubAccess (..), apiApp, newAppEnvWithPersistence, shutdownApp, startGitHubLeaseLoop, startTaskPublicationLoop)
-import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..), validateGitHubGatewayConfig)
-import InnerLoop.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
-import InnerLoop.Repository (RepositoryPolicy (..))
-import InnerLoop.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
-import InnerLoop.Container.Runner (nspawnClaimResume, nspawnFenceResume, nspawnResumeStatus, nspawnSpawn, nspawnStartResume, nspawnStop)
-import InnerLoop.Persistence (PendingResumeDisposition (..), Persistence, loadPersistedStore, openPersistence, persistenceErrorText, reconcilePendingResumesWith, reconcileStartup, recoverJournal)
-import InnerLoop.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, resumeLaunchStep, storeErrorText)
-import InnerLoop.Types (TaskState (Queued), attemptId, attemptIdText, attemptState, attemptStep, currentAttempt, stateToText, taskId, taskIdText)
+import HomeAgents.API (ApiConfig (..), AppEnv, GitHubAccess (..), apiApp, newAppEnvWithPersistence, shutdownApp, startGitHubLeaseLoop, startTaskPublicationLoop)
+import HomeAgents.GitHub.Gateway (GitHubGatewayConfig (..), validateGitHubGatewayConfig)
+import HomeAgents.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
+import HomeAgents.Repository (RepositoryPolicy (..))
+import HomeAgents.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
+import HomeAgents.Container.Runner (nspawnClaimResume, nspawnFenceResume, nspawnResumeStatus, nspawnSpawn, nspawnStartResume, nspawnStop)
+import HomeAgents.Persistence (PendingResumeDisposition (..), Persistence, loadPersistedStore, openPersistence, persistenceErrorText, reconcilePendingResumesWith, reconcileStartup, recoverJournal)
+import HomeAgents.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, resumeLaunchStep, storeErrorText)
+import HomeAgents.Types (TaskState (Queued), attemptId, attemptIdText, attemptState, attemptStep, currentAttempt, stateToText, taskId, taskIdText)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
 import System.Directory (doesDirectoryExist, makeAbsolute)
 import System.Environment (lookupEnv)
@@ -30,22 +30,22 @@ import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
 main :: IO ()
 main = do
   workspace <- requireWorkspace
-  portEnv <- lookupEnv "INNER_LOOP_PORT"
+  portEnv <- lookupEnv "HOME_AGENTS_PORT"
   port <- either (ioError . userError) pure (maybe (Right 8080) parsePort portEnv)
-  host <- maybe "127.0.0.1" id <$> lookupEnv "INNER_LOOP_HOST"
+  host <- maybe "127.0.0.1" id <$> lookupEnv "HOME_AGENTS_HOST"
   warnIfNonLoopback host
-  extraHosts <- parseAllowedHosts <$> lookupEnv "INNER_LOOP_ALLOWED_HOSTS"
-  piPath <- maybe "pi" id <$> lookupEnv "INNER_LOOP_PI_PATH"
-  logRoot <- maybe "var/inner-loop" id <$> lookupEnv "INNER_LOOP_LOG_ROOT"
+  extraHosts <- parseAllowedHosts <$> lookupEnv "HOME_AGENTS_ALLOWED_HOSTS"
+  piPath <- maybe "pi" id <$> lookupEnv "HOME_AGENTS_PI_PATH"
+  logRoot <- maybe "var/home-agents" id <$> lookupEnv "HOME_AGENTS_LOG_ROOT"
   sessionRoot <- makeAbsolute (logRoot </> "pi-sessions")
   model <- lookupModel
-  maxConcurrency <- readPositiveIntBounded "INNER_LOOP_MAX_CONCURRENCY" 2 64
-  timeoutSeconds <- readPositiveIntBounded "INNER_LOOP_TIMEOUT_SECONDS" 1800 86400
-  helperSocket <- lookupEnv "INNER_LOOP_HELPER_SOCKET"
-  repositories <- either (ioError . userError) pure . parseWriteRepositories =<< lookupEnv "INNER_LOOP_WRITE_REPOSITORIES"
+  maxConcurrency <- readPositiveIntBounded "HOME_AGENTS_MAX_CONCURRENCY" 2 64
+  timeoutSeconds <- readPositiveIntBounded "HOME_AGENTS_TIMEOUT_SECONDS" 1800 86400
+  helperSocket <- lookupEnv "HOME_AGENTS_HELPER_SOCKET"
+  repositories <- either (ioError . userError) pure . parseWriteRepositories =<< lookupEnv "HOME_AGENTS_WRITE_REPOSITORIES"
   repositoryClone <- readRepositoryClone
-  databasePath <- lookupEnv "INNER_LOOP_DATABASE"
-  githubBrokerSocket <- lookupEnv "INNER_LOOP_GITHUB_REQUEST_SOCKET"
+  databasePath <- lookupEnv "HOME_AGENTS_DATABASE"
+  githubBrokerSocket <- lookupEnv "HOME_AGENTS_GITHUB_REQUEST_SOCKET"
   githubAccess <- loadGitHubAccess githubBrokerSocket
   persistence <- traverse openDatabase databasePath
   store <- case persistence of
@@ -129,14 +129,14 @@ loadStoredLogs logRoot store = do
 
 requireWorkspace :: IO FilePath
 requireWorkspace = do
-  value <- lookupEnv "INNER_LOOP_WORKSPACE"
+  value <- lookupEnv "HOME_AGENTS_WORKSPACE"
   case value of
     Just workspace | not (null workspace) -> do
       exists <- doesDirectoryExist workspace
       if exists
         then pure workspace
-        else ioError (userError ("INNER_LOOP_WORKSPACE is not a directory: " <> workspace))
-    _ -> ioError (userError "INNER_LOOP_WORKSPACE is required")
+        else ioError (userError ("HOME_AGENTS_WORKSPACE is not a directory: " <> workspace))
+    _ -> ioError (userError "HOME_AGENTS_WORKSPACE is required")
 
 installShutdown :: AppEnv -> IO ()
 installShutdown env = do
@@ -148,16 +148,16 @@ warnIfNonLoopback :: String -> IO ()
 warnIfNonLoopback host =
   if isLoopbackHost host
     then pure ()
-    else hPutStrLn stderr "warning: INNER_LOOP_HOST is non-loopback; Host allowlisting is not authentication."
+    else hPutStrLn stderr "warning: HOME_AGENTS_HOST is non-loopback; Host allowlisting is not authentication."
 
 readLeaseSeconds :: IO Int
 readLeaseSeconds = do
-  value <- lookupEnv "INNER_LOOP_GITHUB_LEASE_SECONDS"
+  value <- lookupEnv "HOME_AGENTS_GITHUB_LEASE_SECONDS"
   case value of
     Nothing -> pure 60
     Just raw -> case readMaybe raw of
       Just seconds | seconds >= 10 && seconds <= 3600 -> pure seconds
-      _ -> ioError (userError "INNER_LOOP_GITHUB_LEASE_SECONDS must be between 10 and 3600")
+      _ -> ioError (userError "HOME_AGENTS_GITHUB_LEASE_SECONDS must be between 10 and 3600")
 
 isBrokerAccess :: GitHubAccess -> Bool
 isBrokerAccess access = case access of
@@ -166,24 +166,24 @@ isBrokerAccess access = case access of
 
 loadGitHubAccess :: Maybe String -> IO GitHubAccess
 loadGitHubAccess brokerSocketValue = do
-  brokerSocket <- nonEmptyValue "INNER_LOOP_GITHUB_REQUEST_SOCKET" brokerSocketValue
-  gatewayUrl <- nonEmptyEnv "INNER_LOOP_GITHUB_GATEWAY_URL"
+  brokerSocket <- nonEmptyValue "HOME_AGENTS_GITHUB_REQUEST_SOCKET" brokerSocketValue
+  gatewayUrl <- nonEmptyEnv "HOME_AGENTS_GITHUB_GATEWAY_URL"
   gatewaySettings <- mapM nonEmptyEnv gatewaySettingNames
   let gatewayAny = any isJust gatewaySettings
   case (brokerSocket, gatewayUrl) of
-    (Just _, _) | gatewayAny -> ioError (userError "INNER_LOOP_GITHUB_REQUEST_SOCKET and GitHub gateway settings are mutually exclusive")
-    (Just _, Just _) -> ioError (userError "INNER_LOOP_GITHUB_REQUEST_SOCKET and GitHub gateway settings are mutually exclusive")
+    (Just _, _) | gatewayAny -> ioError (userError "HOME_AGENTS_GITHUB_REQUEST_SOCKET and GitHub gateway settings are mutually exclusive")
+    (Just _, Just _) -> ioError (userError "HOME_AGENTS_GITHUB_REQUEST_SOCKET and GitHub gateway settings are mutually exclusive")
     (Just socketPath, Nothing) -> pure (GitHubAccessBroker socketPath)
     (Nothing, Nothing) ->
       if gatewayAny
-        then ioError (userError "INNER_LOOP_GITHUB_GATEWAY_URL is required when gateway client settings are configured")
+        then ioError (userError "HOME_AGENTS_GITHUB_GATEWAY_URL is required when gateway client settings are configured")
         else pure GitHubAccessDisabled
     (Nothing, Just url) -> do
-      caFile <- requireEnv "INNER_LOOP_GITHUB_GATEWAY_CA_FILE"
-      certificateFile <- requireEnv "INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE"
-      keyFile <- requireEnv "INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE"
-      curlPath <- maybe "curl" id <$> nonEmptyEnv "INNER_LOOP_GITHUB_GATEWAY_CURL"
-      gitPath <- maybe "git" id <$> nonEmptyEnv "INNER_LOOP_GITHUB_GATEWAY_GIT"
+      caFile <- requireEnv "HOME_AGENTS_GITHUB_GATEWAY_CA_FILE"
+      certificateFile <- requireEnv "HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE"
+      keyFile <- requireEnv "HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE"
+      curlPath <- maybe "curl" id <$> nonEmptyEnv "HOME_AGENTS_GITHUB_GATEWAY_CURL"
+      gitPath <- maybe "git" id <$> nonEmptyEnv "HOME_AGENTS_GITHUB_GATEWAY_GIT"
       let gatewayConfig =
             GitHubGatewayConfig
               { gatewayBaseUrl = T.pack url
@@ -198,12 +198,12 @@ loadGitHubAccess brokerSocketValue = do
 
 gatewaySettingNames :: [String]
 gatewaySettingNames =
-  [ "INNER_LOOP_GITHUB_GATEWAY_URL"
-  , "INNER_LOOP_GITHUB_GATEWAY_CA_FILE"
-  , "INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE"
-  , "INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE"
-  , "INNER_LOOP_GITHUB_GATEWAY_CURL"
-  , "INNER_LOOP_GITHUB_GATEWAY_GIT"
+  [ "HOME_AGENTS_GITHUB_GATEWAY_URL"
+  , "HOME_AGENTS_GITHUB_GATEWAY_CA_FILE"
+  , "HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE"
+  , "HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE"
+  , "HOME_AGENTS_GITHUB_GATEWAY_CURL"
+  , "HOME_AGENTS_GITHUB_GATEWAY_GIT"
   ]
 
 nonEmptyEnv :: String -> IO (Maybe String)
@@ -222,7 +222,7 @@ requireEnv name = do
 
 lookupModel :: IO String
 lookupModel = do
-  value <- lookupEnv "INNER_LOOP_MODEL"
+  value <- lookupEnv "HOME_AGENTS_MODEL"
   either (ioError . userError) pure (parseModel defaultPiModel value)
 
 
@@ -240,9 +240,9 @@ parseAllowedHosts (Just value) =
 
 readRepositoryClone :: IO Bool
 readRepositoryClone = do
-  value <- lookupEnv "INNER_LOOP_REPOSITORY_CLONE"
+  value <- lookupEnv "HOME_AGENTS_REPOSITORY_CLONE"
   case value of
     Nothing -> pure False
     Just "1" -> pure True
     Just "0" -> pure False
-    Just _ -> ioError (userError "INNER_LOOP_REPOSITORY_CLONE must be 0 or 1")
+    Just _ -> ioError (userError "HOME_AGENTS_REPOSITORY_CLONE must be 0 or 1")

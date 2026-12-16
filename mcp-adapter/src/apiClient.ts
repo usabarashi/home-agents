@@ -71,14 +71,14 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
         ...init,
         headers: {
           "Content-Type": "application/json",
-          "X-Inner-Loop-Client": config.clientLabel,
+          "X-Home-Agents-Client": config.clientLabel,
           ...init.headers,
         },
         signal: controller.signal,
       });
       if (!response.ok) {
         let code = "http_error";
-        let message = "inner-loop API request failed";
+        let message = "home-agents API request failed";
         try {
           const body = (await response.json()) as { error?: { code?: unknown; message?: unknown } };
           if (typeof body.error?.code === "string") code = body.error.code;
@@ -90,7 +90,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
     } catch (error) {
       if (error instanceof ApiError) throw error;
       if (controller.signal.aborted) throw new ApiError("api_timeout", timeoutMessage);
-      throw new ApiError("api_unavailable", "inner-loop API is unavailable");
+      throw new ApiError("api_unavailable", "home-agents API is unavailable");
     } finally {
       clearTimeout(timeout);
     }
@@ -104,16 +104,16 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
           method: "POST",
           body: JSON.stringify(input),
         },
-        "inner-loop API request timed out; task start may have succeeded",
+        "home-agents API request timed out; task start may have succeeded",
         config.startTimeoutMs,
       );
       if (typeof body !== "object" || body === null || typeof (body as StartTaskResponse).task_id !== "string") {
-        throw new ApiError("invalid_response", "inner-loop API returned an invalid response");
+        throw new ApiError("invalid_response", "home-agents API returned an invalid response");
       }
       return body as StartTaskResponse;
     },
     getStatus(taskId) {
-      return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "inner-loop API request timed out");
+      return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "home-agents API request timed out");
     },
     async resumeTask(taskId) {
       if (!isValidTaskId(taskId)) {
@@ -122,7 +122,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       const body = await request(
         `/v1/tasks/${encodeURIComponent(taskId)}/resume`,
         { method: "POST" },
-        "inner-loop API request timed out; resume may have succeeded",
+        "home-agents API request timed out; resume may have succeeded",
       );
       if (
         typeof body !== "object" ||
@@ -132,7 +132,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
         typeof (body as ResumeTaskResponse).state !== "string" ||
         (body as ResumeTaskResponse).task_id !== taskId
       ) {
-        throw new ApiError("invalid_response", "inner-loop API returned an invalid response");
+        throw new ApiError("invalid_response", "home-agents API returned an invalid response");
       }
       return body as ResumeTaskResponse;
     },
@@ -141,10 +141,10 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       if (input.limit !== undefined) query.set("limit", String(input.limit));
       if (input.cursor !== undefined) query.set("cursor", input.cursor);
       const suffix = query.size === 0 ? "" : `?${query.toString()}`;
-      return request(`/v1/sessions${suffix}`, { method: "GET" }, "inner-loop API request timed out");
+      return request(`/v1/sessions${suffix}`, { method: "GET" }, "home-agents API request timed out");
     },
     getSession(sessionId) {
-      return request(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, "inner-loop API request timed out");
+      return request(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, "home-agents API request timed out");
     },
     async requestPublication(taskId) {
       if (!isValidTaskId(taskId)) {
@@ -153,7 +153,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/publications`,
         { method: "POST", body: "{}" },
-        "inner-loop API request timed out; publication request may have succeeded",
+        "home-agents API request timed out; publication request may have succeeded",
       );
     },
     getPublicationStatus(taskId, operationId) {
@@ -163,7 +163,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/publications/${encodeURIComponent(operationId)}`,
         { method: "GET" },
-        "inner-loop API request timed out",
+        "home-agents API request timed out",
       );
     },
     getPullRequestCi(taskId) {
@@ -173,7 +173,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-ci`,
         { method: "GET" },
-        "inner-loop API request timed out",
+        "home-agents API request timed out",
       );
     },
     requestPullRequestMerge(taskId, mergeMethod) {
@@ -184,7 +184,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-merges`,
         { method: "POST", body: JSON.stringify(body) },
-        "inner-loop API request timed out; merge request may have succeeded",
+        "home-agents API request timed out; merge request may have succeeded",
       );
     },
     getPullRequestMergeStatus(taskId, operationId) {
@@ -194,7 +194,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-merges/${encodeURIComponent(operationId)}`,
         { method: "GET" },
-        "inner-loop API request timed out",
+        "home-agents API request timed out",
       );
     },
     requestPullRequestUpdate(taskId) {
@@ -204,7 +204,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-updates`,
         { method: "POST", body: "{}" },
-        "inner-loop API request timed out; pull request update request may have succeeded",
+        "home-agents API request timed out; pull request update request may have succeeded",
       );
     },
     getPullRequestUpdateStatus(taskId, operationId) {
@@ -214,7 +214,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(
         `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-updates/${encodeURIComponent(operationId)}`,
         { method: "GET" },
-        "inner-loop API request timed out",
+        "home-agents API request timed out",
       );
     },
   };

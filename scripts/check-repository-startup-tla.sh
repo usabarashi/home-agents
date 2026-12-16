@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 base="${TMPDIR:-/tmp}"
 base="${base%/}"
-metadir="$(mktemp -d "$base/inner-loop-startup-tlc.XXXXXXXX")"
+metadir="$(mktemp -d "$base/home-agents-startup-tlc.XXXXXXXX")"
 trap 'rm -rf "$metadir"' EXIT
 
 tlc \

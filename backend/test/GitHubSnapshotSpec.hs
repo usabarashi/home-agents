@@ -8,8 +8,8 @@ import Data.Bits ((.&.))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.GitHub.Sha256 (sha256Hex)
-import InnerLoop.GitHub.Snapshot
+import HomeAgents.GitHub.Sha256 (sha256Hex)
+import HomeAgents.GitHub.Snapshot
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -18,7 +18,7 @@ import Test.Hspec
 
 spec :: Spec
 spec = describe "GitHub publication snapshot" $ do
-  it "collects tracked files, explicit new files, and deletions" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
+  it "collects tracked files, explicit new files, and deletions" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> ".github" </> "workflows")
     createDirectoryIfMissing True (root </> "src")
     writeFile (root </> "keep.txt") "keep"
@@ -47,7 +47,7 @@ spec = describe "GitHub publication snapshot" $ do
         snapshotDigestValue snapshot `shouldSatisfy` (not . T.null)
         snapshotDigestValue snapshot `shouldBe` snapshotDigestValue snapshot
 
-  it "collects workflow changes for gateway policy enforcement and validates inclusion paths" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
+  it "collects workflow changes for gateway policy enforcement and validates inclusion paths" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> ".github" </> "workflows")
     writeFile (root </> ".github" </> "workflows" </> "ci.yml") "changed"
     let base = Map.singleton ".github/workflows/ci.yml" (baseFile False "ci")
@@ -65,22 +65,22 @@ spec = describe "GitHub publication snapshot" $ do
       `shouldReturn` Left (SnapshotMissingIncludedFile ".github/workflows/missing.yml")
 
   it "rejects symlinks, hardlinks, special files, and nested repositories" $ do
-    withSystemTempDirectory "inner-loop-snapshot-symlink" $ \root -> do
+    withSystemTempDirectory "home-agents-snapshot-symlink" $ \root -> do
       writeFile (root </> "file.txt") "file"
       createSymbolicLink (root </> "file.txt") (root </> "link.txt")
       collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "link.txt")
-    withSystemTempDirectory "inner-loop-snapshot-hardlink" $ \root -> do
+    withSystemTempDirectory "home-agents-snapshot-hardlink" $ \root -> do
       writeFile (root </> "file.txt") "file"
       createLink (root </> "file.txt") (root </> "hard.txt")
       collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "file.txt")
-    withSystemTempDirectory "inner-loop-snapshot-pipe" $ \root -> do
+    withSystemTempDirectory "home-agents-snapshot-pipe" $ \root -> do
       createNamedPipe (root </> "pipe") 0o600
       collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "pipe")
-    withSystemTempDirectory "inner-loop-snapshot-nested" $ \root -> do
+    withSystemTempDirectory "home-agents-snapshot-nested" $ \root -> do
       createDirectoryIfMissing True (root </> "nested" </> ".git")
       collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "nested/.git")
 
-  it "materializes an immutable digest-addressed snapshot" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
+  it "materializes an immutable digest-addressed snapshot" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> "workspace" </> "src")
     writeFile (root </> "workspace" </> "src" </> "Main.hs") "main"
     let base = Map.singleton "src/Main.hs" (baseFile False "old")
@@ -96,7 +96,7 @@ spec = describe "GitHub publication snapshot" $ do
     second <- materializeSnapshot (root </> "store") snapshot >>= either (fail . T.unpack . snapshotErrorText) pure
     second `shouldBe` first
 
-  it "collects a trusted base file map without reading .git" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
+  it "collects a trusted base file map without reading .git" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> ".git")
     writeFile (root </> ".git" </> "config") "secret"
     createDirectoryIfMissing True (root </> "src")
@@ -109,7 +109,7 @@ spec = describe "GitHub publication snapshot" $ do
         baseExecutable (files Map.! "src/Main.hs") `shouldBe` False
         baseDigest (files Map.! "src/Main.hs") `shouldBe` T.pack (sha256Hex "main")
 
-  it "rejects secret-looking explicit new files" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
+  it "rejects secret-looking explicit new files" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     writeFile (root </> ".env") "SECRET=1"
     collectSnapshot root Map.empty (Set.singleton ".env") `shouldReturn` Left (SnapshotForbiddenFile ".env")
 

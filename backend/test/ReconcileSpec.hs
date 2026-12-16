@@ -5,9 +5,9 @@ module Main (main) where
 import Data.Time.Clock (UTCTime (..))
 import Data.Time.Calendar (fromGregorian)
 import Control.Concurrent.STM (newTVarIO)
-import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask)
-import InnerLoop.Store (appendLogMessageToFile, emptyStore, getTask, insertTask, newLogWriter, readLogEntries, resumeLaunchStep, setAttemptStep, taskLogPath)
-import InnerLoop.Types (AttemptId, LogEntry (..), LogLevel (..), LogStream (..), TaskId, TaskSpec (..), TaskState (..), attemptState, attemptStep, currentAttempt, mkAttemptId, mkClientLabel, mkTaskId, newTask)
+import HomeAgents.Persistence (closePersistence, loadPersistedStore, openPersistence, persistTask)
+import HomeAgents.Store (appendLogMessageToFile, emptyStore, getTask, insertTask, newLogWriter, readLogEntries, resumeLaunchStep, setAttemptStep, taskLogPath)
+import HomeAgents.Types (AttemptId, LogEntry (..), LogLevel (..), LogStream (..), TaskId, TaskSpec (..), TaskState (..), attemptState, attemptStep, currentAttempt, mkAttemptId, mkClientLabel, mkTaskId, newTask)
 import System.Directory (createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -20,12 +20,12 @@ main :: IO ()
 main = hspec $ do
   describe "manual reconciliation command" $ do
     it "fails a retained pending-resume attempt and records the reason" $
-      withSystemTempDirectory "inner-loop-reconcile" $ \root -> do
+      withSystemTempDirectory "home-agents-reconcile" $ \root -> do
         let database = root </> "metadata.db"
             logRoot = root </> "logs"
             taskId = either (error . show) id (mkTaskId "task-1")
             attemptId = either (error . show) id (mkAttemptId "attempt-1")
-            wrongEnv = [("INNER_LOOP_DATABASE", root </> "wrong.db"), ("INNER_LOOP_LOG_ROOT", root </> "wrong-logs")]
+            wrongEnv = [("HOME_AGENTS_DATABASE", root </> "wrong.db"), ("HOME_AGENTS_LOG_ROOT", root </> "wrong-logs")]
         opened <- openPersistence database
         persistence <- either (error . show) pure opened
         let task = newTask taskId attemptId (either (error . show) id (mkClientLabel "test")) testNow (TaskSpec "prompt" Nothing Nothing Nothing Nothing)
@@ -82,7 +82,7 @@ main = hspec $ do
         closePersistence persistence
 
     it "reports a log write failure after the transition" $
-      withSystemTempDirectory "inner-loop-reconcile-log-failure" $ \root -> do
+      withSystemTempDirectory "home-agents-reconcile-log-failure" $ \root -> do
         let database = root </> "metadata.db"
             badLogRoot = root </> "bad-logs"
             taskId = either (error . show) id (mkTaskId "task-1")
@@ -125,7 +125,7 @@ main = hspec $ do
 
 
     it "refuses to transition when the existing log is malformed" $
-      withSystemTempDirectory "inner-loop-reconcile-bad-log" $ \root -> do
+      withSystemTempDirectory "home-agents-reconcile-bad-log" $ \root -> do
         let database = root </> "metadata.db"
             logRoot = root </> "logs"
             taskId = either (error . show) id (mkTaskId "task-1")
@@ -158,7 +158,7 @@ main = hspec $ do
 
 
     it "rejects empty path arguments before changing the task" $
-      withSystemTempDirectory "inner-loop-reconcile-empty-path" $ \root -> do
+      withSystemTempDirectory "home-agents-reconcile-empty-path" $ \root -> do
         let database = root </> "metadata.db"
             taskId = either (error . show) id (mkTaskId "task-1")
             attemptId = either (error . show) id (mkAttemptId "attempt-1")
@@ -227,13 +227,13 @@ seedPending database taskId attemptId = do
 
 
 run :: [String] -> IO (ExitCode, String, String)
-run args = readProcessWithExitCode "inner-loop-reconcile" args ""
+run args = readProcessWithExitCode "home-agents-reconcile" args ""
 
 runWithEnv :: [(String, String)] -> [String] -> IO (ExitCode, String, String)
 runWithEnv values args = do
   base <- getEnvironment
   let cleaned = filter (\(name, _) -> name `notElem` map fst values) base
-      command = (proc "inner-loop-reconcile" args) {env = Just (values <> cleaned)}
+      command = (proc "home-agents-reconcile" args) {env = Just (values <> cleaned)}
   readCreateProcessWithExitCode command ""
 
 testNow :: UTCTime

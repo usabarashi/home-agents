@@ -3,9 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/inner-loop-e2e.XXXXXXXX")"
-api_port="${INNER_LOOP_E2E_API_PORT:-$((20000 + RANDOM % 10000))}"
-mcp_port="${INNER_LOOP_E2E_MCP_PORT:-$((30000 + RANDOM % 10000))}"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/home-agents-e2e.XXXXXXXX")"
+api_port="${HOME_AGENTS_E2E_API_PORT:-$((20000 + RANDOM % 10000))}"
+mcp_port="${HOME_AGENTS_E2E_MCP_PORT:-$((30000 + RANDOM % 10000))}"
 api_pid=""
 mcp_pid=""
 cleanup() {
@@ -54,14 +54,14 @@ if [ ! -d mcp-adapter/node_modules ]; then
   (cd mcp-adapter && npm ci)
 fi
 (cd mcp-adapter && ./node_modules/.bin/tsc -p tsconfig.json)
-cabal build -v0 inner-loop-server
-server_bin="$(cabal list-bin inner-loop-server)"
+cabal build -v0 home-agents-server
+server_bin="$(cabal list-bin home-agents-server)"
 ensure_port_free "$api_port"
 
-INNER_LOOP_WORKSPACE="$workspace" \
-INNER_LOOP_PI_PATH="$pi" \
-INNER_LOOP_LOG_ROOT="$log_root" \
-INNER_LOOP_PORT="$api_port" \
+HOME_AGENTS_WORKSPACE="$workspace" \
+HOME_AGENTS_PI_PATH="$pi" \
+HOME_AGENTS_LOG_ROOT="$log_root" \
+HOME_AGENTS_PORT="$api_port" \
 "$server_bin" >"$tmp/api.log" 2>&1 &
 api_pid=$!
 wait_for_http "http://127.0.0.1:$api_port/healthz" "$api_pid"
@@ -69,8 +69,8 @@ wait_for_http "http://127.0.0.1:$api_port/healthz" "$api_pid"
 ensure_port_free "$mcp_port"
 
 (cd mcp-adapter && exec env \
-  INNER_LOOP_API_URL="http://127.0.0.1:$api_port" \
-  INNER_LOOP_MCP_PORT="$mcp_port" \
+  HOME_AGENTS_API_URL="http://127.0.0.1:$api_port" \
+  HOME_AGENTS_MCP_PORT="$mcp_port" \
   node dist/src/main.js >"$tmp/mcp.log" 2>&1) &
 mcp_pid=$!
 wait_for_http "http://127.0.0.1:$mcp_port/healthz" "$mcp_pid"

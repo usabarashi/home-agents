@@ -5,7 +5,7 @@
   ...
 }:
 let
-  cfg = config.services.inner-loop;
+  cfg = config.services.home-agents;
   databaseDirectory = if cfg.databasePath == null then null else builtins.dirOf cfg.databasePath;
   loopbackHost =
     cfg.address == "127.0.0.1"
@@ -38,12 +38,12 @@ let
     && !(lib.hasInfix "\r" url);
 in
 {
-  options.services.inner-loop = {
-    enable = lib.mkEnableOption "inner-loop task API";
+  options.services.home-agents = {
+    enable = lib.mkEnableOption "home-agents task API";
 
     package = lib.mkOption {
       type = lib.types.package;
-      description = "inner-loop API package providing bin/inner-loop-server.";
+      description = "home-agents API package providing bin/home-agents-server.";
     };
 
     address = lib.mkOption {
@@ -60,7 +60,7 @@ in
 
     home = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/inner-loop";
+      default = "/var/lib/home-agents";
       description = "Home directory for the dedicated service user. Pi auth and non-interactive 1Password authentication must be provisioned for this user separately.";
     };
 
@@ -78,13 +78,13 @@ in
 
     workspaceRoot = lib.mkOption {
       type = lib.types.path;
-      default = "/var/lib/inner-loop/workspace";
+      default = "/var/lib/home-agents/workspace";
       description = "Working directory containing the repositories tasks may modify.";
     };
 
     logRoot = lib.mkOption {
       type = lib.types.path;
-      default = "/var/lib/inner-loop/logs";
+      default = "/var/lib/home-agents/logs";
       description = "Root for per-task JSONL logs and local-runner Pi session data.";
     };
 
@@ -142,18 +142,18 @@ in
         "nspawn"
       ];
       default = "local";
-      description = "Execution backend. The nspawn backend requires services.inner-loop.containerHelper.";
+      description = "Execution backend. The nspawn backend requires services.home-agents.containerHelper.";
     };
 
     user = lib.mkOption {
       type = lib.types.str;
-      default = "inner-loop";
+      default = "home-agents";
       description = "Dedicated system user for the API and Pi processes.";
     };
 
     group = lib.mkOption {
       type = lib.types.str;
-      default = "inner-loop";
+      default = "home-agents";
       description = "Group for the dedicated system user.";
     };
 
@@ -167,7 +167,7 @@ in
       package = lib.mkOption {
         type = lib.types.nullOr lib.types.package;
         default = null;
-        description = "MCP adapter package providing bin/inner-loop-mcp-adapter.";
+        description = "MCP adapter package providing bin/home-agents-mcp-adapter.";
       };
       address = lib.mkOption {
         type = lib.types.str;
@@ -255,28 +255,28 @@ in
       };
       databasePath = lib.mkOption {
         type = lib.types.str;
-        default = "/var/lib/inner-loop-github-broker/broker.db";
+        default = "/var/lib/home-agents-github-broker/broker.db";
         description = "Broker-owned SQLite database for bindings, publications, and approvals.";
       };
       socketDirectory = lib.mkOption {
         type = lib.types.str;
-        default = "/run/inner-loop-github-broker";
+        default = "/run/home-agents-github-broker";
         description = "Directory containing the request and operator sockets. The broker UID owns it and the broker group can access it.";
       };
       user = lib.mkOption {
         type = lib.types.str;
-        default = "inner-loop-github-broker";
+        default = "home-agents-github-broker";
         description = "Dedicated system user for the GitHub broker.";
       };
       group = lib.mkOption {
         type = lib.types.str;
-        default = "inner-loop-github-broker";
+        default = "home-agents-github-broker";
         description = "Dedicated group for the GitHub broker and API socket access.";
       };
       operatorUser = lib.mkOption {
         type = lib.types.str;
         default = "root";
-        description = "System user allowed to connect to the operator socket and run inner-loop-github-operator.";
+        description = "System user allowed to connect to the operator socket and run home-agents-github-operator.";
       };
     };
 
@@ -308,7 +308,7 @@ in
       enable = lib.mkEnableOption "the root container helper";
       socketPath = lib.mkOption {
         type = lib.types.str;
-        default = "/run/inner-loop/helper.sock";
+        default = "/run/home-agents/helper.sock";
         description = "Unix socket used by the API to reach the root container helper.";
       };
       rootfs = lib.mkOption {
@@ -318,7 +318,7 @@ in
       };
       workspaceRoot = lib.mkOption {
         type = lib.types.path;
-        default = "/var/lib/inner-loop-helper";
+        default = "/var/lib/home-agents-helper";
         description = "Root-owned parent for task workspaces created by the helper. The API user must not be able to replace it.";
       };
       store = lib.mkOption {
@@ -338,15 +338,15 @@ in
     assertions = [
       {
         assertion = cfg.runner == "local" || cfg.containerHelper.enable;
-        message = "The nspawn runner requires services.inner-loop.containerHelper.enable.";
+        message = "The nspawn runner requires services.home-agents.containerHelper.enable.";
       }
       {
         assertion = loopbackHost || cfg.allowedHosts != [ ];
-        message = "A non-loopback API address requires services.inner-loop.allowedHosts.";
+        message = "A non-loopback API address requires services.home-agents.allowedHosts.";
       }
       {
         assertion = !cfg.mcp.enable || cfg.mcp.package != null;
-        message = "services.inner-loop.mcp.package is required when the MCP adapter is enabled.";
+        message = "services.home-agents.mcp.package is required when the MCP adapter is enabled.";
       }
       {
         assertion =
@@ -356,22 +356,22 @@ in
             cfg.mcp.allowedHosts != [ ]
             && builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts
           );
-        message = "A non-loopback services.inner-loop.mcp.address requires services.inner-loop.mcp.allowedHosts.";
+        message = "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts.";
       }
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
-        message = "services.inner-loop.containerHelper.rootfs is required when the helper is enabled.";
+        message = "services.home-agents.containerHelper.rootfs is required when the helper is enabled.";
       }
       {
         assertion =
           builtins.all
             (id: validRepositoryId id && validRepositoryUrl cfg.writeRepositories.${id})
             (lib.attrNames cfg.writeRepositories);
-        message = "services.inner-loop.writeRepositories keys must match [A-Za-z0-9._-]+ (not . or ..) and values must be HTTPS URLs without userinfo.";
+        message = "services.home-agents.writeRepositories keys must match [A-Za-z0-9._-]+ (not . or ..) and values must be HTTPS URLs without userinfo.";
       }
       {
         assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;
-        message = "services.inner-loop.piPath must be absolute when the container helper is enabled.";
+        message = "services.home-agents.piPath must be absolute when the container helper is enabled.";
       }
       {
         assertion =
@@ -408,18 +408,18 @@ in
                 && !lib.hasPrefix "${userPath}/" path)
               userPaths
           );
-        message = "services.inner-loop.containerHelper.workspaceRoot must not be equal to or under a user-writable directory.";
+        message = "services.home-agents.containerHelper.workspaceRoot must not be equal to or under a user-writable directory.";
       }
       {
         assertion =
           !cfg.containerHelper.enable
           || (
-            builtins.dirOf cfg.containerHelper.socketPath == "/run/inner-loop"
+            builtins.dirOf cfg.containerHelper.socketPath == "/run/home-agents"
             && builtins.baseNameOf cfg.containerHelper.socketPath != ""
             && builtins.baseNameOf cfg.containerHelper.socketPath != "."
             && builtins.baseNameOf cfg.containerHelper.socketPath != ".."
           );
-        message = "services.inner-loop.containerHelper.socketPath must name one file directly under /run/inner-loop.";
+        message = "services.home-agents.containerHelper.socketPath must name one file directly under /run/home-agents.";
       }
 
       {
@@ -433,7 +433,7 @@ in
             && cfg.githubBroker.gatewayClientKeyFile == ""
             && cfg.githubBroker.gatewayPublicationRepositoryIds == [ ]
           );
-        message = "services.inner-loop.githubBroker public-read-only mode must not set gateway publication settings.";
+        message = "services.home-agents.githubBroker public-read-only mode must not set gateway publication settings.";
       }
 
 
@@ -448,7 +448,7 @@ in
             && !(lib.hasInfix "#" cfg.githubBroker.apiBaseUrl)
             && !(lib.hasInfix " " cfg.githubBroker.apiBaseUrl)
           );
-        message = "services.inner-loop.githubBroker.apiBaseUrl must be an HTTPS origin without userinfo, query, fragment, or spaces.";
+        message = "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin without userinfo, query, fragment, or spaces.";
       }
       {
         assertion =
@@ -457,7 +457,7 @@ in
             cfg.githubBroker.user != cfg.user
             && (cfg.githubBroker.mode == "public-read-only" || (cfg.githubBroker.operatorUser != cfg.user && cfg.githubBroker.user != cfg.githubBroker.operatorUser))
           );
-        message = "services.inner-loop.githubBroker user, operatorUser (when operator socket is enabled), and API user must be distinct.";
+        message = "services.home-agents.githubBroker user, operatorUser (when operator socket is enabled), and API user must be distinct.";
       }
       {
         assertion =
@@ -467,7 +467,7 @@ in
             && lib.hasPrefix "/" cfg.githubBroker.socketDirectory
             && lib.hasPrefix "/run/" cfg.githubBroker.socketDirectory
           );
-        message = "services.inner-loop.githubBroker.databasePath and socketDirectory must be absolute and socketDirectory must be under /run.";
+        message = "services.home-agents.githubBroker.databasePath and socketDirectory must be absolute and socketDirectory must be under /run.";
       }
       {
         assertion =
@@ -480,7 +480,7 @@ in
             && cfg.githubBroker.gatewayClientKeyFile != ""
             && cfg.githubBroker.gatewayPublicationRepositoryIds != [ ]
           );
-        message = "services.inner-loop.githubBroker gateway-publication mode requires gateway settings and publication repository IDs.";
+        message = "services.home-agents.githubBroker gateway-publication mode requires gateway settings and publication repository IDs.";
       }
       {
         assertion =
@@ -495,7 +495,7 @@ in
             && !(lib.hasInfix " " cfg.githubBroker.gatewayUrl)
             && !(lib.hasInfix "\t" cfg.githubBroker.gatewayUrl)
           );
-        message = "services.inner-loop.githubBroker.gatewayUrl must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
+        message = "services.home-agents.githubBroker.gatewayUrl must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
       }
       {
         assertion =
@@ -512,11 +512,11 @@ in
             && validRuntimeFile cfg.githubBroker.gatewayClientCertificateFile
             && validRuntimeFile cfg.githubBroker.gatewayClientKeyFile
           );
-        message = "services.inner-loop.githubBroker gateway certificate paths must be absolute runtime paths outside the Nix store.";
+        message = "services.home-agents.githubBroker gateway certificate paths must be absolute runtime paths outside the Nix store.";
       }
       {
         assertion = !(cfg.githubBroker.enable && cfg.githubGateway.enable);
-        message = "services.inner-loop.githubBroker and githubGateway are mutually exclusive; the gateway mode must not run the local broker.";
+        message = "services.home-agents.githubBroker and githubGateway are mutually exclusive; the gateway mode must not run the local broker.";
       }
       {
         assertion =
@@ -530,7 +530,7 @@ in
             && !(lib.hasInfix " " cfg.githubGateway.url)
             && !(lib.hasInfix "\t" cfg.githubGateway.url)
           );
-        message = "services.inner-loop.githubGateway.url must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
+        message = "services.home-agents.githubGateway.url must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
       }
       {
         assertion =
@@ -546,13 +546,13 @@ in
             && validRuntimeFile cfg.githubGateway.clientCertificateFile
             && validRuntimeFile cfg.githubGateway.clientKeyFile
           );
-        message = "services.inner-loop.githubGateway certificate paths must be absolute runtime paths outside the Nix store.";
+        message = "services.home-agents.githubGateway certificate paths must be absolute runtime paths outside the Nix store.";
       }
     ];
 
     warnings =
       lib.optional (cfg.runner == "local" && (cfg.cpu != 2 || cfg.memory != 4096))
-        "services.inner-loop.cpu and .memory are ignored by the local runner; they apply to the nspawn backend.";
+        "services.home-agents.cpu and .memory are ignored by the local runner; they apply to the nspawn backend.";
 
     users.groups.${cfg.group} = { };
     users.users.${cfg.user} = {
@@ -566,7 +566,7 @@ in
     users.users.${cfg.githubBroker.user} = lib.mkIf cfg.githubBroker.enable {
       isSystemUser = true;
       group = cfg.githubBroker.group;
-      home = "/var/lib/inner-loop-github-broker";
+      home = "/var/lib/home-agents-github-broker";
       createHome = false;
     };
 
@@ -575,18 +575,18 @@ in
       (if cfg.githubBroker.enable then "d ${cfg.workspaceRoot} 2770 ${cfg.user} ${cfg.githubBroker.group} -" else "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -")
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ]
-    ++ lib.optional cfg.containerHelper.enable "d /run/inner-loop 0750 root ${cfg.group} -"
+    ++ lib.optional cfg.containerHelper.enable "d /run/home-agents 0750 root ${cfg.group} -"
     ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -"
     ++ lib.optionals cfg.githubBroker.enable [
       "z ${cfg.home} 0710 ${cfg.user} ${cfg.githubBroker.group} -"
       "z ${cfg.workspaceRoot} 2770 ${cfg.user} ${cfg.githubBroker.group} -"
     ]
-    ++ lib.optional cfg.githubBroker.enable "d /var/lib/inner-loop-github-broker 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
-    ++ lib.optional cfg.githubBroker.enable "d /var/lib/inner-loop-github-broker/state 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
+    ++ lib.optional cfg.githubBroker.enable "d /var/lib/home-agents-github-broker 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
+    ++ lib.optional cfg.githubBroker.enable "d /var/lib/home-agents-github-broker/state 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
     ++ lib.optional cfg.githubBroker.enable "d ${cfg.githubBroker.socketDirectory} 0750 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -";
 
-    systemd.sockets.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
-      description = "inner-loop container helper socket";
+    systemd.sockets.home-agents-container-helper = lib.mkIf cfg.containerHelper.enable {
+      description = "home-agents container helper socket";
       wantedBy = [ "sockets.target" ];
       listenStreams = [ cfg.containerHelper.socketPath ];
       socketConfig = {
@@ -597,11 +597,11 @@ in
       };
     };
 
-    systemd.services.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
-      description = "inner-loop root container helper";
+    systemd.services.home-agents-container-helper = lib.mkIf cfg.containerHelper.enable {
+      description = "home-agents root container helper";
       after = [ "systemd-tmpfiles-setup.service" ];
       serviceConfig = {
-        ExecStart = pkgs.writeShellScript "inner-loop-container-helper" ''
+        ExecStart = pkgs.writeShellScript "home-agents-container-helper" ''
           set -euo pipefail
           uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.user})"
           gid="$(${pkgs.getent}/bin/getent group ${lib.escapeShellArg cfg.group} | ${pkgs.coreutils}/bin/cut -d: -f3)"
@@ -611,8 +611,8 @@ in
           case "$gid" in
             ""|*[!0-9]*) echo "cannot resolve helper group" >&2; exit 1 ;;
           esac
-          export INNER_LOOP_HELPER_UID="$uid" INNER_LOOP_HELPER_GID="$gid"
-          exec ${cfg.package}/bin/inner-loop-container-helper
+          export HOME_AGENTS_HELPER_UID="$uid" HOME_AGENTS_HELPER_GID="$gid"
+          exec ${cfg.package}/bin/home-agents-container-helper
         '';
         User = "root";
         Group = "root";
@@ -620,25 +620,25 @@ in
         KillMode = "process";
       };
       environment = {
-        INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
-        INNER_LOOP_HELPER_LISTEN_FD = "3";
-        INNER_LOOP_HELPER_RECORDER = "${cfg.package}/bin/inner-loop-container-helper";
-        INNER_LOOP_HELPER_WORKSPACE_ROOT = cfg.containerHelper.workspaceRoot;
-        INNER_LOOP_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
-        INNER_LOOP_HELPER_PI = cfg.piPath;
-        INNER_LOOP_HELPER_MODEL = cfg.model;
-        INNER_LOOP_HELPER_STORE = cfg.containerHelper.store;
-        INNER_LOOP_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
+        HOME_AGENTS_HELPER_SOCKET = cfg.containerHelper.socketPath;
+        HOME_AGENTS_HELPER_LISTEN_FD = "3";
+        HOME_AGENTS_HELPER_RECORDER = "${cfg.package}/bin/home-agents-container-helper";
+        HOME_AGENTS_HELPER_WORKSPACE_ROOT = cfg.containerHelper.workspaceRoot;
+        HOME_AGENTS_HELPER_ROOTFS = toString cfg.containerHelper.rootfs;
+        HOME_AGENTS_HELPER_PI = cfg.piPath;
+        HOME_AGENTS_HELPER_MODEL = cfg.model;
+        HOME_AGENTS_HELPER_STORE = cfg.containerHelper.store;
+        HOME_AGENTS_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
       };
     };
 
-    systemd.services.inner-loop-mcp = lib.mkIf cfg.mcp.enable {
-      description = "inner-loop MCP adapter";
+    systemd.services.home-agents-mcp = lib.mkIf cfg.mcp.enable {
+      description = "home-agents MCP adapter";
       wantedBy = [ "multi-user.target" ];
-      after = [ "inner-loop.service" ];
-      wants = [ "inner-loop.service" ];
+      after = [ "home-agents.service" ];
+      wants = [ "home-agents.service" ];
       serviceConfig = {
-        ExecStart = "${cfg.mcp.package}/bin/inner-loop-mcp-adapter";
+        ExecStart = "${cfg.mcp.package}/bin/home-agents-mcp-adapter";
         User = cfg.user;
         Group = cfg.group;
         Restart = "on-failure";
@@ -648,38 +648,38 @@ in
         ProtectSystem = "strict";
       };
       environment = {
-        INNER_LOOP_API_URL = cfg.mcp.apiUrl;
-        INNER_LOOP_CLIENT_LABEL = cfg.mcp.clientLabel;
-        INNER_LOOP_MCP_HOST = cfg.mcp.address;
-        INNER_LOOP_MCP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.mcp.allowedHosts;
-        INNER_LOOP_MCP_PORT = toString cfg.mcp.port;
-        INNER_LOOP_API_TIMEOUT_MS = toString cfg.mcp.apiTimeoutMs;
-        INNER_LOOP_START_TIMEOUT_MS = toString cfg.mcp.startTimeoutMs;
-        INNER_LOOP_MCP_SESSION_TTL_MS = toString cfg.mcp.sessionTtlMs;
-        INNER_LOOP_MCP_MAX_SESSIONS = toString cfg.mcp.maxSessions;
+        HOME_AGENTS_API_URL = cfg.mcp.apiUrl;
+        HOME_AGENTS_CLIENT_LABEL = cfg.mcp.clientLabel;
+        HOME_AGENTS_MCP_HOST = cfg.mcp.address;
+        HOME_AGENTS_MCP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.mcp.allowedHosts;
+        HOME_AGENTS_MCP_PORT = toString cfg.mcp.port;
+        HOME_AGENTS_API_TIMEOUT_MS = toString cfg.mcp.apiTimeoutMs;
+        HOME_AGENTS_START_TIMEOUT_MS = toString cfg.mcp.startTimeoutMs;
+        HOME_AGENTS_MCP_SESSION_TTL_MS = toString cfg.mcp.sessionTtlMs;
+        HOME_AGENTS_MCP_MAX_SESSIONS = toString cfg.mcp.maxSessions;
       };
     };
 
-    systemd.services.inner-loop-github-broker = lib.mkIf cfg.githubBroker.enable {
-      description = "inner-loop GitHub repository broker";
+    systemd.services.home-agents-github-broker = lib.mkIf cfg.githubBroker.enable {
+      description = "home-agents GitHub repository broker";
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" "systemd-tmpfiles-setup.service" ];
       serviceConfig = {
-        ExecStart = pkgs.writeShellScript "inner-loop-github-broker" ''
+        ExecStart = pkgs.writeShellScript "home-agents-github-broker" ''
           set -euo pipefail
           request_uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.user})"
           case "$request_uid" in
-            ""|*[!0-9]*) echo "cannot resolve inner-loop API user" >&2; exit 1 ;;
+            ""|*[!0-9]*) echo "cannot resolve home-agents API user" >&2; exit 1 ;;
           esac
-          export INNER_LOOP_GITHUB_REQUEST_UID="$request_uid"
+          export HOME_AGENTS_GITHUB_REQUEST_UID="$request_uid"
           ${lib.optionalString (cfg.githubBroker.mode != "public-read-only") ''
             operator_uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.githubBroker.operatorUser})"
             case "$operator_uid" in
               ""|*[!0-9]*) echo "cannot resolve GitHub broker operator user" >&2; exit 1 ;;
             esac
-            export INNER_LOOP_GITHUB_OPERATOR_UID="$operator_uid"
+            export HOME_AGENTS_GITHUB_OPERATOR_UID="$operator_uid"
           ''}
-          exec ${cfg.package}/bin/inner-loop-github-broker
+          exec ${cfg.package}/bin/home-agents-github-broker
         '';
         User = cfg.githubBroker.user;
         Group = cfg.githubBroker.group;
@@ -709,34 +709,34 @@ in
         pkgs.git
       ];
       environment = {
-        INNER_LOOP_GITHUB_BROKER_MODE = cfg.githubBroker.mode;
-        INNER_LOOP_GITHUB_BROKER_DB = cfg.githubBroker.databasePath;
-        INNER_LOOP_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
-        INNER_LOOP_GITHUB_API_BASE_URL = cfg.githubBroker.apiBaseUrl;
-        INNER_LOOP_GITHUB_CHECKOUT_ROOT = cfg.workspaceRoot;
-        INNER_LOOP_GITHUB_STATE_ROOT = "/var/lib/inner-loop-github-broker/state";
-        INNER_LOOP_GITHUB_CURL = "${pkgs.curl}/bin/curl";
+        HOME_AGENTS_GITHUB_BROKER_MODE = cfg.githubBroker.mode;
+        HOME_AGENTS_GITHUB_BROKER_DB = cfg.githubBroker.databasePath;
+        HOME_AGENTS_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
+        HOME_AGENTS_GITHUB_API_BASE_URL = cfg.githubBroker.apiBaseUrl;
+        HOME_AGENTS_GITHUB_CHECKOUT_ROOT = cfg.workspaceRoot;
+        HOME_AGENTS_GITHUB_STATE_ROOT = "/var/lib/home-agents-github-broker/state";
+        HOME_AGENTS_GITHUB_CURL = "${pkgs.curl}/bin/curl";
       } // lib.optionalAttrs (cfg.githubBroker.mode != "public-read-only") {
-        INNER_LOOP_GITHUB_OPERATOR_SOCKET = "${cfg.githubBroker.socketDirectory}/operator.sock";
+        HOME_AGENTS_GITHUB_OPERATOR_SOCKET = "${cfg.githubBroker.socketDirectory}/operator.sock";
       } // lib.optionalAttrs (cfg.githubBroker.mode == "gateway-publication") {
-        INNER_LOOP_GITHUB_GATEWAY_URL = cfg.githubBroker.gatewayUrl;
-        INNER_LOOP_GITHUB_GATEWAY_CA_FILE = cfg.githubBroker.gatewayCaFile;
-        INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubBroker.gatewayClientCertificateFile;
-        INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubBroker.gatewayClientKeyFile;
-        INNER_LOOP_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
-        INNER_LOOP_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
-        INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS = builtins.toJSON cfg.githubBroker.gatewayPublicationRepositoryIds;
+        HOME_AGENTS_GITHUB_GATEWAY_URL = cfg.githubBroker.gatewayUrl;
+        HOME_AGENTS_GITHUB_GATEWAY_CA_FILE = cfg.githubBroker.gatewayCaFile;
+        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubBroker.gatewayClientCertificateFile;
+        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubBroker.gatewayClientKeyFile;
+        HOME_AGENTS_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
+        HOME_AGENTS_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
+        HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS = builtins.toJSON cfg.githubBroker.gatewayPublicationRepositoryIds;
       };
     };
 
-    systemd.services.inner-loop = {
-      description = "inner-loop task API";
+    systemd.services.home-agents = {
+      description = "home-agents task API";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ] ++ lib.optional cfg.containerHelper.enable "inner-loop-container-helper.socket" ++ lib.optional cfg.githubBroker.enable "inner-loop-github-broker.service";
-      requires = lib.optional cfg.containerHelper.enable "inner-loop-container-helper.socket";
-      wants = lib.optional cfg.githubBroker.enable "inner-loop-github-broker.service";
+      after = [ "network.target" ] ++ lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket" ++ lib.optional cfg.githubBroker.enable "home-agents-github-broker.service";
+      requires = lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket";
+      wants = lib.optional cfg.githubBroker.enable "home-agents-github-broker.service";
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/inner-loop-server";
+        ExecStart = "${cfg.package}/bin/home-agents-server";
         User = cfg.user;
         Group = cfg.group;
         Restart = "on-failure";
@@ -762,39 +762,39 @@ in
       ++ lib.optionals cfg.githubGateway.enable [ pkgs.curl ]
       ++ cfg.extraPackages;
       environment = {
-        INNER_LOOP_HOST = cfg.address;
-        INNER_LOOP_PORT = toString cfg.port;
+        HOME_AGENTS_HOST = cfg.address;
+        HOME_AGENTS_PORT = toString cfg.port;
         HOME = cfg.home;
-        INNER_LOOP_WORKSPACE = cfg.workspaceRoot;
-        INNER_LOOP_LOG_ROOT = cfg.logRoot;
-        INNER_LOOP_PI_PATH = cfg.piPath;
-        INNER_LOOP_MODEL = cfg.model;
-        INNER_LOOP_MAX_CONCURRENCY = toString cfg.max_concurrency;
-        INNER_LOOP_TIMEOUT_SECONDS = toString cfg.timeout;
-        INNER_LOOP_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
-        INNER_LOOP_WRITE_REPOSITORIES = builtins.toJSON cfg.writeRepositories;
-        INNER_LOOP_REPOSITORY_CLONE = if cfg.runner == "local" then "1" else "0";
+        HOME_AGENTS_WORKSPACE = cfg.workspaceRoot;
+        HOME_AGENTS_LOG_ROOT = cfg.logRoot;
+        HOME_AGENTS_PI_PATH = cfg.piPath;
+        HOME_AGENTS_MODEL = cfg.model;
+        HOME_AGENTS_MAX_CONCURRENCY = toString cfg.max_concurrency;
+        HOME_AGENTS_TIMEOUT_SECONDS = toString cfg.timeout;
+        HOME_AGENTS_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
+        HOME_AGENTS_WRITE_REPOSITORIES = builtins.toJSON cfg.writeRepositories;
+        HOME_AGENTS_REPOSITORY_CLONE = if cfg.runner == "local" then "1" else "0";
       }
       // lib.optionalAttrs (cfg.runner == "nspawn" && cfg.containerHelper.enable) {
-        INNER_LOOP_HELPER_SOCKET = cfg.containerHelper.socketPath;
+        HOME_AGENTS_HELPER_SOCKET = cfg.containerHelper.socketPath;
       }
       // lib.optionalAttrs (cfg.databasePath != null) {
-        INNER_LOOP_DATABASE = cfg.databasePath;
+        HOME_AGENTS_DATABASE = cfg.databasePath;
       }
       // lib.optionalAttrs (cfg.agentGhOpRef != null) {
         AGENT_GH_OP_REF = cfg.agentGhOpRef;
       }
       // lib.optionalAttrs cfg.githubBroker.enable {
-        INNER_LOOP_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
-        INNER_LOOP_GITHUB_LEASE_SECONDS = "60";
+        HOME_AGENTS_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
+        HOME_AGENTS_GITHUB_LEASE_SECONDS = "60";
       }
       // lib.optionalAttrs cfg.githubGateway.enable {
-        INNER_LOOP_GITHUB_GATEWAY_URL = cfg.githubGateway.url;
-        INNER_LOOP_GITHUB_GATEWAY_CA_FILE = cfg.githubGateway.caFile;
-        INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubGateway.clientCertificateFile;
-        INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubGateway.clientKeyFile;
-        INNER_LOOP_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
-        INNER_LOOP_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
+        HOME_AGENTS_GITHUB_GATEWAY_URL = cfg.githubGateway.url;
+        HOME_AGENTS_GITHUB_GATEWAY_CA_FILE = cfg.githubGateway.caFile;
+        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubGateway.clientCertificateFile;
+        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubGateway.clientKeyFile;
+        HOME_AGENTS_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
+        HOME_AGENTS_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
       };
     };
   };

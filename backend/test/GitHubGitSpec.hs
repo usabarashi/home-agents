@@ -3,8 +3,8 @@
 module GitHubGitSpec (spec) where
 
 import qualified Data.Text as T
-import InnerLoop.GitHub.Git
-import InnerLoop.GitHub.Snapshot
+import HomeAgents.GitHub.Git
+import HomeAgents.GitHub.Snapshot
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -13,7 +13,7 @@ import Test.Hspec
 
 spec :: Spec
 spec = describe "GitHub publication Git plumbing" $ do
-  it "builds a commit from a snapshot on top of the trusted parent" $ withSystemTempDirectory "inner-loop-git" $ \directory -> do
+  it "builds a commit from a snapshot on top of the trusted parent" $ withSystemTempDirectory "home-agents-git" $ \directory -> do
     let repo = directory </> "repo"
         logPath = directory </> "git.log"
         fakeGit = directory </> "fake-git"
@@ -31,7 +31,7 @@ spec = describe "GitHub publication Git plumbing" $ do
     createDirectoryIfMissing True repo
     writeFakeGit fakeGit logPath
     setFileMode fakeGit 0o755
-    result <- buildSnapshotCommit fakeGit repo parent snapshot "inner-loop: publish task task-1 revision 1"
+    result <- buildSnapshotCommit fakeGit repo parent snapshot "home-agents: publish task task-1 revision 1"
     case result of
       Left err -> expectationFailure (T.unpack err)
       Right commit -> do
@@ -42,12 +42,12 @@ spec = describe "GitHub publication Git plumbing" $ do
     lines' `shouldContain` ["cat-file -e " ++ T.unpack parent ++ "^{commit}"]
     lines' `shouldContain` ["hash-object -w --stdin"]
     lines' `shouldContain` ["write-tree"]
-    lines' `shouldContain` ["commit-tree tree123 -p " ++ T.unpack parent ++ " -m inner-loop: publish task task-1 revision 1"]
+    lines' `shouldContain` ["commit-tree tree123 -p " ++ T.unpack parent ++ " -m home-agents: publish task task-1 revision 1"]
     lines' `shouldContain` ["rev-parse commit123^{tree}"]
     lines' `shouldSatisfy` any (("update-index --add --cacheinfo 100644,blob123,src/a.txt" ==) . takeWhile (/= '\n'))
 
-  it "rejects invalid push targets before running git" $ withSystemTempDirectory "inner-loop-git" $ \directory -> do
-    pushCommit "git" directory "http://example.com/repo" "inner-loop/task-1" (T.replicate 40 "a") Nothing
+  it "rejects invalid push targets before running git" $ withSystemTempDirectory "home-agents-git" $ \directory -> do
+    pushCommit "git" directory "http://example.com/repo" "home-agents/task-1" (T.replicate 40 "a") Nothing
       `shouldReturn` Left "invalid_push_request"
     pushCommit "git" directory "https://github.com/example/repo" "../bad" (T.replicate 40 "a") Nothing
       `shouldReturn` Left "invalid_push_request"

@@ -12,11 +12,11 @@ import Data.List.NonEmpty (NonEmpty (..))
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import qualified Data.Text as T
-import InnerLoop.Container.Resume (ClaimPhase (..))
-import InnerLoop.Persistence
-import InnerLoop.StateMachine (TaskEvent (..))
-import InnerLoop.Store
-import InnerLoop.Types
+import HomeAgents.Container.Resume (ClaimPhase (..))
+import HomeAgents.Persistence
+import HomeAgents.StateMachine (TaskEvent (..))
+import HomeAgents.Store
+import HomeAgents.Types
 import System.Directory (doesFileExist, removeDirectory)
 import System.FilePath ((</>))
 import System.IO.Error (ioeGetErrorString)
@@ -25,7 +25,7 @@ import Test.Hspec
 
 spec :: Spec
 spec = describe "metadata persistence" $ do
-  it "migrates a version 1 attempts table to store attempt prompts" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+  it "migrates a version 1 attempts table to store attempt prompts" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let path = directory </> "state.db"
     old <- SQLite.open path
     SQLite.execute_ old "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -113,7 +113,7 @@ spec = describe "metadata persistence" $ do
               Left err -> expectationFailure (show err)
               Right restoredTask -> attemptPrompt (currentAttempt restoredTask) `shouldBe` Just "next change"
 
-  it "rolls back a write when COMMIT cannot acquire the lock" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+  it "rolls back a write when COMMIT cannot acquire the lock" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let path = directory </> "state.db"
     opened <- openPersistence path
     persistence <- case opened of
@@ -402,7 +402,7 @@ spec = describe "metadata persistence" $ do
       attemptState (currentAttempt (rightOrFail (getTask (taskId task) updated))) `shouldBe` Interrupted
 
   it "resumes reconciliation after reopening and replaying the database" $
-    withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    withSystemTempDirectory "home-agents-persistence" $ \directory -> do
       let databasePath = directory </> "state.db"
           done = transitionedTask (taskWithIds "task-a-done" "attempt-a-done") [Dispatch, HostRestart]
           pending = transitionedTask (taskWithIds "task-b-pending" "attempt-b-pending") [Dispatch, AgentReady]
@@ -570,7 +570,7 @@ spec = describe "metadata persistence" $ do
     recovered `shouldBe` Right ()
     doesFileExist intentPath `shouldReturn` False
 
-  it "replaces a pending insert with a recovery intent before the commit" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+  it "replaces a pending insert with a recovery intent before the commit" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let path = directory </> "state.db"
     opened <- openPersistence path
     persistence <- either (fail . show) pure opened
@@ -617,7 +617,7 @@ spec = describe "metadata persistence" $ do
           Left err -> expectationFailure (show err)
           Right task -> attemptState (currentAttempt task) `shouldBe` Starting
 
-  it "replays a terminal transition that could not be committed" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+  it "replays a terminal transition that could not be committed" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let path = directory </> "state.db"
     opened <- openPersistence path
     persistence <- either (fail . show) pure opened
@@ -644,7 +644,7 @@ spec = describe "metadata persistence" $ do
           Right task -> attemptState (currentAttempt task) `shouldBe` Succeeded
     closePersistence persistence
 
-  it "replays a delete that could not be committed" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+  it "replays a delete that could not be committed" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let path = directory </> "state.db"
     opened <- openPersistence path
     persistence <- either (fail . show) pure opened
@@ -682,7 +682,7 @@ spec = describe "metadata persistence" $ do
       Left err -> expectationFailure (show err)
       Right value -> getTask (taskId queuedTask) value `shouldBe` Right newer
 
-  it "does not replay a delete tombstone over a newer task" $ withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+  it "does not replay a delete tombstone over a newer task" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let path = directory </> "state.db"
     opened <- openPersistence path
     persistence <- either (fail . show) pure opened
@@ -717,7 +717,7 @@ spec = describe "metadata persistence" $ do
     logsFor (taskId queuedTask) published `shouldSatisfy` (\entries -> length entries == 1)
 
   it "does not publish a metadata change when the database write fails" $ do
-    withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+    withSystemTempDirectory "home-agents-persistence" $ \directory -> do
       opened <- openPersistence (directory </> "state.db")
       persistence <- case opened of
         Left err -> expectationFailure (show err) >> fail "unreachable"
@@ -744,7 +744,7 @@ withDatabase action = withDatabasePath (\persistence _ -> action persistence)
 
 withDatabasePath :: (Persistence -> FilePath -> IO a) -> IO a
 withDatabasePath action =
-  withSystemTempDirectory "inner-loop-persistence" $ \directory -> do
+  withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let databasePath = directory </> "state.db"
     bracket
       (do

@@ -24,22 +24,22 @@ import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
-import InnerLoop.Config
-import InnerLoop.Container
-import InnerLoop.Container.Helper
-import InnerLoop.Container.Nspawn
-import InnerLoop.Container.Runner (nspawnFenceResume)
-import InnerLoop.Container.Resume
-import qualified InnerLoop.Container.State as State
-import InnerLoop.Container.Unit
-import qualified InnerLoop.Retention as Retention
-import InnerLoop.Reconcile (reconcilePreflight)
-import InnerLoop.Persistence (PendingResumeDisposition (..), closePersistence, loadPersistedStore, openPersistence, persistTask, reconcilePendingResumesWith, reconcileStartup, setJournalSyncFailure, withMetadata)
-import InnerLoop.Runner
-import InnerLoop.StateMachine
-import InnerLoop.Store
-import InnerLoop.Types
-import InnerLoop.Workspace
+import HomeAgents.Config
+import HomeAgents.Container
+import HomeAgents.Container.Helper
+import HomeAgents.Container.Nspawn
+import HomeAgents.Container.Runner (nspawnFenceResume)
+import HomeAgents.Container.Resume
+import qualified HomeAgents.Container.State as State
+import HomeAgents.Container.Unit
+import qualified HomeAgents.Retention as Retention
+import HomeAgents.Reconcile (reconcilePreflight)
+import HomeAgents.Persistence (PendingResumeDisposition (..), closePersistence, loadPersistedStore, openPersistence, persistTask, reconcilePendingResumesWith, reconcileStartup, setJournalSyncFailure, withMetadata)
+import HomeAgents.Runner
+import HomeAgents.StateMachine
+import HomeAgents.Store
+import HomeAgents.Types
+import HomeAgents.Workspace
 import qualified BrokerSpec
 import qualified BrokerStoreSpec
 import qualified GitHubClientSpec
@@ -135,7 +135,7 @@ runTests = hspec $ do
 
   describe "workspace editing" $ do
     it "lists directories and reads UTF-8 text without changing line endings" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         createDirectoryIfMissing True (root </> "src")
         writeFile (root </> "src" </> "Main.hs") "line one\r\nline two"
         listing <- listWorkspace root ""
@@ -150,7 +150,7 @@ runTests = hspec $ do
           Right file -> workspaceFileContent file `shouldBe` "line one\r\nline two"
 
     it "saves with optimistic concurrency and preserves the executable bit" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         let path = root </> "run.sh"
         writeFile path "#!/bin/sh\n"
         setFileMode path 0o755
@@ -167,7 +167,7 @@ runTests = hspec $ do
         (fileMode status .&. 0o111) `shouldSatisfy` (/= 0)
 
     it "rejects a save after an external change" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         let path = root </> "note.txt"
         writeFile path "original"
         writeFile path "external"
@@ -175,7 +175,7 @@ runTests = hspec $ do
         readFile path `shouldReturn` "external"
 
     it "rejects traversal, absolute paths, .git, symlinks, FIFOs, and hardlinks" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         writeFile (root </> "file.txt") "text"
         createDirectoryIfMissing True (root </> ".git")
         writeFile (root </> ".git" </> "config") "secret"
@@ -192,7 +192,7 @@ runTests = hspec $ do
         readWorkspaceFile root "hard" `shouldReturn` Left WorkspaceNotRegular
 
     it "can list through the same root descriptor more than once" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         writeFile (root </> "one.txt") "one"
         writeFile (root </> "two.txt") "two"
         rootFd <- openFd root ReadOnly defaultFileFlags {directory = True}
@@ -203,25 +203,25 @@ runTests = hspec $ do
           `shouldBe` (Right ["one.txt", "two.txt"], Right ["one.txt", "two.txt"])
 
     it "rejects a symlinked workspace root" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         createDirectoryIfMissing True (root </> "real")
         writeFile (root </> "real" </> "note.txt") "text"
         createDirectoryLink (root </> "real") (root </> "link")
         listWorkspace (root </> "link") "" `shouldReturn` Left WorkspaceMissing
 
     it "rejects paths that exceed the component or byte limits" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         readWorkspaceFile root (T.intercalate "/" (replicate (maxWorkspacePathComponents + 1) "x")) `shouldReturn` Left WorkspaceInvalidPath
         readWorkspaceFile root (T.replicate (maxWorkspacePathBytes + 1) "x") `shouldReturn` Left WorkspaceInvalidPath
         readWorkspaceFile root (T.replicate 86 "あ") `shouldReturn` Left WorkspaceInvalidPath
 
     it "rejects a listing over the entry limit" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         mapM_ (\index -> BS.writeFile (root </> show index) BS.empty) [1 .. 501 :: Int]
         listWorkspace root "" `shouldReturn` Left WorkspaceListingTooLarge
 
     it "rejects non-UTF-8 and oversized files" $
-      withSystemTempDirectory "inner-loop-workspace" $ \root -> do
+      withSystemTempDirectory "home-agents-workspace" $ \root -> do
         BS.writeFile (root </> "binary") (BS.pack [0xff, 0xfe])
         readWorkspaceFile root "binary" `shouldReturn` Left WorkspaceNotText
         BS.writeFile (root </> "large") (BS.replicate (maxWorkspaceFileBytes + 1) 97)
@@ -484,7 +484,7 @@ runTests = hspec $ do
             `shouldBe` Left (StoreTaskNotFound (rightOrFail (mkTaskId "missing")))
 
     it "continues log sequence after loading persisted logs" $
-      withSystemTempDirectory "inner-loop" $ \directory -> do
+      withSystemTempDirectory "home-agents" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
             first = LogEntry 1 t0 AgentStream InfoLevel "first"
             second = LogEntry 2 t1 RunnerStream InfoLevel "second"
@@ -506,7 +506,7 @@ runTests = hspec $ do
                     readLogEntries path `shouldReturn` Right [first, second, third]
 
     it "retains only the newest 10,000 entries when loading a long log" $
-      withSystemTempDirectory "inner-loop" $ \directory -> do
+      withSystemTempDirectory "home-agents" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
             generated =
               [ LogEntry number t0 AgentStream InfoLevel (T.pack ("line-" ++ show number))
@@ -538,7 +538,7 @@ runTests = hspec $ do
                       _ -> expectationFailure "loaded log is empty"
 
     it "caps in-memory logs on persisted append" $
-      withSystemTempDirectory "inner-loop" $ \directory -> do
+      withSystemTempDirectory "home-agents" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
         store <- newTaskStore
         writer <- newLogWriter
@@ -566,7 +566,7 @@ runTests = hspec $ do
           Right entries -> length entries `shouldBe` 10001
 
     it "does not leave a partial entry after an interrupted append" $
-      withSystemTempDirectory "inner-loop" $ \directory -> do
+      withSystemTempDirectory "home-agents" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
         store <- newTaskStore
         writer <- newLogWriter
@@ -607,7 +607,7 @@ runTests = hspec $ do
                   (_, Left err) -> expectationFailure (show err)
 
     it "round-trips JSONL log entries" $
-      withSystemTempDirectory "inner-loop" $ \directory -> do
+      withSystemTempDirectory "home-agents" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
             entries =
               [ LogEntry 1 t0 AgentStream InfoLevel "first"
@@ -617,7 +617,7 @@ runTests = hspec $ do
         readLogEntries path `shouldReturn` Right entries
 
     it "ignores a truncated final JSONL record" $
-      withSystemTempDirectory "inner-loop" $ \directory -> do
+      withSystemTempDirectory "home-agents" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
             entries =
               [ LogEntry 1 t0 AgentStream InfoLevel "first"
@@ -628,7 +628,7 @@ runTests = hspec $ do
         readLogEntries path `shouldReturn` Right entries
 
     it "rejects malformed JSONL" $
-      withSystemTempDirectory "inner-loop" $ \directory -> do
+      withSystemTempDirectory "home-agents" $ \directory -> do
         let path = taskLogPath directory sampleTaskId
         appendTestLog path (LogEntry 1 t0 AgentStream InfoLevel "valid")
         appendFile path "{not json}\n"
@@ -1220,7 +1220,7 @@ runTests = hspec $ do
       minimalEnvironment `shouldReturn` [("PATH", "/run/current-system/sw/bin:/usr/bin:/bin")]
 
     it "passes only PATH into systemd-nspawn and no host secrets" $
-      withSystemTempDirectory "inner-loop-nspawn-env" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-env" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
             envFile = directory </> "env"
@@ -1279,7 +1279,7 @@ runTests = hspec $ do
           `finally` restoreEnv
 
     it "starts, waits, stops, and destroys with fixed arguments" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             otherDirectory = workspace </> "task-3"
@@ -1408,7 +1408,7 @@ runTests = hspec $ do
 
   describe "nspawn resume state" $ do
     it "blocks resume when a retention record exists" $
-      withSystemTempDirectory "inner-loop-nspawn-retention" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-retention" $ \directory -> do
         let workspace = directory </> "workspace"
             attempt = rightOrFail (mkAttemptId "resume-1")
             now = UTCTime (fromGregorian 2026 12 13) 0
@@ -1443,7 +1443,7 @@ runTests = hspec $ do
         helperFenceResume actions runnerTaskId attempt `shouldReturn` Left "resume_state_unreadable"
 
     it "keeps retention records outside the launch-record namespace" $
-      withSystemTempDirectory "inner-loop-nspawn-retention-name" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-retention-name" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
             task = rightOrFail (mkTaskId "task-2")
@@ -1470,7 +1470,7 @@ runTests = hspec $ do
         BS.readFile (Retention.retentionPath workspace task) `shouldReturn` BL.toStrict (encode record)
 
     it "does not transition resume state when the retention guard blocks" $
-      withSystemTempDirectory "inner-loop-nspawn-retention-guard" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-retention-guard" $ \directory -> do
         let workspace = directory </> "workspace"
             task = rightOrFail (mkTaskId "task-1")
             guard = pure (Left "resume_state_unreadable")
@@ -1482,7 +1482,7 @@ runTests = hspec $ do
         state `shouldBe` Right emptyResumeState
 
     it "records a stopped generation, admits one claim, and removes state on destroy" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -1524,7 +1524,7 @@ runTests = hspec $ do
         helperClaimResume actions (rightOrFail (mkTaskId "task-3")) attempt 1 `shouldReturn` Left "workspace_missing"
 
     it "refuses a fresh start for a retained task id" $
-      withSystemTempDirectory "inner-loop-nspawn-retained-start" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-retained-start" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
             task = rightOrFail (mkTaskId "task-2")
@@ -1551,7 +1551,7 @@ runTests = hspec $ do
         helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
 
     it "fails closed on an unreadable retention record during a fresh start" $
-      withSystemTempDirectory "inner-loop-nspawn-unreadable-retention" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-unreadable-retention" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
             task = rightOrFail (mkTaskId "task-2")
@@ -1578,7 +1578,7 @@ runTests = hspec $ do
         helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
 
     it "keeps a resume start retryable after a retention rejection" $
-      withSystemTempDirectory "inner-loop-nspawn-retention-start" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-retention-start" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
             attempt = rightOrFail (mkAttemptId "resume-1")
@@ -1610,7 +1610,7 @@ runTests = hspec $ do
         helperStartResume actions task attempt 1 "resume prompt" `shouldReturn` Right "task-2"
 
     it "starts a resumed generation after a claim" $
-      withSystemTempDirectory "inner-loop-nspawn-resume-start" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-resume-start" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -1660,7 +1660,7 @@ runTests = hspec $ do
           _ -> expectationFailure (show invocations)
 
     it "starts a claimed resume from a recovered DestroyFailed slot" $
-      withSystemTempDirectory "inner-loop-nspawn-recovered-resume" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-recovered-resume" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -1677,7 +1677,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True taskDirectory
         writePiSession workspace "task-2"
-        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
         stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
@@ -1698,7 +1698,7 @@ runTests = hspec $ do
         fmap claimPhase (Map.lookup "resume-1" (resumeClaims state)) `shouldBe` Just Started
 
     it "serializes destroy behind a claim transition" $
-      withSystemTempDirectory "inner-loop-nspawn-claim-destroy" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-claim-destroy" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -1741,7 +1741,7 @@ runTests = hspec $ do
         doesFileExist (resumePath workspace "task-2" <> ".lock") `shouldReturn` True
 
     it "reserves the state directory name" $
-      withSystemTempDirectory "inner-loop-nspawn-state-name" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-state-name" $ \directory -> do
         let workspace = directory </> "workspace"
             attempt = rightOrFail (mkAttemptId "resume-1")
         createDirectoryIfMissing True workspace
@@ -1760,7 +1760,7 @@ runTests = hspec $ do
         helperDestroy actions "state" `shouldReturn` Left "not_ready"
 
     it "cleans residual resume state after launch artifacts are gone" $
-      withSystemTempDirectory "inner-loop-nspawn-orphan-cleanup" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-orphan-cleanup" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
         createDirectoryIfMissing True (workspace </> "state")
@@ -1784,7 +1784,7 @@ runTests = hspec $ do
 
   describe "nspawn resume session preflight" $ do
     it "requires exactly one matching retained session" $
-      withSystemTempDirectory "inner-loop-nspawn-session-preflight" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-session-preflight" $ \directory -> do
         let workspace = directory </> "workspace"
             attempt = rightOrFail (mkAttemptId "resume-1")
             config = NspawnConfig
@@ -1825,7 +1825,7 @@ runTests = hspec $ do
         helperClaimResume actions valid attempt 1 `shouldReturn` Right Claimed
 
     it "rejects a symlinked session root before recording a claim" $
-      withSystemTempDirectory "inner-loop-nspawn-session-root-link" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-session-root-link" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             target = directory </> "target"
@@ -1852,7 +1852,7 @@ runTests = hspec $ do
 
   describe "nspawn resume restart admission" $ do
     it "refuses destroy and replays the durable claim phase" $
-      withSystemTempDirectory "inner-loop-nspawn-restart-claim" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-restart-claim" $ \directory -> do
         let workspace = directory </> "workspace"
             attempt = rightOrFail (mkAttemptId "resume-1")
             config = NspawnConfig
@@ -1884,7 +1884,7 @@ runTests = hspec $ do
             `shouldReturn` expected
 
     it "never combines an admitted claim with a destroyed workspace" $
-      withSystemTempDirectory "inner-loop-nspawn-claim-destroy-race" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-claim-destroy-race" $ \directory -> do
         let workspace = directory </> "workspace"
             attempt = rightOrFail (mkAttemptId "resume-1")
             config = NspawnConfig
@@ -1922,7 +1922,7 @@ runTests = hspec $ do
           when claimed (present `shouldBe` True)
 
     it "rejects a claim after destroy wins" $
-      withSystemTempDirectory "inner-loop-nspawn-destroy-first" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-destroy-first" $ \directory -> do
         let workspace = directory </> "workspace"
             task = "task-2"
             taskId = rightOrFail (mkTaskId (T.pack task))
@@ -1950,7 +1950,7 @@ runTests = hspec $ do
           `shouldReturn` ContainerFailed "workspace_missing"
 
     it "does not reuse a generation after destroy" $
-      withSystemTempDirectory "inner-loop-nspawn-generation" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-generation" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -1978,7 +1978,7 @@ runTests = hspec $ do
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "current-2")) 2 `shouldReturn` Right Claimed
 
     it "keeps generation high-water under concurrent starts" $
-      withSystemTempDirectory "inner-loop-nspawn-generation-race" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-generation-race" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
         createDirectoryIfMissing True workspace
@@ -2017,7 +2017,7 @@ runTests = hspec $ do
 
   describe "nspawn resume state failure" $ do
     it "retries stop after a pending-state write failure" $
-      withSystemTempDirectory "inner-loop-nspawn-stop-retry" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-stop-retry" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -2042,7 +2042,7 @@ runTests = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
     it "reports a failed state write after stopping the container" $
-      withSystemTempDirectory "inner-loop-nspawn-state-failure" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-state-failure" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -2070,7 +2070,7 @@ runTests = hspec $ do
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "already_started"
         helperDestroy actions "task-2" `shouldReturn` Left "not_ready"
         createDirectoryIfMissing True (workspace </> "state")
-        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
         restarted <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
@@ -2078,7 +2078,7 @@ runTests = hspec $ do
 
   describe "nspawn resume launch failure" $ do
     it "stops and reaps a launched container when Started cannot be recorded" $
-      withSystemTempDirectory "inner-loop-nspawn-resume-mark" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-resume-mark" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             pidFile = directory </> "pids"
@@ -2152,7 +2152,7 @@ runTests = hspec $ do
 
   describe "nspawn resume unreadable state" $ do
     it "fails closed when resume state is unreadable after restart" $
-      withSystemTempDirectory "inner-loop-nspawn-unreadable" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-unreadable" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             attempt = rightOrFail (mkAttemptId "resume-1")
@@ -2168,7 +2168,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True taskDirectory
         createDirectory (resumePath workspace "task-2")
-        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
         actions <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
@@ -2177,7 +2177,7 @@ runTests = hspec $ do
 
   describe "nspawn resume recovery" $ do
     it "preserves a pending stop and refuses resume after restart" $
-      withSystemTempDirectory "inner-loop-nspawn-pending-recovery" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-pending-recovery" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             attempt = rightOrFail (mkAttemptId "resume-1")
@@ -2192,7 +2192,7 @@ runTests = hspec $ do
               }
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True taskDirectory
-        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
         pendingState <- expectRight (beginStop 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), pendingState))
@@ -2202,7 +2202,7 @@ runTests = hspec $ do
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "stop_pending"
 
     it "cleans a retained stopped workspace after restart when the unit is absent" $
-      withSystemTempDirectory "inner-loop-nspawn-retained-destroy" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-retained-destroy" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             config = NspawnConfig
@@ -2216,7 +2216,7 @@ runTests = hspec $ do
               }
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True taskDirectory
-        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord (State.acceptedPath workspace "task-2-1")
         stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
@@ -2227,7 +2227,7 @@ runTests = hspec $ do
         readResumeState workspace "task-2" `shouldReturn` Right emptyResumeState
 
     it "preserves stopped and claimed workspaces across helper restarts" $
-      withSystemTempDirectory "inner-loop-nspawn-recovery" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-recovery" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             recordPath = State.statePath workspace "task-2"
@@ -2246,7 +2246,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True taskDirectory
         writePiSession workspace "task-2"
-        State.writeLaunchRecord recordPath (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeLaunchRecord recordPath (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord accepted
         stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState workspace "task-2" (const ((), stopped))
@@ -2261,7 +2261,7 @@ runTests = hspec $ do
 
   describe "nspawn start reservation" $ do
     it "starts a task at most once under concurrent starts" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             counter = directory </> "count"
             script = directory </> "systemd-nspawn"
@@ -2290,7 +2290,7 @@ runTests = hspec $ do
 
   describe "nspawn start cancellation" $ do
     it "releases a reservation cancelled before spawn" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
         createDirectoryIfMissing True workspace
@@ -2323,7 +2323,7 @@ runTests = hspec $ do
 
   describe "nspawn production reaping" $ do
     it "reaps the child with the default terminator" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             pidFile = directory </> "pid"
@@ -2364,7 +2364,7 @@ runTests = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
     it "kills a child when the leader exited before stop" $
-      withSystemTempDirectory "inner-loop-nspawn-orphan-group" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-orphan-group" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             childFile = directory </> "child.pid"
@@ -2400,7 +2400,7 @@ runTests = hspec $ do
 
   describe "nspawn post-spawn cancellation" $ do
     it "reaps the child and releases the reservation" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             pidFile = directory </> "pid"
@@ -2530,7 +2530,7 @@ runTests = hspec $ do
       parseId "4294967295" `shouldSatisfy` isLeft
       parseId "4294967296" `shouldSatisfy` isLeft
     it "accepts only absolute non-empty paths" $ do
-      parsePath "/var/lib/inner-loop" `shouldBe` Right "/var/lib/inner-loop"
+      parsePath "/var/lib/home-agents" `shouldBe` Right "/var/lib/home-agents"
       parsePath "relative/path" `shouldSatisfy` isLeft
       parsePath "" `shouldSatisfy` isLeft
       parsePath "/var/lib/../etc" `shouldSatisfy` isLeft
@@ -2546,7 +2546,7 @@ runTests = hspec $ do
 
   describe "nspawn session retention safety" $ do
     it "rejects a pre-existing session directory without modifying it" $
-      withSystemTempDirectory "inner-loop-nspawn-session" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-session" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             sessionTaskDirectory = workspace </> "sessions" </> "task-2"
@@ -2572,7 +2572,7 @@ runTests = hspec $ do
         fileMode status .&. 0o777 `shouldBe` 0o755
 
     it "rejects a symlinked session directory without modifying its target" $
-      withSystemTempDirectory "inner-loop-nspawn-session-link" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-session-link" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             sessionRoot = workspace </> "sessions"
@@ -2600,7 +2600,7 @@ runTests = hspec $ do
 
   describe "nspawn session cleanup safety" $ do
     it "removes a retained session when the workspace is already absent" $
-      withSystemTempDirectory "inner-loop-nspawn-session-cleanup" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-session-cleanup" $ \directory -> do
         let workspace = directory </> "workspace"
             sessionRoot = workspace </> "sessions"
             sessionTaskDirectory = sessionRoot </> "task-2"
@@ -2626,7 +2626,7 @@ runTests = hspec $ do
         doesDirectoryExist sessionTaskDirectory `shouldReturn` False
 
     it "rejects a symlinked session root during cleanup" $
-      withSystemTempDirectory "inner-loop-nspawn-session-link-cleanup" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-session-link-cleanup" $ \directory -> do
         let workspace = directory </> "workspace"
             sessionRoot = workspace </> "sessions"
             target = directory </> "target"
@@ -2654,7 +2654,7 @@ runTests = hspec $ do
         doesFileExist (target </> "task-2" </> "keep") `shouldReturn` True
 
     it "retains recovery cleanup eligibility when session removal fails" $
-      withSystemTempDirectory "inner-loop-nspawn-recovery-cleanup" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-recovery-cleanup" $ \directory -> do
         let workspace = directory </> "workspace"
             sessionRoot = workspace </> "sessions"
             sessionTaskDirectory = sessionRoot </> "task-2"
@@ -2674,7 +2674,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True taskDirectory
         createDirectoryIfMissing True sessionTaskDirectory
         setFileMode sessionRoot 0o777
-        State.writeLaunchRecord recordPath (State.LaunchRecord "task-2" "task-2" 1 State.Creating "inner-loop-task-2-1" Nothing Nothing)
+        State.writeLaunchRecord recordPath (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
         State.writeAcceptedRecord accepted
         actions <- nspawnActions config
         doesFileExist recordPath `shouldReturn` True
@@ -2685,7 +2685,7 @@ runTests = hspec $ do
         doesFileExist recordPath `shouldReturn` False
 
     it "retains launch records when spawn cleanup fails" $
-      withSystemTempDirectory "inner-loop-nspawn-spawn-cleanup" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-spawn-cleanup" $ \directory -> do
         let workspace = directory </> "workspace"
             sessionRoot = workspace </> "sessions"
             sessionTaskDirectory = sessionRoot </> "task-2"
@@ -2715,7 +2715,7 @@ runTests = hspec $ do
         doesFileExist recordPath `shouldReturn` False
 
     it "preserves a legacy launch record whose task id is now reserved" $
-      withSystemTempDirectory "inner-loop-nspawn-session-legacy" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn-session-legacy" $ \directory -> do
         let workspace = directory </> "workspace"
             recordPath = State.statePath workspace "sessions"
             accepted = State.acceptedPath workspace "sessions-1"
@@ -2723,7 +2723,7 @@ runTests = hspec $ do
         createDirectoryIfMissing True (workspace </> "state")
         createDirectoryIfMissing True (takeDirectory sessionFile)
         writeFile sessionFile "{}"
-        State.writeLaunchRecord recordPath (State.LaunchRecord "sessions" "sessions" 1 State.Creating "inner-loop-sessions-1" Nothing Nothing)
+        State.writeLaunchRecord recordPath (State.LaunchRecord "sessions" "sessions" 1 State.Creating "home-agents-sessions-1" Nothing Nothing)
         State.writeAcceptedRecord accepted
         _ <- nspawnActions NspawnConfig
           { nspawnExecutable = directory </> "systemd-nspawn"
@@ -2736,11 +2736,11 @@ runTests = hspec $ do
           }
         doesFileExist sessionFile `shouldReturn` True
         doesFileExist accepted `shouldReturn` True
-        State.readLaunchRecord recordPath `shouldReturn` Right (State.LaunchRecord "sessions" "sessions" 1 State.Creating "inner-loop-sessions-1" Nothing Nothing)
+        State.readLaunchRecord recordPath `shouldReturn` Right (State.LaunchRecord "sessions" "sessions" 1 State.Creating "home-agents-sessions-1" Nothing Nothing)
 
   describe "nspawn workspace creation failure" $ do
     it "returns a fixed failure when the workspace parent is not a directory" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
         writeFile workspace "not a directory"
@@ -2759,7 +2759,7 @@ runTests = hspec $ do
 
   describe "nspawn workspace ownership failure" $ do
     it "rolls back the workspace and allows a retry" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -2787,7 +2787,7 @@ runTests = hspec $ do
 
   describe "nspawn destroy cancellation" $ do
     it "restores the task after a cancelled destroy" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -2884,7 +2884,7 @@ runTests = hspec $ do
 
   describe "nspawn destroy failure injection" $ do
     it "cleans up the fake nspawn process after an injected failure" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -2981,7 +2981,7 @@ runTests = hspec $ do
 
   describe "nspawn destroy failure state" $ do
     it "blocks start until a failed destroy is retried" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -3019,7 +3019,7 @@ runTests = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
     it "keeps the reservation when workspace removal fails" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -3055,7 +3055,7 @@ runTests = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
     it "keeps automatic cleanup retryable when workspace removal fails" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             script = directory </> "systemd-nspawn"
         createDirectoryIfMissing True workspace
@@ -3104,7 +3104,7 @@ runTests = hspec $ do
             , ("InvocationID", toVariant ([0x0a, 0xff] :: [Word8]))
             ]
           serviceValues = Map.fromList
-            [ ("Environment", toVariant (["INNER_LOOP_GENERATION=7"] :: [String]))
+            [ ("Environment", toVariant (["HOME_AGENTS_GENERATION=7"] :: [String]))
             , ("ExecMainStatus", toVariant (7 :: Int32))
             ]
       buildSnapshot unitValues serviceValues
@@ -3112,7 +3112,7 @@ runTests = hspec $ do
 
   describe "systemd unit launch" $ do
     it "parses unit state" $
-      parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=INNER_LOOP_GENERATION=7\n"
+      parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=HOME_AGENTS_GENERATION=7\n"
         `shouldBe` Right (State.UnitSnapshot 7 "abc" True Nothing)
 
     it "rejects incomplete unit state" $
@@ -3120,35 +3120,35 @@ runTests = hspec $ do
 
   describe "launch state" $ do
     it "round trips a launch record" $
-      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+      withSystemTempDirectory "home-agents-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         let path = State.statePath directory "task-1"
-            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
+            record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "home-agents-task-1-7" Nothing Nothing
         State.writeLaunchRecord path record
         State.readLaunchRecord path `shouldReturn` Right record
 
     it "builds a bounded unit name" $ do
-      State.launchUnitName "task-1" 7 `shouldBe` Just "inner-loop-task-1-7"
+      State.launchUnitName "task-1" 7 `shouldBe` Just "home-agents-task-1-7"
       State.launchUnitName "Task-1" 7 `shouldBe` Nothing
       State.launchUnitName "task-1" 0 `shouldBe` Nothing
 
     it "creates a private state directory" $
-      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+      withSystemTempDirectory "home-agents-state" $ \directory -> do
         State.ensureStateDirectory directory
         status <- getFileStatus (directory </> "state")
         fileMode status .&. 0o777 `shouldBe` 0o700
 
     it "lists only state files" $
-      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+      withSystemTempDirectory "home-agents-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
-        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "inner-loop-task-1-1" Nothing Nothing
+        let first = State.LaunchRecord "task-1" "task-1" 1 State.Creating "home-agents-task-1-1" Nothing Nothing
         State.writeLaunchRecord (State.statePath directory "task-1") first
         writeFile (directory </> "state" </> "ignored.txt") "x"
         records <- State.listLaunchRecords directory
         map (either (const Nothing) (Just . T.unpack . State.launchTaskId) . snd) records `shouldBe` [Just "task-1"]
 
     it "reports corrupt state instead of inventing a launch" $
-      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+      withSystemTempDirectory "home-agents-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         let path = State.statePath directory "task-1"
         writeFile path "{not json"
@@ -3158,7 +3158,7 @@ runTests = hspec $ do
         doesFileExist path `shouldReturn` False
 
     it "reconciles creating launches by generation" $ do
-      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Creating "home-agents-task-1-7" Nothing Nothing
           matching = State.UnitSnapshot 7 "abc" True Nothing
           mismatched = State.UnitSnapshot 8 "abc" True Nothing
       State.reconcileLaunch record (Just matching) `shouldBe` State.RecoverLaunch
@@ -3166,16 +3166,16 @@ runTests = hspec $ do
       State.reconcileLaunch record Nothing `shouldBe` State.PreserveLaunch
 
     it "requires invocation match for running launches" $ do
-      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "inner-loop-task-1-7" (Just "abc") Nothing
+      let record = State.LaunchRecord "task-1" "task-1" 7 State.Running "home-agents-task-1-7" (Just "abc") Nothing
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" True Nothing)) `shouldBe` State.RecoverLaunch
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "other" True Nothing)) `shouldBe` State.PreserveLaunch
       State.reconcileLaunch record (Just (State.UnitSnapshot 7 "abc" False Nothing)) `shouldBe` State.RemoveFinishedLaunch
 
     it "replaces a record atomically" $
-      withSystemTempDirectory "inner-loop-state" $ \directory -> do
+      withSystemTempDirectory "home-agents-state" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         let path = State.statePath directory "task-1"
-            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "inner-loop-task-1-7" Nothing Nothing
+            first = State.LaunchRecord "task-1" "task-1" 7 State.Creating "home-agents-task-1-7" Nothing Nothing
             second = first { State.launchPhase = State.Running, State.launchInvocation = Just "abc" }
         State.writeLaunchRecord path first
         State.writeLaunchRecord path second
@@ -3183,7 +3183,7 @@ runTests = hspec $ do
 
   describe "nspawn spawn cleanup synchronization" $ do
     it "keeps the reservation until failed-spawn cleanup finishes" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -3226,7 +3226,7 @@ runTests = hspec $ do
 
   describe "nspawn start-unit failure" $ do
     it "preserves the reservation and workspace when acceptance is unknown" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             script = directory </> "systemd-nspawn"
@@ -3254,7 +3254,7 @@ runTests = hspec $ do
 
   describe "nspawn workspace preparation" $ do
     it "rejects an existing workspace without deleting it" $
-      withSystemTempDirectory "inner-loop-nspawn" $ \directory -> do
+      withSystemTempDirectory "home-agents-nspawn" $ \directory -> do
         let workspace = directory </> "workspace"
             taskDirectory = workspace </> "task-2"
             sentinel = taskDirectory </> "sentinel"
@@ -3280,7 +3280,7 @@ runTests = hspec $ do
 
   describe "cancellation during a probe" $ do
     it "releases the connection and propagates ThreadKilled" $
-      withSystemTempDirectory "inner-loop-probe" $ \_ -> do
+      withSystemTempDirectory "home-agents-probe" $ \_ -> do
         probeReady <- newEmptyMVar :: IO (MVar ())
         gate <- newEmptyMVar :: IO (MVar ())
         released <- newIORef False
@@ -3311,7 +3311,7 @@ runTests = hspec $ do
   describe "launch recovery trace replay" $ do
     it "covers every accepted/presence pair exactly once" $ do
       trace <- lines <$> readFile "../specs/LaunchRecovery.trace"
-      let record = State.LaunchRecord "task-5" "task-5" 7 State.Creating "inner-loop-task-5-7" Nothing Nothing
+      let record = State.LaunchRecord "task-5" "task-5" 7 State.Creating "home-agents-task-5-7" Nothing Nothing
           parsePresence value = case value of
             "Absent" -> Just UnitAbsent
             "Present" -> Just UnitPresent
@@ -3351,7 +3351,7 @@ runTests = hspec $ do
       presenceFromProbes [ProbeMissing, ProbeMissing] `shouldBe` UnitAbsent
 
   describe "nspawn recovery decision" $ do
-    let record = State.LaunchRecord "task-5" "task-5" 77 State.Creating "inner-loop-task-5-77" Nothing Nothing
+    let record = State.LaunchRecord "task-5" "task-5" 77 State.Creating "home-agents-task-5-77" Nothing Nothing
     it "removes an accepted Creating workspace when the unit is absent" $
       recoveryDecision record (Left "gone") True UnitAbsent `shouldBe` State.RemoveFinishedLaunch
     it "preserves a confirmed Creating workspace when the unit is present" $
@@ -3363,7 +3363,7 @@ runTests = hspec $ do
 
   describe "container helper server" $ do
     it "serves requests over a peer-checked Unix socket" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         let actions =
@@ -3408,7 +3408,7 @@ runTests = hspec $ do
           `finally` killThread serverThread
 
     it "rejects a peer with an unapproved UID" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         calls <- newIORef (0 :: Int)
@@ -3455,7 +3455,7 @@ runTests = hspec $ do
 
   describe "startup resume reconciliation" $ do
     it "fails a pending resume through the helper fence socket" $
-      withSystemTempDirectory "inner-loop-startup-fence" $ \directory -> do
+      withSystemTempDirectory "home-agents-startup-fence" $ \directory -> do
         let socketPath = directory </> "h"
             databasePath = directory </> "state.db"
         uid <- fromIntegral <$> getEffectiveUserID
@@ -3510,7 +3510,7 @@ runTests = hspec $ do
         killThread serverThread
 
     it "times out a fence when the helper accepts but does not respond" $
-      withSystemTempDirectory "inner-loop-startup-timeout" $ \directory -> do
+      withSystemTempDirectory "home-agents-startup-timeout" $ \directory -> do
         let socketPath = directory </> "h"
         listener <- socket AF_UNIX Stream defaultProtocol
         bind listener (SockAddrUnix socketPath)
@@ -3525,7 +3525,7 @@ runTests = hspec $ do
         close listener
 
     it "retains a pending resume when the helper socket is unreachable" $
-      withSystemTempDirectory "inner-loop-startup-resume" $ \directory -> do
+      withSystemTempDirectory "home-agents-startup-resume" $ \directory -> do
         let databasePath = directory </> "state.db"
         opened <- openPersistence databasePath
         persistence <- either (\err -> expectationFailure (show err) >> fail "unreachable") pure opened
@@ -3556,7 +3556,7 @@ runTests = hspec $ do
 
   describe "container helper socket protection" $ do
     it "refuses to replace a live helper socket" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         let actions =
@@ -3613,7 +3613,7 @@ runTests = hspec $ do
           `finally` killThread serverThread
 
     it "refuses an unprotected socket directory" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         uid <- fromIntegral <$> getEffectiveUserID
         let config =
               HelperConfig
@@ -3644,7 +3644,7 @@ runTests = hspec $ do
               , helperFenceResume = \_ _ -> pure (Right Nothing)
             }
     it "returns invalid_request for malformed JSON" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         let config =
@@ -3671,7 +3671,7 @@ runTests = hspec $ do
           )
           `finally` killThread serverThread
     it "closes a connection whose line exceeds the limit" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         let config =
@@ -3698,7 +3698,7 @@ runTests = hspec $ do
           )
           `finally` killThread serverThread
     it "times out a connection that sends no request" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         let config =
@@ -3724,7 +3724,7 @@ runTests = hspec $ do
           )
           `finally` killThread serverThread
     it "limits concurrent connections" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         let config =
@@ -3764,7 +3764,7 @@ runTests = hspec $ do
           )
           `finally` killThread serverThread
     it "times out a blocked wait and frees the slot" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         let waiting = actions { helperWait = \_ -> threadDelay 10000000 >> pure (Right (0, Nothing)) }
@@ -3802,7 +3802,7 @@ runTests = hspec $ do
           `finally` killThread serverThread
 
     it "closes active clients when the helper stops" $
-      withSystemTempDirectory "inner-loop-helper" $ \directory -> do
+      withSystemTempDirectory "ha-helper" $ \directory -> do
         path <- pure (directory </> "helper.sock")
         uid <- fromIntegral <$> getEffectiveUserID
         started <- newEmptyMVar
@@ -3872,7 +3872,7 @@ runTests = hspec $ do
 
   describe "runner" $ do
     it "retries terminal publication until metadata is writable" $
-      withSystemTempDirectory "inner-loop-runner-terminal-retry" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-terminal-retry" $ \directory -> do
         let databasePath = directory </> "state.db"
             readyPath = directory </> "ready"
             releasePath = directory </> "release"
@@ -3909,7 +3909,7 @@ runTests = hspec $ do
         closePersistence finalPersistence
 
     it "reconciles a running task to cancelled when no live runner exists after restart" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 0"
         store <- newTaskStore
         atomically $ do
@@ -3926,7 +3926,7 @@ runTests = hspec $ do
         attemptState attempt `shouldBe` Cancelled
 
     it "cancels a queued task loaded from a restarted database" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 0"
         let databasePath = directory </> "state.db"
         opened <- openPersistence databasePath
@@ -3957,7 +3957,7 @@ runTests = hspec $ do
         `shouldThrow` (\err -> isUserError err && ioeGetErrorString err == "localStop cannot stop a container target")
 
     it "does not wait the grace period when the process group is already gone" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines ["sleep 0.05", "exit 0"]
         store <- newTaskStore
         let config = (testRunnerConfig directory fake 5) { runnerTermGraceSeconds = 2 }
@@ -3968,7 +3968,7 @@ runTests = hspec $ do
         result `shouldBe` Just Succeeded
 
     it "rejects a missing working directory without starting" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 0"
         store <- newTaskStore
         called <- newIORef False
@@ -3986,7 +3986,7 @@ runTests = hspec $ do
         attemptState attempt `shouldBe` Queued
 
     it "rejects unsupported cpu and memory resources before spawning" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 0"
         store <- newTaskStore
         called <- newIORef False
@@ -4002,7 +4002,7 @@ runTests = hspec $ do
         attemptState attempt `shouldBe` Queued
 
     it "rejects a working directory that escapes through a symlink" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         let workspace = directory </> "workspace"
             outside = directory </> "outside"
             link = workspace </> "link"
@@ -4023,7 +4023,7 @@ runTests = hspec $ do
         readIORef called `shouldReturn` False
 
     it "passes the canonical working directory to spawn" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         let root = directory </> "workspace"
             real = root </> "real"
             link = root </> "link"
@@ -4042,7 +4042,7 @@ runTests = hspec $ do
         readIORef seen `shouldReturn` Just canonical
 
     it "logs a spawn failure reason" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         store <- newTaskStore
         let spawn :: RunnerSpawn
             spawn _ _ _ = pure (Left "spawn exploded")
@@ -4059,7 +4059,7 @@ runTests = hspec $ do
             logs `shouldSatisfy` any (T.isInfixOf "spawn exploded" . logMessage)
 
     it "fails the task when the Pi executable cannot start" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         store <- newTaskStore
         let missingPi = directory </> "missing-pi"
         runner <- newRunner (testRunnerConfig directory missingPi 5) store
@@ -4074,15 +4074,15 @@ runTests = hspec $ do
             logs `shouldSatisfy` any (\entry -> "runner spawn failed:" `T.isInfixOf` logMessage entry && T.pack missingPi `T.isInfixOf` logMessage entry)
 
     it "does not pass host secrets to the fake Pi" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
-        let secret = "inner-loop-secret-value"
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
+        let secret = "home-agents-secret-value"
         fake <- writeFakePi directory $ unlines
-          [ "if [ -n \"$INNER_LOOP_TEST_SECRET\" ]; then echo LEAK; else echo SAFE; fi"
+          [ "if [ -n \"$HOME_AGENTS_TEST_SECRET\" ]; then echo LEAK; else echo SAFE; fi"
           , "exit 0"
           ]
         store <- newTaskStore
         runner <- newRunner (testRunnerConfig directory fake 5) store
-        setEnv "INNER_LOOP_TEST_SECRET" secret
+        setEnv "HOME_AGENTS_TEST_SECRET" secret
         (do
            launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
              `shouldReturn` Right ()
@@ -4096,10 +4096,10 @@ runTests = hspec $ do
                entries `shouldSatisfy` any (T.isInfixOf "SAFE" . logMessage)
                entries `shouldSatisfy` all (not . T.isInfixOf "LEAK" . logMessage)
           )
-          `finally` unsetEnv "INNER_LOOP_TEST_SECRET"
+          `finally` unsetEnv "HOME_AGENTS_TEST_SECRET"
 
     it "passes the GitHub credential reference to the fake Pi" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         previous <- lookupEnv "AGENT_GH_OP_REF"
         fake <- writeFakePi directory $ unlines
           [ "printf '%s\\n' \"$AGENT_GH_OP_REF\""
@@ -4121,7 +4121,7 @@ runTests = hspec $ do
           `finally` restoreAgentRef previous
 
     it "does not pass a raw GitHub credential value to the fake Pi" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
           [ "if [ \"${AGENT_GH_OP_REF+x}\" = x ]; then exit 1; fi"
           , "exit 0"
@@ -4156,7 +4156,7 @@ runTests = hspec $ do
                    ]
 
     it "reuses the task Pi session across a resumed attempt" $
-      withSystemTempDirectory "inner-loop-runner-session" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-session" $ \directory -> do
         let sessionRoot = directory </> "sessions"
             argsPath = directory </> "args"
         fake <- writeFakePi directory $ unlines
@@ -4209,7 +4209,7 @@ runTests = hspec $ do
         fileMode status .&. 0o777 `shouldBe` 0o700
 
     it "adopts an already started container target" $
-      withSystemTempDirectory "inner-loop-runner-adopt" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-adopt" $ \directory -> do
         store <- newTaskStore
         let config = (testRunnerConfig directory "unused" 5) { runnerStop = \_ _ -> pure () }
             target = RunnerTarget "task-1" (pure ExitSuccess) (ContainerProcess "container-1")
@@ -4218,7 +4218,7 @@ runTests = hspec $ do
         waitForTerminal store sampleTaskId `shouldReturn` Succeeded
 
     it "rejects adoption with unsupported resources and releases no slot" $
-      withSystemTempDirectory "inner-loop-runner-adopt-resources" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-adopt-resources" $ \directory -> do
         fake <- writeFakePi directory "exit 0"
         store <- newTaskStore
         stops <- newIORef (0 :: Int)
@@ -4237,7 +4237,7 @@ runTests = hspec $ do
         waitForTerminal store sampleTaskId `shouldReturn` Succeeded
 
     it "does not release an unheld slot when adoption is rejected" $
-      withSystemTempDirectory "inner-loop-runner-adopt-slot" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-adopt-slot" $ \directory -> do
         store <- newTaskStore
         stops <- newIORef (0 :: Int)
         slotWaits <- newIORef (0 :: Int)
@@ -4293,7 +4293,7 @@ runTests = hspec $ do
           `finally` cleanup
 
     it "reports adoption stopped after a pre-worker exception" $
-      withSystemTempDirectory "inner-loop-runner-adopt-exception" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-adopt-exception" $ \directory -> do
         let logFile = directory </> "logs" </> "tasks" </> "task-1" </> "events.jsonl"
             next = rightOrFail (mkAttemptId "attempt-next")
             base = rightOrFail (insertTask sampleTask emptyStore)
@@ -4318,7 +4318,7 @@ runTests = hspec $ do
         readIORef stops `shouldReturn` 1
 
     it "stops an adopted target when the runner rejects it" $
-      withSystemTempDirectory "inner-loop-runner-adopt-failure" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-adopt-failure" $ \directory -> do
         store <- newTVarIO (rightOrFail updateToSucceeded)
         stops <- newIORef (0 :: Int)
         let config = (testRunnerConfig directory "unused" 5) { runnerStop = \_ _ -> modifyIORef' stops (+ 1) }
@@ -4328,7 +4328,7 @@ runTests = hspec $ do
         readIORef stops `shouldReturn` 1
 
     it "stops an adopted target that leaves the queue before dispatch" $
-      withSystemTempDirectory "inner-loop-runner-adopt-queue" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-adopt-queue" $ \directory -> do
         fake <- writeFakePi directory (unlines ["touch ready", "while :; do sleep 1; done"])
         store <- newTaskStore
         insertTaskIO store runnerTask
@@ -4355,7 +4355,7 @@ runTests = hspec $ do
         readIORef stops `shouldReturn` 1
 
     it "does not release an unacquired slot when a waiter is cancelled" $
-      withSystemTempDirectory "inner-loop-runner-slot" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-slot" $ \directory -> do
         store <- newTaskStore
         calls <- newIORef (0 :: Int)
         entered <- newEmptyMVar
@@ -4389,7 +4389,7 @@ runTests = hspec $ do
         releaseRunnerSlot runner
 
     it "preserves a pending resume attempt across shutdown" $
-      withSystemTempDirectory "inner-loop-runner-shutdown-resume" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-shutdown-resume" $ \directory -> do
         let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
         store <- newTVarIO storeValue
         let config =
@@ -4408,7 +4408,7 @@ runTests = hspec $ do
             attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
 
     it "cancels a local pending resume when helper hooks are partial" $
-      withSystemTempDirectory "inner-loop-runner-shutdown-partial" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-shutdown-partial" $ \directory -> do
         let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
             config = (testRunnerConfig directory "unused" 5) { runnerResumeStart = Just (\_ _ _ _ -> pure (Left "not_used")) }
         store <- newTVarIO storeValue
@@ -4420,7 +4420,7 @@ runTests = hspec $ do
           Right task -> attemptState (currentAttempt task) `shouldBe` Cancelled
 
     it "rejects cancellation of an unresolved helper resume" $
-      withSystemTempDirectory "inner-loop-runner-cancel-helper-resume" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-cancel-helper-resume" $ \directory -> do
         let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
             config =
               (testRunnerConfig directory "unused" 5)
@@ -4439,7 +4439,7 @@ runTests = hspec $ do
             attemptStep (currentAttempt task) `shouldBe` Just resumeLaunchStep
 
     it "still cancels a local queued resume" $
-      withSystemTempDirectory "inner-loop-runner-cancel-local-resume" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner-cancel-local-resume" $ \directory -> do
         let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
         store <- newTVarIO storeValue
         runner <- newRunner (testRunnerConfig directory "unused" 5) store
@@ -4450,7 +4450,7 @@ runTests = hspec $ do
           Right task -> attemptState (currentAttempt task) `shouldBe` Cancelled
 
     it "runs a fake Pi process to success" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
           [ "printf '%s\\n' '{\"type\":\"message\"}'"
           , "exit 0"
@@ -4473,7 +4473,7 @@ runTests = hspec $ do
           Right entries -> entries `shouldSatisfy` (not . null)
 
     it "continues the persisted log sequence across a new runner" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         let logPath = taskLogPath (directory </> "logs") sampleTaskId
             first = LogEntry 1 t0 AgentStream InfoLevel "first"
             second = LogEntry 2 t1 RunnerStream InfoLevel "second"
@@ -4494,7 +4494,7 @@ runTests = hspec $ do
           Right entries -> map logSeq entries `shouldBe` [1, 2, 3]
 
     it "accepts invalid UTF-8 in output" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
           [ "printf '\\377\\n'"
           , "exit 0"
@@ -4512,7 +4512,7 @@ runTests = hspec $ do
             logs `shouldSatisfy` any (T.any (== '\xFFFD') . logMessage)
 
     it "skips blank lines and keeps UTF-8 at the line limit" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
           [ "yes a | tr -d '\\n' | head -c 300000"
           , "echo"
@@ -4538,7 +4538,7 @@ runTests = hspec $ do
             (any T.null messages) `shouldBe` False
 
     it "completes after a delay" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
           [ "sleep 0.3"
           , "printf '%s\\n' '{\"type\":\"message\"}'"
@@ -4552,7 +4552,7 @@ runTests = hspec $ do
         state `shouldBe` Succeeded
 
     it "records an abnormal exit" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory "exit 7"
         store <- newTaskStore
         runner <- newRunner (testRunnerConfig directory fake 5) store
@@ -4565,7 +4565,7 @@ runTests = hspec $ do
         attemptExitCode attempt `shouldBe` Just 7
 
     it "cancels a running fake Pi and force-kills a child that ignores SIGTERM" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         let ready = directory </> "ready"
             pidFile = directory </> "child.pid"
         fake <- writeFakePi directory $ unlines
@@ -4593,7 +4593,7 @@ runTests = hspec $ do
           Nothing -> pure ()
 
     it "times out and kills the process group" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         let marker = directory </> "timed-out"
         fake <- writeFakePi directory $ unlines
           [ "sleep 5"
@@ -4610,7 +4610,7 @@ runTests = hspec $ do
         doesFileExist marker `shouldReturn` False
 
     it "stops an inherited-stdout child and reuses the slot" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         let ready = directory </> "ready"
             pidFile = directory </> "child.pid"
         fake <- writeFakePi directory $ unlines
@@ -4643,7 +4643,7 @@ runTests = hspec $ do
         secondState `shouldBe` Succeeded
 
     it "keeps a completed stdout reader across a stderr timeout" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
           [ "(exec 1>/dev/null; touch ready; sleep 30) &"
           , "printf '%s\\n' '{\"type\":\"message\"}'"
@@ -4674,7 +4674,7 @@ runTests = hspec $ do
         `finally` hClose writeHandle
 
     it "drains heavy output" $
-      withSystemTempDirectory "inner-loop-runner" $ \directory -> do
+      withSystemTempDirectory "home-agents-runner" $ \directory -> do
         fake <- writeFakePi directory $ unlines
           [ "i=0"
           , "while [ $i -lt 300 ]; do"
@@ -4753,7 +4753,7 @@ runTests = hspec $ do
       claimResume "attempt-a" 1 stopped `shouldSatisfy` isRight
 
     it "rejects a different generation while a stop is pending" $
-      withSystemTempDirectory "inner-loop-resume-pending-generation" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-pending-generation" $ \directory -> do
         pendingState <- expectRight (beginStop 1 emptyResumeState)
         seeded <- transitionResumeState directory "task-1" (const ((), pendingState))
         seeded `shouldBe` Right ()
@@ -4765,7 +4765,7 @@ runTests = hspec $ do
         stopVerifiedAt t0 1 reloaded `shouldSatisfy` isRight
 
     it "reads legacy resume state without a pending stop" $
-      withSystemTempDirectory "inner-loop-resume-legacy" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-legacy" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         BL.writeFile (resumePath directory "task-1") (BL8.pack "{\"resumeCurrentGeneration\":1,\"resumeStoppedGeneration\":1,\"resumeClaims\":{},\"resumeFences\":[]}")
         state <- readResumeState directory "task-1"
@@ -4799,7 +4799,7 @@ runTests = hspec $ do
       stopVerifiedAt t0 1 claimed `shouldBe` Left ResumeClaimActive
 
     it "persists a fence across a reload" $
-      withSystemTempDirectory "inner-loop-resume-state" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-state" $ \directory -> do
         stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         let (_, fenced) = fenceResume "attempt-a" stopped
         seeded <- transitionResumeState directory "task-1" (const ((), fenced))
@@ -4809,13 +4809,13 @@ runTests = hspec $ do
         claimResume "attempt-a" 1 reloaded `shouldBe` Left ResumeFenced
 
     it "does not write when an IO preflight rejects" $
-      withSystemTempDirectory "inner-loop-resume-preflight" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-preflight" $ \directory -> do
         result <- transitionResumeStateIO directory "task-1" (\_ -> pure (Left "preflight")) :: IO (Either String ())
         result `shouldBe` Left "preflight"
         readResumeState directory "task-1" `shouldReturn` Right emptyResumeState
 
     it "removes persisted resume state" $
-      withSystemTempDirectory "inner-loop-resume-remove" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-remove" $ \directory -> do
         stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState directory "task-1" (const ((), stopped))
         seeded `shouldBe` Right ()
@@ -4823,14 +4823,14 @@ runTests = hspec $ do
         readResumeState directory "task-1" `shouldReturn` Right emptyResumeState
 
     it "does not treat an unreadable state path as a fresh task" $
-      withSystemTempDirectory "inner-loop-resume-state-dir" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-state-dir" $ \directory -> do
         createDirectoryIfMissing True (directory </> "state")
         createDirectory (resumePath directory "task-1")
         result <- readResumeState directory "task-1"
         result `shouldSatisfy` isLeft
 
     it "rejects a persisted state whose stopped generation disagrees with current" $
-      withSystemTempDirectory "inner-loop-resume-invalid-state" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-invalid-state" $ \directory -> do
         let invalid = emptyResumeState {resumeCurrentGeneration = Just 8, resumeStoppedGeneration = Just 3}
         createDirectoryIfMissing True (directory </> "state")
         BL.writeFile (resumePath directory "task-1") (encode invalid)
@@ -4838,7 +4838,7 @@ runTests = hspec $ do
         result `shouldSatisfy` isLeft
 
     it "rejects a persisted claimed generation that is already stopped" $
-      withSystemTempDirectory "inner-loop-resume-claimed-stopped" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-claimed-stopped" $ \directory -> do
         let claim = ResumeClaim "attempt-a" Claimed 1 2
             invalid =
               emptyResumeState
@@ -4852,7 +4852,7 @@ runTests = hspec $ do
         result `shouldSatisfy` isLeft
 
     it "rejects a current generation with no successor claim" $
-      withSystemTempDirectory "inner-loop-resume-orphan-current" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-orphan-current" $ \directory -> do
         let invalid = emptyResumeState {resumeCurrentGeneration = Just 2}
         createDirectoryIfMissing True (directory </> "state")
         BL.writeFile (resumePath directory "task-1") (encode invalid)
@@ -4860,7 +4860,7 @@ runTests = hspec $ do
         result `shouldSatisfy` isLeft
 
     it "rejects two persisted claims for the same stopped generation" $
-      withSystemTempDirectory "inner-loop-resume-duplicate-successor" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-duplicate-successor" $ \directory -> do
         let claim attempt = ResumeClaim attempt Started 1 2
             invalid =
               emptyResumeState
@@ -4873,7 +4873,7 @@ runTests = hspec $ do
         result `shouldSatisfy` isLeft
 
     it "serializes a claim and a fence against one task file" $
-      withSystemTempDirectory "inner-loop-resume-race" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-race" $ \directory -> do
         stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState directory "task-1" (const ((), stopped))
         seeded `shouldBe` Right ()
@@ -4898,7 +4898,7 @@ runTests = hspec $ do
           _ -> expectationFailure ("unexpected race outcome: " <> show (fenced, claimed))
 
     it "observes cross-process lock contention and state visibility" $
-      withSystemTempDirectory "inner-loop-resume-process-race" $ \directory -> do
+      withSystemTempDirectory "home-agents-resume-process-race" $ \directory -> do
         stopped <- expectRight (stopVerifiedAt t0 1 emptyResumeState)
         seeded <- transitionResumeState directory "task-1" (const ((), stopped))
         seeded `shouldBe` Right ()
@@ -5082,7 +5082,7 @@ restoreAgentRef = maybe (unsetEnv "AGENT_GH_OP_REF") (\value -> Posix.setEnv "AG
 
 testScale :: IO Int
 testScale = do
-  value <- lookupEnv "INNER_LOOP_TEST_TIMEOUT_SCALE"
+  value <- lookupEnv "HOME_AGENTS_TEST_TIMEOUT_SCALE"
   pure (maybe 1 (max 1 . fromMaybe 1 . readMaybe) value)
 
 waitForState :: TVar Store -> TaskId -> (TaskState -> Bool) -> IO TaskState

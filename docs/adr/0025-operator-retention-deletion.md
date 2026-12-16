@@ -15,7 +15,7 @@ finish time.
 
 ## Proposal
 
-Add a single-task deletion mode to `inner-loop-cleanup`. The existing dry-run
+Add a single-task deletion mode to `home-agents-cleanup`. The existing dry-run
 command stays read-only and still rejects a bare `--apply`.
 
 The delete mode requires an absolute workspace root, a task ID, and the

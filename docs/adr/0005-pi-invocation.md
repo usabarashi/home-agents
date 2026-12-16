@@ -69,7 +69,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 ## References
 
 - `docs/adr/0004-github-token-and-resource-defaults.md`
-- `backend/src/InnerLoop/Runner.hs`
+- `backend/src/HomeAgents/Runner.hs`
 - Pi CLI and RPC documentation
 
 ## Acceptance scope (ADR-0027)

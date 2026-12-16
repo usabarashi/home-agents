@@ -137,7 +137,7 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
     if (cancelMatch !== null) {
       proxyTaskAction(request, response, apiBase, cancelMatch[1], "cancel");
     } else {
-      proxyTaskAction(request, response, apiBase, resumeMatch[1], "resume", { "x-inner-loop-client": "web-dev" });
+      proxyTaskAction(request, response, apiBase, resumeMatch[1], "resume", { "x-home-agents-client": "web-dev" });
     }
     return;
   }
@@ -311,7 +311,7 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
           "content-type": "application/json",
           host: apiBase.host,
           "content-length": String(body.length),
-          "x-inner-loop-client": "web-dev",
+          "x-home-agents-client": "web-dev",
         },
       },
       (upstreamResponse) => {
@@ -488,19 +488,19 @@ function sendJson(response, statusCode, body) {
 }
 
 export function readConfig(env) {
-  const configuredHost = env.INNER_LOOP_WEB_HOST ?? "127.0.0.1";
+  const configuredHost = env.HOME_AGENTS_WEB_HOST ?? "127.0.0.1";
   const host = configuredHost === "localhost" ? "127.0.0.1" : configuredHost;
-  const port = Number(env.INNER_LOOP_WEB_PORT ?? "8081");
-  const apiBase = new URL(env.INNER_LOOP_API_URL ?? "http://127.0.0.1:8080");
+  const port = Number(env.HOME_AGENTS_WEB_PORT ?? "8081");
+  const apiBase = new URL(env.HOME_AGENTS_API_URL ?? "http://127.0.0.1:8080");
 
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error("INNER_LOOP_WEB_PORT must be a TCP port number");
+    throw new Error("HOME_AGENTS_WEB_PORT must be a TCP port number");
   }
   if (apiBase.protocol !== "http:") {
-    throw new Error("INNER_LOOP_API_URL must use http:");
+    throw new Error("HOME_AGENTS_API_URL must use http:");
   }
   if (!["127.0.0.1", "::1"].includes(host)) {
-    throw new Error("INNER_LOOP_WEB_HOST must be a loopback address; the inspector has no authentication");
+    throw new Error("HOME_AGENTS_WEB_HOST must be a loopback address; the inspector has no authentication");
   }
 
   return { host, port, apiBase };
@@ -519,6 +519,6 @@ if (isMain) {
 
   const server = createInspectorServer({ apiBase: config.apiBase });
   server.listen(config.port, config.host, () => {
-    console.log(`inner-loop inspector: http://${config.host}:${config.port}/ (API ${config.apiBase.href})`);
+    console.log(`home-agents inspector: http://${config.host}:${config.port}/ (API ${config.apiBase.href})`);
   });
 }

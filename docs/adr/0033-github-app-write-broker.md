@@ -14,7 +14,7 @@
 > Proposed.
 >
 > Implementation status (current): the legacy local GitHub App broker mode in
-> inner-loop has been removed; implemented broker modes are `public-read-only`
+> home-agents has been removed; implemented broker modes are `public-read-only`
 > and `gateway-publication` (the external gateway holds GitHub App
 > credentials). The configured `gateway-publication` broker implements
 > operator-approved publication, read-only PR Tasks/CI evidence,
@@ -133,7 +133,7 @@ state. Rename, transfer, same-name recreation, identity mismatch, or an
 unapproved installation fails closed.
 
 The server fetches the repository's default branch at task creation and fixes
-it for the task. The task branch is `inner-loop/<task-id>`. A default-branch
+it for the task. The task branch is `home-agents/<task-id>`. A default-branch
 change is detected and becomes a conflict requiring reapproval. There is no
 client-selected base branch.
 
@@ -253,10 +253,10 @@ Prompts and diffs are not summarized into commit or PR text, to avoid secret
 leakage, unintended mentions, automatic issue closing, and Markdown injection.
 
 ```text
-Commit: inner-loop: publish task <task-id> revision <n>
-PR title: inner-loop: task <task-id>
+Commit: home-agents: publish task <task-id> revision <n>
+PR title: home-agents: task <task-id>
 PR body:
-Changes submitted through inner-loop.
+Changes submitted through home-agents.
 Task: <task-id>
 Review the changes before merging.
 ```
@@ -275,7 +275,7 @@ Accepted decision.
 
 ### 4. Branch, ref, PR, and race handling
 
-One task has one branch and one PR. The branch is `inner-loop/<task-id>`; the
+One task has one branch and one PR. The branch is `home-agents/<task-id>`; the
 base is the task's fixed default branch. A branch colliding with the base or
 default branch is rejected. The first push requires the branch to be absent;
 updates require the expected old remote SHA to equal the last broker-recorded
@@ -354,7 +354,7 @@ gateway policy and negative tests below still require acceptance.
   results, and logs are observations for the Task, not authorization.
 - **Gateway as final authorization point.** Whether a repository, ref, PR, or
   operation is permitted is decided by configurable gateway policy, not by
-  inner-loop path checks or branch naming hardcodes. Inner-loop keeps snapshot
+  home-agents path checks or branch naming hardcodes. Home-agents keeps snapshot
   identity, path normalization, content identity, approval lifecycle, and
   reconciliation invariants; permission checks there are removed only after
   the gateway enforces the equivalent rule on every write path. Workflow-path
@@ -452,7 +452,7 @@ GitHub-side controls for every target repository:
 - base/default branch rules deny the App all update and merge paths, including
   when normal merge conditions would otherwise be satisfied;
 - force-push and branch-deletion prohibitions have no App bypass;
-- `inner-loop/**` restrict-updates may have a scoped exception only for the App
+- `home-agents/**` restrict-updates may have a scoped exception only for the App
   to update task branches, and only if the supported GitHub plan/feature allows
   it without weakening base protection, force-push, or deletion rules;
 - the namespace exception and the force-push/deletion prohibitions are separate
@@ -578,7 +578,7 @@ acceptance.
 ## Open questions
 
 - Which GitHub plans and organizations support the required scoped
-  `inner-loop/**` ruleset, non-bypassable force-push/deletion rules, effective
+  `home-agents/**` ruleset, non-bypassable force-push/deletion rules, effective
   bypass visibility, and merge denial by the App? Write/merge policy remains
   denied or default-off for any repository whose real-environment acceptance
   test cannot confirm them.

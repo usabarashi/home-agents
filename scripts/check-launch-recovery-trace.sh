@@ -16,9 +16,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-tmp="$(mktemp "$tmpdir/inner-loop-launch-recovery-trace.XXXXXXXX")"
-mutated_dir="$(mktemp -d "$tmpdir/inner-loop-launch-recovery-specs.XXXXXXXX")"
-mutated_trace="$(mktemp "$tmpdir/inner-loop-launch-recovery-mutated.XXXXXXXX")"
+tmp="$(mktemp "$tmpdir/home-agents-launch-recovery-trace.XXXXXXXX")"
+mutated_dir="$(mktemp -d "$tmpdir/home-agents-launch-recovery-specs.XXXXXXXX")"
+mutated_trace="$(mktemp "$tmpdir/home-agents-launch-recovery-mutated.XXXXXXXX")"
 
 bash scripts/generate-launch-recovery-trace.sh > "$tmp"
 diff -u specs/LaunchRecovery.trace "$tmp"
@@ -28,9 +28,9 @@ sed -i.bak 's/p = "absent"/p = "present"/' "$mutated_dir/LaunchPolicy.tla"
 rm -f "$mutated_dir/LaunchPolicy.tla.bak"
 bash scripts/generate-launch-recovery-trace.sh "$mutated_dir" > "$mutated_trace"
 
-broken_dir="$(mktemp -d "$tmpdir/inner-loop-launch-broken.XXXXXXXX")"
-broken_out="$(mktemp "$tmpdir/inner-loop-launch-broken-out.XXXXXXXX")"
-broken_err="$(mktemp "$tmpdir/inner-loop-launch-broken-err.XXXXXXXX")"
+broken_dir="$(mktemp -d "$tmpdir/home-agents-launch-broken.XXXXXXXX")"
+broken_out="$(mktemp "$tmpdir/home-agents-launch-broken-out.XXXXXXXX")"
+broken_err="$(mktemp "$tmpdir/home-agents-launch-broken-err.XXXXXXXX")"
 cp specs/*.tla specs/*.cfg "$broken_dir/"
 rm -f "$broken_dir/LaunchPolicy.tla"
 if bash scripts/generate-launch-recovery-trace.sh "$broken_dir" > "$broken_out" 2> "$broken_err"; then

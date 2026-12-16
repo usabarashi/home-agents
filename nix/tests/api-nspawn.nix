@@ -1,6 +1,6 @@
 { pkgs, package, rootfs, exitCode ? 0 }:
 let
-  testRootfs = pkgs.runCommand "inner-loop-api-rootfs" { } ''
+  testRootfs = pkgs.runCommand "home-agents-api-rootfs" { } ''
     cp -r ${rootfs} $out
     chmod -R u+w $out
     cat > $out/bin/pi <<EOP
@@ -12,28 +12,28 @@ EOP
   '';
 in
 pkgs.testers.nixosTest {
-  name = "inner-loop-api-nspawn";
+  name = "home-agents-api-nspawn";
   nodes.machine = { ... }: {
     imports = [ ../module.nix ];
-    services.inner-loop = {
+    services.home-agents = {
       enable = true;
       inherit package;
       runner = "nspawn";
       piPath = "/bin/pi";
       model = "test/model";
-      home = "/var/lib/inner-loop-test-home";
+      home = "/var/lib/home-agents-test-home";
       containerHelper = { enable = true; rootfs = testRootfs; };
     };
   };
   testScript = ''
     import json
     import time
-    machine.wait_for_unit("inner-loop-container-helper.socket")
-    machine.wait_for_unit("inner-loop.service")
+    machine.wait_for_unit("home-agents-container-helper.socket")
+    machine.wait_for_unit("home-agents.service")
     machine.wait_for_open_port(8080)
     response = machine.succeed(
         "${pkgs.curl}/bin/curl -fsS -X POST http://127.0.0.1:8080/v1/tasks "
-        "-H 'Content-Type: application/json' -H 'X-Inner-Loop-Client: nixos-test' "
+        "-H 'Content-Type: application/json' -H 'X-Home-Agents-Client: nixos-test' "
         "--data '{\"prompt\":\"nspawn smoke\"}'")
     task_id = json.loads(response)["task_id"]
     state = ""

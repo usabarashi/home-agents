@@ -26,49 +26,49 @@ Ports `18080` and `18090` are deployment choices; adjust the environment values 
 From the development machine:
 
 ```sh
-tar czf /tmp/inner-loop-lan.tgz backend mcp-adapter nix specs scripts flake.nix flake.lock
-ssh root@SERVER 'rm -rf /tmp/inner-loop-lan && mkdir /tmp/inner-loop-lan'
-scp /tmp/inner-loop-lan.tgz root@SERVER:/tmp/inner-loop-lan/src.tgz
-ssh root@SERVER 'cd /tmp/inner-loop-lan && tar xzf src.tgz'
+tar czf /tmp/home-agents-lan.tgz backend mcp-adapter nix specs scripts flake.nix flake.lock
+ssh root@SERVER 'rm -rf /tmp/home-agents-lan && mkdir /tmp/home-agents-lan'
+scp /tmp/home-agents-lan.tgz root@SERVER:/tmp/home-agents-lan/src.tgz
+ssh root@SERVER 'cd /tmp/home-agents-lan && tar xzf src.tgz'
 ```
 
 On the server, build both packages:
 
 ```sh
-cd /tmp/inner-loop-lan
+cd /tmp/home-agents-lan
 nix build --no-link .#packages.x86_64-linux.default
 nix build --no-link .#packages.x86_64-linux.mcp-adapter
 ```
 
 ## 2. Install services
 
-The installer creates transient systemd units with `DynamicUser`, so no host user or writable checkout is required. The units disappear on reboot; rerun the installer after a reboot. `PI_PATH` defaults to `/opt/inner-loop/bin/pi`; the installer stops if that path is not executable. Override it for a real Pi or create the fake Pi below.
+The installer creates transient systemd units with `DynamicUser`, so no host user or writable checkout is required. The units disappear on reboot; rerun the installer after a reboot. `PI_PATH` defaults to `/opt/home-agents/bin/pi`; the installer stops if that path is not executable. Override it for a real Pi or create the fake Pi below.
 
 On the server:
 
 ```sh
-cd /tmp/inner-loop-lan
-PI_PATH=/opt/inner-loop/bin/pi CLIENT_CIDR=<client-ip>/32 MCP_ALLOWED_HOSTS=<server-hostname-or-ip> bash scripts/install-lan-services.sh
+cd /tmp/home-agents-lan
+PI_PATH=/opt/home-agents/bin/pi CLIENT_CIDR=<client-ip>/32 MCP_ALLOWED_HOSTS=<server-hostname-or-ip> bash scripts/install-lan-services.sh
 ```
 
 Create the fake Pi first when exercising the transport only:
 
 ```sh
-mkdir -p /opt/inner-loop/bin
-cat >/opt/inner-loop/bin/pi <<'PI'
+mkdir -p /opt/home-agents/bin
+cat >/opt/home-agents/bin/pi <<'PI'
 #!/bin/sh
 if [ "$1" != "--mode" ] || [ "$2" != "json" ]; then exit 1; fi
 printf '%s\n' '{"type":"fake","ok":true}'
 exit 0
 PI
-chmod 755 /opt/inner-loop/bin/pi
+chmod 755 /opt/home-agents/bin/pi
 ```
 
 `MCP_ALLOWED_HOSTS` is required for the non-loopback bind and enables Host-header validation. It accepts hostnames or IPs, optionally with a port; ports are stripped before matching. Set it to the address clients use in the MCP URL, not the client address.
 
 The installer refuses to run if the host firewall already has a direct accept rule for the MCP port; it does not remove rules it does not own. Remove such a rule from the host configuration or manually before rerunning.
 
-The installer owns an `INNER_LOOP_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. Without `CLIENT_CIDR`, the chain has no accept rule and the port stays closed. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. For persistence, manage the port in the host firewall configuration and run the services there instead; this installer refuses while a direct host rule exists.
+The installer owns an `HOME_AGENTS_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. Without `CLIENT_CIDR`, the chain has no accept rule and the port stays closed. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. For persistence, manage the port in the host firewall configuration and run the services there instead; this installer refuses while a direct host rule exists.
 
 The MCP port is unauthenticated. Allow only the intended client address. Cleanup refuses to remove the firewall chain if either unit remains active. Remove all installer-owned rules and services with:
 
@@ -102,12 +102,12 @@ curl -fsS http://SERVER:18090/healthz
 ## 4. Operations
 
 ```sh
-systemctl status inner-loop-api-lan inner-loop-mcp-lan
-journalctl -u inner-loop-api-lan -u inner-loop-mcp-lan
-systemctl restart inner-loop-api-lan inner-loop-mcp-lan
+systemctl status home-agents-api-lan home-agents-mcp-lan
+journalctl -u home-agents-api-lan -u home-agents-mcp-lan
+systemctl restart home-agents-api-lan home-agents-mcp-lan
 ```
 
-State is under `/var/lib/inner-loop-lan` for the API unit. Re-running the installer rebuilds the units against the current store paths. Stop and remove the services with:
+State is under `/var/lib/home-agents-lan` for the API unit. Re-running the installer rebuilds the units against the current store paths. Stop and remove the services with:
 
 ```sh
 bash scripts/install-lan-services.sh --cleanup

@@ -44,8 +44,8 @@ Everything below is a proposal, not a decision.
 
 ### 2. Requesting-client attribution
 
-- Proposal: an HTTP header `X-Inner-Loop-Client` carrying a self-declared label, such as `personal-agent`, `mcp-inspector`, `web`, or `curl`.
-- Optional companion header: `X-Inner-Loop-Client-Version`.
+- Proposal: an HTTP header `X-Home-Agents-Client` carrying a self-declared label, such as `personal-agent`, `mcp-inspector`, `web`, or `curl`.
+- Optional companion header: `X-Home-Agents-Client-Version`.
 - The API records the label in task metadata and JSONL logs. It is a label for audit and debugging, not an authenticated identity.
 - Proposal: the MCP adapter derives the label from its own configuration (for example, an environment variable) and sets the header. It is not a tool argument. If one adapter serves multiple clients, the label cannot distinguish them; in that case a `client` tool argument is an alternative. Not confirmed.
 - A missing label is recorded as `unknown`.

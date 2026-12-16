@@ -14,12 +14,12 @@ import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.List (isPrefixOf)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import InnerLoop.Container.Helper
-import InnerLoop.Container.Resume (ClaimPhase (..))
-import InnerLoop.Persistence
-import InnerLoop.StateMachine (TaskEvent (..))
-import InnerLoop.Store
-import InnerLoop.Types
+import HomeAgents.Container.Helper
+import HomeAgents.Container.Resume (ClaimPhase (..))
+import HomeAgents.Persistence
+import HomeAgents.StateMachine (TaskEvent (..))
+import HomeAgents.Store
+import HomeAgents.Types
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
@@ -39,18 +39,18 @@ main = hspec spec
 spec :: Spec
 spec = describe "server startup reconciliation" $ do
   it "rejects partial GitHub gateway configuration without legacy fallback" $
-    withSystemTempDirectory "inner-loop-startup-gateway-config" $ \directory -> do
+    withSystemTempDirectory "home-agents-startup-gateway-config" $ \directory -> do
       createDirectoryIfMissing True (directory </> "workspace")
       baseEnv <- getEnvironment
       let overrides =
-            [ ("INNER_LOOP_WORKSPACE", directory </> "workspace")
-            , ("INNER_LOOP_PORT", "18091")
-            , ("INNER_LOOP_HOST", "127.0.0.1")
-            , ("INNER_LOOP_GITHUB_GATEWAY_CA_FILE", "/tmp/ca.pem")
+            [ ("HOME_AGENTS_WORKSPACE", directory </> "workspace")
+            , ("HOME_AGENTS_PORT", "18091")
+            , ("HOME_AGENTS_HOST", "127.0.0.1")
+            , ("HOME_AGENTS_GITHUB_GATEWAY_CA_FILE", "/tmp/ca.pem")
             ]
-          environment = Just (filter (\(key, _) -> not ("INNER_LOOP_" `isPrefixOf` key)) baseEnv <> overrides)
+          environment = Just (filter (\(key, _) -> not ("HOME_AGENTS_" `isPrefixOf` key)) baseEnv <> overrides)
           process =
-            (proc "inner-loop-server" [])
+            (proc "home-agents-server" [])
               { env = environment
               , cwd = Just directory
               , std_in = NoStream
@@ -59,7 +59,7 @@ spec = describe "server startup reconciliation" $ do
               }
       (exitCode, _, errorOutput) <- readCreateProcessWithExitCode process ""
       exitCode `shouldBe` ExitFailure 1
-      errorOutput `shouldContain` "INNER_LOOP_GITHUB_GATEWAY_URL"
+      errorOutput `shouldContain` "HOME_AGENTS_GITHUB_GATEWAY_URL"
 
   it "fails an unclaimed pending resume before serving HTTP" $
     withStartupServer (Right Nothing) $ \directory started entered release -> do
@@ -99,7 +99,7 @@ spec = describe "server startup reconciliation" $ do
 
 withStartupServer :: Either String (Maybe ClaimPhase) -> (FilePath -> IORef Int -> MVar () -> MVar () -> IO a) -> IO a
 withStartupServer fenceResult action =
-  withSystemTempDirectory "inner-loop-startup" $ \directory -> do
+  withSystemTempDirectory "home-agents-startup" $ \directory -> do
     let socketPath = directory </> "h"
         databasePath = directory </> "state.db"
         workspace = directory </> "workspace"
@@ -162,17 +162,17 @@ withServerProcess directory action = do
   port <- freePort
   let errorPath = directory </> "server.stderr"
       overrides =
-        [ ("INNER_LOOP_WORKSPACE", directory </> "workspace")
-        , ("INNER_LOOP_PORT", show port)
-        , ("INNER_LOOP_HOST", "127.0.0.1")
-        , ("INNER_LOOP_HELPER_SOCKET", directory </> "h")
-        , ("INNER_LOOP_DATABASE", directory </> "state.db")
-        , ("INNER_LOOP_LOG_ROOT", directory </> "logs")
+        [ ("HOME_AGENTS_WORKSPACE", directory </> "workspace")
+        , ("HOME_AGENTS_PORT", show port)
+        , ("HOME_AGENTS_HOST", "127.0.0.1")
+        , ("HOME_AGENTS_HELPER_SOCKET", directory </> "h")
+        , ("HOME_AGENTS_DATABASE", directory </> "state.db")
+        , ("HOME_AGENTS_LOG_ROOT", directory </> "logs")
         ]
-      environment = Just (filter (\(key, _) -> not ("INNER_LOOP_" `isPrefixOf` key)) baseEnv <> overrides)
+      environment = Just (filter (\(key, _) -> not ("HOME_AGENTS_" `isPrefixOf` key)) baseEnv <> overrides)
   withFile errorPath WriteMode $ \errorHandle -> do
     let process =
-          (proc "inner-loop-server" [])
+          (proc "home-agents-server" [])
             { env = environment
             , cwd = Just directory
             , std_in = NoStream
@@ -242,7 +242,7 @@ resumeRequest port =
   httpRequest
     port
     "POST /v1/tasks/startup-task/resume HTTP/1.1\r\n"
-    "X-Inner-Loop-Client: startup-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    "X-Home-Agents-Client: startup-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 httpRequest :: Int -> BS.ByteString -> BS.ByteString -> IO BS.ByteString
 httpRequest port requestLine rest =

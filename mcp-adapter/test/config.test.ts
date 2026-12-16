@@ -11,24 +11,24 @@ test("loads defaults and validates the client label", () => {
   assert.equal(config.apiTimeoutMs, 10000);
   assert.equal(config.startTimeoutMs, 180000);
   assert.deepEqual(config.allowedHosts, []);
-  assert.deepEqual(loadConfig({ INNER_LOOP_MCP_ALLOWED_HOSTS: "192.168.1.201:18090, mcp.example" }).allowedHosts, ["192.168.1.201", "mcp.example"]);
-  assert.throws(() => loadConfig({ INNER_LOOP_MCP_ALLOWED_HOSTS: "bad\nhost" }));
-  assert.throws(() => loadConfig({ INNER_LOOP_MCP_HOST: "0.0.0.0" }));
-  assert.throws(() => loadConfig({ INNER_LOOP_MCP_HOST: "0.0.0.0", INNER_LOOP_MCP_ALLOWED_HOSTS: " , " }));
-  assert.deepEqual(loadConfig({ INNER_LOOP_MCP_HOST: "0.0.0.0", INNER_LOOP_MCP_ALLOWED_HOSTS: "inner-loop.test" }).allowedHosts, ["inner-loop.test"]);
-  assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "x".repeat(65) }));
-  assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "bad\nlabel" }));
-  assert.throws(() => loadConfig({ INNER_LOOP_CLIENT_LABEL: "" }));
-  assert.throws(() => loadConfig({ INNER_LOOP_MCP_PORT: "0" }));
-  assert.throws(() => loadConfig({ INNER_LOOP_MCP_PORT: "65536" }));
-  assert.throws(() => loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "2147483648" }));
-  assert.throws(() => loadConfig({ INNER_LOOP_START_TIMEOUT_MS: "2147483648" }));
-  assert.equal(loadConfig({ INNER_LOOP_MCP_SESSION_TTL_MS: "2592000000" }).sessionTtlMs, 2592000000);
-  assert.equal(loadConfig({ INNER_LOOP_MCP_PORT: "65535" }).port, 65535);
+  assert.deepEqual(loadConfig({ HOME_AGENTS_MCP_ALLOWED_HOSTS: "192.168.1.201:18090, mcp.example" }).allowedHosts, ["192.168.1.201", "mcp.example"]);
+  assert.throws(() => loadConfig({ HOME_AGENTS_MCP_ALLOWED_HOSTS: "bad\nhost" }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_MCP_HOST: "0.0.0.0" }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_MCP_HOST: "0.0.0.0", HOME_AGENTS_MCP_ALLOWED_HOSTS: " , " }));
+  assert.deepEqual(loadConfig({ HOME_AGENTS_MCP_HOST: "0.0.0.0", HOME_AGENTS_MCP_ALLOWED_HOSTS: "home-agents.test" }).allowedHosts, ["home-agents.test"]);
+  assert.throws(() => loadConfig({ HOME_AGENTS_CLIENT_LABEL: "x".repeat(65) }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_CLIENT_LABEL: "bad\nlabel" }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_CLIENT_LABEL: "" }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_MCP_PORT: "0" }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_MCP_PORT: "65536" }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_API_TIMEOUT_MS: "2147483648" }));
+  assert.throws(() => loadConfig({ HOME_AGENTS_START_TIMEOUT_MS: "2147483648" }));
+  assert.equal(loadConfig({ HOME_AGENTS_MCP_SESSION_TTL_MS: "2592000000" }).sessionTtlMs, 2592000000);
+  assert.equal(loadConfig({ HOME_AGENTS_MCP_PORT: "65535" }).port, 65535);
 });
 
 test("uses the longer start_task timeout independently of the API timeout", async () => {
-  const config = loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "10", INNER_LOOP_START_TIMEOUT_MS: "200" });
+  const config = loadConfig({ HOME_AGENTS_API_TIMEOUT_MS: "10", HOME_AGENTS_START_TIMEOUT_MS: "200" });
   const timeoutFetch = ((_url: string | URL | Request, init?: RequestInit) =>
     new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
@@ -44,7 +44,7 @@ test("uses the longer start_task timeout independently of the API timeout", asyn
 });
 
 test("reports an unknown start result on timeout", async () => {
-  const config = loadConfig({ INNER_LOOP_API_TIMEOUT_MS: "10", INNER_LOOP_START_TIMEOUT_MS: "10" });
+  const config = loadConfig({ HOME_AGENTS_API_TIMEOUT_MS: "10", HOME_AGENTS_START_TIMEOUT_MS: "10" });
   const timeoutFetch = ((_url: string | URL | Request, init?: RequestInit) =>
     new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));

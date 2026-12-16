@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/inner-loop-tla-mutations.XXXXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/home-agents-tla-mutations.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/queued" "$tmp/terminal"
 

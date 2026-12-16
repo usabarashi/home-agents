@@ -42,7 +42,7 @@ before(async () => {
           host: request.headers.host,
           contentLength: request.headers["content-length"],
           contentType: request.headers["content-type"],
-          client: request.headers["x-inner-loop-client"],
+          client: request.headers["x-home-agents-client"],
           origin: request.headers.origin,
           body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
         });
@@ -61,7 +61,7 @@ before(async () => {
           host: request.headers.host,
           contentLength: request.headers["content-length"],
           contentType: request.headers["content-type"],
-          client: request.headers["x-inner-loop-client"],
+          client: request.headers["x-home-agents-client"],
           origin: request.headers.origin,
           body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
         });
@@ -80,7 +80,7 @@ before(async () => {
       ...(request.url.endsWith("/resume")
         ? {
             contentLength: request.headers["content-length"],
-            client: request.headers["x-inner-loop-client"],
+            client: request.headers["x-home-agents-client"],
             origin: request.headers.origin,
           }
         : {}),
@@ -322,11 +322,11 @@ test("does not hide missing static files with the SPA shell", async () => {
 
 test("rejects a non-loopback development listener", () => {
   assert.throws(
-    () => readConfig({ INNER_LOOP_WEB_HOST: "0.0.0.0" }),
+    () => readConfig({ HOME_AGENTS_WEB_HOST: "0.0.0.0" }),
     /must be a loopback address/,
   );
   assert.equal(readConfig({}).host, "127.0.0.1");
-  assert.equal(readConfig({ INNER_LOOP_WEB_HOST: "localhost" }).host, "127.0.0.1");
+  assert.equal(readConfig({ HOME_AGENTS_WEB_HOST: "localhost" }).host, "127.0.0.1");
 });
 
 test("does not follow upstream redirects", async () => {

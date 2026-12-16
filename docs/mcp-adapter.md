@@ -26,18 +26,18 @@ cd mcp-adapter
 npm ci
 npm test
 npm run build
-INNER_LOOP_API_URL=http://127.0.0.1:8080 npm start
+HOME_AGENTS_API_URL=http://127.0.0.1:8080 npm start
 ```
 
 The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configuration:
 
-- `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`)
-- `INNER_LOOP_MCP_HOST` / `INNER_LOOP_MCP_PORT`
-- `INNER_LOOP_CLIENT_LABEL` (sent as `X-Inner-Loop-Client`)
-- `INNER_LOOP_API_TIMEOUT_MS` / `INNER_LOOP_START_TIMEOUT_MS` (start default `180000`; may wait for checkout)
-- `INNER_LOOP_MCP_SESSION_TTL_MS` (default `300000`) / `INNER_LOOP_MCP_MAX_SESSIONS` (default `100`)
-- `INNER_LOOP_MCP_ALLOWED_HOSTS` (required for non-loopback binds; comma-separated Host values, ports ignored)
+- `HOME_AGENTS_API_URL` (default `http://127.0.0.1:8080`)
+- `HOME_AGENTS_MCP_HOST` / `HOME_AGENTS_MCP_PORT`
+- `HOME_AGENTS_CLIENT_LABEL` (sent as `X-Home-Agents-Client`)
+- `HOME_AGENTS_API_TIMEOUT_MS` / `HOME_AGENTS_START_TIMEOUT_MS` (start default `180000`; may wait for checkout)
+- `HOME_AGENTS_MCP_SESSION_TTL_MS` (default `300000`) / `HOME_AGENTS_MCP_MAX_SESSIONS` (default `100`)
+- `HOME_AGENTS_MCP_ALLOWED_HOSTS` (required for non-loopback binds; comma-separated Host values, ports ignored)
 
 Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. Binding a non-loopback address exposes unauthenticated task submission; place authentication or network restrictions in front of it. The manual end-to-end procedure is in [`local-smoke.md`](./local-smoke.md); the LAN procedure is in [`deploy-lan.md`](./deploy-lan.md).
 
-The flake exposes `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.inner-loop.mcp.enable = true`; configure `services.inner-loop.mcp.package`, `.address`, `.port`, and `.allowedHosts`.
+The flake exposes `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.home-agents.mcp.enable = true`; configure `services.home-agents.mcp.package`, `.address`, `.port`, and `.allowedHosts`.

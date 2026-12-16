@@ -113,7 +113,7 @@ remains a proposal until the user accepts it.
   did not isolate session-file resume from profile recall.
 - The evaluation did not test a Durable Object, Cloudflare storage, or another
   edge-managed database.
-- It did not run a full inner-loop task, a long agent turn, subagents, an
+- It did not run a full home-agents task, a long agent turn, subagents, an
   import, or concurrent profile contention.
 - Execution isolation was not evaluated: the local run disabled the Seatbelt
   sandbox, the server host run used a host process, and the nspawn container
@@ -123,7 +123,7 @@ remains a proposal until the user accepts it.
 
 ## Recommendation
 
-Do not adopt `pi-optchat` for inner-loop yet. Keep this ADR `Proposed` and
+Do not adopt `pi-optchat` for home-agents yet. Keep this ADR `Proposed` and
 `pi-optchat` optional.
 
 If adoption becomes desirable, the evidence points to these conditions:
@@ -149,7 +149,7 @@ If adoption becomes desirable, the evidence points to these conditions:
 | Adopt one profile per attempt (P1) | Parallel-safe and avoids stale context, but a fresh attempt does not inherit the prior profile's memory; Pi session resume is separate |
 | Adopt one profile per task (P3) | Later attempts can reuse task profile memory, but must not write to the profile concurrently; Pi session resume is separate |
 | Share a main profile and use subagents (P2) | One continuous conversation, but requires write exclusion and a more complex runner |
-| Do not adopt `pi-optchat` | No profile storage or lock policy, but inner-loop keeps its existing session model |
+| Do not adopt `pi-optchat` | No profile storage or lock policy, but home-agents keeps its existing session model |
 
 ## Consequences
 

@@ -2,8 +2,8 @@
 
 module GitHubSpec (spec) where
 
-import InnerLoop.GitHub
-import InnerLoop.Types (mkTaskId)
+import HomeAgents.GitHub
+import HomeAgents.Types (mkTaskId)
 import Test.Hspec
 
 spec :: Spec
@@ -39,9 +39,9 @@ spec = describe "GitHub repository URL and publication template" $ do
     it "builds deterministic commit and pull request text" $ do
       tid <- either (error . show) pure (mkTaskId "task-123")
       let template = either (error . show) id (publicationTemplate tid 2)
-      publicationCommitMessage template `shouldBe` "inner-loop: publish task task-123 revision 2"
-      publicationPullRequestTitle template `shouldBe` "inner-loop: task task-123"
-      taskBranchName tid `shouldBe` "inner-loop/task-123"
+      publicationCommitMessage template `shouldBe` "home-agents: publish task task-123 revision 2"
+      publicationPullRequestTitle template `shouldBe` "home-agents: task task-123"
+      taskBranchName tid `shouldBe` "home-agents/task-123"
 
     it "rejects non-positive revisions" $ do
       tid <- either (error . show) pure (mkTaskId "task-123")

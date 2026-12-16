@@ -131,7 +131,7 @@ approval, gateway action policy, and (for merge/update) additional policy;
 merge is never automatic. An explicit Task `publication.mode =
 "create_draft_pr"` intent auto-approves only its own persisted automatic
 publication after success. The legacy local GitHub App broker mode was removed,
-so inner-loop no longer holds GitHub App keys. Automatic TTL deletion, hosted
+so home-agents no longer holds GitHub App keys. Automatic TTL deletion, hosted
 stores, and production audit verification remain as stated above.
 
 ## Consequences
@@ -147,7 +147,7 @@ stores, and production audit verification remain as stated above.
 - The local audit start/result path is implemented for CLI deletion and
   recovery; retention pruning is implemented as an explicit operator command
   with a recovery backup. Deployment verification remains.
-- A manual reconciliation runbook and a local `inner-loop-reconcile` command
+- A manual reconciliation runbook and a local `home-agents-reconcile` command
   are implemented. The command only accepts the retained `queued`/
   `resume_launch` attempt under the metadata lock; proving the old writer is
   gone remains an operator prerequisite.

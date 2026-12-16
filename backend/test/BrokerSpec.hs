@@ -19,10 +19,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import InnerLoop.GitHub
-import InnerLoop.GitHub.Broker
-import InnerLoop.GitHub.BrokerStore
-import InnerLoop.Types (AttemptId, MergeExecutionResult (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
+import HomeAgents.GitHub
+import HomeAgents.GitHub.Broker
+import HomeAgents.GitHub.BrokerStore
+import HomeAgents.Types (AttemptId, MergeExecutionResult (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -47,7 +47,7 @@ spec = describe "GitHub broker sockets" $ do
       fieldMaybeInteger resolvedPrivate "installation_id" `shouldBe` Just 70
       publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskTwo attemptOne)
       fieldText publication "state" `shouldBe` Just "snapshot_pending"
-      fieldText publication "branch" `shouldBe` Just "inner-loop/task-2/1"
+      fieldText publication "branch" `shouldBe` Just "home-agents/task-2/1"
       fieldText publication "base_ref" `shouldBe` Just "main"
       duplicate <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskTwo attemptOne)
       fieldText duplicate "operation_id" `shouldBe` fieldText publication "operation_id"
@@ -342,7 +342,7 @@ spec = describe "GitHub broker sockets" $ do
       other -> expectationFailure ("unexpected intent response: " ++ show other)
     requested <- publicationFromSuccess =<< handleBrokerRequest config (BrokerRequestAutomaticPublication taskOne attemptOne)
     fieldText requested "state" `shouldBe` Just "snapshot_ready"
-    fieldText requested "branch" `shouldBe` Just "inner-loop/task-1/1"
+    fieldText requested "branch" `shouldBe` Just "home-agents/task-1/1"
     case fieldValue requested "inclusion_manifest" of
       Just (Aeson.Array values) -> length values `shouldBe` 1
       _ -> expectationFailure "new files were not included automatically"
@@ -706,7 +706,7 @@ withBroker = withBrokerMode GatewayPublicationMode
 
 withBrokerMode :: BrokerMode -> BrokerActions -> (BrokerConfig -> IO a) -> IO a
 withBrokerMode mode actions action =
-  withSystemTempDirectory "inner-loop-broker-socket" $ \directory -> do
+  withSystemTempDirectory "ha-broker" $ \directory -> do
     store <- openStoreOrFail (directory </> "broker.db")
     uid <- fromIntegral <$> getEffectiveUserID
     let config =

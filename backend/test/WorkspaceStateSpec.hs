@@ -5,9 +5,9 @@ module WorkspaceStateSpec (spec) where
 import qualified Data.Map.Strict as Map
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import InnerLoop.GitHub.Snapshot (BaseFile (..))
-import InnerLoop.GitHub.WorkspaceState
-import InnerLoop.Types (TaskId, mkTaskId)
+import HomeAgents.GitHub.Snapshot (BaseFile (..))
+import HomeAgents.GitHub.WorkspaceState
+import HomeAgents.Types (TaskId, mkTaskId)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (fileMode, getFileStatus)
@@ -16,7 +16,7 @@ import Test.Hspec
 
 spec :: Spec
 spec = describe "GitHub broker base manifest" $ do
-  it "saves and loads a base manifest with 0600 permissions" $ withSystemTempDirectory "inner-loop-base" $ \root -> do
+  it "saves and loads a base manifest with 0600 permissions" $ withSystemTempDirectory "home-agents-base" $ \root -> do
     let manifest =
           BaseManifest
             { manifestTaskId = taskOne
@@ -29,7 +29,7 @@ spec = describe "GitHub broker base manifest" $ do
     mode <- fileMode <$> getFileStatus (root </> "base" </> "task-1.json")
     (mode .&. 0o777) `shouldBe` 0o600
 
-  it "fails closed for a missing or mismatched task id" $ withSystemTempDirectory "inner-loop-base" $ \root -> do
+  it "fails closed for a missing or mismatched task id" $ withSystemTempDirectory "home-agents-base" $ \root -> do
     loadBaseManifest root taskOne `shouldReturn` Left "base_manifest_missing"
     let manifest =
           BaseManifest

@@ -7,8 +7,8 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Text as T
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import qualified Data.ByteString.Lazy as BL
-import InnerLoop.GitHub
-import InnerLoop.GitHub.Client
+import HomeAgents.GitHub
+import HomeAgents.GitHub.Client
 import Test.Hspec
 
 spec :: Spec

@@ -13,20 +13,20 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock (UTCTime, getCurrentTime)
-import InnerLoop.GitHub (RepositoryCapability (..), RepositoryResolution (..), parseRepositoryUrl)
-import InnerLoop.GitHub.Broker
-import InnerLoop.GitHub.BrokerStore
-import InnerLoop.GitHub.Checkout (checkoutHeadSha, cloneRepositoryCheckout)
-import InnerLoop.GitHub.Snapshot (collectBaseFiles, listNewWorkspacePaths, snapshotErrorText)
-import InnerLoop.Types (MergeExecutionResult (..), PullRequestMergeTarget (..), PullRequestUpdateReconciliationResult, TaskPullRequestBinding (..), taskIdText)
-import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), loadBaseManifest, saveBaseManifest)
-import InnerLoop.GitHub.Client (githubClientErrorCode, resolvePublicRepository)
-import InnerLoop.GitHub.Process (GitHubProcessConfig (..), newGitHubProcessClient)
-import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..), gatewayClonePullRequest, gatewayCloneRepository, gatewayExecutePullRequestMerge, gatewayInspectPullRequest, gatewayPullRequestCi, gatewayReconcilePullRequestMerge, gatewayResolveRepositoryWithPublication, gatewayVerifyPullRequestMerge, validateGitHubGatewayConfig)
-import InnerLoop.GitHub.GatewayPublication (gatewayPrepareCommit, gatewayPublicationOps, gatewayRecoveryOps)
-import InnerLoop.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate, preparePullRequestUpdate, reconcilePullRequestUpdateViaGateway)
-import InnerLoop.GitHub.Publication (RecoveryOps (..), executeApprovedPublication, preparationFailureCode, preparePublicationSnapshot, recoverBrokerPublications, recoverInterruptedCaptures)
-import InnerLoop.GitHub.SnapshotProvider (prepareSnapshotProvider)
+import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..), parseRepositoryUrl)
+import HomeAgents.GitHub.Broker
+import HomeAgents.GitHub.BrokerStore
+import HomeAgents.GitHub.Checkout (checkoutHeadSha, cloneRepositoryCheckout)
+import HomeAgents.GitHub.Snapshot (collectBaseFiles, listNewWorkspacePaths, snapshotErrorText)
+import HomeAgents.Types (MergeExecutionResult (..), PullRequestMergeTarget (..), PullRequestUpdateReconciliationResult, TaskPullRequestBinding (..), taskIdText)
+import HomeAgents.GitHub.WorkspaceState (BaseManifest (..), loadBaseManifest, saveBaseManifest)
+import HomeAgents.GitHub.Client (githubClientErrorCode, resolvePublicRepository)
+import HomeAgents.GitHub.Process (GitHubProcessConfig (..), newGitHubProcessClient)
+import HomeAgents.GitHub.Gateway (GitHubGatewayConfig (..), gatewayClonePullRequest, gatewayCloneRepository, gatewayExecutePullRequestMerge, gatewayInspectPullRequest, gatewayPullRequestCi, gatewayReconcilePullRequestMerge, gatewayResolveRepositoryWithPublication, gatewayVerifyPullRequestMerge, validateGitHubGatewayConfig)
+import HomeAgents.GitHub.GatewayPublication (gatewayPrepareCommit, gatewayPublicationOps, gatewayRecoveryOps)
+import HomeAgents.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate, preparePullRequestUpdate, reconcilePullRequestUpdateViaGateway)
+import HomeAgents.GitHub.Publication (RecoveryOps (..), executeApprovedPublication, preparationFailureCode, preparePublicationSnapshot, recoverBrokerPublications, recoverInterruptedCaptures)
+import HomeAgents.GitHub.SnapshotProvider (prepareSnapshotProvider)
 import System.Directory (createDirectoryIfMissing, removeDirectoryRecursive)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (exitFailure)
@@ -370,30 +370,30 @@ loadConfig = getEnvironment >>= pure . parseConfigEnv
 
 brokerModeFromEnv :: [(String, String)] -> Either String BrokerMode
 brokerModeFromEnv env =
-  case lookup "INNER_LOOP_GITHUB_BROKER_MODE" env of
+  case lookup "HOME_AGENTS_GITHUB_BROKER_MODE" env of
     Just "public-read-only" -> Right PublicReadOnlyMode
     Just "gateway-publication" -> Right GatewayPublicationMode
-    _ -> Left "INNER_LOOP_GITHUB_BROKER_MODE must be public-read-only or gateway-publication"
+    _ -> Left "HOME_AGENTS_GITHUB_BROKER_MODE must be public-read-only or gateway-publication"
 
 parseConfigEnv :: [(String, String)] -> Either String BrokerAppConfig
 parseConfigEnv env = do
   mode <- brokerModeFromEnv env
-  databasePath <- requireNonEmpty env "INNER_LOOP_GITHUB_BROKER_DB"
-  requestSocketPath <- requireAbsolutePath env "INNER_LOOP_GITHUB_REQUEST_SOCKET"
-  requestUid <- requirePositiveInteger env "INNER_LOOP_GITHUB_REQUEST_UID"
-  apiBase <- maybe (Right "https://api.github.com") validateApiBase (lookup "INNER_LOOP_GITHUB_API_BASE_URL" env)
-  let curlPath = maybe "curl" id (lookup "INNER_LOOP_GITHUB_CURL" env)
+  databasePath <- requireNonEmpty env "HOME_AGENTS_GITHUB_BROKER_DB"
+  requestSocketPath <- requireAbsolutePath env "HOME_AGENTS_GITHUB_REQUEST_SOCKET"
+  requestUid <- requirePositiveInteger env "HOME_AGENTS_GITHUB_REQUEST_UID"
+  apiBase <- maybe (Right "https://api.github.com") validateApiBase (lookup "HOME_AGENTS_GITHUB_API_BASE_URL" env)
+  let curlPath = maybe "curl" id (lookup "HOME_AGENTS_GITHUB_CURL" env)
   if null curlPath
     then Left "curl path must not be empty"
     else Right ()
-  checkoutRoot <- requireAbsolutePath env "INNER_LOOP_GITHUB_CHECKOUT_ROOT"
-  stateRoot <- requireAbsolutePath env "INNER_LOOP_GITHUB_STATE_ROOT"
+  checkoutRoot <- requireAbsolutePath env "HOME_AGENTS_GITHUB_CHECKOUT_ROOT"
+  stateRoot <- requireAbsolutePath env "HOME_AGENTS_GITHUB_STATE_ROOT"
   case mode of
     PublicReadOnlyMode -> do
-      rejectEnv env "INNER_LOOP_GITHUB_APP_ID"
-      rejectEnv env "INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS"
-      rejectEnv env "INNER_LOOP_GITHUB_PRIVATE_KEY_PATH"
-      rejectEnv env "INNER_LOOP_GITHUB_OPERATOR_SOCKET"
+      rejectEnv env "HOME_AGENTS_GITHUB_APP_ID"
+      rejectEnv env "HOME_AGENTS_GITHUB_ALLOWED_INSTALLATIONS"
+      rejectEnv env "HOME_AGENTS_GITHUB_PRIVATE_KEY_PATH"
+      rejectEnv env "HOME_AGENTS_GITHUB_OPERATOR_SOCKET"
       pure
         BrokerAppConfig
           { configBrokerMode = PublicReadOnlyMode
@@ -410,20 +410,20 @@ parseConfigEnv env = do
           , configStateRoot = stateRoot
           }
     GatewayPublicationMode -> do
-      operatorSocketPath <- requireAbsolutePath env "INNER_LOOP_GITHUB_OPERATOR_SOCKET"
-      operatorUid <- requirePositiveIntegerAllowZero env "INNER_LOOP_GITHUB_OPERATOR_UID"
+      operatorSocketPath <- requireAbsolutePath env "HOME_AGENTS_GITHUB_OPERATOR_SOCKET"
+      operatorUid <- requirePositiveIntegerAllowZero env "HOME_AGENTS_GITHUB_OPERATOR_UID"
       if requestUid == operatorUid
         then Left "request and operator UIDs must be distinct"
         else Right ()
-      rejectGatewayModeLocalApp env "INNER_LOOP_GITHUB_APP_ID"
-      rejectGatewayModeLocalApp env "INNER_LOOP_GITHUB_ALLOWED_INSTALLATIONS"
-      rejectGatewayModeLocalApp env "INNER_LOOP_GITHUB_PRIVATE_KEY_PATH"
-      gatewayUrl <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_URL"
-      gatewayCa <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_CA_FILE"
-      gatewayCert <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE"
-      gatewayKey <- requireNonEmpty env "INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE"
-      let gatewayCurl = maybe "curl" id (lookup "INNER_LOOP_GITHUB_GATEWAY_CURL" env)
-          gatewayGit = maybe "git" id (lookup "INNER_LOOP_GITHUB_GATEWAY_GIT" env)
+      rejectGatewayModeLocalApp env "HOME_AGENTS_GITHUB_APP_ID"
+      rejectGatewayModeLocalApp env "HOME_AGENTS_GITHUB_ALLOWED_INSTALLATIONS"
+      rejectGatewayModeLocalApp env "HOME_AGENTS_GITHUB_PRIVATE_KEY_PATH"
+      gatewayUrl <- requireNonEmpty env "HOME_AGENTS_GITHUB_GATEWAY_URL"
+      gatewayCa <- requireNonEmpty env "HOME_AGENTS_GITHUB_GATEWAY_CA_FILE"
+      gatewayCert <- requireNonEmpty env "HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE"
+      gatewayKey <- requireNonEmpty env "HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE"
+      let gatewayCurl = maybe "curl" id (lookup "HOME_AGENTS_GITHUB_GATEWAY_CURL" env)
+          gatewayGit = maybe "git" id (lookup "HOME_AGENTS_GITHUB_GATEWAY_GIT" env)
       if null gatewayCurl || null gatewayGit
         then Left "gateway curl and git paths must not be empty"
         else Right ()
@@ -461,20 +461,20 @@ parseConfigEnv env = do
         Nothing -> Right ()
         Just _ -> Left (name <> " must not be set in gateway-publication mode")
     parsePublicationRepositoryIds vars = do
-      raw <- requireNonEmpty vars "INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS"
+      raw <- requireNonEmpty vars "HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS"
       case eitherDecodeStrict' (TE.encodeUtf8 (T.pack raw)) :: Either String [Integer] of
-        Left err -> Left ("invalid INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS JSON: " <> err)
+        Left err -> Left ("invalid HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS JSON: " <> err)
         Right ids
-          | null ids -> Left "INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must not be empty"
-          | any (<= 0) ids -> Left "INNER_LOOP_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must be positive"
+          | null ids -> Left "HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must not be empty"
+          | any (<= 0) ids -> Left "HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must be positive"
           | otherwise -> Right (Set.fromList ids)
     rejectEnv vars name =
       case lookup name vars of
         Nothing -> Right ()
         Just _ -> Left (name <> " must not be set in public-read-only mode")
     validateApiBase value
-      | not ("https://" `T.isPrefixOf` T.pack value) = Left "INNER_LOOP_GITHUB_API_BASE_URL must be https"
-      | any (\c -> isSpace c || c == '@' || c == '?' || c == '#' || c == '\\' || fromEnum c < 32) value = Left "INNER_LOOP_GITHUB_API_BASE_URL is invalid"
+      | not ("https://" `T.isPrefixOf` T.pack value) = Left "HOME_AGENTS_GITHUB_API_BASE_URL must be https"
+      | any (\c -> isSpace c || c == '@' || c == '?' || c == '#' || c == '\\' || fromEnum c < 32) value = Left "HOME_AGENTS_GITHUB_API_BASE_URL is invalid"
       | otherwise = Right (T.pack value)
 requireNonEmpty :: [(String, String)] -> String -> Either String String
 requireNonEmpty env name = case lookup name env of

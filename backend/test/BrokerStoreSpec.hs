@@ -11,9 +11,9 @@ import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import Data.Time (addUTCTime)
-import InnerLoop.GitHub (RepositoryCapability (..))
-import InnerLoop.GitHub.BrokerStore
-import InnerLoop.Types (AttemptId, PullRequestUpdateReconciliationResult (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
+import HomeAgents.GitHub (RepositoryCapability (..))
+import HomeAgents.GitHub.BrokerStore
+import HomeAgents.Types (AttemptId, PullRequestUpdateReconciliationResult (..), TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
@@ -53,7 +53,7 @@ spec = describe "GitHub App broker store" $ do
       Right record -> do
         publicationOperationId record `shouldBe` "publication-task-1-1"
         publicationRevision record `shouldBe` 1
-        publicationBranch record `shouldBe` "inner-loop/task-1"
+        publicationBranch record `shouldBe` "home-agents/task-1"
         publicationBaseRef record `shouldBe` "main"
         publicationState record `shouldBe` PublicationSnapshotPending
         publicationRepositoryId record `shouldBe` 9001
@@ -157,7 +157,7 @@ spec = describe "GitHub App broker store" $ do
             , pruSnapshotDigest = "snap-1"
             , pruTreeSha = treeSha
             , pruDeltaDigest = T.replicate 64 "d"
-            , pruCommitMessage = "inner-loop: update pull request\n\nOperation: update-task-1-1\n"
+            , pruCommitMessage = "home-agents: update pull request\n\nOperation: update-task-1-1\n"
             , pruPayloadDigest = ""
             , pruPolicyDigest = policyDigest
             , pruState = UpdateAwaitingApproval
@@ -214,7 +214,7 @@ spec = describe "GitHub App broker store" $ do
     pullRequestUpdateDeltaDigest additions ["a\ndel=b"]
       `shouldNotBe` pullRequestUpdateDeltaDigest additions ["a", "b"]
 
-  it "invalidates legacy v8 pending update approvals when delta digests are unavailable" $ withSystemTempDirectory "inner-loop-broker" $ \directory -> do
+  it "invalidates legacy v8 pending update approvals when delta digests are unavailable" $ withSystemTempDirectory "home-agents-broker" $ \directory -> do
     let path = directory </> "broker.db"
         tid value = either (error . show) id (mkTaskId value)
         record taskId operationId state =
@@ -235,7 +235,7 @@ spec = describe "GitHub App broker store" $ do
             , pruSnapshotDigest = "snap-legacy"
             , pruTreeSha = T.replicate 40 "c"
             , pruDeltaDigest = T.replicate 64 "d"
-            , pruCommitMessage = "inner-loop: update pull request\n\nOperation: " <> operationId
+            , pruCommitMessage = "home-agents: update pull request\n\nOperation: " <> operationId
             , pruPayloadDigest = ""
             , pruPolicyDigest = ""
             , pruState = state
@@ -331,7 +331,7 @@ spec = describe "GitHub App broker store" $ do
     length (filter isRight [first, second]) `shouldBe` 1
     (first, second) `shouldSatisfy` (\(a, b) -> isLeft a || isLeft b)
 
-  it "persists state across broker restarts" $ withSystemTempDirectory "inner-loop-broker" $ \directory -> do
+  it "persists state across broker restarts" $ withSystemTempDirectory "home-agents-broker" $ \directory -> do
     let path = directory </> "broker.db"
     store <- rightOrFail (openBrokerStore path)
     seedBinding store (editableBinding taskOne attemptOne t0)
@@ -432,7 +432,7 @@ spec = describe "GitHub App broker store" $ do
 
 withBrokerStore :: (BrokerStore -> IO a) -> IO a
 withBrokerStore action =
-  withSystemTempDirectory "inner-loop-broker" $ \directory -> do
+  withSystemTempDirectory "home-agents-broker" $ \directory -> do
     store <- rightOrFail (openBrokerStore (directory </> "broker.db"))
     result <- action store
     closeBrokerStore store

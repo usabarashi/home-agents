@@ -13,9 +13,9 @@
 > independent trust-domain deployment as its starting point, and no current
 > service authentication is changed by this ADR alone.
 >
-> Implementation status (current): the inner-loop legacy local GitHub App
+> Implementation status (current): the home-agents legacy local GitHub App
 > broker mode was removed. The external gateway and its co-located Nginx/adapter
-> prototype are implemented in the infrastructure repository, and inner-loop
+> prototype are implemented in the infrastructure repository, and home-agents
 > consumes them through the read-only `githubGateway` consumer and the
 > default-off broker `gateway-publication` mode. See the implementation status
 > section below for action-policy and prototype boundaries.
@@ -45,7 +45,7 @@ The current deployment does not meet that boundary:
   while ADR-0033 amended delivery to a host-local broker. ADR-0008 (task egress
   isolation) remains Proposed and no enforceable sandbox egress boundary is
   deployed.
-- Multiple services need GitHub read access, and inner-loop separately needs
+- Multiple services need GitHub read access, and home-agents separately needs
   operator-approved publication. Copying App keys or token-minter code into
   each service does not scale and expands the credential blast radius.
 - Deployment in a separate trust domain may not be immediately possible, but
@@ -59,7 +59,7 @@ The current deployment does not meet that boundary:
 - The trusted control plane makes application-level policy decisions; the
   credential domain supplies upstream authority only for a specific permitted
   operation.
-- Inner-loop publication remains default-off while ADR-0033 is Proposed. Manual
+- Home-agents publication remains default-off while ADR-0033 is Proposed. Manual
   publication, merge, and existing-PR updates are human-approved and single-use;
   the explicit Task `publication.mode = "create_draft_pr"` flow auto-approves
   only its own persisted automatic publication. No automatic merge is added.
@@ -92,7 +92,7 @@ Gateway or Kubernetes initially.
 
 ```text
 Execution domain
-  inner-loop / Temporal agents / CI / other services
+  home-agents / Temporal agents / CI / other services
                  │
                  │ HTTPS + workload identity
                  ▼
@@ -197,7 +197,7 @@ Commonize gateway infrastructure, not GitHub authority:
 | deployment / configuration | App, installation, and permission selection |
 
 Keep separate GitHub App identities for materially different privileges
-(read-only, inner-loop publication, runner administration). Centralizing key
+(read-only, home-agents publication, runner administration). Centralizing key
 custody must not collapse those levels into one omnipotent App. App-level
 permissions and installation repository selection are the upper bound even
 when a minted token is further scoped: token scoping cannot limit the blast
@@ -257,7 +257,7 @@ The gateway placement can move by configuration only **after consumers have
 migrated to this contract**; do not claim current local broker/token injection
 is already moveable.
 
-### 4. Preserve inner-loop publication semantics
+### 4. Preserve home-agents publication semantics
 
 Keep three responsibilities distinct:
 
@@ -292,14 +292,14 @@ convention, or local approval record is not the security boundary.
 
 Keep two classes of checks separate:
 
-- **Operation invariants owned by inner-loop**: immutable snapshot, path
+- **Operation invariants owned by home-agents**: immutable snapshot, path
   normalization, content identity, commit/tree construction, approval state,
   and reconciliation. For example, a draft-PR creation operation still requests
   a draft PR.
 - **Permission and policy decisions owned by the gateway**: repository/ref/action
   allowlists, whether a branch may be created or updated, whether a PR may be
   merged, whether workflow paths may change, and what CI/mergeability evidence
-  is required. Duplicated inner-loop permission checks (for example rejecting
+  is required. Duplicated home-agents permission checks (for example rejecting
   `.github/workflows/**` solely as an authorization rule, or hardcoding
   `gateway-enforced-create-only` and one branch namespace as the only possible
   operation) must be removed only after the gateway enforces the equivalent rule
@@ -353,7 +353,7 @@ changes or CI status changes atomic; without repository rulesets that residual
 TOCTOU risk must be documented and treated as requiring re-evaluation and
 reapproval on base change. Workflow-change prohibition must be enforced by the
 gateway over actual changed paths/content on every write path before the
-inner-loop snapshot duplicate is removed.
+home-agents snapshot duplicate is removed.
 
 ### 5. Assurance levels and stop point
 
@@ -447,14 +447,14 @@ enable merge and existing-PR updates under their configured policies. This is
 not equivalent to ruleset-backed publication and does not satisfy the ADR-0033
 acceptance bar. Permission and workflow policy enforcement now live in the
 gateway across publication creation, existing-PR update, and merge routes;
-inner-loop snapshot workflow rejection was removed. This remains a prototype
+home-agents snapshot workflow rejection was removed. This remains a prototype
 pending negative tests, real-environment verification, and acceptance.
 
 The boundary was tightened so Task status/log/session/workspace-edit/resume
 paths no longer perform live GitHub PR/head revalidation; they are local
 lifecycle reads. Checkout provenance/target metadata remains attached to the
 Task, while GitHub policy/state validation is owned by the gateway/broker at
-operation execution. Workflow-path rejection was removed from the inner-loop
+operation execution. Workflow-path rejection was removed from the home-agents
 snapshot implementation after gateway enforcement covered publication create,
 existing-PR update, and merge routes; gateway capability actions replace the
 literal publication policy-mode check. Automatic publication progression is
@@ -483,7 +483,7 @@ idempotency/outcome-unknown state with explicit operator reconciliation, and
 fail-closed permission/CI/base/head/workflow checks.
 Merge remains default-off per repository policy and is denied when the App lacks
 Checks: Read / Commit statuses: Read permissions or evidence is incomplete; the
-current deployment has not exercised a live merge. The inner-loop snapshot
+current deployment has not exercised a live merge. The home-agents snapshot
 workflow rejection was removed from the Task snapshot layer and file-mode
 rejection was removed from the broker update preparation layer so the gateway
 is the single enforcement point. A further step adds
@@ -573,7 +573,7 @@ Future implementation stages:
 - Gateway unavailability denies access; no local fallback credentials remain.
 - Audit records cover workload/session, repository ID, operation, policy
   version, decision, and upstream result, not secrets or sensitive bodies.
-- Inner-loop GitHub writes and publication remain default-off while ADR-0033
+- Home-agents GitHub writes and publication remain default-off while ADR-0033
   and this ADR are Proposed; the configured co-located gateway prototype
   implements operator-approved publication/merge/update and the explicit
   `create_draft_pr` Task flow.
@@ -591,7 +591,7 @@ Future implementation stages:
 4. Which independent trust-domain deployment (host, VM, or external service)
    will hold the gateway, and how are its secrets, backups, and network
    administered outside execution?
-5. Where does inner-loop publication approval authority live if execution-host
+5. Where does home-agents publication approval authority live if execution-host
    compromise is in scope—controller moved to trusted domain or signed approval
    evidence verified by gateway?
 6. How will direct egress from nspawn/CI/agent execution be denied and tested?

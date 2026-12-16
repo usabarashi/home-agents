@@ -1,11 +1,11 @@
 { pkgs, fakePi }:
-pkgs.runCommand "inner-loop-container-rootfs" { } ''
+pkgs.runCommand "home-agents-container-rootfs" { } ''
   mkdir -p $out/etc $out/bin $out/usr/lib $out/tmp $out/proc $out/sys $out/dev $out/run $out/var $out/workspace
 
   cat > $out/usr/lib/os-release <<EOF
-  NAME="inner-loop"
-  ID=inner-loop
-  PRETTY_NAME="inner-loop task container"
+  NAME="home-agents"
+  ID=home-agents
+  PRETTY_NAME="home-agents task container"
   EOF
   ln -s ../usr/lib/os-release $out/etc/os-release
 
