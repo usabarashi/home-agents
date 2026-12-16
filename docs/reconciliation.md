@@ -57,9 +57,12 @@ itself.
 Stop the API before making any changes. Do not restart it while the old writer
 may still be alive.
 
-Stopping the API cancels every other task, including queued tasks; the exception
-is a queued `resume_launch` task on a configured helper. Check the other tasks
-and confirm that cancelling them is acceptable before stopping the API.
+Stopping the API attempts to cancel every other task, including queued tasks;
+cancellation can fail (for example when metadata journal persistence fails), so
+check the other tasks' states and confirm cancellation outcomes rather than
+relying on shutdown alone. The exception is a queued `resume_launch` task on a
+configured helper. Confirm that cancelling the other tasks is acceptable before
+stopping the API.
 
 ```sh
 systemctl stop inner-loop
