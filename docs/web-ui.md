@@ -1,20 +1,43 @@
 # Web UI (development)
 
-A development-only client of the HTTP API. Production hosting, authentication, and the remaining screens are deferred.
+A development-only Elm client for the HTTP API. Production hosting, authentication, and remaining production screens are deferred.
 
-The web UI under `web/` is a development-only client for tasks and repository workspaces. It uses a full-width shell with a collapsible left sidebar and a centered conversation column. The sidebar groups loaded sessions by repository value (canonical GitHub URL for broker/gateway tasks, allowlist ID for legacy tasks); sessions without a repository are shown under `General`. Selecting a project opens its latest loaded task, or the filtered task list when the project has no loaded task. The existing New task, Recent tasks, and Task ID lookup controls remain available. On desktop the sidebar collapses completely; a top-bar control restores it. On narrow screens it is an overlay drawer. Escape or the backdrop closes it.
+See [`web/README.md`](../web/README.md) for build, test, and development-proxy commands.
 
-The selected task shows the initial prompt once, a timeline of additional instructions and run cards, an Agent-like conversation parsed from logs, task actions, collapsible execution details and raw logs, and a Workspace section. The timeline is an instruction/run history, not an assistant transcript: the client does not fabricate assistant prose. The fixed resume prompt is shown as a resume event. Logs are loaded automatically when a task is selected, up to 20 pages of 1,000 entries. The conversation thread interleaves user prompts, assistant `message_end` text, tool execution cards, and stderr events by timestamp; run completion markers separate attempts, and raw logs remain available in Task details. Selecting a task scrolls to the newest content. During a run, new logs follow only when the view is near the bottom; completion and final logs force the view to the bottom. A sticky bottom composer sends the next instruction through `POST /v1/tasks/{task_id}/messages`; Command+Enter or Ctrl+Enter sends the prompt. The composer is visible while the task runs but disabled with an explanation, and Resume is available inside Task details for a fixed continuation without an instruction. The composer also accepts an optional model for the next local attempt. The composer keeps its draft until acceptance and does not steer a running attempt. Creation, cancellation, resume, follow-up instructions, and file saves are the only mutating requests; creation is development-only, and resume and follow-ups support both local and nspawn runners.
+## Layout and navigation
 
-The page lists recent tasks from `GET /v1/sessions`, loads more with the API cursor, and reads a selected task from `GET /v1/sessions/{task_id}`. The task list and selected task are refreshed by polling every five seconds. Logs are loaded automatically when a task is selected. A task can be created from a prompt with an optional repository field (legacy allowlist ID or, with a GitHub broker or gateway, canonical GitHub URL), model, and timeout override; a blank timeout uses the server default, and a value must be a positive integer no greater than 86400 (24 hours). This is a UI guardrail; the HTTP API accepts values above 86400 and the runner clamps the effective timeout to 86400. CPU and memory overrides are not applied by the runner, so the form does not expose them. Raw logs remain available from `GET /v1/tasks/{task_id}/logs`. A queued, starting, or running task can be cancelled, and a terminal non-interrupted task can be resumed, each after a separate confirmation.
+- Full-width shell with a collapsible sidebar and centered conversation column.
+- Sidebar groups loaded sessions by repository value (canonical GitHub URL for broker/gateway tasks, allowlist ID for legacy tasks); tasks without a repository appear under `General`.
+- Selecting a project opens its latest loaded task, or the filtered task list when none is loaded.
+- New task, Recent tasks, and Task ID lookup remain available.
+- Desktop sidebar collapses completely and is restored from the top bar; narrow screens use an overlay drawer closed by Escape or the backdrop.
+- The session list comes from `GET /v1/sessions` (cursor pagination); the selected task comes from `GET /v1/sessions/{task_id}`. The list and selected task are refreshed by polling every five seconds.
 
-For a terminal repository task, the Workspace section loads a directory from `GET /v1/tasks/{task_id}/files`, reads a text file with `GET /v1/tasks/{task_id}/file`, and saves it with `PUT /v1/tasks/{task_id}/file` using the loaded content as `expected_content`. Editing is limited to editable repository bindings (read-only broker/PR bindings and the shared workspace reject saves), regular UTF-8 text files no larger than 96 KiB; saves keep the file mode and are refused after a conflict. Saves preserve CRLF line endings for uniformly CRLF files, while files with mixed endings are normalized to LF with a visible editor notice before saving. A retained draft remains accessible for copying or explicit discard even when the workspace listing fails or the task is not editable. The shared workspace used by tasks without a repository is not editable. Unsaved edits block task switching, project switching, directory navigation, and follow-up submission. UI labels use Task terminology; the read routes retain the historical `sessions` name (`session_id` equals `task_id`, per ADR-0012).
+## Task view and composer
 
-```sh
-nix develop
-cd web
-./build.sh
-node dev-server.mjs
-```
+- The task view shows the initial prompt once, a timeline of instructions and run cards, an Agent-like conversation parsed from logs, task actions, collapsible execution details/raw logs, and a Workspace section.
+- The timeline is an instruction/run history, not an assistant transcript; the client does not fabricate assistant prose. The fixed resume prompt is shown as a resume event.
+- Conversation items interleave user prompts, assistant `message_end` text, tool execution cards, and stderr events by timestamp; run completion markers separate attempts. Raw logs remain available in Task details.
+- Logs load automatically when a task is selected, up to 20 pages of 1,000 entries. Selecting a task scrolls to newest content; while running, new logs follow only when near the bottom, and completion/final logs force the bottom.
+- A sticky bottom composer sends `POST /v1/tasks/{task_id}/messages`; Command/Ctrl+Enter sends. It is visible while running but disabled with an explanation, and keeps its draft until acceptance. It does not steer a running attempt.
+- The composer accepts an optional model for the next local attempt. Terminal tasks can also Resume from Task details for a fixed continuation without an instruction.
+- Creating, cancelling, resuming, sending follow-ups, and saving files are the only mutating operations. Resume and follow-ups support local and nspawn runners.
 
-Open `http://127.0.0.1:8081/`. A task can be opened directly at `http://127.0.0.1:8081/tasks/<task-id>`; reload, bookmark, and browser back/forward are supported. The development server serves the Elm shell for `/tasks/<single-segment>` and leaves missing static files as 404. The development server proxies validated `GET /api/v1/sessions` list queries, `GET /api/v1/sessions/{task_id}`, and `GET /api/v1/tasks/{task_id}/logs`, plus JSON `POST /api/v1/tasks`, `POST /api/v1/tasks/{task_id}/messages`, and `PUT /api/v1/tasks/{task_id}/file`, GET `files`/`file` reads, and exact bodyless `POST /api/v1/tasks/{task_id}/cancel` and `POST /api/v1/tasks/{task_id}/resume` requests that require a same-origin `Origin`, to `INNER_LOOP_API_URL` (default `http://127.0.0.1:8080`) and serves the Elm bundle. It accepts only a loopback bind, rejects non-loopback Host authorities, and has no authentication; do not expose it through ingress. Production hosting and the remaining screens are deferred (ADR-0014). Tests run with `cd web && elm-test && node --test dev-server.test.mjs`.
+## Task creation
+
+- Create from a prompt with optional repository (legacy allowlist ID or, with a GitHub broker/gateway, canonical GitHub URL), model, and timeout override.
+- A blank timeout uses the server default; a value must be a positive integer ≤ 86400 (24 hours). This is a UI guardrail: the HTTP API accepts larger values and the runner clamps the effective timeout to 86400.
+- CPU and memory overrides are not shown because the runner does not apply them.
+- A blank repository uses the shared workspace. Creation is development-only and bounded by the dev proxy's request rules.
+
+## Workspace editing
+
+For a terminal non-interrupted repository task, the Workspace section lists a directory (`GET /v1/tasks/{task_id}/files`), reads a text file (`GET .../file?path=...`), and saves with `PUT .../file` using the loaded content as `expected_content`.
+
+- Editing applies only to editable repository bindings; read-only broker/PR bindings and the shared workspace reject saves.
+- Only regular UTF-8 text files up to 96 KiB are editable. `.git`, traversal, symlinks, hardlinks, FIFOs, devices, and non-UTF-8 content are rejected.
+- Saves preserve file mode and are refused after a conflict (`409 file_conflict`). Uniform CRLF files preserve CRLF; mixed endings are normalized to LF with a visible editor notice.
+- A retained draft remains available for copying or explicit discard even when the listing fails or the task is not editable.
+- Unsaved edits block task switching, project switching, directory navigation, and follow-up submission.
+
+UI labels use Task terminology; read routes retain the historical `sessions` name (`session_id == task_id`, ADR-0012).
