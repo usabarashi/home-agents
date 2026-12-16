@@ -128,7 +128,7 @@ gatewayFetchRef store record
                   )
            in case earlier of
                 previous : _ -> pure (Right (publicationBranch previous))
-                [] -> pure (Left "previous_publication_missing")
+                [] -> pure (Right (publicationBaseRef record))
 
 verifyPayloadDigest :: PublicationRecord -> PublicationTemplate -> IO (Either Text ())
 verifyPayloadDigest record template =
@@ -410,6 +410,7 @@ gatewayRecoveryOps gatewayConfig stateRoot =
                 Left "base_missing" -> pure (Right (RecoveryConflict "base_missing"))
                 Left "base_changed" -> pure (Right (RecoveryConflict "base_changed"))
                 Left "remote_sha_mismatch" -> pure (Right (RecoveryConflict "remote_sha_mismatch"))
+                Left "publication_conflict" -> pure (Right (RecoveryConflict "publication_conflict"))
                 Left _ -> pure (Right (RecoveryPending "github_unavailable"))
                 Right _ ->
                   if publicationState record == PublicationPushedPendingApproval
@@ -437,6 +438,7 @@ gatewayRecoveryOps gatewayConfig stateRoot =
                           Left "pull_request_missing" -> Right (RecoveryPending "pull_request_missing")
                           Left "pull_request_mismatch" -> Right (RecoveryConflict "pull_request_mismatch")
                           Left "pull_request_head_mismatch" -> Right (RecoveryConflict "pull_request_head_mismatch")
+                          Left "publication_conflict" -> Right (RecoveryConflict "publication_conflict")
                           Left _ -> Right (RecoveryPending "github_unavailable")
                       _ -> pure (Right (RecoveryPending "pull_request_missing"))
             _ -> pure (Right (RecoveryPending "commit_missing"))

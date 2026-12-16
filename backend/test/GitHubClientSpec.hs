@@ -46,12 +46,17 @@ spec = describe "anonymous public GitHub repository resolution" $ do
 
   it "maps anonymous API errors without retrying or authenticating" $ do
     requestsRef <- newIORef []
-    check requestsRef (GitHubHttpResponse 404 (encode (object []))) (url "https://github.com/example/public")
-      `shouldReturn` Left GitHubClientRequestDenied
-    check requestsRef (GitHubHttpResponse 403 (encode (object []))) (url "https://github.com/example/public")
-      `shouldReturn` Left (GitHubClientHttpUnavailable "anonymous GitHub API access denied or rate limited")
-    check requestsRef (GitHubHttpResponse 429 (encode (object []))) (url "https://github.com/example/public")
-      `shouldReturn` Left (GitHubClientHttpUnavailable "anonymous GitHub API rate limit exceeded")
+    result <- checkWithRequests requestsRef (GitHubHttpResponse 404 (encode (object []))) (url "https://github.com/example/public")
+    fst result `shouldBe` Left GitHubClientRequestDenied
+    assertAnonymousSingleRequest (snd result)
+    requestsRef2 <- newIORef []
+    result2 <- checkWithRequests requestsRef2 (GitHubHttpResponse 403 (encode (object []))) (url "https://github.com/example/public")
+    fst result2 `shouldBe` Left (GitHubClientHttpUnavailable "anonymous GitHub API access denied or rate limited")
+    assertAnonymousSingleRequest (snd result2)
+    requestsRef3 <- newIORef []
+    result3 <- checkWithRequests requestsRef3 (GitHubHttpResponse 429 (encode (object []))) (url "https://github.com/example/public")
+    fst result3 `shouldBe` Left (GitHubClientHttpUnavailable "anonymous GitHub API rate limit exceeded")
+    assertAnonymousSingleRequest (snd result3)
 
 url :: T.Text -> RepositoryUrl
 url raw = either (error . show) id (parseRepositoryUrl raw)
@@ -59,6 +64,15 @@ url raw = either (error . show) id (parseRepositoryUrl raw)
 check :: IORef [GitHubHttpRequest] -> GitHubHttpResponse -> RepositoryUrl -> IO (Either GitHubClientError RepositoryResolution)
 check requestsRef response requested =
   fst <$> runClient requestsRef (\_ -> pure (Right response)) requested
+
+checkWithRequests :: IORef [GitHubHttpRequest] -> GitHubHttpResponse -> RepositoryUrl -> IO (Either GitHubClientError RepositoryResolution, [GitHubHttpRequest])
+checkWithRequests requestsRef response requested =
+  runClient requestsRef (\_ -> pure (Right response)) requested
+
+assertAnonymousSingleRequest :: [GitHubHttpRequest] -> Expectation
+assertAnonymousSingleRequest requests = do
+  length requests `shouldBe` 1
+  map (\request -> httpAuthorization request) requests `shouldBe` [Nothing]
 
 runClient :: IORef [GitHubHttpRequest] -> (GitHubHttpRequest -> IO (Either T.Text GitHubHttpResponse)) -> RepositoryUrl -> IO (Either GitHubClientError RepositoryResolution, [GitHubHttpRequest])
 runClient requestsRef handler requested = do

@@ -324,11 +324,11 @@ safe on the trusted local runner.
 
 ### 4.1 Existing pull-request tasks and operator-approved merge (proposed extension)
 
-This section is a proposed extension, not part of the currently accepted
-proposal or the implemented create-only gateway prototype. Do not enable
-existing-PR updates, merges, or Task checkout of existing PR branches until
-ADR-0033 and ADR-0034 are revised/accepted and the gateway policy and negative
-tests below are implemented.
+This section is a proposed extension with prototype implementations now present:
+the broker supports read-only existing-PR Task checkout/inspection and typed
+merge and existing-PR update paths behind deployment/gateway action policy and
+operator approval. Their use remains policy-gated and default-off until
+ADR-0033 and ADR-0034 are revised/accepted and the gateway policy and negative tests below are accepted.
 
 - **Read-only PR Task first.** Task creation may reference an existing pull
   request only through a gateway-mediated contract that fixes the immutable

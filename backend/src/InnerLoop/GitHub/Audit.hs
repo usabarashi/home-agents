@@ -8,6 +8,7 @@ module InnerLoop.GitHub.Audit
   , readBrokerAudit
   ) where
 
+import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (IOException, bracket, mask, try)
 
 import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
@@ -20,8 +21,9 @@ import Data.Time.Clock (UTCTime)
 import GHC.Generics (Generic)
 import System.FilePath (takeDirectory)
 import System.IO.Error (isDoesNotExistError)
-import System.IO (hClose)
-import System.Posix.Files (FileStatus, fileMode, fileOwner, getFileStatus, getSymbolicLinkStatus, isRegularFile, isSymbolicLink, setFileMode)
+import System.IO (Handle, IOMode (ReadWriteMode), hClose, hFileSize, hSeek, SeekMode (AbsoluteSeek), withBinaryFile)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.Files (FileStatus, fileMode, fileOwner, fileSize, getFdStatus, getFileStatus, getSymbolicLinkStatus, isRegularFile, isSymbolicLink, setFdSize, setFileMode, setFileSize)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (WriteOnly, ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd)
 import System.Posix.Types (Fd)
 import System.Posix.IO.ByteString (fdWrite)
@@ -47,25 +49,79 @@ data BrokerAuditEvent = BrokerAuditEvent
 instance ToJSON BrokerAuditEvent
 instance FromJSON BrokerAuditEvent
 
+auditWriteLock :: MVar ()
+auditWriteLock = unsafePerformIO (newMVar ())
+{-# NOINLINE auditWriteLock #-}
+
 appendBrokerAudit :: FilePath -> BrokerAuditEvent -> IO (Either Text ())
 appendBrokerAudit path event = mask $ \restore -> do
   validated <- validateAuditPath path
   case validated of
     Left err -> pure (Left err)
-    Right () -> do
-      result <- try $ bracket
-        ( openFd path WriteOnly defaultFileFlags {creat = Just 0o600, nofollow = True, cloexec = True, append = True}
-        )
-        closeFd
-        (\fd -> do
-           _ <- restore (setFileMode path 0o600)
-           let line = BL.toStrict (encode event) <> "\n"
-           written <- restore (writeAll fd line)
-           if written then restore (fileSynchronise fd) >> pure (Right ()) else pure (Left "audit_write_failed")
-        )
-      pure $ case result of
-        Left (_ :: IOException) -> Left "audit_write_failed"
-        Right value -> value
+    Right () -> withMVar auditWriteLock $ \_ -> do
+      recovered <- recoverIncompleteAuditTail path
+      case recovered of
+        Left err -> pure (Left err)
+        Right () -> do
+          result <- try $ bracket
+            ( openFd path WriteOnly defaultFileFlags {creat = Just 0o600, nofollow = True, cloexec = True, append = True}
+            )
+            closeFd
+            (\fd -> do
+               _ <- restore (setFileMode path 0o600)
+               infoResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+               let originalSize = case infoResult of
+                     Right info -> fromIntegral (fileSize info) :: Integer
+                     Left _ -> 0
+                   line = BL.toStrict (encode event) <> "\n"
+               written <- restore (writeAll fd line)
+               if written
+                 then do
+                   synced <- try (restore (fileSynchronise fd)) :: IO (Either IOException ())
+                   pure $ case synced of
+                     Left _ -> Left "audit_write_failed"
+                     Right () -> Right ()
+                 else do
+                   _ <- try (setFdSize fd (fromIntegral originalSize)) :: IO (Either IOException ())
+                   _ <- try (restore (fileSynchronise fd)) :: IO (Either IOException ())
+                   pure (Left "audit_write_failed")
+            )
+          pure $ case result of
+            Left (_ :: IOException) -> Left "audit_write_failed"
+            Right value -> value
+
+recoverIncompleteAuditTail :: FilePath -> IO (Either Text ())
+recoverIncompleteAuditTail path = do
+  result <- try $ withBinaryFile path ReadWriteMode $ \handle -> do
+    size <- hFileSize handle
+    if size <= 0
+      then pure ()
+      else do
+        lastByte <- readAt handle (size - 1) 1
+        if lastByte == BS.singleton 10
+          then pure ()
+          else do
+            keep <- findLastNewline handle size
+            _ <- hClose handle
+            setFileSize path keep
+  pure $ case result of
+    Left (_ :: IOException) -> Left "audit_write_failed"
+    Right () -> Right ()
+  where
+    readAt handle offset count = do
+      hSeek handle AbsoluteSeek offset
+      BS.hGet handle (fromIntegral count)
+    findLastNewline handle size = go size
+      where
+        go offset
+          | offset <= 0 = pure 0
+          | otherwise = do
+              let chunkSize = min 4096 offset
+                  start = offset - chunkSize
+              bytes <- readAt handle start chunkSize
+              case BS.elemIndexEnd 10 bytes of
+                Just index -> pure (fromIntegral (start + fromIntegral index + 1))
+                Nothing -> go start
 
 writeAll :: Fd -> BS.ByteString -> IO Bool
 writeAll fd bytes = go 0
@@ -106,10 +162,17 @@ readBrokerAudit path = do
   result <- try $ bracket
     (do
        fd <- openFd path ReadOnly defaultFileFlags {nofollow = True, cloexec = True}
-       info <- getFileStatus path
-       if not (isRegularFile info) || fileMode info .&. 0o077 /= 0
-         then closeFd fd >> ioError (userError "audit_path_unsafe")
-         else fdToHandle fd
+       infoResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+       case infoResult of
+         Left err -> closeFd fd >> ioError err
+         Right info
+           | not (isRegularFile info) || fileMode info .&. 0o077 /= 0 ->
+               closeFd fd >> ioError (userError "audit_path_unsafe")
+           | otherwise -> do
+               converted <- try (fdToHandle fd) :: IO (Either IOException Handle)
+               case converted of
+                 Left err -> closeFd fd >> ioError err
+                 Right handle -> pure handle
     )
     hClose
     (\handle -> do

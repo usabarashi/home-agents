@@ -3,10 +3,17 @@
 module InnerLoop.GitHub.Checkout
   ( cloneRepositoryCheckout
   , checkoutHeadSha
+  , terminateProcessGroup
   ) where
 
-import Control.Exception (IOException, bracket, try)
+import Control.Concurrent (threadDelay)
+import Control.Exception (IOException, bracket, mask, onException, try)
 import Control.Monad (void)
+import GHC.Clock (getMonotonicTime)
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
+import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
+import System.Posix.Types (CPid)
+import System.Process (getPid, terminateProcess, waitForProcess)
 import qualified Data.ByteString as BS
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import Data.Char (isControl, isSpace)
@@ -14,13 +21,12 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import InnerLoop.Types (TaskId, taskIdText)
-import System.Directory (createDirectoryIfMissing, doesPathExist, removePathForcibly)
+import System.Directory (createDirectory, createDirectoryIfMissing, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hClose)
-import System.Posix.Files (setFileCreationMask)
-import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, terminateProcess, waitForProcess)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), createProcess, proc, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 
 cloneRepositoryCheckout :: FilePath -> FilePath -> TaskId -> Text -> Maybe Text -> IO (Either Text ())
@@ -31,47 +37,39 @@ cloneRepositoryCheckout gitExecutable checkoutRoot tid repositoryUrl token =
       Just value | invalidToken value -> pure (Left "invalid_checkout_token")
       _ -> do
         createDirectoryIfMissing True checkoutRoot
-        let root = T.pack checkoutRoot
-            target = checkoutRoot </> T.unpack (taskIdText tid)
+        let target = checkoutRoot </> T.unpack (taskIdText tid)
             targetText = T.pack target
-        exists <- doesPathExist target
-        if exists
-          then pure (Left "workspace_exists")
-          else do
+        claimed <- try (createDirectory target) :: IO (Either IOException ())
+        case claimed of
+          Left err
+            | isAlreadyExistsError err -> pure (Left "workspace_exists")
+            | otherwise -> pure (Left "github_checkout_failed")
+          Right () -> do
             environment <- checkoutEnvironment checkoutRoot token
+            let cleanup = void (try (removePathForcibly target) :: IO (Either IOException ()))
             result <-
-              try
-                ( bracket
-                    (setFileCreationMask 0o002)
-                    (\previousMask -> void (setFileCreationMask previousMask))
-                    (\_ ->
-                      bracket
-                        ( createProcess
-                            (proc gitExecutable (gitArguments repositoryUrl targetText))
-                              { cwd = Just checkoutRoot
-                              , env = Just environment
-                              , std_in = NoStream
-                              , std_out = NoStream
-                              , std_err = NoStream
-                              , create_group = True
-                              }
-                        )
-                        (\(_, _, _, processHandle) -> do
-                           _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
-                           _ <- timeout 1000000 (waitForProcess processHandle)
-                           pure ()
-                        )
-                        (\(_, _, _, processHandle) -> do
-                           waited <- timeout (120 * 1000000) (waitForProcess processHandle)
-                           pure (maybe (ExitFailure 124) id waited)
-                        )
-                    )
-                ) :: IO (Either IOException ExitCode)
+              ( try
+                  ( bracket
+                      ( createProcess
+                          (proc "/bin/sh" (["-c", "umask 0002; exec \"$@\"", "inner-loop-git", gitExecutable] ++ gitArguments repositoryUrl targetText))
+                            { cwd = Just checkoutRoot
+                            , env = Just environment
+                            , std_in = NoStream
+                            , std_out = NoStream
+                            , std_err = NoStream
+                            , create_group = True
+                            }
+                      )
+                      (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
+                      (\(_, _, _, processHandle) -> do
+                         waited <- timeout (120 * 1000000) (waitForProcess processHandle)
+                         pure (maybe (ExitFailure 124) id waited)
+                      )
+                  ) :: IO (Either IOException ExitCode)
+              ) `onException` cleanup
             case result of
               Right ExitSuccess -> pure (Right ())
-              _ -> do
-                _ <- try (removePathForcibly target) :: IO (Either IOException ())
-                pure (Left "github_checkout_failed")
+              _ -> cleanup >> pure (Left "github_checkout_failed")
 
 checkoutHeadSha :: FilePath -> FilePath -> TaskId -> IO (Either Text Text)
 checkoutHeadSha gitExecutable checkoutRoot tid = do
@@ -89,11 +87,7 @@ checkoutHeadSha gitExecutable checkoutRoot tid = do
                 , create_group = True
                 }
           )
-          (\(_, _, _, processHandle) -> do
-             _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
-             _ <- timeout 1000000 (waitForProcess processHandle)
-             pure ()
-          )
+          (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
           (\(_, stdoutHandle, _, processHandle) ->
              case stdoutHandle of
                Just output -> do
@@ -194,3 +188,38 @@ base64Encode bytes = T.pack (encodeBytes (map fromIntegral (BS.unpack bytes)))
         : alphabet (((b .&. 15) `shiftL` 2) .|. (c `shiftR` 6))
         : alphabet (c .&. 63)
         : encodeBytes rest
+
+terminateProcessGroup :: ProcessHandle -> IO ()
+terminateProcessGroup processHandle = do
+  groupResult <- try (getPid processHandle) :: IO (Either IOException (Maybe CPid))
+  case groupResult of
+    Left _ -> stopDirect
+    Right Nothing -> stopDirect
+    Right (Just groupId) -> do
+      _ <- try (signalProcess sigTERM (negate groupId)) :: IO (Either IOException ())
+      _ <- timeout 3000000 (waitForProcess processHandle)
+      gone <- waitGroupGone groupId 2
+      if gone
+        then pure ()
+        else do
+          _ <- try (signalProcess sigKILL (negate groupId)) :: IO (Either IOException ())
+          _ <- timeout 3000000 (waitForProcess processHandle)
+          _ <- waitGroupGone groupId 2
+          pure ()
+  where
+    stopDirect = do
+      _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
+      _ <- timeout 3000000 (waitForProcess processHandle)
+      pure ()
+
+waitGroupGone :: CPid -> Int -> IO Bool
+waitGroupGone groupId seconds = do
+  deadline <- (+ fromIntegral seconds) <$> getMonotonicTime
+  let loop = do
+        state <- try (signalProcess nullSignal (negate groupId)) :: IO (Either IOException ())
+        case state of
+          Left err | isDoesNotExistError err -> pure True
+          _ -> do
+            now <- getMonotonicTime
+            if now >= deadline then pure False else threadDelay 50000 >> loop
+  loop

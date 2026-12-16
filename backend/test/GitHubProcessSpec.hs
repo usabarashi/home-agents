@@ -2,8 +2,6 @@
 
 module GitHubProcessSpec (spec) where
 
-import Control.Exception (SomeException, try)
-import qualified Data.Text as T
 import InnerLoop.GitHub.Client (GitHubHttpMethod (..), GitHubHttpRequest (..), GitHubHttpResponse)
 import InnerLoop.GitHub.Process
 import Test.Hspec
@@ -19,10 +17,7 @@ spec = describe "GitHub process transport" $ do
     let badPath = request {httpPath = "repos/example/repo"}
     curlTransport "/nonexistent/curl" "https://api.github.com" badPath `shouldReturn` Left "invalid_request"
 
-  it "fails closed when the curl executable is unavailable" $ do
+  it "fails closed with a typed error when the curl executable is unavailable" $ do
     let request = GitHubHttpRequest GitHubGet "/repos/example/repo" Nothing Nothing
-    result <- try (curlTransport "/nonexistent/curl" "https://api.github.com" request) :: IO (Either SomeException (Either T.Text GitHubHttpResponse))
-    case result of
-      Left _ -> pure ()
-      Right (Left _) -> pure ()
-      Right (Right _) -> expectationFailure "unexpected success without curl"
+    curlTransport "/nonexistent/curl" "https://api.github.com" request
+      `shouldReturn` Left "github_transport_failed"

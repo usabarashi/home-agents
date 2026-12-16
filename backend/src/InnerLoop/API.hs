@@ -39,6 +39,7 @@ import Control.Monad (filterM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecode, encode, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseEither)
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
@@ -498,7 +499,7 @@ apiServer env =
 healthHandler :: Handler Health
 healthHandler = pure (Health "ok")
 
-withRepositorySlot :: AppEnv -> IO (Either RepositoryError FilePath) -> IO (Either RepositoryError FilePath)
+withRepositorySlot :: AppEnv -> IO a -> IO (Maybe a)
 withRepositorySlot env action = mask $ \restore -> do
   expired <- registerDelay repositoryWaitMicros
   acquired <- atomically $ do
@@ -509,12 +510,12 @@ withRepositorySlot env action = mask $ \restore -> do
         timedOut <- readTVar expired
         if timedOut then pure False else retry
   if not acquired
-    then pure (Left RepositoryBusy)
+    then pure Nothing
     else do
       let release = atomically $ writeTVar (envRepositorySlots env) True
       result <- restore action `onException` release
       release
-      pure result
+      pure (Just result)
 
 withCheckout :: AppEnv -> TaskId -> IO a -> IO (Maybe a)
 withCheckout env tid action = mask $ \restore -> do
@@ -745,6 +746,8 @@ brokerFailureStatus code = case code of
   "invalid_repository_url" -> status400
   "invalid_request" -> status400
   "repository_not_editable" -> status409
+  "repository_checkout_unavailable" -> status409
+  "repository_busy" -> status503
   "repository_identity_changed" -> status403
   "invalid_pull_request" -> status400
   "pull_request_unavailable" -> status409
@@ -756,6 +759,7 @@ brokerFailureStatus code = case code of
   "pull_request_merge_unavailable" -> status409
   "merge_not_found" -> status404
   "merge_invalid_state" -> status409
+  "merge_method_conflict" -> status409
   "merge_policy_denied" -> status403
   "workflow_change_denied" -> status403
   "merge_permission_denied" -> status403
@@ -919,14 +923,27 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               (envWorkspaceRoot env)
               tid
               Nothing
-          Just _ ->
-            legacyResult <$> withRepositorySlot env
-              (prepareRepository
-                (apiRepositoryPolicy (envApiConfig env))
-                (envWorkspaceRoot env)
-                tid
-                (startRepository request))
-      access -> prepareGitHubTaskRepository env access tid (startRepository request) (startPullRequest request)
+          Just _ -> do
+            slotted <-
+              withRepositorySlot env
+                (prepareRepository
+                  (apiRepositoryPolicy (envApiConfig env))
+                  (envWorkspaceRoot env)
+                  tid
+                  (startRepository request))
+            pure $ case slotted of
+              Nothing -> Left (repositoryErrorStatus RepositoryBusy, repositoryErrorCode RepositoryBusy, repositoryErrorText RepositoryBusy)
+              Just outcome -> legacyResult outcome
+      access ->
+        if isJust (startRepository request)
+          then do
+            slotted <-
+              withRepositorySlot env
+                (prepareGitHubTaskRepository env access tid (startRepository request) (startPullRequest request))
+            pure $ case slotted of
+              Nothing -> Left (status503, "repository_busy", "repository checkout queue is full")
+              Just outcome -> outcome
+          else prepareGitHubTaskRepository env access tid (startRepository request) (startPullRequest request)
   case prepared of
     Left err -> pure (Left err)
     Right (cwd, rawReferenceBinding) -> do
@@ -946,16 +963,17 @@ startPrepared env request client now tid aid = mask $ \restore -> do
         (Just mode, _, Just _) ->
           case apiGitHubAccess (envApiConfig env) of
             GitHubAccessBroker socketPath -> do
-              stored <- sendBrokerRequest socketPath (BrokerSetPublicationIntent tid mode)
+              let cleanupCheckout =
+                    when (isJust (startRepository request)) $
+                      void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+              stored <- restore (sendBrokerRequest socketPath (BrokerSetPublicationIntent tid mode)) `onException` cleanupCheckout
               case stored of
                 Left _ -> do
-                  when (isJust (startRepository request)) $
-                    void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+                  cleanupCheckout
                   pure (Left (status503, "github_broker_unavailable", "GitHub broker is unavailable"))
                 Right (BrokerSuccess _) -> startWithBinding cwd repositoryBinding
                 Right (BrokerFailure code message) -> do
-                  when (isJust (startRepository request)) $
-                    void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+                  cleanupCheckout
                   pure (Left (brokerFailureStatus code, code, message))
             _ -> startWithBinding cwd repositoryBinding
         _ -> startWithBinding cwd repositoryBinding
@@ -1077,6 +1095,8 @@ startHandler env request clientHeader = do
     case apiGitHubAccess (envApiConfig env) of
       GitHubAccessBroker _ -> pure ()
       _ -> throwApiError status409 "task_publication_unavailable" "automatic task publication requires the GitHub broker"
+  when (isJust (startRepository request) && helperResumeConfigured (runnerConfig (envRunner env))) $
+    throwApiError status409 "repository_checkout_unavailable" "repository checkout is not supported by this runner"
   when (isJust (startRepository request) && isJust (startResearchRepository request)) $
     throwApiError status400 "invalid_request" "repository and research_repository are mutually exclusive"
   when (isJust (startResearchRepository request)) $
@@ -1096,33 +1116,44 @@ parseClientHeader clientHeader =
     Left _ -> throwApiError status400 "invalid_request" "invalid client label"
     Right label -> pure label
 
-rejectActiveMergeForTask :: AppEnv -> TaskId -> Handler ()
-rejectActiveMergeForTask env tid = case apiGitHubAccess (envApiConfig env) of
+parseLatestOperationState :: String -> String -> Value -> Either (Status, Text, Text) (Maybe Text)
+parseLatestOperationState fieldName label value =
+  case parseEither parser value of
+    Left _ -> Left (status502, "github_invalid_response", T.pack ("GitHub broker returned invalid " <> label))
+    Right parsed -> Right parsed
+  where
+    parser = withObject "latest operation" $ \objectValue -> do
+      maybeValue <- objectValue .: Key.fromString fieldName :: Parser (Maybe Value)
+      case maybeValue of
+        Nothing -> pure Nothing
+        Just operationValue -> Just <$> withObject "operation" (\operation -> operation .: "state") operationValue
+
+rejectActiveOperationsForTask :: AppEnv -> TaskId -> IO (Either (Status, Text, Text) ())
+rejectActiveOperationsForTask env tid = case apiGitHubAccess (envApiConfig env) of
   GitHubAccessBroker socketPath -> do
-    result <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetLatestMerge tid)
-    case result of
-      Right (BrokerSuccess value) -> do
-        case parseEither (withObject "latest merge" (\objectValue -> objectValue .: "merge" :: Parser (Maybe Value))) value of
-          Right (Just mergeValue) -> case parseEither (withObject "merge" (\objectValue -> objectValue .: "state" :: Parser Text)) mergeValue of
-            Right stateText
-              | stateText `elem` ["awaiting_approval", "approved", "executing", "outcome_unknown"] ->
-                  throwApiError status409 "merge_pending" "pending pull request merge must complete or be rejected before changing the task attempt"
-            _ -> pure ()
-          _ -> pure ()
-        updateResponse <- liftIO $ sendBrokerOrFailure socketPath (BrokerGetLatestPullRequestUpdate tid)
-        case updateResponse of
-          Right (BrokerSuccess updateResult) ->
-            case parseEither (withObject "latest update" (\objectValue -> objectValue .: "update" :: Parser (Maybe Value))) updateResult of
-              Right (Just updateValue) ->
-                case parseEither (withObject "update" (\objectValue -> objectValue .: "state" :: Parser Text)) updateValue of
-                  Right stateText
-                    | stateText `elem` ["preparing", "awaiting_approval", "approved", "executing", "outcome_unknown"] ->
-                        throwApiError status409 "update_pending" "pending pull request update must complete or be rejected before changing the task attempt"
-                  _ -> pure ()
-              _ -> pure ()
-          _ -> pure ()
-      _ -> pure ()
-  _ -> pure ()
+    mergeResponse <- sendBrokerOrFailure socketPath (BrokerGetLatestMerge tid)
+    updateResponse <- sendBrokerOrFailure socketPath (BrokerGetLatestPullRequestUpdate tid)
+    pure $ do
+      mergeValue <- case mergeResponse of
+        Left err -> Left err
+        Right response -> brokerSuccessValue "merge lookup failed" response
+      updateValue <- case updateResponse of
+        Left err -> Left err
+        Right response -> brokerSuccessValue "update lookup failed" response
+      mergeStateValue <- parseLatestOperationState "merge" "merge state" mergeValue
+      updateStateValue <- parseLatestOperationState "update" "update state" updateValue
+      case mergeStateValue of
+        Just stateText | stateText `elem` ["awaiting_approval", "approved", "executing", "outcome_unknown"] ->
+          Left (status409, "merge_pending", "pending pull request merge must complete or be rejected before changing the task attempt")
+        _ -> case updateStateValue of
+          Just stateText | stateText `elem` ["preparing", "awaiting_approval", "approved", "executing", "outcome_unknown"] ->
+            Left (status409, "update_pending", "pending pull request update must complete or be rejected before changing the task attempt")
+          _ -> Right ()
+  _ -> pure (Right ())
+  where
+    brokerSuccessValue _ response = case response of
+      BrokerSuccess value -> Right value
+      BrokerFailure code message -> Left (brokerFailureStatus code, code, message)
 
 resumePromptText :: Text
 resumePromptText = "Continue the previous task from where it stopped."
@@ -1130,7 +1161,6 @@ resumePromptText = "Continue the previous task from where it stopped."
 resumeHandler :: AppEnv -> Text -> Maybe Text -> Handler ResumeTaskResponse
 resumeHandler env rawTaskId clientHeader = do
   tid <- parseTaskId rawTaskId
-  rejectActiveMergeForTask env tid
   client <- parseClientHeader clientHeader
   unless (runnerResumeSupported (runnerConfig (envRunner env))) $
     throwApiError status501 "resume_unavailable" "resume is not supported by this runner"
@@ -1145,7 +1175,6 @@ resumeHandler env rawTaskId clientHeader = do
 messageHandler :: AppEnv -> Text -> MessageTaskRequest -> Maybe Text -> Handler ResumeTaskResponse
 messageHandler env rawTaskId request clientHeader = do
   tid <- parseTaskId rawTaskId
-  rejectActiveMergeForTask env tid
   client <- parseClientHeader clientHeader
   let prompt = messagePrompt request
   when (T.null (T.strip prompt)) $
@@ -1225,6 +1254,13 @@ resumePrepared env tid aid client now prompt model =
 
 resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
 resumePreparedUnlocked env tid aid client now prompt model = do
+  operationCheck <- rejectActiveOperationsForTask env tid
+  case operationCheck of
+    Left err -> pure (Left err)
+    Right () -> resumePreparedAfterOperationCheck env tid aid client now prompt model
+
+resumePreparedAfterOperationCheck :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedAfterOperationCheck env tid aid client now prompt model = do
   store <- readTVarIO (envStore env)
   captureCheck <- case getTask tid store of
     Right task -> ensurePublicationCaptureComplete env task
@@ -1981,6 +2017,13 @@ lastMay :: [a] -> Maybe a
 lastMay [] = Nothing
 lastMay values = Just (last values)
 
+parseLatestPublicationAttempt :: Value -> Parser (Maybe Text)
+parseLatestPublicationAttempt = withObject "latest publication" $ \objectValue -> do
+  maybePublication <- objectValue .: "publication" :: Parser (Maybe Value)
+  case maybePublication of
+    Nothing -> pure Nothing
+    Just publication -> Just <$> withObject "publication" (\value -> value .: "attempt_id") publication
+
 runTaskPublicationOnce :: AppEnv -> IO ()
 runTaskPublicationOnce env = do
   store <- readTVarIO (envStore env)
@@ -1999,12 +2042,21 @@ runTaskPublicationOnce env = do
                     currentStore <- readTVarIO (envStore appEnv)
                     case getTask tid currentStore of
                       Right currentTask
-                        | attemptState (currentAttempt currentTask) == Succeeded ->
-                            void
-                              ( sendBrokerRequest
-                                  socketPath
-                                  (BrokerAdvanceAutomaticPublication tid (attemptId (currentAttempt currentTask)))
-                              )
+                        | attemptState (currentAttempt currentTask) == Succeeded -> do
+                            latest <- sendBrokerRequest socketPath (BrokerGetLatestPublication tid)
+                            let fallbackAttempt = attemptId (currentAttempt currentTask)
+                            case latest of
+                              Right (BrokerSuccess value) ->
+                                case parseEither parseLatestPublicationAttempt value of
+                                  Right Nothing ->
+                                    void (sendBrokerRequest socketPath (BrokerAdvanceAutomaticPublication tid fallbackAttempt))
+                                  Right (Just attemptText) ->
+                                    case mkAttemptId attemptText of
+                                      Right recordedAttempt ->
+                                        void (sendBrokerRequest socketPath (BrokerAdvanceAutomaticPublication tid recordedAttempt))
+                                      Left _ -> pure ()
+                                  Left _ -> pure ()
+                              _ -> pure ()
                       _ -> pure ()
         _ -> pure ()
 
@@ -2032,9 +2084,16 @@ startGitHubLeaseLoop env seconds =
           mapM_ (checkTask) activeTasks
           loop
     checkTask taskValue = do
+      let selectedAttempt = attemptId (currentAttempt taskValue)
       revalidated <- revalidateTaskRepository env taskValue
       case revalidated of
-        Left _ -> void (cancelTask (envRunner env) (taskId taskValue))
+        Left _ -> do
+          currentStore <- readTVarIO (envStore env)
+          case getTask (taskId taskValue) currentStore of
+            Right currentTask
+              | attemptId (currentAttempt currentTask) == selectedAttempt ->
+                  void (cancelTask (envRunner env) (taskId taskValue))
+            _ -> pure ()
         Right () -> pure ()
 
 shutdownApp :: AppEnv -> IO ()

@@ -255,7 +255,7 @@ spec = describe "HTTP API" $ do
         ciHeadSha evidence `shouldBe` headSha
         length (ciCheckRuns evidence) `shouldBe` 1
     requestLog <- readFile (gatewayDirectory </> "curl-stdin.log")
-    requestLog `shouldContain` "\"head_sha\""
+    requestLog `shouldContain` ("\"head_sha\":\"" <> T.unpack headSha <> "\"")
     writeFile (gatewayDirectory </> "ci-response.status") "409"
     writeFile (gatewayDirectory </> "ci-response.body") "{\"error\":{\"code\":\"pull_request_changed\"}}"
     changed <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/pull-request-ci")

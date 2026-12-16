@@ -121,6 +121,7 @@ data BrokerStoreError
   | BrokerInvalidApproval Text
   | BrokerMergeNotFound Text
   | BrokerMergeInvalidState MergeOperationRecord
+  | BrokerMergeMethodConflict MergeOperationRecord
   | BrokerUpdateNotFound Text
   | BrokerUpdateInvalidState PullRequestUpdateRecord
   deriving stock (Eq, Show)
@@ -255,7 +256,7 @@ ensureBrokerSchema connection =
       [SQLite.Only "5"] -> migrateToSix connection >> migrateToSeven connection >> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
       [SQLite.Only "6"] -> migrateToSeven connection >> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
       [SQLite.Only "7"] -> migrateToEight connection >> migrateToNine connection >> migrateToTen connection
-      [SQLite.Only "8"] -> migrateToNine connection
+      [SQLite.Only "8"] -> migrateToNine connection >> migrateToTen connection
       [SQLite.Only "9"] -> migrateToTen connection
       [SQLite.Only "10"] -> pure ()
       _ -> fail "unsupported broker database schema version"
@@ -851,8 +852,13 @@ autoApprovePublication store now operationId expectedAttempt =
       then pure (Left (BrokerInvalidApproval "automatic approval attempt mismatch"))
       else if publicationState record /= PublicationSnapshotReady
       then pure (Left (BrokerInvalidState record PublicationSnapshotReady))
-      else if not (isJust (publicationSnapshotDigest record)) || not (isJust (publicationCommitSha record)) || not (isJust (publicationTreeSha record)) || not (isValidApproval record now)
-        then pure (Left (BrokerInvalidApproval "automatic approval requires a ready snapshot and commit before expiration"))
+      else if not (isJust (publicationCommitSha record)) || not (isJust (publicationTreeSha record)) || not (isJust (publicationSnapshotDigest record))
+        then pure (Left (BrokerInvalidApproval "automatic approval requires a ready snapshot and commit"))
+      else if not (isValidApproval record now)
+        then do
+          let expired = record {publicationState = PublicationExpired, publicationErrorCode = Just "approval_expired"}
+          writePublication connection expired
+          pure (Left (BrokerApprovalExpired operationId))
         else do
           let updated =
                 record
@@ -864,13 +870,20 @@ autoApprovePublication store now operationId expectedAttempt =
           writePublication connection updated
           pure (Right updated)
 
-approvePublication :: BrokerStore -> UTCTime -> Text -> Integer -> IO (Either BrokerStoreError PublicationRecord)
-approvePublication store now operationId operatorUid =
+approvePublication :: BrokerStore -> UTCTime -> Text -> Integer -> Text -> IO (Either BrokerStoreError PublicationRecord)
+approvePublication store now operationId operatorUid expectedDigest =
   withLockedPublication store operationId $ \connection record -> do
     if publicationState record /= PublicationSnapshotReady
       then pure (Left (BrokerInvalidState record PublicationSnapshotReady))
-      else if not (isJust (publicationSnapshotDigest record)) || not (isJust (publicationCommitSha record)) || not (isJust (publicationTreeSha record)) || not (isValidApproval record now)
-        then pure (Left (BrokerInvalidApproval "approval requires a ready snapshot and commit before its expiration"))
+      else if not (isJust (publicationSnapshotDigest record)) || not (isJust (publicationCommitSha record)) || not (isJust (publicationTreeSha record))
+        then pure (Left (BrokerInvalidApproval "approval requires a ready snapshot and commit"))
+      else if not (isValidApproval record now)
+        then do
+          let expired = record {publicationState = PublicationExpired, publicationErrorCode = Just "approval_expired"}
+          writePublication connection expired
+          pure (Left (BrokerApprovalExpired operationId))
+      else if publicationSnapshotDigest record /= Just expectedDigest
+        then pure (Left (BrokerInvalidApproval "snapshot digest mismatch"))
         else do
           let updated =
                 record
@@ -1160,7 +1173,9 @@ requestMergeOperation store now candidate =
     case activeRows of
       [row] -> case decodeMergeOperationRow row of
         Left err -> pure (Left err)
-        Right existing -> pure (Right (existing, False))
+        Right existing
+          | mergeMethod existing == mergeMethod candidate -> pure (Right (existing, False))
+          | otherwise -> pure (Left (BrokerMergeMethodConflict existing))
       [] -> do
         revisionRows <-
           SQLite.query

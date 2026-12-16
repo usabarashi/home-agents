@@ -93,7 +93,27 @@ data RepositoryResolution = RepositoryResolution
   deriving stock (Eq, Show)
 
 taskBranchName :: TaskId -> Text
-taskBranchName tid = "inner-loop/" <> taskIdText tid
+taskBranchName tid = "inner-loop/" <> encodeBranchSegment (taskIdText tid)
+
+encodeBranchSegment :: Text -> Text
+encodeBranchSegment raw
+  | validSegment raw = raw
+  | otherwise = "%" <> T.concatMap encodeChar raw
+  where
+    validSegment value =
+      not (T.null value)
+        && value /= "."
+        && value /= ".."
+        && not (T.isPrefixOf "." value)
+        && not (T.isSuffixOf "." value)
+        && not (T.isSuffixOf ".lock" (T.toLower value))
+        && not ("@{" `T.isInfixOf` value)
+        && not (".." `T.isInfixOf` value)
+        && not (T.any (\c -> c == ' ' || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' || fromEnum c < 32 || fromEnum c == 127) value)
+    encodeChar c = T.pack [hexDigit (fromEnum c `div` 16), hexDigit (fromEnum c `mod` 16)]
+    hexDigit n
+      | n < 10 = toEnum (fromEnum '0' + n)
+      | otherwise = toEnum (fromEnum 'a' + n - 10)
 
 data PublicationTemplate = PublicationTemplate
   { publicationCommitMessage :: Text

@@ -258,8 +258,12 @@ spec = describe "GitHub App broker store" $ do
     closeBrokerStore store
     SQLite.withConnection path $ \connection -> do
       SQLite.execute_ connection "ALTER TABLE pull_request_updates DROP COLUMN delta_digest"
+      SQLite.execute_ connection "DROP TABLE publication_intents"
+      SQLite.execute_ connection "DROP TABLE automatic_publications"
       SQLite.execute_ connection "UPDATE broker_meta SET value = '8' WHERE key = 'schema_version'"
     reopened <- rightOrFail (openBrokerStore path)
+    intentAfterMigration <- getPublicationIntent reopened (either (error . show) id (mkTaskId "task-legacy-awaiting"))
+    intentAfterMigration `shouldBe` Right Nothing
     awaiting <- rightOrFail (getPullRequestUpdate reopened "update-legacy-awaiting") >>= maybe (fail "missing awaiting update") pure
     pruState awaiting `shouldBe` UpdatePreparationFailed
     pruErrorCode awaiting `shouldBe` Just "legacy_delta_unavailable"
@@ -375,7 +379,7 @@ spec = describe "GitHub App broker store" $ do
     seedBinding store (editableBinding taskOne attemptOne t0)
     record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
     captured <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
-    approvePublication store t1 (publicationOperationId record) 501
+    approvePublication store t1 (publicationOperationId record) 501 "aa"
       `shouldReturn` Left (BrokerInvalidState captured PublicationSnapshotReady)
 
   it "increments preparation generation on inclusion reset and fences stale workers" $ withBrokerStore $ \store -> do
@@ -459,7 +463,7 @@ approveWithCommit store now operationId uid = do
           (T.replicate 40 "b")
       case committed of
         Left err -> pure (Left err)
-        Right readyCommit -> approvePublication store now operationId uid
+        Right readyCommit -> approvePublication store now operationId uid (maybe "" id (publicationSnapshotDigest readyCommit))
 
 rightOrFail :: Show a => IO (Either a b) -> IO b
 rightOrFail action = do

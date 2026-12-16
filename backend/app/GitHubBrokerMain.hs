@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
-import Control.Exception (bracket, finally)
+import Control.Exception (IOException, bracket, finally, onException, try)
 import Control.Monad (void)
 import Data.Aeson (eitherDecodeStrict')
 import Data.Char (isDigit, isSpace)
@@ -27,7 +27,7 @@ import InnerLoop.GitHub.GatewayPublication (gatewayPrepareCommit, gatewayPublica
 import InnerLoop.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate, preparePullRequestUpdate, reconcilePullRequestUpdateViaGateway)
 import InnerLoop.GitHub.Publication (RecoveryOps (..), executeApprovedPublication, preparationFailureCode, preparePublicationSnapshot, recoverBrokerPublications, recoverInterruptedCaptures)
 import InnerLoop.GitHub.SnapshotProvider (prepareSnapshotProvider)
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, removeDirectoryRecursive)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (exitFailure)
 import System.FilePath ((</>))
@@ -115,8 +115,15 @@ main = do
                     (taskPullRequestHeadSha pullRequest)
               case cloned of
                 Left code -> pure (Left code)
-                Right () -> captureBaseManifest tid
+                Right () -> finishCheckout tid
             _ -> pure (Left "github_checkout_unavailable")
+        finishCheckout tid = do
+          let target = configCheckoutRoot config </> T.unpack (taskIdText tid)
+              removeNew = void (try (removeDirectoryRecursive target) :: IO (Either IOException ()))
+          captured <- captureBaseManifest tid `onException` removeNew
+          case captured of
+            Left code -> removeNew >> pure (Left code)
+            Right () -> pure (Right ())
         brokerConfig =
           BrokerConfig
             { brokerStore = brokerStoreHandle
@@ -243,7 +250,7 @@ main = do
                           cloned <- cloneRepositoryCheckout "git" (configCheckoutRoot config) tid (bindingRepositoryUrl binding) Nothing
                           case cloned of
                             Left code -> pure (Left code)
-                            Right () -> captureBaseManifest tid
+                            Right () -> finishCheckout tid
                         _ -> pure (Left "github_checkout_unavailable")
                   , brokerNow = getCurrentTime
                   , brokerExecutePublication = case brokerModeValue of

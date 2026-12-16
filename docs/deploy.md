@@ -250,10 +250,10 @@ services.inner-loop.githubBroker = {
 Gateway resolution returns read-only resolution metadata plus an explicit
 publication identity for gateway policy repos; the broker intersects that with
 `gatewayPublicationRepositoryIds` to create an editable binding with the real
-write installation ID. Other repos remain read-only. Snapshot rules (including
-workflow-change rejection and explicit inclusion manifest) are unchanged;
-approval remains a human operator CLI action bound to the snapshot digest and
-publication operation. Gateway execution uses immutable snapshot files and
+write installation ID. Other repos remain read-only. Snapshot collection accepts workflow changes and requires an explicit inclusion
+manifest; workflow-change rejection is enforced by the gateway on the write
+path. Approval remains a human operator CLI action bound to the snapshot digest
+and publication operation. Gateway execution uses immutable snapshot files and
 canonical commit metadata after approval, verifies the requested tree/commit,
 creates a new `inner-loop/<task-id>/<revision>` branch only if absent, opens a
 draft PR, and persists per-publication request digests for idempotent recovery.
@@ -295,7 +295,7 @@ Task repository binding; admission rejects missing repository, `pull_request`,
 non-broker access, or non-editable bindings. After the Task succeeds and no
 runner owns the workspace, the API task-publication loop requests an automatic
 broker publication. The broker discovers all new workspace files (validated by
-the same snapshot path/forbidden/workflow/size rules), captures the immutable
+the same snapshot path/forbidden/size rules), captures the immutable
 snapshot, and lets the normal gateway commit preparation reach
 `snapshot_ready`. The loop then auto-approves that exact operation (without
 impersonating a human operator UID) and the existing gateway publication worker
@@ -379,8 +379,8 @@ computes the expected tree SHA, and asks the gateway
 the expected old head SHA, current tree/parent identity, and that existing PR
 files and the proposed delta do not touch `.github/workflows/**`. On success
 the operation atomically becomes `awaiting_approval` with a payload digest bound
-to the task/attempt/revision, PR identity, head branch, old head SHA, base SHA,
-snapshot digest, expected tree SHA, commit message, and gateway policy digest;
+to the task/attempt/revision, repository and PR number, expected old head SHA,
+snapshot digest, expected tree SHA, canonical delta digest, and commit message;
 preparation errors become `preparation_failed` with a bounded error code and a
 new revision can be requested. `preparing` operations are never approvable, and
 interrupted preparation resumes after broker restart. Poll
@@ -399,3 +399,15 @@ the approved commit was applied, not applied, or conflicts. Executable/mode
 changes, new untracked files, force pushes, default-branch pushes, and workflow
 changes are rejected. Existing PR private data/branch targets remain limited to
 allowlisted immutable repository IDs.
+
+## Database upgrade and rollback
+
+Broker metadata migrations are forward-only (schema v3 in the API metadata DB and
+broker schema v10). Before upgrading, stop the services and take a consistent
+backup of `${INNER_LOOP_DATABASE}` (or the configured broker database) and its
+journal directory. To roll back, stop the new binary, restore the pre-upgrade
+backup and journal over the upgraded files, and then start the previous binary;
+the restored database is compatible with the previous schema. Task metadata
+created or modified after the upgrade is not present in the restored backup, so
+export or preserve any needed post-upgrade task records before restoring; do not
+start the previous binary against an upgraded schema without restoring first.

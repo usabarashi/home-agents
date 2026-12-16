@@ -461,6 +461,12 @@ spec = describe "GitHub broker sockets" $ do
       _ <- attachSnapshot config operationId "aa" t3
       wrongDigest <- sendOperatorOrFail config (OperatorApprovePublication operationId "bb")
       failureCode wrongDigest `shouldBe` Just "approval_snapshot_mismatch"
+      wrongChannel <- sendOperatorRequest (brokerRequestSocketPath config) (OperatorApprovePublication operationId "aa")
+      case wrongChannel of
+        Right (BrokerSuccess _) -> expectationFailure "request socket accepted operator command"
+        _ -> pure ()
+      stillReady <- inspect config operationId
+      fieldText stillReady "state" `shouldBe` Just "snapshot_ready"
       approved <- publicationFromSuccess =<< sendOperator config (OperatorApprovePublication operationId "aa")
       fieldText approved "state" `shouldBe` Just "approved"
       currentUid <- fromIntegral <$> getEffectiveUserID
@@ -588,7 +594,7 @@ spec = describe "GitHub broker sockets" $ do
         _ <- resolveTask config taskOne
         publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
         let operationId = maybe "" id (fieldText publication "operation_id")
-        fieldText publication "state" `shouldBe` Just "commit_pending"
+        fieldText publication "state" `shouldSatisfy` (\value -> value == Just "commit_pending" || value == Just "preparation_failed")
         waitForPublicationState config operationId "preparation_failed"
         loaded <- inspect config operationId
         fieldText loaded "error_code" `shouldBe` Just "github_unavailable"
@@ -635,7 +641,7 @@ spec = describe "GitHub broker sockets" $ do
       _ <- attachSnapshot config operationId "aa" t2
       operatorUid <- fromIntegral <$> getEffectiveUserID
       response <- handleOperatorRequest (config {brokerActions = (brokerActions config) {brokerNow = pure t2}}) operatorUid (OperatorApprovePublication operationId "aa")
-      failureCode response `shouldBe` Just "invalid_approval"
+      failureCode response `shouldBe` Just "approval_expired"
 
 t0, t1, t2, t3 :: UTCTime
 t0 = UTCTime (fromGregorian 2026 12 15) 0

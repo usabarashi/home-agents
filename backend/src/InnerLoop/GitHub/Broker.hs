@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -22,7 +23,7 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDela
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
-import Control.Exception (AsyncException, IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, onException, throwIO, try)
+import Control.Exception (AsyncException, IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, mask_, onException, throwIO, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (Parser)
@@ -48,6 +49,7 @@ import InnerLoop.GitHub
   , parseRepositoryUrl
   , repositoryUrlKey
   , repositoryUrlText
+  , taskBranchName
   )
 import InnerLoop.GitHub.BrokerStore
 import InnerLoop.GitHub.Publication (preparationFailureCode)
@@ -467,11 +469,11 @@ handleBrokerRequest config request = case request of
             pure $ case checked of
               Left code -> failure code "pull request CI inspection failed"
               Right evidence -> success (toJSON evidence)
-  BrokerRequestMerge tid aid mergeMethod ->
+  BrokerRequestMerge tid aid requestedMergeMethod ->
     if brokerMode config == PublicReadOnlyMode
       then pure (failure "pull_request_merge_unavailable" "pull request merge is disabled in public read-only mode")
       else
-        if mergeMethod /= "merge" && mergeMethod /= "squash" && mergeMethod /= "rebase"
+        if requestedMergeMethod /= "merge" && requestedMergeMethod /= "squash" && requestedMergeMethod /= "rebase"
           then pure (failure "invalid_merge_method" "merge_method must be merge, squash, or rebase")
           else do
             bindingResult <- getBinding (brokerStore config) tid
@@ -487,7 +489,9 @@ handleBrokerRequest config request = case request of
                       Left err -> pure (storeFailure err)
                       Right (Just existing)
                         | mergeState existing `elem` [MergeAwaitingApproval, MergeApproved, MergeExecuting, MergeOutcomeUnknown] ->
-                            pure (success (mergeValue existing))
+                            if mergeMethod existing == requestedMergeMethod
+                              then pure (success (mergeValue existing))
+                              else pure (failure "merge_method_conflict" "an active merge operation uses a different merge method")
                       _ -> do
                         let target =
                               PullRequestMergeTarget
@@ -498,7 +502,7 @@ handleBrokerRequest config request = case request of
                                 , mergeTargetHeadSha = taskPullRequestHeadSha pullRequest
                                 , mergeTargetBaseRef = taskPullRequestBaseRef pullRequest
                                 , mergeTargetBaseSha = taskPullRequestBaseSha pullRequest
-                                , mergeTargetMethod = mergeMethod
+                                , mergeTargetMethod = requestedMergeMethod
                                 }
                         verified <- brokerVerifyMerge (brokerActions config) target
                         case verified of
@@ -518,7 +522,7 @@ handleBrokerRequest config request = case request of
                                     , mergeHeadSha = taskPullRequestHeadSha pullRequest
                                     , mergeBaseRef = taskPullRequestBaseRef pullRequest
                                     , mergeBaseSha = taskPullRequestBaseSha pullRequest
-                                    , mergeMethod = mergeMethod
+                                    , mergeMethod = requestedMergeMethod
                                     , mergePolicyDigest = policyDigest
                                     , mergePayloadDigest = ""
                                     , mergeState = MergeAwaitingApproval
@@ -618,7 +622,7 @@ handleBrokerRequest config request = case request of
       else do
     now <- brokerNow (brokerActions config)
     let branchFor taskIdValue revision =
-          "inner-loop/" <> taskIdText taskIdValue <> "/" <> T.pack (show revision)
+          taskBranchName taskIdValue <> "/" <> T.pack (show revision)
     result <- requestPublicationWithStatusBranch (brokerStore config) now tid aid branchFor
     case result of
       Left err -> pure (storeFailure err)
@@ -817,7 +821,7 @@ handleOperatorRequest config operatorUid request
             pure (failure "approval_snapshot_mismatch" "approved snapshot digest does not match")
         | otherwise -> do
             now <- brokerNow (brokerActions config)
-            result <- approvePublication (brokerStore config) now operationId operatorUid
+            result <- approvePublication (brokerStore config) now operationId operatorUid expectedDigest
             case result of
               Left err -> pure (storeFailure err)
               Right approved ->
@@ -950,6 +954,7 @@ storeFailure err = case err of
   BrokerInvalidApproval _ -> failure "invalid_approval" (brokerStoreErrorText err)
   BrokerMergeNotFound _ -> failure "merge_not_found" (brokerStoreErrorText err)
   BrokerMergeInvalidState _ -> failure "merge_invalid_state" (brokerStoreErrorText err)
+  BrokerMergeMethodConflict _ -> failure "merge_method_conflict" (brokerStoreErrorText err)
   BrokerUpdateNotFound _ -> failure "update_not_found" (brokerStoreErrorText err)
   BrokerUpdateInvalidState _ -> failure "update_invalid_state" (brokerStoreErrorText err)
   BrokerStoreOpenError _ -> failure "broker_unavailable" "broker database is unavailable"
@@ -981,7 +986,7 @@ startAutomaticPublication config tid aid = do
         Right (Just record) -> pure (success (publicationValue record))
         Right Nothing -> do
           now <- brokerNow (brokerActions config)
-          let branchFor taskIdValue revision = "inner-loop/" <> taskIdText taskIdValue <> "/" <> T.pack (show revision)
+          let branchFor taskIdValue revision = taskBranchName taskIdValue <> "/" <> T.pack (show revision)
           result <- requestAutomaticPublicationWithStatusBranch (brokerStore config) now tid aid branchFor
           case result of
             Left err -> pure (storeFailure err)
@@ -995,7 +1000,9 @@ startAutomaticPublication config tid aid = do
                     Right newFiles -> do
                       updated <- setPublicationInclusionManifestBeforePrepare (brokerStore config) (publicationOperationId record) newFiles
                       case updated of
-                        Left err -> pure (storeFailure err)
+                        Left err -> do
+                          failPreparation config record "preparation_failed"
+                          pure (storeFailure err)
                         Right manifestRecord -> do
                           prepared <-
                             brokerPreparePublication (brokerActions config) manifestRecord
@@ -1364,8 +1371,17 @@ prepareListeners config = do
           specs =
             requestListener
               : [operatorListener | brokerHasOperatorSocket (brokerMode cfg)]
-      results <- mapM bindListener specs
-      pure (sequence results)
+      let acquire acc [] = pure (Right (reverse acc))
+          acquire acc (spec : rest) =
+            bindListener spec >>= \case
+              Left err -> do
+                mapM_ releaseListener acc
+                pure (Left err)
+              Right listener -> acquire (listener : acc) rest
+          releaseListener (listener, spec) = do
+            _ <- try (close listener) :: IO (Either IOException ())
+            removeSocketPath (listenerPath spec)
+      acquire [] specs
 
 bindListener :: ListenerSpec -> IO (Either String (Socket, ListenerSpec))
 bindListener spec = do
@@ -1574,16 +1590,19 @@ serveListener config workers slots listener spec = loop
           | otherwise -> signalQSem slots >> pure ()
         Right (connection, _) -> do
           threadIdRef <- newEmptyMVar
+          startGate <- newEmptyMVar
           threadId <-
             forkFinally
-              (serveConnectionMux config spec connection `finally` close connection)
+              (takeMVar startGate >> (serveConnectionMux config spec connection `finally` close connection))
               (\_ -> do
                  workerId <- readMVar threadIdRef
                  signalQSem slots
                  atomically (modifyTVar' workers (Map.delete workerId)))
               `onException` (close connection >> signalQSem slots)
-          putMVar threadIdRef threadId
-          atomically (modifyTVar' workers (Map.insert threadId ()))
+          mask_ $ do
+            putMVar threadIdRef threadId
+            atomically (modifyTVar' workers (Map.insert threadId ()))
+            putMVar startGate ()
           loop
 
 serveConnectionMux :: BrokerConfig -> ListenerSpec -> Socket -> IO ()
@@ -1648,20 +1667,23 @@ sendLine :: FilePath -> BL.ByteString -> IO (Either String BrokerResponse)
 sendLine path body = do
   result <-
     try
-      ( bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
-          connect connection (SockAddrUnix path)
-          NSB.sendAll connection (BL.toStrict body <> "\n")
-          readClientLine connection BS.empty
-      ) :: IO (Either IOException BS.ByteString)
+      ( timeout (65 * 1000000)
+          ( bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
+              connect connection (SockAddrUnix path)
+              NSB.sendAll connection (BL.toStrict body <> "\n")
+              readClientLine connection BS.empty
+          )
+      ) :: IO (Either IOException (Maybe BS.ByteString))
   pure $ case result of
     Left err -> Left (show err)
-    Right bytes -> case eitherDecodeStrict' bytes of
+    Right Nothing -> Left "broker response timeout"
+    Right (Just bytes) -> case eitherDecodeStrict' bytes of
       Left err -> Left ("invalid broker response: " ++ err)
       Right response -> Right response
 
 readClientLine :: Socket -> BS.ByteString -> IO BS.ByteString
 readClientLine connection accumulated
-  | BS.length accumulated > 65536 = ioError (userError "broker response too large")
+  | BS.length accumulated > 1024 * 1024 = ioError (userError "broker response too large")
   | otherwise = do
       chunk <- NSB.recv connection 4096
       if BS.null chunk

@@ -64,16 +64,21 @@ spec = describe "GitHub publication snapshot" $ do
     collectSnapshot root base (Set.singleton ".github/workflows/missing.yml")
       `shouldReturn` Left (SnapshotMissingIncludedFile ".github/workflows/missing.yml")
 
-  it "rejects symlinks, hardlinks, special files, and nested repositories" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
-    writeFile (root </> "file.txt") "file"
-    createSymbolicLink (root </> "file.txt") (root </> "link.txt")
-    expectLeft (collectSnapshot root Map.empty Set.empty)
-    createLink (root </> "file.txt") (root </> "hard.txt")
-    expectLeft (collectSnapshot root Map.empty Set.empty)
-    createNamedPipe (root </> "pipe") 0o600
-    expectLeft (collectSnapshot root Map.empty Set.empty)
-    createDirectoryIfMissing True (root </> "nested" </> ".git")
-    expectLeft (collectSnapshot root Map.empty Set.empty)
+  it "rejects symlinks, hardlinks, special files, and nested repositories" $ do
+    withSystemTempDirectory "inner-loop-snapshot-symlink" $ \root -> do
+      writeFile (root </> "file.txt") "file"
+      createSymbolicLink (root </> "file.txt") (root </> "link.txt")
+      collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "link.txt")
+    withSystemTempDirectory "inner-loop-snapshot-hardlink" $ \root -> do
+      writeFile (root </> "file.txt") "file"
+      createLink (root </> "file.txt") (root </> "hard.txt")
+      collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "file.txt")
+    withSystemTempDirectory "inner-loop-snapshot-pipe" $ \root -> do
+      createNamedPipe (root </> "pipe") 0o600
+      collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "pipe")
+    withSystemTempDirectory "inner-loop-snapshot-nested" $ \root -> do
+      createDirectoryIfMissing True (root </> "nested" </> ".git")
+      collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "nested/.git")
 
   it "materializes an immutable digest-addressed snapshot" $ withSystemTempDirectory "inner-loop-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> "workspace" </> "src")

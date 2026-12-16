@@ -123,7 +123,7 @@ data Collected = Collected
 collectSnapshot :: FilePath -> Map Text BaseFile -> Set Text -> IO (Either SnapshotError Snapshot)
 collectSnapshot workspaceRoot baseFiles inclusionManifest =
   withRoot workspaceRoot $ \rootFd -> do
-    collected <- collectDirectory rootFd [] 0
+    collected <- collectDirectory rootFd [] maxSnapshotFiles maxSnapshotTotalBytes
     case collected of
       Left err -> pure (Left err)
       Right files -> pure (buildSnapshot baseFiles inclusionManifest files)
@@ -131,23 +131,24 @@ collectSnapshot workspaceRoot baseFiles inclusionManifest =
 listNewWorkspacePaths :: FilePath -> Map Text BaseFile -> IO (Either SnapshotError [Text])
 listNewWorkspacePaths workspaceRoot baseFiles =
   withRoot workspaceRoot $ \rootFd -> do
-    collected <- collectDirectory rootFd [] 0
+    collected <- collectDirectory rootFd [] maxSnapshotFiles maxSnapshotTotalBytes
     case collected of
       Left err -> pure (Left err)
       Right files -> pure (Right (sortOn id [pathText | pathText <- Map.keys files, not (Map.member pathText baseFiles)]))
 
-collectDirectory :: Fd -> [Text] -> Int -> IO (Either SnapshotError (Map Text (Bool, Text, BS.ByteString)))
-collectDirectory directoryFd parentComponents totalSize = do
+collectDirectory :: Fd -> [Text] -> Int -> Int -> IO (Either SnapshotError (Map Text (Bool, Text, BS.ByteString)))
+collectDirectory directoryFd parentComponents remainingFiles remainingBytes = do
   listed <- listDirectoryNames directoryFd
   case listed of
     Left err -> pure (Left err)
-    Right names -> go names Map.empty totalSize
+    Right names -> go names Map.empty 0
   where
     go [] files size
-      | size > maxSnapshotTotalBytes = pure (Left SnapshotTotalTooLarge)
+      | size > maxSnapshotTotalBytes || size > remainingBytes = pure (Left SnapshotTotalTooLarge)
+      | Map.size files > maxSnapshotFiles || Map.size files > remainingFiles = pure (Left SnapshotTooManyFiles)
       | otherwise = pure (Right files)
     go (name : rest) files size
-      | Map.size files >= maxSnapshotFiles = pure (Left SnapshotTooManyFiles)
+      | Map.size files > maxSnapshotFiles || Map.size files > remainingFiles = pure (Left SnapshotTooManyFiles)
       | otherwise =
           case validateComponent name of
             Left err -> pure (Left err)
@@ -162,37 +163,47 @@ collectDirectory directoryFd parentComponents totalSize = do
                       opened <- try (openFdAt (Just directoryFd) (T.unpack name) ReadOnly defaultFileFlags {nofollow = True, nonBlock = True}) :: IO (Either IOException Fd)
                       case opened of
                         Left _ -> pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
-                        Right entryFd -> bracket (pure entryFd) closeFd $ \fd -> do
-                          statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
-                          case statusResult of
-                            Left _ -> pure (Left (SnapshotUnreadable (T.intercalate "/" relative)))
-                            Right status
-                              | isDirectory status ->
-                                  if T.toLower name == ".git"
-                                    then pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
-                                    else do
-                                      nested <- collectDirectory fd relative size
-                                      case nested of
-                                        Left err -> pure (Left err)
-                                        Right nestedFiles -> go rest (Map.union nestedFiles files) (sum (map (\(_, _, bytes) -> BS.length bytes) (Map.elems nestedFiles)))
-                              | isRegularFile status && linkCount status == 1 -> do
-                                  let pathText = T.intercalate "/" relative
-                                  if BS.length (TE.encodeUtf8 pathText) > 4096
-                                    then pure (Left (SnapshotUnsafePath pathText))
-                                    else do
-                                      bytesResult <- readBoundedFd fd (maxSnapshotFileBytes + 1)
-                                      case bytesResult of
-                                        Left _ -> pure (Left (SnapshotUnreadable pathText))
-                                        Right bytes
-                                          | BS.length bytes > maxSnapshotFileBytes -> pure (Left (SnapshotFileTooLarge pathText))
-                                          | otherwise -> do
-                                              let executable = fileMode status .&. 0o111 /= 0
-                                                  digest = T.pack (sha256Hex bytes)
-                                                  nextFiles = Map.insert pathText (executable, digest, bytes) files
-                                              if BS.length bytes + size > maxSnapshotTotalBytes
-                                                then pure (Left SnapshotTotalTooLarge)
-                                                else go rest nextFiles (size + BS.length bytes)
-                              | otherwise -> pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
+                        Right entryFd -> do
+                          processed <-
+                            bracket (pure entryFd) closeFd $ \fd -> do
+                              statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+                              case statusResult of
+                                Left _ -> pure (Left (SnapshotUnreadable (T.intercalate "/" relative)))
+                                Right status
+                                  | isDirectory status ->
+                                      if T.toLower name == ".git"
+                                        then pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
+                                        else do
+                                          nested <-
+                                            collectDirectory
+                                              fd
+                                              relative
+                                              (max 0 (maxSnapshotFiles - Map.size files))
+                                              (max 0 (maxSnapshotTotalBytes - size))
+                                          pure $ case nested of
+                                            Left err -> Left err
+                                            Right nestedFiles -> Right (nestedFiles, sum [BS.length bytes | (_, _, bytes) <- Map.elems nestedFiles])
+                                  | isRegularFile status && linkCount status == 1 -> do
+                                      let pathText = T.intercalate "/" relative
+                                      if BS.length (TE.encodeUtf8 pathText) > 4096
+                                        then pure (Left (SnapshotUnsafePath pathText))
+                                        else do
+                                          bytesResult <- readBoundedFd fd (maxSnapshotFileBytes + 1)
+                                          pure $ case bytesResult of
+                                            Left _ -> Left (SnapshotUnreadable pathText)
+                                            Right bytes
+                                              | BS.length bytes > maxSnapshotFileBytes -> Left (SnapshotFileTooLarge pathText)
+                                              | otherwise ->
+                                                  let executable = fileMode status .&. 0o111 /= 0
+                                                      digest = T.pack (sha256Hex bytes)
+                                                   in Right (Map.singleton pathText (executable, digest, bytes), BS.length bytes)
+                                  | otherwise -> pure (Left (SnapshotUnsupportedEntry (T.intercalate "/" relative)))
+                          case processed of
+                            Left err -> pure (Left err)
+                            Right (entries, bytesUsed)
+                              | size + bytesUsed > maxSnapshotTotalBytes -> pure (Left SnapshotTotalTooLarge)
+                              | Map.size files + Map.size entries > maxSnapshotFiles -> pure (Left SnapshotTooManyFiles)
+                              | otherwise -> go rest (Map.union entries files) (size + bytesUsed)
 
 buildSnapshot :: Map Text BaseFile -> Set Text -> Map Text (Bool, Text, BS.ByteString) -> Either SnapshotError Snapshot
 buildSnapshot baseFiles inclusionManifest workspaceFiles = do
@@ -248,7 +259,7 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
 collectBaseFiles :: FilePath -> IO (Either SnapshotError (Map Text BaseFile))
 collectBaseFiles workspaceRoot =
   withRoot workspaceRoot $ \rootFd -> do
-    collected <- collectDirectory rootFd [] 0
+    collected <- collectDirectory rootFd [] maxSnapshotFiles maxSnapshotTotalBytes
     pure $ case collected of
       Left err -> Left err
       Right files ->
@@ -275,7 +286,11 @@ materializeSnapshot snapshotRoot snapshot = do
               temp = snapshotRoot </> (".tmp-" <> T.unpack digest <> "-" <> show pid <> "-" <> show (floor (now * 1000000) :: Integer))
           exists <- doesPathExist target
           if exists
-            then pure (Right target)
+            then do
+              loaded <- loadMaterializedSnapshot snapshotRoot digest
+              pure $ case loaded of
+                Right _ -> Right target
+                Left _ -> Left (SnapshotStorageFailed "existing snapshot manifest invalid")
             else do
               created <- try (createDirectory temp) :: IO (Either IOException ())
               case created of
@@ -293,7 +308,13 @@ materializeSnapshot snapshotRoot snapshot = do
                         Left err -> do
                           targetNow <- doesPathExist target
                           _ <- try (removePathForcibly temp) :: IO (Either IOException ())
-                          if targetNow then pure (Right target) else pure (Left (SnapshotStorageFailed (T.pack (show err))))
+                          if targetNow
+                            then do
+                              loaded <- loadMaterializedSnapshot snapshotRoot digest
+                              pure $ case loaded of
+                                Right _ -> Right target
+                                Left _ -> Left (SnapshotStorageFailed "existing snapshot manifest invalid")
+                            else pure (Left (SnapshotStorageFailed (T.pack (show err))))
 
 writeSnapshot :: FilePath -> Snapshot -> IO (Either SnapshotError ())
 writeSnapshot directory snapshot = do
@@ -362,7 +383,17 @@ loadMaterializedSnapshot snapshotRoot digest
                         decoded <- forM (foldr (:) [] fileValues) (decodeMaterializedFile base)
                         pure $ case sequence decoded of
                           Left err -> Left err
-                          Right files -> Right (Snapshot files deletionTexts [] digest)
+                          Right files ->
+                            let manifestLines =
+                                  sortOn id
+                                    [ "file\t" <> snapshotPath file <> "\t" <> (if snapshotExecutable file then "100755" else "100644") <> "\t" <> snapshotDigest file
+                                    | file <- files
+                                    ]
+                                    ++ sortOn id ["delete\t" <> path | path <- deletionTexts]
+                                recomputed = T.pack (sha256Hex (TE.encodeUtf8 (T.unlines manifestLines)))
+                             in if recomputed /= digest
+                                  then Left (SnapshotStorageFailed "snapshot digest mismatch")
+                                  else Right (Snapshot files deletionTexts [] digest)
                   _ -> pure (Left (SnapshotStorageFailed "snapshot manifest fields missing"))
               Right _ -> pure (Left (SnapshotStorageFailed "snapshot manifest invalid"))
   where
@@ -414,7 +445,11 @@ listDirectoryNames fd = mask $ \restore -> do
               bytes <- BS.packCStringLen (ptr, fromIntegral lengthValue)
               if overflowed /= 0
                 then pure (Left SnapshotTooManyFiles)
-                else pure (Right [name | raw <- filter (not . BS.null) (BS.split 0 bytes), Right name <- [TE.decodeUtf8' raw]])
+                else
+                  let rawNames = filter (not . BS.null) (BS.split 0 bytes)
+                   in case traverse TE.decodeUtf8' rawNames of
+                        Left _ -> pure (Left (SnapshotUnreadable "directory entry is not UTF-8"))
+                        Right names -> pure (Right names)
       pure names
 
 readBoundedFd :: Fd -> Int -> IO (Either IOException BS.ByteString)

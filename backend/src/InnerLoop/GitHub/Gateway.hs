@@ -21,7 +21,8 @@ module InnerLoop.GitHub.Gateway
   , gatewayPostJson
   ) where
 
-import Control.Exception (IOException, bracket, mask, try)
+import Control.Exception (IOException, bracket, mask, onException, try)
+import Control.Monad (void)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Aeson
   ( Value (..)
@@ -44,6 +45,7 @@ import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import InnerLoop.GitHub.Checkout (terminateProcessGroup)
 import InnerLoop.GitHub
   ( RepositoryCapability (..)
   , RepositoryResolution (..)
@@ -51,7 +53,7 @@ import InnerLoop.GitHub
   , repositoryUrlKey
   )
 import InnerLoop.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestCheckRun (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskId, TaskPullRequestBinding (..), taskIdText)
-import System.Directory (createDirectory, createDirectoryIfMissing, removePathForcibly)
+import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -863,9 +865,10 @@ gatewayCloneRepository config checkoutRoot tid requested =
   case validateGitHubGatewayConfig config of
     Left _ -> pure (Left "github_checkout_failed")
     Right () -> do
-      let target = checkoutRoot </> T.unpack (taskIdText tid)
+      absoluteRoot <- makeAbsolute checkoutRoot
+      let target = absoluteRoot </> T.unpack (taskIdText tid)
           cloneUrl = gatewayBaseUrl config <> "/git/" <> repositoryOwner requested <> "/" <> repositoryName requested <> ".git"
-      withAtomicCheckoutDirectory checkoutRoot target $ \environment ->
+      withAtomicCheckoutDirectory absoluteRoot target $ \environment ->
         gatewayRunGitCommand
           config
           checkoutRoot
@@ -888,10 +891,11 @@ gatewayClonePullRequest config checkoutRoot tid requested pullRequestNumber expe
       case validateGitHubGatewayConfig config of
         Left _ -> pure (Left "github_checkout_failed")
         Right () -> do
-          let target = checkoutRoot </> T.unpack (taskIdText tid)
+          absoluteRoot <- makeAbsolute checkoutRoot
+          let target = absoluteRoot </> T.unpack (taskIdText tid)
               cloneUrl = gatewayBaseUrl config <> "/git/" <> repositoryOwner requested <> "/" <> repositoryName requested <> ".git"
               pullRef = "refs/pull/" <> T.pack (show pullRequestNumber) <> "/head"
-          withAtomicCheckoutDirectory checkoutRoot target $ \environment -> do
+          withAtomicCheckoutDirectory absoluteRoot target $ \environment -> do
             initialized <- gatewayRunGitCommand config checkoutRoot environment (gatewayGitBaseArgs config <> ["init", "--quiet", target])
             case initialized of
               Left _ -> pure (Left "github_checkout_failed")
@@ -938,7 +942,7 @@ gatewayClonePullRequest config checkoutRoot tid requested pullRequestNumber expe
                       Left _ -> pure (Left "github_checkout_failed")
 
 withAtomicCheckoutDirectory :: FilePath -> FilePath -> ([(String, String)] -> IO (Either Text ())) -> IO (Either Text ())
-withAtomicCheckoutDirectory checkoutRoot target action = do
+withAtomicCheckoutDirectory checkoutRoot target action = mask $ \restore -> do
   preparedRoot <- try (createDirectoryIfMissing True checkoutRoot) :: IO (Either IOException ())
   case preparedRoot of
     Left _ -> pure (Left "github_checkout_failed")
@@ -949,12 +953,13 @@ withAtomicCheckoutDirectory checkoutRoot target action = do
           | isAlreadyExistsError err -> pure (Left "workspace_exists")
           | otherwise -> pure (Left "github_checkout_failed")
         Right () -> do
+          let cleanup = void (try (removePathForcibly target) :: IO (Either IOException ()))
           environment <- gatewayGitEnvironment target
-          result <- action environment
+          result <- restore (action environment) `onException` cleanup
           case result of
             Right () -> pure (Right ())
             Left code -> do
-              _ <- try (removePathForcibly target) :: IO (Either IOException ())
+              cleanup
               pure (Left code)
 
 gatewayGitBaseArgs :: GitHubGatewayConfig -> [String]
@@ -1002,11 +1007,7 @@ gatewayRunGitProcessInner config workbookDirectory environment arguments discard
               , create_group = True
               }
         )
-        (\(_, _, _, processHandle) -> do
-           _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
-           _ <- timeout 1000000 (waitForProcess processHandle)
-           pure ()
-        )
+        (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
         (\(_, stdoutHandle, _, processHandle) -> do
            waited <- timeout (120 * 1000000) $ do
              bytes <- case stdoutHandle of
@@ -1079,19 +1080,15 @@ runGatewayCurlWithTimeout config timeoutSeconds endpoint payload = do
                   , create_group = True
                   }
             )
-            (\(_, _, _, processHandle) -> do
-               _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
-               _ <- timeout 1000000 (waitForProcess processHandle)
-               pure ()
-            )
+            (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
             (\(stdinHandle, stdoutHandle, _, processHandle) ->
                case (stdinHandle, stdoutHandle) of
                  (Just inputHandle, Just outputHandle) -> do
-                   BS.hPut inputHandle payload
-                   hClose inputHandle
                    waited <-
                      restore
                        ( timeout (boundedTimeoutSeconds * 1000000) $ do
+                           BS.hPut inputHandle payload
+                           hClose inputHandle
                            bytes <- BS.hGetContents outputHandle
                            hClose outputHandle
                            code <- waitForProcess processHandle
@@ -1125,20 +1122,16 @@ runGatewayGit config directory environment arguments stdinBytes = do
                 , create_group = True
                 }
           )
-          (\(_, _, _, processHandle) -> do
-             _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
-             _ <- timeout 1000000 (waitForProcess processHandle)
-             pure ()
-          )
+          (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
           (\(stdinHandle, stdoutHandle, _, processHandle) ->
              case (stdinHandle, stdoutHandle) of
                (Just inputHandle, Just outputHandle) -> do
-                 case stdinBytes of
-                   Just bytes -> BS.hPut inputHandle bytes
-                   Nothing -> pure ()
-                 hClose inputHandle
                  waited <-
                    timeout (120 * 1000000) $ do
+                     case stdinBytes of
+                       Just bytes -> BS.hPut inputHandle bytes
+                       Nothing -> pure ()
+                     hClose inputHandle
                      bytes <- BS.hGetContents outputHandle
                      hClose outputHandle
                      code <- waitForProcess processHandle

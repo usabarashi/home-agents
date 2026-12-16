@@ -10,6 +10,7 @@ import Control.Monad (forM_, void)
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import InnerLoop.GitHub
@@ -250,10 +251,11 @@ spec = describe "external GitHub credential gateway consumer" $ do
     let stateRoot = fixtureDirectory fixture </> "update-state"
         taskId = either (error . show) id (mkTaskId "task-update-mismatch")
         attemptId = either (error . show) id (mkAttemptId "attempt-1")
-        snapshotDigest = T.replicate 64 "a"
-        snapshotDir = stateRoot </> "snapshots" </> T.unpack snapshotDigest
         content = BS8.pack "fixed\n"
         fileDigest = T.pack (sha256Hex content)
+        manifestLines = "file\tscala/build.sbt\t100644\t" <> fileDigest <> "\n"
+        snapshotDigest = T.pack (sha256Hex (TE.encodeUtf8 manifestLines))
+        snapshotDir = stateRoot </> "snapshots" </> T.unpack snapshotDigest
         baseFileDigest = T.pack (sha256Hex (BS8.pack "old\n"))
         baseManifest =
           BaseManifest

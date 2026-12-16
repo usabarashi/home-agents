@@ -583,8 +583,7 @@ in
     ]
     ++ lib.optional cfg.githubBroker.enable "d /var/lib/inner-loop-github-broker 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
     ++ lib.optional cfg.githubBroker.enable "d /var/lib/inner-loop-github-broker/state 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
-    ++ lib.optional cfg.githubBroker.enable "d ${cfg.githubBroker.socketDirectory} 0750 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
-    ++ lib.optional cfg.githubBroker.enable "d ${builtins.dirOf cfg.githubBroker.databasePath} 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -";
+    ++ lib.optional cfg.githubBroker.enable "d ${cfg.githubBroker.socketDirectory} 0750 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -";
 
     systemd.sockets.inner-loop-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "inner-loop container helper socket";

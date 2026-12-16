@@ -121,10 +121,20 @@ createCurlConfig request = do
             Nothing -> []
             Just value -> ["header = \"Authorization: " <> escapeCurl (T.unpack value) <> "\""]
       content = unlines headerLines
-  _ <- try (setFileMode path 0o600) :: IO (Either IOException ())
-  _ <- try (BS.hPut handle (TE.encodeUtf8 (T.pack content))) :: IO (Either IOException ())
-  _ <- try (hClose handle) :: IO (Either IOException ())
-  pure path
+      cleanup = do
+        _ <- try (hClose handle) :: IO (Either IOException ())
+        _ <- try (removeFile path) :: IO (Either IOException ())
+        pure ()
+  written <-
+    try
+      ( do
+          _ <- setFileMode path 0o600
+          BS.hPut handle (TE.encodeUtf8 (T.pack content))
+          hClose handle
+      ) :: IO (Either IOException ())
+  case written of
+    Left err -> cleanup >> ioError err
+    Right () -> pure path
   where
     escapeCurl value = concatMap escape value
     escape '\\' = "\\\\"
@@ -134,8 +144,8 @@ createCurlConfig request = do
 runCurlRequest :: FilePath -> [(String, String)] -> FilePath -> String -> String -> Maybe BS.ByteString -> IO (Either Text GitHubHttpResponse)
 runCurlRequest curlPath environment configPath method url body = do
   let baseArgs =
-        [ "--silent"
-        , "--disable"
+        [ "--disable"
+        , "--silent"
         , "--globoff"
         , "--path-as-is"
         , "--proto"

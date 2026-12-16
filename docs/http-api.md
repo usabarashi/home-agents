@@ -23,7 +23,7 @@ Instead of the local broker socket, `INNER_LOOP_GITHUB_GATEWAY_URL` enables the 
 - `POST /v1/tasks/{task_id}/publications` with `{}` to request operator-approved publication (request only; approval is an operator CLI/socket action)
 - `GET /v1/tasks/{task_id}/publications/{operation_id}` to read publication preparation and approval state
 - `GET /v1/tasks/{task_id}/pull-request-ci` to read gateway-mirrored CI evidence for a PR-bound task's fixed head SHA
-- `POST /v1/tasks/{task_id}/pull-request-merges` with `{}` or `{"merge_method":"merge|squash|rebase"}` to request operator-approved merge of the task's bound pull request (request only; approval is an operator CLI/socket action)
+- `POST /v1/tasks/{task_id}/pull-request-merges` with `{}` or `{"merge_method":"squash"}` (supported alternatives: `merge`, `squash`, `rebase`) to request operator-approved merge of the task's bound pull request (request only; approval is an operator CLI/socket action)
 - `GET /v1/tasks/{task_id}/pull-request-merges/{operation_id}` to read merge operation state and reconciliation errors
 - `POST /v1/tasks/{task_id}/pull-request-updates` with `{}` to request operator-approved update of the bound existing pull request head branch (local snapshot/tree preparation only; gateway validates and pushes only after approval)
 - `GET /v1/tasks/{task_id}/pull-request-updates/{operation_id}` to read pull request update state and reconciliation errors

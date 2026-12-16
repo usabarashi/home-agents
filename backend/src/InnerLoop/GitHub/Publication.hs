@@ -249,20 +249,28 @@ runGated ops now binding record = do
           audit ops now "policy.verify" "completed" record Nothing >>= either (pure . Left) (const (pushPhase ops now binding record))
 
 pushPhase :: PublicationOps -> UTCTime -> RepositoryBinding -> PublicationRecord -> IO (Either Text PublicationRecord)
-pushPhase ops now binding record = do
-  pushed <- opsPush ops binding record
-  case pushed of
-    Left code
-      | code `elem` conflictCodes -> do
-          audit ops now "branch.push" "conflict" record (Just code)
-          _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
-          pure (Left "publication_conflict")
-      | otherwise -> do
-          audit ops now "branch.push" "failed" record (Just code)
-          failed <- markPublicationFailedStore ops record "push_failed"
-          pure (Left (either (const "push_failed") (const "push_failed") failed))
-    Right () -> do
-      audit ops now "branch.push" "completed" record Nothing >>= either (pure . Left) (const (continueAfterPush ops now binding record))
+pushPhase ops _now binding record = do
+  now <- opsNow ops
+  allowed <- checkApprovalDeadline record now
+  if not allowed
+    then do
+      audit ops now "approval.expired" "failed" record (Just "approval_expired")
+      failed <- markPublicationFailedStore ops record "approval_expired"
+      pure (Left (either (const "approval_expired") (const "approval_expired") failed))
+    else do
+      pushed <- opsPush ops binding record
+      case pushed of
+        Left code
+          | code `elem` conflictCodes -> do
+              audit ops now "branch.push" "conflict" record (Just code)
+              _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
+              pure (Left "publication_conflict")
+          | otherwise -> do
+              audit ops now "branch.push" "failed" record (Just code)
+              failed <- markPublicationFailedStore ops record "push_failed"
+              pure (Left (either (const "push_failed") (const "push_failed") failed))
+        Right () -> do
+          audit ops now "branch.push" "completed" record Nothing >>= either (pure . Left) (const (continueAfterPush ops now binding record))
 
 continueAfterPush :: PublicationOps -> UTCTime -> RepositoryBinding -> PublicationRecord -> IO (Either Text PublicationRecord)
 continueAfterPush ops now binding record = do
@@ -313,12 +321,14 @@ pullRequestPhase ops _now binding record = do
             Right withPr -> do
               verified <- opsVerifyPullRequest ops binding withPr
               case verified of
-                Left code -> do
-                  audit ops now "pr.verify" "failed" withPr (Just code)
-                  conflict <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) "pr_verification_failed"
-                  pure $ case conflict of
-                    Left err -> Left (brokerStoreErrorText err)
-                    Right _ -> Left "publication_conflict"
+                Left code
+                  | code `elem` conflictCodes -> do
+                      audit ops now "pr.verify" "conflict" withPr (Just code)
+                      _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
+                      pure (Left "publication_conflict")
+                  | otherwise -> do
+                      audit ops now "pr.verify" "unknown" withPr (Just code)
+                      pure (Left code)
                 Right () -> do
                   audit ops now "pr.verify" "completed" withPr Nothing >>= either (pure . Left) (const (complete ops now withPr))
 
@@ -341,6 +351,7 @@ conflictCodes =
   , "pull_request_missing"
   , "pull_request_mismatch"
   , "pull_request_head_mismatch"
+  , "publication_conflict"
   ]
 
 markPublicationFailedStore :: PublicationOps -> PublicationRecord -> Text -> IO (Either BrokerStoreError PublicationRecord)

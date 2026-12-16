@@ -472,10 +472,11 @@ workflow rejection was removed from the Task snapshot layer and file-mode
 rejection was removed from the broker update preparation layer so the gateway
 is the single enforcement point. A further step adds
 operator-approved existing-PR head updates through GitHub GraphQL
-`createCommitOnBranch` with `expectedHeadOid`, binding approval to the fixed PR
-identity, old head/base SHA, expected tree SHA, snapshot digest and gateway
-policy digest, with explicit outcome-unknown reconciliation and no force-push or
-default-branch route.
+`createCommitOnBranch` with `expectedHeadOid`, binding approval to the fixed
+repository/PR number, expected old head SHA, snapshot digest, expected tree SHA,
+canonical delta digest, and commit message, with explicit outcome-unknown
+reconciliation and no force-push or default-branch route. The gateway resolves
+current PR head/base identity and policy at execution.
 
 This prototype intentionally uses the adapter-as-reverse-proxy variant rather
 than the preferred `ext_authz` gRPC candidate, so installation tokens never

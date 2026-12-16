@@ -113,7 +113,7 @@ spec = describe "publication orchestration" $ do
 
   it "requires fresh approval for the PR phase after push when approval expires" $ withOrchestrator $ \store callbacksRef -> do
     record <- approvedRecord store t3
-    clockRef <- newIORef [t2, t2, t4]
+    clockRef <- newIORef [t2, t2, t2, t4]
     let ops = fakeOpsWithClock store callbacksRef (clockFromRef clockRef) (pure (Right ())) (pure (Right ())) (pure (Right ())) (pure (Right (1234, 9))) (pure (Right ()))
     result <- executeApprovedPublication store ops (publicationOperationId record)
     case result of
@@ -126,7 +126,7 @@ spec = describe "publication orchestration" $ do
 
   it "leaves verification pending on an ambiguous PR creation outcome" $ withOrchestrator $ \store callbacksRef -> do
     record <- approvedRecord store t4
-    clockRef <- newIORef [t2, t2, t2]
+    clockRef <- newIORef [t2, t2, t2, t2]
     let ops = fakeOpsWithClock store callbacksRef (clockFromRef clockRef) (pure (Right ())) (pure (Right ())) (pure (Right ())) (pure (Left "pr_unknown")) (pure (Right ()))
     result <- executeApprovedPublication store ops (publicationOperationId record)
     result `shouldBe` Left "pr_unknown"
@@ -185,7 +185,7 @@ spec = describe "publication orchestration" $ do
     readIORef callbacksRef `shouldReturn` ["policy", "push"]
 
     record2 <- approvedRecordFor store taskTwo t4
-    clockRef <- newIORef [t2, t2, t2]
+    clockRef <- newIORef [t2, t2, t2, t2]
     let prConflict = fakeOpsWithClock store callbacksRef (clockFromRef clockRef) (pure (Right ())) (pure (Right ())) (pure (Right ())) (pure (Left "pull_request_missing")) (pure (Right ()))
     result2 <- executeApprovedPublication store prConflict (publicationOperationId record2)
     result2 `shouldBe` Left "publication_conflict"
@@ -232,7 +232,7 @@ approvedRecordFor store tid expiry = do
       expiry
   captured <- rightOrFail (getPublication store (publicationOperationId record))
   _ <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration captured) (T.replicate 40 "a") (T.replicate 40 "b"))
-  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501)
+  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501 "aa")
   pure record
 
 clockFromRef :: IORef [UTCTime] -> IO UTCTime
@@ -290,7 +290,7 @@ approvedRecord store expiry = do
         Nothing
         expiry
   _ <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration ready) (T.replicate 40 "a") (T.replicate 40 "b"))
-  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501)
+  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501 "aa")
   pure ready
 
 fakeOps :: BrokerStore -> IORef [String] -> UTCTime -> IO (Either T.Text ()) -> IO (Either T.Text ()) -> IO (Either T.Text ()) -> IO (Either T.Text (Integer, Integer)) -> IO (Either T.Text ()) -> PublicationOps
