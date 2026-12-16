@@ -4,11 +4,23 @@ A self-hosted inner loop for coding agents. Personal AI agents send work over MC
 
 ## Architecture (planned)
 
-```
-Personal AI Agent ──MCP over authenticated ingress──> MCP adapter ──> HTTP API
-Web UI (Elm) ──private/LAN HTTP──────────────────────────────────────────────^
-HTTP API ──> per-task environment (nspawn) ──> Pi Coding Agent
-                                             └─ infrastructure-owned egress control
+```mermaid
+flowchart LR
+  Agent["Personal AI Agent"]
+  MCP["MCP adapter"]
+  Web["Web UI (Elm)"]
+  API["HTTP API"]
+
+  subgraph Env["per-task environment (nspawn)"]
+    Pi["Pi Coding Agent"]
+    Egress["infrastructure-owned egress control"]
+    Pi --- Egress
+  end
+
+  Agent -->|"MCP over authenticated ingress"| MCP
+  MCP --> API
+  Web -->|"private/LAN HTTP"| API
+  API --> Env
 ```
 
 - There is one canonical HTTP API. MCP and the web UI are clients; task operations are not implemented twice.
