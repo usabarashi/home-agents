@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-This directory records design decisions for inner-loop. Per the implementation brief, proposals and decisions must not be mixed.
+This directory records design decisions for home-agents. Per the implementation brief, proposals and decisions must not be mixed.
 
 ## Status
 

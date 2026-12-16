@@ -337,7 +337,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 ## 4. Repository layout (planned)
 
 ```text
-inner-loop/
+home-agents/
 ├── flake.nix                     # devShell / NixOS module / checks (added per phase)
 ├── README.md
 ├── inner-loop-implementation-prompt.md
@@ -456,7 +456,7 @@ inner-loop/
 | TypeScript MCP adapter versus native Haskell MCP | Proposal | TypeScript in M1. Record the comparison in ADR-0002 |
 | `haskell.nix` versus nixpkgs `haskellPackages` | Under consideration | ADR-0003 (Proposed) |
 | Other MCP clients (Gemini, ChatGPT, Claude, Muse) | Unconfirmed | Out of initial scope |
-| Repository name `inner-loop` | Provisional | Propose before renaming |
+| Repository name `home-agents` | Decided | Renamed from `inner-loop` |
 
 ---
 

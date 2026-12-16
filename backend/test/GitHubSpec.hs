@@ -10,20 +10,20 @@ spec :: Spec
 spec = describe "GitHub repository URL and publication template" $ do
   describe "canonical repository URL" $ do
     it "accepts a canonical GitHub URL" $ do
-      parseRepositoryUrl "https://github.com/usabarashi/inner-loop"
-        `shouldBe` Right (RepositoryUrl "usabarashi" "inner-loop")
+      parseRepositoryUrl "https://github.com/usabarashi/home-agents"
+        `shouldBe` Right (RepositoryUrl "usabarashi" "home-agents")
 
     it "rejects non-canonical and unsafe URLs" $ do
       mapM_
         (\url -> parseRepositoryUrl url `shouldSatisfy` isLeftError)
-        [ "http://github.com/usabarashi/inner-loop"
-        , "https://github.com/usabarashi/inner-loop/"
-        , "https://github.com/usabarashi/inner-loop?tab=readme"
-        , "https://github.com/usabarashi/inner-loop#readme"
-        , "https://user@github.com/usabarashi/inner-loop"
-        , "https://github.com:443/usabarashi/inner-loop"
-        , "https://github.com/usabarashi/inner-loop.git"
-        , "https://github.com/usabarashi/inner-loop/extra"
+        [ "http://github.com/usabarashi/home-agents"
+        , "https://github.com/usabarashi/home-agents/"
+        , "https://github.com/usabarashi/home-agents?tab=readme"
+        , "https://github.com/usabarashi/home-agents#readme"
+        , "https://user@github.com/usabarashi/home-agents"
+        , "https://github.com:443/usabarashi/home-agents"
+        , "https://github.com/usabarashi/home-agents.git"
+        , "https://github.com/usabarashi/home-agents/extra"
         , "https://github.com/usabarashi/.."
         , "https://github.com/-owner/repo"
         , "https://github.com/owner/repo name"

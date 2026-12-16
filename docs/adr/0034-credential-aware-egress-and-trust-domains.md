@@ -136,7 +136,7 @@ This repository specifies the consumer-side contract for delegating
 credential-bearing GitHub operations to an infrastructure-managed gateway. It
 does not own the concrete proxy implementation.
 
-- `usabarashi/inner-loop` owns the delegation contract, consumer-side client
+- `usabarashi/home-agents` owns the delegation contract, consumer-side client
   integration, application-level approval and publication state, and consumer
   contract tests using a fake gateway.
 
