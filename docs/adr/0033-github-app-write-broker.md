@@ -7,10 +7,22 @@
 - Deciders: User (on acceptance)
 
 > This ADR proposes one personal GitHub App, a host-side broker, and
-> operator-approved publication. It does not accept GitHub writes or enable
-> publication. ADR-0011's egress principle and ADR-0027's prohibitions remain in
-> force until this ADR and a separate write-enablement decision are accepted.
-> Publication stays disabled while this ADR is Proposed.
+> operator-approved publication. It does not accept GitHub writes or make the
+> proposal an Accepted decision. ADR-0011's egress principle and ADR-0027's
+> prohibitions remain in force unless explicitly enabled behind the default-off
+> broker/gateway configuration. Publication stays default-off while this ADR is
+> Proposed.
+>
+> Implementation status (current): the legacy local GitHub App broker mode in
+> inner-loop has been removed; implemented broker modes are `public-read-only`
+> and `gateway-publication` (the external gateway holds GitHub App
+> credentials). The configured `gateway-publication` broker implements
+> operator-approved publication, read-only PR Tasks/CI evidence,
+> operator-approved merge, and existing-PR head updates behind gateway action
+> policy; explicit Task `publication.mode = "create_draft_pr"` auto-publishes
+> one draft PR subject to gateway policy. Merge is never automatic. These paths
+> remain default-off (`githubBroker.enable = false`) and this ADR remains
+> Proposed pending acceptance and real-environment verification.
 
 ## Context
 
@@ -83,9 +95,10 @@ implementation design. The confirmed personal-use decisions are:
 
 ## Proposal
 
-This is a proposal, not a decision. Implementation must wait for acceptance and
-must keep publication disabled until the real-environment acceptance checks in
-this ADR are satisfied.
+This is a proposal, not a decision. Implementation is kept narrow, default-off,
+and gated by explicit configuration, gateway action policy, and operator
+approval (or the explicit `create_draft_pr` Task intent); acceptance still
+requires the real-environment checks in this ADR.
 
 ### 1. GitHub App, repository capability, and authorization
 
@@ -171,7 +184,7 @@ outstanding tokens, invalidates approvals, and writes an audit event.
 
 ### 3. Publication request and operator approval
 
-There is no automatic publication. The requester path is:
+Publication is not automatic except for the explicit Task `publication.mode = "create_draft_pr"` opt-in, which auto-approves only its own persisted automatic publication subject to gateway policy; manual publication, merge, and update require operator approval and merge is never automatic. The manual requester path is:
 
 - `POST /v1/tasks/{task_id}/publications`
 - MCP `request_publication(task_id)`
@@ -254,10 +267,11 @@ existing branch only and do not modify title, body, or draft state, so operator
 edits on GitHub are not overwritten. Initial approval covers the exact commit
 and PR-creation payload; update approval covers the commit and the target PR's
 identity and expected head/base. The broker does not merge, mark ready for
-review, request reviewers, or change labels. An operator-approved merge of
-an existing PR, or Task checkout of an existing PR branch, is a separate
-extension described in §4.1 and is not enabled by this proposal or the current
-prototype.
+review, request reviewers, or change labels. Read-only Task checkout of an existing PR branch is resolved through the
+read-only gateway contract without operator approval. Operator-approved merge
+and existing-PR update are a separate extension described in §4.1; they are
+implemented behind gateway action policy as gated prototypes, not as an
+Accepted decision.
 
 ### 4. Branch, ref, PR, and race handling
 
@@ -318,17 +332,19 @@ operator socket, or publication preparation worker is initialized; publication,
 inclusion, approval, push, PR creation, and operator mutations are rejected.
 Existing editable bindings or pending publication records from GitHub App mode
 do not regain write authority. This mode follows ADR-0011's public read-only
-boundary and ADR-0027's default read-only policy; publication remains disabled
-while ADR-0033 is Proposed, and read-only does not make untrusted repository code
+boundary and ADR-0027's default read-only policy; publication is disabled in
+public-read-only mode, and read-only does not make untrusted repository code
 safe on the trusted local runner.
 
 ### 4.1 Existing pull-request tasks and operator-approved merge (proposed extension)
 
 This section is a proposed extension with prototype implementations now present:
-the broker supports read-only existing-PR Task checkout/inspection and typed
-merge and existing-PR update paths behind deployment/gateway action policy and
-operator approval. Their use remains policy-gated and default-off until
-ADR-0033 and ADR-0034 are revised/accepted and the gateway policy and negative tests below are accepted.
+the broker supports read-only existing-PR Task checkout/inspection without
+operator approval, plus typed merge and existing-PR update paths behind
+deployment/gateway action policy and operator approval. Their use remains
+policy-gated and default-off; the runtime prototype implements them behind
+gateway action policy, while ADR-0033 and ADR-0034 remain Proposed and the
+gateway policy and negative tests below still require acceptance.
 
 - **Read-only PR Task first.** Task creation may reference an existing pull
   request only through a gateway-mediated contract that fixes the immutable
@@ -358,7 +374,7 @@ ADR-0033 and ADR-0034 are revised/accepted and the gateway policy and negative t
   to re-evaluate on base change must be documented. Approval cannot be reused
   for another PR, repository, SHA, or operation.
 - **Conflict and CI fixes.** A Task may fix conflicts or CI failures either by
-  creating a replacement PR through the existing create-only publication path
+  creating a replacement PR through the existing draft-PR publication path
   or, if separately enabled, by a normal push to the existing PR head restricted
   to the allowed repository and bot-owned branch. Existing-PR head updates use
   an expected-old-SHA compare-and-swap and fast-forward check, forbid force
@@ -425,10 +441,12 @@ publication for repositories where these conditions cannot be established.
 
 ### 6. Rulesets, merge control, and policy verification
 
-Under the scope of this proposal, the broker never performs a merge; the
-separate extension in §4.1 requires its own acceptance and must revisit these
-ruleset assumptions so any permitted merge path is compatible with GitHub-side
-enforcement and does not rely on a bypass. Publication requires verified
+Under the base scope of this proposal, the broker never merges automatically;
+the separate operator-approved merge extension in §4.1 is implemented only
+behind explicit gateway action policy and fresh approval, remains default-off,
+and requires acceptance that revisits these ruleset assumptions so any permitted
+merge path is compatible with GitHub-side enforcement and does not rely on a
+bypass. Publication requires verified
 GitHub-side controls for every target repository:
 
 - base/default branch rules deny the App all update and merge paths, including
@@ -455,8 +473,8 @@ information, API errors, unsupported rule types, or inability to verify fail
 closed; lack of read visibility is never interpreted as “no bypass.” The App's
 own API verification is not an independent security boundary; GitHub-side
 enforcement is the boundary, and the API check detects misconfiguration. If
-effective control cannot be verified, publication stays disabled for that
-repository. Before every external write, query the latest effective policy
+effective control cannot be verified, write publication is denied/default-off
+for that repository. Before every external write, query the latest effective policy
 through this path with no cached verification for writes. If verification and
 the GitHub write cannot be atomic, the TOCTOU residual risk is documented and
 the broker still blocks on inability to verify.
@@ -503,16 +521,20 @@ ADR-0011's egress principle remains: the broker is the controlled GitHub egress
 path and the task never receives GitHub credentials. ADR-0004's
 credential-delivery mechanism is amended to host-broker delivery rather than
 container/egress-proxy injection. ADR-0027's prohibitions remain, except that
-this ADR proposes a narrow operator-approved broker publication path. That
-exception is effective only after ADR-0033 and a separate write-enablement
-decision are accepted, and publication remains disabled while this ADR is
-Proposed and until all applicable ADR decisions are accepted.
+this ADR proposes a narrow operator-approved broker publication path plus the
+explicit `create_draft_pr` Task flow. Runtime availability is default-off and
+requires explicit broker enablement, gateway policy, and operator approval
+apart from that explicit Task flow; this ADR remains Proposed and the runtime
+implementation does not mark the decision Accepted.
 
-The staged rollout is: (1) private read-only/public research clone and task
-repository resolution with the App, publication still disabled; (2) broker
+The staged rollout described here was: (1) private read-only/public research
+clone and task repository resolution, publication still disabled; (2) broker
 publication with operator approval, real-environment ruleset acceptance tests,
 and an explicit enablement decision; (3) optional operator web UI calling the
-same broker approval boundary and PR status/review loop integration.
+same broker approval boundary and PR status/review loop integration. The
+current implementation consolidates broker access through the external gateway
+(ADR-0034) and keeps the runtime default-off; stage (2) remains pending
+acceptance.
 
 ## Alternatives
 
@@ -539,8 +561,11 @@ same broker approval boundary and PR status/review loop integration.
 - The broker becomes a dedicated, security-sensitive service and adds durable
   publication attempts, approval storage, snapshot storage, audit records, and
   reconciliation state.
-- Publication is off by default while Proposed. No automatic push, merge, or
-  PR approval is introduced.
+- Runtime GitHub writes are default-off (`githubBroker.enable = false`) while
+  this ADR is Proposed. When explicitly configured, the gateway-backed broker
+  implements operator-approved publication/merge/update and explicit Task
+  `create_draft_pr` draft-PR publication; merge is never automatic and manual
+  publications still require operator approval.
 - Workspace edits and local verification remain available for read-only
   repositories, but cannot be pushed or published.
 - Real GitHub API visibility, ruleset enforcement, plan limitations, and egress
@@ -554,8 +579,9 @@ same broker approval boundary and PR status/review loop integration.
 
 - Which GitHub plans and organizations support the required scoped
   `inner-loop/**` ruleset, non-bypassable force-push/deletion rules, effective
-  bypass visibility, and merge denial by the App? Publication stays disabled for
-  any repository whose real-environment acceptance test cannot confirm them.
+  bypass visibility, and merge denial by the App? Write/merge policy remains
+  denied or default-off for any repository whose real-environment acceptance
+  test cannot confirm them.
 - What are the concrete TTL, lease, snapshot-size, file-count, and total-size
   limits for a personal deployment? These are configuration values and do not
   block the design.

@@ -6,6 +6,8 @@
 - Deciders: User (on acceptance)
 
 > This ADR records a development-only first slice. It does not select a production hosting path, authentication mechanism, or the final web UI architecture.
+>
+> Implementation status (current): the read-only first slice was extended by ADR-0015 through ADR-0019, ADR-0028, ADR-0029, ADR-0030, ADR-0031, and ADR-0032; `docs/web-ui.md` describes the current development client.
 
 ## Context
 

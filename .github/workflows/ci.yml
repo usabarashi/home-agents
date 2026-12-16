@@ -70,9 +70,9 @@ jobs:
           path: |
             ~/.cache/inner-loop-cabal/packages
             ~/.cache/inner-loop-cabal/store
-          key: cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
+          key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
           restore-keys: |
-            cabal-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-
+            cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-
       - run: |
           export CABAL_DIR="$HOME/.cache/inner-loop-cabal"
           mkdir -p "$CABAL_DIR"

@@ -6,6 +6,13 @@
 - Deciders: User
 
 > The user confirmed option A. This applies to any API startup, not only a host reboot.
+>
+> Implementation status (current): the queue reconciliation for the internal
+> `resume_launch` marker is fence-first. A confirmed `FencedUnclaimed` result
+> fails the attempt with `startup_error`; a claimed/started fence or an
+> unconfirmed fence is retained in `queued` for manual reconciliation and is not
+> relaunched. Both local and nspawn resume are implemented (ADR-0022); nspawn
+> no longer returns `501 resume_unavailable`.
 
 ## Context
 

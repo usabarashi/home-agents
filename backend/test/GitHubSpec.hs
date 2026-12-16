@@ -10,30 +10,30 @@ spec :: Spec
 spec = describe "GitHub repository URL and publication template" $ do
   describe "canonical repository URL" $ do
     it "accepts a canonical GitHub URL" $ do
-      parseRepositoryUrl "https://github.com/usabarashi/inner-loop"
-        `shouldBe` Right (RepositoryUrl "usabarashi" "inner-loop")
+      parseRepositoryUrl "https://github.com/example/repo"
+        `shouldBe` Right (RepositoryUrl "example" "repo")
 
     it "rejects non-canonical and unsafe URLs" $ do
       mapM_
         (\url -> parseRepositoryUrl url `shouldSatisfy` isLeftError)
-        [ "http://github.com/usabarashi/inner-loop"
-        , "https://github.com/usabarashi/inner-loop/"
-        , "https://github.com/usabarashi/inner-loop?tab=readme"
-        , "https://github.com/usabarashi/inner-loop#readme"
-        , "https://user@github.com/usabarashi/inner-loop"
-        , "https://github.com:443/usabarashi/inner-loop"
-        , "https://github.com/usabarashi/inner-loop.git"
-        , "https://github.com/usabarashi/inner-loop/extra"
-        , "https://github.com/usabarashi/.."
+        [ "http://github.com/example/repo"
+        , "https://github.com/example/repo/"
+        , "https://github.com/example/repo?tab=readme"
+        , "https://github.com/example/repo#readme"
+        , "https://user@github.com/example/repo"
+        , "https://github.com:443/example/repo"
+        , "https://github.com/example/repo.git"
+        , "https://github.com/example/repo/extra"
+        , "https://github.com/example/.."
         , "https://github.com/-owner/repo"
         , "https://github.com/owner/repo name"
         , "https://github.com/owner/repo\n"
         ]
 
     it "renders the canonical URL and case-insensitive key" $ do
-      repository <- either (error . show) pure (parseRepositoryUrl "https://github.com/UsaBarashi/Inner-Loop")
-      repositoryUrlText repository `shouldBe` "https://github.com/UsaBarashi/Inner-Loop"
-      repositoryUrlKey repository `shouldBe` ("usabarashi", "inner-loop")
+      repository <- either (error . show) pure (parseRepositoryUrl "https://github.com/Example/Repo-Name")
+      repositoryUrlText repository `shouldBe` "https://github.com/Example/Repo-Name"
+      repositoryUrlKey repository `shouldBe` ("example", "repo-name")
 
   describe "publication template" $ do
     it "builds deterministic commit and pull request text" $ do

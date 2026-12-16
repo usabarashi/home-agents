@@ -1,6 +1,12 @@
 # inner-loop implementation plan
 
-- Status: Draft proposal
+> Historical planning document. The repository has since been renamed to
+> `home-agents` and substantial implementation has landed; current behavior and
+> ADR statuses are documented in `README.md`, `docs/adr/README.md`, and the
+> operational guides. Milestone and layout sketches below are retained as the
+> original plan and are not the current implementation contract.
+
+- Status: Archived planning draft
 - Date: 2026-11-30
 - Brief: [`../inner-loop-implementation-prompt.md`](../inner-loop-implementation-prompt.md)
 - Purpose: Turn the staged plan in brief section 3.2 into work units, validation methods, and decision gates. Do not add requirements that are not in the brief. Mark undecided items as proposals and do not treat them as decisions.
@@ -337,7 +343,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 ## 4. Repository layout (planned)
 
 ```text
-inner-loop/
+home-agents/
 ├── flake.nix                     # devShell / NixOS module / checks (added per phase)
 ├── README.md
 ├── inner-loop-implementation-prompt.md
@@ -456,7 +462,7 @@ inner-loop/
 | TypeScript MCP adapter versus native Haskell MCP | Proposal | TypeScript in M1. Record the comparison in ADR-0002 |
 | `haskell.nix` versus nixpkgs `haskellPackages` | Under consideration | ADR-0003 (Proposed) |
 | Other MCP clients (Gemini, ChatGPT, Claude, Muse) | Unconfirmed | Out of initial scope |
-| Repository name `inner-loop` | Provisional | Propose before renaming |
+| Repository name `home-agents` | Decided | Renamed from `inner-loop` |
 
 ---
 

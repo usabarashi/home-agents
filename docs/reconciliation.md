@@ -57,8 +57,15 @@ itself.
 Stop the API before making any changes. Do not restart it while the old writer
 may still be alive.
 
+Stopping the API attempts to cancel every other task, including queued tasks;
+cancellation can fail (for example when metadata journal persistence fails), so
+check the other tasks' states and confirm cancellation outcomes rather than
+relying on shutdown alone. The exception is a queued `resume_launch` task on a
+configured helper. Confirm that cancelling the other tasks is acceptable before
+stopping the API.
+
 ```sh
-systemctl stop inner-loop-api
+systemctl stop inner-loop
 ```
 
 After the API has stopped, re-read the helper launch and resume records and the
@@ -68,11 +75,18 @@ generation, claim state, or fence no longer matches the observation from step 1,
 or any required state cannot be confirmed, do not stop any unit or change
 anything else. Keep the task quarantined and restart the investigation.
 
-A read-only SQLite check can confirm the persisted attempt. Adjust the database
-path and schema if your deployment differs:
+Before relying on SQLite, inspect the pending metadata journal for the
+configured database. An interrupted cancellation can leave a recovery intent
+while SQLite still shows the older `queued` attempt; applying reconciliation
+replaces that per-task intent with a new metadata update, preventing the old
+intent from replaying at startup. If any intent is pending, keep the task
+quarantined until it is resolved. For the NixOS module default
+(`/var/lib/inner-loop/state.db`), the journal directory is
+`/var/lib/inner-loop/state.db.journal`; adjust paths for `INNER_LOOP_DATABASE`:
 
 ```sh
-DATABASE=/var/lib/inner-loop/inner-loop.db
+DATABASE=/var/lib/inner-loop/state.db
+ls -la "$DATABASE.journal"
 sqlite3 -readonly "$DATABASE" \
   "select attempt_id, state, step from attempts where task_id = '$TASK' order by ordinal desc limit 1;"
 ```

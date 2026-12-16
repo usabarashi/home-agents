@@ -8,6 +8,10 @@
 > This ADR prepares a deletion path. It does not enable deletion and does not
 > authorize `--apply`. ADR-0025 adds the operator-facing single-task command
 > on top of this foundation.
+>
+> Implementation status (current): ADR-0025/0026 expose the single-task delete
+> and recovery commands, and the record writer/reader and resume blocking are
+> implemented; automatic, bulk, and forced deletion remain disabled.
 
 ## Context
 

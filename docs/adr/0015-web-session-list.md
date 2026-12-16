@@ -6,6 +6,8 @@
 - Deciders: User (on acceptance)
 
 > This ADR records the second development-only web slice. It does not select a production hosting path, authentication mechanism, or the final web UI architecture.
+>
+> Implementation status (current): the web client now polls the session list and selected task every five seconds and automatically loads logs (ADR-0031/current `docs/web-ui.md`); the session list still uses the same `GET /v1/sessions` cursor contract.
 
 ## Context
 

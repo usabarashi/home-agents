@@ -4,13 +4,13 @@
 - Date: 2026-12-07
 - Scope: Application deployment, MCP ingress requirements, and a public-agent example
 
-This document defines what the inner-loop application expects from a deployment. The public ingress implementation is infrastructure-owned; it is not part of this repository. The LAN check in [`deploy-lan.md`](./deploy-lan.md) remains the first transport validation.
+This document defines what the inner-loop application expects from a deployment. Infrastructure owns public ingress and the concrete credential gateway. For the full API contract see [`http-api.md`](./http-api.md); for GitHub design history and boundaries see ADR-0033 and ADR-0034.
 
 ## 1. Application contract
 
 | Item | Value |
 | --- | --- |
-| HTTP API | Loopback `127.0.0.1:18080` |
+| HTTP API | Loopback `127.0.0.1:18080` (module/example value) |
 | MCP endpoint | Loopback or LAN adapter address; path `/mcp` |
 | Authentication | Terminated by infrastructure ingress, not the application |
 | MCP transport | Streamable HTTP |
@@ -23,11 +23,11 @@ The application does not provide public ingress, DNS, identity-provider, or cert
 - authenticate external clients before they reach the adapter;
 - prevent unauthenticated direct reachability;
 - expose only the authenticated MCP endpoint through ingress, keep the backing HTTP API private, and block direct public access to both service ports;
-- forward the MCP endpoint without rewriting the session semantics.
+- forward the MCP endpoint without rewriting session semantics.
 
 ## 2. NixOS module integration
 
-The inner-loop flake exposes `nixosModules.default`. Add the flake as an input to the host configuration and import the module. The example uses placeholder hostnames; replace them with the environment's values.
+The flake exposes `nixosModules.default`. Replace the placeholder hostnames and paths for the environment:
 
 ```nix
 {
@@ -71,168 +71,47 @@ The inner-loop flake exposes `nixosModules.default`. Add the flake as an input t
 }
 ```
 
-The module requires `services.inner-loop.package` and `services.inner-loop.mcp.package`. The nspawn runner additionally requires an absolute `piPath` and a prepared `containerHelper.rootfs`; see the module assertions.
-
-The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header, with or without a port. Do not replace it with the adapter loopback address; the adapter rejects any other Host value with 403.
+The module requires `services.inner-loop.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
 
 ## 3. Public personal-agent example
 
-A personal AI agent can call the MCP endpoint after the infrastructure ingress has authenticated it.
+After infrastructure ingress authentication, a personal AI agent calls:
 
 ```text
 https://mcp.example.com/mcp
 ```
 
-The client calls:
-
-1. `start_task` with a prompt and optional model/resources.
-2. `get_status` until the task reaches a terminal state.
-
-The application does not inspect the agent's identity. Authentication and authorization belong to the ingress. An application-level bearer token is a fallback that requires an explicit decision in ADR-0007 and a documented rotation procedure.
+It calls `start_task` with a prompt and optional model/resources, then `get_status` until a terminal state. The application does not inspect agent identity; authentication and authorization belong to the ingress. An application-level bearer token is not implemented and requires an explicit decision (ADR-0007).
 
 ## 4. Real Pi prerequisites
 
-The LAN check uses a fake Pi. Authentication is runner-specific.
-
 ### Local runner
 
-The API service user needs:
-
-- an absolute `piPath`
-- a writable `HOME`
-- non-interactive Pi authentication for that user
-- a workspace repository that the task may modify
-
-Use this runner only with trusted repositories. It uses the ADR-0004 phase (a) host-auth exception, which must be removed before public exposure in phase (c).
+The API service user needs an absolute `piPath`, a writable `HOME`, non-interactive Pi authentication, and a workspace repository the task may modify. Use only trusted repositories; the local runner uses host authentication and is not a filesystem sandbox (ADR-0004 phase (a) exception, to be removed before public exposure).
 
 ### Nspawn runner
 
-The container rootfs needs the same Pi executable and its runtime dependencies. Do not pass Pi credentials or upstream API keys into the container. A real model task is out of scope until the infrastructure egress path can authenticate the model request without placing a credential in the container; until then, use a fake Pi for transport and lifecycle tests.
-
-For an initial local run, use a documented temporary network path if needed and record which path was used. Do not treat network reachability alone as authentication.
+The container rootfs needs Pi and its runtime dependencies. Do not pass Pi credentials or upstream API keys into the container. A real model task requires the infrastructure egress path to authenticate model requests without placing credentials in the container; until then use a fake Pi for transport/lifecycle tests. Record any temporary network path and do not treat reachability alone as authentication.
 
 ## 5. Verification
 
 - `nix flake check` on the host configuration.
 - `systemctl status inner-loop inner-loop-mcp`.
-- A request to the public hostname without ingress authentication is rejected.
-- An authenticated MCP `initialize` succeeds.
-- Direct connections from an external host to the API port and MCP service port both fail.
-- A controlled fake-Pi task reaches `succeeded`; `failed` is not a passing result.
+- An unauthenticated request to the public hostname is rejected; an authenticated MCP `initialize` succeeds.
+- Direct connections from an external host to the API and MCP ports fail.
+- A controlled fake-Pi task reaches `succeeded` (`failed` is not a pass).
 - No ingress secret or model credential appears in the Nix store, application environment, or container environment.
 
-## Open questions
+## 6. GitHub access
 
-- Which host owns the application deployment?
-- Which ingress implementation and identity provider does the infrastructure use?
-- Which MCP hostname and authentication flow does the client support?
-- Real Pi first, or an authenticated MCP smoke test with a fake Pi first?
+GitHub access is optional. `githubBroker.enable` is `false` by default; prompt-only tasks need no GitHub configuration. ADR-0033 and ADR-0034 remain Proposed. Runtime write behavior is default-off and requires explicit broker enablement, mode selection, gateway action policy, and operator approval (apart from the explicit `create_draft_pr` Task flow). `githubBroker` and `githubGateway` are mutually exclusive.
 
-## GitHub repository broker (ADR-0033, Proposed)
+### Broker modes
 
-`services.inner-loop.githubBroker` is default-off. When enabled it creates a dedicated
-broker user/group, state directory, request socket, and (in gateway-publication mode) an
-operator socket under `/run/inner-loop-github-broker`. The API user is added to the
-broker group for socket access; `operatorUser` defaults to `root`.
+`services.inner-loop.githubBroker` creates a dedicated broker user/group, state directory, request socket under `/run/inner-loop-github-broker`, and (in `gateway-publication` mode) an operator socket. `operatorUser` defaults to `root`; the API user is added to the broker group for socket access.
 
-The broker has two explicit modes:
-
-- `mode = "gateway-publication"` (default): all GitHub reads and typed publication
-  operations are delegated to the external credential gateway configured with
-  `gatewayUrl`, the mTLS CA/client certificate/client key runtime files, and
-  `gatewayPublicationRepositoryIds`. No GitHub App private key or token minting
-  lives in inner-loop; gateway repository/action/branch/workflow policy remains
-  the final enforcement point. Merge/update operations and manual publication
-  still require operator approval; explicit `publication.mode =
-  "create_draft_pr"` Tasks advance only their persisted automatic publication.
-- `mode = "public-read-only"`: requires no gateway settings or operator socket. It
-  resolves and checks out public GitHub repositories anonymously as read-only
-  bindings; private, missing, renamed, or visibility-changed repositories fail
-  closed. Publication is always disabled and anonymous API rate limits apply per
-  source IP. Read-only means no GitHub publication or repository writes; the local
-  runner still executes repository contents with host authentication, so use it
-  only with trusted repositories.
-
-Prompt-only tasks work with `githubBroker.enable = false` and do not require any
-GitHub configuration. Switching a deployment from `gateway-publication` to `public-read-only` does not
-turn existing editable bindings or pending publications into read-only writes:
-editable bindings fail revalidation and publication is rejected.
-
-The host-local broker is a trusted-local/development arrangement: its key and
-tokens run on the same host as task execution. ADR-0034 (Proposed) reconsiders
-GitHub credential custody and proposes a middleware-first, split-ready
-credential-aware egress gateway contract. It permits a co-located gateway
-prototype on the current host and later relocation to an independent trust
-domain when infrastructure is available; independent proxy hardware is not
-required now. Publication remains disabled until an accepted boundary is
-implemented.
-
-## External GitHub credential gateway consumer (ADR-0034)
-
-`services.inner-loop.githubGateway` enables the consumer side of the external
-credential gateway contract. The concrete middleware/adapter implementation is
-not owned by this repository; infrastructure deploys it and exposes a
-configurable HTTPS base URL. The API authenticates to it with a workload-identity mTLS
-client certificate and calls only the typed read-only resolve operation; fresh
-Git clone uses the gateway's read-only smart-HTTP URL. The current consumer does
-not refresh existing workspaces through the gateway; resume and retry reuse the
-existing workspace after gateway revalidation. Credentials are never returned
-to the API or workspaces.
-
-```nix
-services.inner-loop.githubGateway = {
-  enable = true;
-  url = "https://127.0.0.1:18443";
-  caFile = "/run/github-credential-gateway-certs/ca.crt";
-  clientCertificateFile = "/run/github-credential-gateway-certs/client.crt";
-  clientKeyFile = "/run/github-credential-gateway-certs/client.key";
-};
-```
-
-The corresponding runtime environment variables are
-`INNER_LOOP_GITHUB_GATEWAY_URL`,
-`INNER_LOOP_GITHUB_GATEWAY_CA_FILE`,
-`INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE`,
-`INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE`, optional
-`INNER_LOOP_GITHUB_GATEWAY_CURL` / `INNER_LOOP_GITHUB_GATEWAY_GIT`, and are
-mutually exclusive with `INNER_LOOP_GITHUB_REQUEST_SOCKET` (the local broker).
-Partial or invalid gateway settings fail startup; no legacy broker or direct
-GitHub fallback is attempted. In gateway mode the local broker service, App
-private key, operator socket, and publication workers are not configured.
-
-Canonical GitHub repository URLs are resolved as read-only bindings and cloned
-through the gateway with isolated Git configuration (no system/global config,
-no credential helper, no redirects, HTTPS only, and no inherited SSL/proxy
-configuration). The gateway policy pins both resolve and Git paths to immutable
-repository IDs, so a renamed or replaced repository in the same path fails
-closed rather than checking out a different repository. Revalidation calls the
-gateway and fails closed on identity changes; a legacy editable binding from
-broker mode fails with `repository_identity_changed`, and pending local broker
-publications are never resumed by this mode. Publication endpoints return
-`503 publication_unavailable`; workspace edits remain rejected with
-`409 workspace_read_only`. Gateway outage, denied repositories, and invalid
-responses fail closed. Existing `public-read-only` and prompt-only modes are
-unchanged when the gateway is not configured.
-
-Gateway mode is a co-located read-only prototype boundary, not isolated
-production: the host can still compromise both services, environment-level
-egress denial is not implemented, and `git-upload-pack` grants repository-level
-read access. The inner-loop service user and local-runner task processes share
-the same Unix identity, so a task process can read the workload client key and
-use the gateway's allowlisted read-only capability; this is not per-task
-workload isolation. A dedicated read-only GitHub App and an independently
-hosted gateway are prerequisites for stronger assurance.
-
-### Gateway-backed publication controller (`githubBroker.mode = "gateway-publication"`)
-
-For operator-approved draft PR publication without placing a GitHub App private
-key in the broker, `services.inner-loop.githubBroker.mode` also accepts
-`"gateway-publication"`. In this mode the broker still owns repository
-bindings, immutable snapshot capture, local commit/tree preparation (the parent
-commit is fetched through the gateway), publication/approval state, the operator
-socket, and reconciliation. It holds only a broker-scoped gateway mTLS client
-credential and calls typed gateway publication endpoints; it has no App key and
-no local token minting.
+- `mode = "gateway-publication"` (default): delegates GitHub reads and typed write/merge/update operations to the external credential gateway configured with `gatewayUrl`, runtime mTLS CA/client certificate/client key files, and a non-empty `gatewayPublicationRepositoryIds` list. No GitHub App private key or token minting lives in inner-loop; the gateway is the final policy enforcement point. Other repositories remain read-only.
+- `mode = "public-read-only"`: requires no gateway settings or operator socket. Resolves and checks out public repositories anonymously as read-only bindings; private, missing, renamed, or visibility-changed repositories fail closed. Publication is always disabled; local-runner tasks still execute repository code with host authentication, so use only trusted repositories.
 
 ```nix
 services.inner-loop.githubBroker = {
@@ -247,102 +126,39 @@ services.inner-loop.githubBroker = {
 };
 ```
 
-Gateway resolution returns read-only resolution metadata plus an explicit
-publication identity for gateway policy repos; the broker intersects that with
-`gatewayPublicationRepositoryIds` to create an editable binding with the real
-write installation ID. Other repos remain read-only. Snapshot collection accepts workflow changes and requires an explicit inclusion
-manifest; workflow-change rejection is enforced by the gateway on the write
-path. Approval remains a human operator CLI action bound to the snapshot digest
-and publication operation. Gateway execution uses immutable snapshot files and
-canonical commit metadata after approval, verifies the requested tree/commit,
-creates a new `inner-loop/<task-id>/<revision>` branch only if absent, opens a
-draft PR, and persists per-publication request digests for idempotent recovery.
-Generic Git push routes are not exposed.
+Module assertions require HTTPS origins without userinfo/query/fragment/trailing slash, absolute runtime certificate paths outside the Nix store, `broker`/`operator`/`API` users distinct when applicable, and no gateway settings in `public-read-only` mode; `githubBroker` and `githubGateway` are mutually exclusive. Switching from `gateway-publication` to `public-read-only` does not turn existing editable bindings or pending publications into read-only writes: editable bindings fail revalidation and publication is rejected. The broker holds only a broker-scoped mTLS client credential in `gateway-publication` mode; GitHub App credentials and token minting remain in the gateway deployment ([ADR-0034](./adr/0034-credential-aware-egress-and-trust-domains.md)).
 
-The current infrastructure prototype uses the explicit reduced policy
-`gateway-enforced-create-only` for a personal private repository without
-GitHub rulesets: base ref must equal the default branch, the destination branch
-must match the create-only task namespace, branch updates/force-push/deletion
-are rejected, and only draft PRs are created. This is weaker than ruleset-backed
-publication; it is not a substitute for ADR-0033 acceptance on protected
-repositories. Existing `githubGateway` (API-direct read-only) and
-`githubBroker.mode = "gateway-publication"` / `"public-read-only"` modes remain
-separate; broker and API-direct gateway settings are mutually exclusive.
+### External read-only gateway consumer
 
-### Task/control-plane boundary after refactor
+`services.inner-loop.githubGateway` enables the API-direct read-only consumer. It resolves canonical repository URLs and clones through the gateway using isolated Git configuration; newly resolved gateway bindings are read-only and reject workspace edits, publication endpoints return `503 publication_unavailable`, and no local broker or direct GitHub fallback is used. Runtime env equivalents: `INNER_LOOP_GITHUB_GATEWAY_URL`, `..._CA_FILE`, `..._CLIENT_CERT_FILE`, `..._CLIENT_KEY_FILE`, and optional `..._CURL` / `..._GIT`.
 
-Task status, logs, sessions, workspace reads/edits, and resume/cancel no
-longer call GitHub to revalidate PR head/base freshness; they are local reads
-and lifecycle operations. Repository authorization is checked at Task
-resolution/checkout and by gateway/broker policy at write execution. PR/head
-metadata in the Task binding is retained only as checkout provenance/target
-reference for existing PR workflows, not as live GitHub policy state. Workflow
-path prohibition is enforced by the gateway on every write path (publication
-parent tree, PR update delta/existing PR files, merge PR files), and the
-duplicate inner-loop snapshot workflow rejection was removed. Gateway
-publication metadata is validated through an explicit actions capability
-contract rather than a hardcoded policy-mode string. The API automatic
-publication loop delegates progression to a single broker
-`advance_automatic_publication` request instead of interpreting gateway
-publication states itself.
+Fresh clone happens at task creation. The API-direct `githubGateway` mode does not run a periodic lease/revalidation loop or automatically cancel a running task if repository authorization changes after checkout; terminal-task reads, workspace operations, and resume/message admission reuse the existing workspace. In broker mode, the API lease loop performs periodic repository revalidation and cancellation. A completed task carrying a legacy editable binding can still edit its local workspace without gateway revalidation; publication remains unavailable, and pending broker publications are not resumed in this mode. Gateway outage, denied repositories, identity changes, and invalid responses fail closed. In this mode the local broker service, operator socket, and broker publication workers are not configured.
 
-### Autonomous Task-requested draft PR publication
+### Publication, PR Tasks, merge, and updates
 
-For a broker-backed editable repository (explicitly enabled by gateway
-publication policy), `start_task` may include
-`publication = { mode = "create_draft_pr" }`. The intent is persisted in the
-Task repository binding; admission rejects missing repository, `pull_request`,
-non-broker access, or non-editable bindings. After the Task succeeds and no
-runner owns the workspace, the API task-publication loop requests an automatic
-broker publication. The broker discovers all new workspace files (validated by
-the same snapshot path/forbidden/size rules), captures the immutable
-snapshot, and lets the normal gateway commit preparation reach
-`snapshot_ready`. The loop then auto-approves that exact operation (without
-impersonating a human operator UID) and the existing gateway publication worker
-executes the create-only draft-PR flow. The task status `publication` field
-exposes the latest operation state, PR ID/number, and commit SHA. Failed,
-cancelled, or interrupted Tasks are never published automatically; merge and
-existing-PR update operations retain their operator-approval requirement.
+Gateway actions are explicit per repository: `read`, `create_draft_pr`, `merge_pull_request`, and `update_pull_request_head`. Write execution routes require the corresponding action; merge/update also require their configured policies and necessary GitHub App permissions. The infrastructure prototype uses the reduced policy label `gateway-enforced-create-only` and can restrict repositories without GitHub rulesets to create-only draft PRs; merge remains default-off and has not been exercised live. Reduced policy is not a substitute for ADR-0033 ruleset-backed acceptance.
 
-### Read-only pull request Tasks, CI evidence, and approved merges
+- **Manual publication**: operator-approved CLI/socket flow after snapshot preparation reaches `snapshot_ready`; approval binds the snapshot digest and publication operation. Snapshot collection accepts workflow changes because the gateway enforces workflow-path policy on the write path.
+- **Explicit Task publication**: `publication.mode = "create_draft_pr"` makes the API automatically request a broker publication after success, discovers new workspace files, and auto-approves only that persisted automatic publication. Failed, cancelled, or interrupted tasks are not published; a task publishes at most once.
+- **PR Tasks and CI**: read-only Tasks bind fixed PR/head identity and expose gateway-mirrored check/status evidence. Task reads are local; live PR head/base checks occur in gateway write operations. PR Tasks cannot publish or edit the workspace.
+- **Merge**: operator-approved single-use operations progress through `awaiting_approval` → `approved` → `executing` → `merged`/`failed`/`outcome_unknown`. The gateway revalidates policy, PR/base/head identity, workflow paths, checks/statuses, and mergeability before GitHub's merge API with expected head SHA. Ambiguous outcomes require explicit `reconcile-merge`; do not retry blindly. GitHub's merge API is not atomic with base/CI changes. Merge support is default-off (`merge_pull_request` action plus non-empty required-check policy), and interrupted `executing` records become `outcome_unknown` on broker startup.
+- **Existing-PR update**: prepares existing-file modifications/deletions asynchronously (`preparing` → `awaiting_approval` or `preparation_failed`; preparation resumes after broker restart), then after operator approval calls GitHub GraphQL `createCommitOnBranch` with `expectedHeadOid` and verifies the returned commit parent/tree. Mode/executable changes and workflow changes are rejected; new untracked files are excluded. Ambiguous outcomes become `outcome_unknown` and require explicit `reconcile-update`; expired approvals require a new request.
 
-With the gateway-backed broker, `POST /v1/tasks` / MCP `start_task` may include
-`pull_request` together with `repository`. The broker resolves the repository
-and fixed PR identity through `/v1/pull-requests/inspect`, stores a read-only
-binding with PR number/ID, base ref/SHA, head repository ID/ref/SHA, checks out
-`refs/pull/<n>/head` only after matching the bound head SHA, and returns the
-binding in task status. Later revalidation rejects PR head/base changes and
-identity changes. PR Tasks cannot publish or edit the workspace through the API.
-
-`GET /v1/tasks/{task_id}/pull-request-ci` (MCP `get_pull_request_ci`) asks the
-gateway for normalized check runs and legacy commit statuses for the fixed head
-SHA. The gateway uses separate read-only installation tokens for `checks:read`
-and `statuses:read`; missing permissions, incomplete pagination, malformed
-responses, and upstream failures never produce a success state and instead
-return explicit `unavailable`/incomplete evidence. The GitHub App must be
-granted Checks: Read and Commit statuses: Read for merge verification to
-succeed.
-
-`POST /v1/tasks/{task_id}/pull-request-merges` (MCP
-`request_pull_request_merge`) is accepted only for a succeeded PR Task. The
-broker calls gateway merge verification, which checks the repository action
-policy, allowed base ref, open/non-draft same-repository PR, exact bound base/head
-identities, current base ref SHA, complete PR file list for workflow-path
-immutability, mergeability, and required check runs matched by name and
-producing App ID (plus no pending/failing legacy statuses). The broker stores an
-`awaiting_approval` merge operation with a canonical payload digest that binds
-the operation/task/attempt/revision, repository, PR/head/base identities, merge
-method, and gateway policy digest. Human approval is required through the
-operator CLI/socket. The operator commands are:
+Operator commands (publication operation IDs are `publication-<task-id>-<revision>`):
 
 ```sh
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect publication-<task-id>-1
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list <task-id>
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve publication-<task-id>-1 <digest>
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject publication-<task-id>-1
+inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock include publication-<task-id>-1 PATH...
+
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect-merge merge-<task-id>-1
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve-merge merge-<task-id>-1 <payload-digest>
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject-merge merge-<task-id>-1
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list-merges <task-id>
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reconcile-merge merge-<task-id>-1
 
-# Existing pull request head update (snapshot -> commit onto existing PR branch)
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect-update update-<task-id>-1
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve-update update-<task-id>-1 <payload-digest>
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject-update update-<task-id>-1
@@ -350,64 +166,14 @@ inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock 
 inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reconcile-update update-<task-id>-1
 ```
 
-After approval an asynchronous broker worker claims the operation, calls the
-gateway execute endpoint, and persists `merged` with the merge commit SHA or a
-fail-closed error. The gateway persists operation intent/idempotency state,
-revalidates all preconditions immediately before mutation (including a fresh PR
-and base-ref check), binds the approved policy digest, rejects replayed/conflicting
-requests, and calls GitHub's merge API with the expected head SHA. Any lost or
-ambiguous upstream outcome is recorded as `outcome_unknown` and is never blindly
-retried; new merge operations for that PR are blocked until the operator runs
-`reconcile-merge`, which records the authoritative open/merged/closed PR state
-without attributing an external merge to the approved operation. Interrupted
-executing records are marked `outcome_unknown` on broker startup. GitHub's REST merge API does not make base movement or CI status changes
-atomic with the merge; without GitHub rulesets this residual TOCTOU risk remains
-documented, and merge support stays default-off (`merge_pull_request` action +
-non-empty required-check policy in the gateway allowlist).
+Use `--socket` or `INNER_LOOP_GITHUB_OPERATOR_SOCKET`. Publication operations use `inspect`/`list`/`approve`/`reject`/`include`; merge and update use the subcommands shown above.
 
-### Existing pull request head updates
+### Trust boundary and limitations
 
-For a Task bound to an existing pull request, MCP `request_pull_request_update`
-(or `POST /v1/tasks/{id}/pull-request-updates`) durably creates an operation in
-`preparing` state and returns immediately (idempotently returning an existing
-active operation if the request is retried). A broker background preparation
-worker then captures a snapshot of existing file modifications/deletions,
-computes the expected tree SHA, and asks the gateway
-`POST /v1/pull-requests/update-head/verify (gateway-owned preparation validation; the broker calls it asynchronously and does not bind its policy digest)` to validate the configured
-`update_pull_request_head` action, allowed bot branch patterns (for example
-`renovate/*`, `update/main/*`, `dependabot/*`), exact PR/head/base identity,
-the expected old head SHA, current tree/parent identity, and that existing PR
-files and the proposed delta do not touch `.github/workflows/**`. On success
-the operation atomically becomes `awaiting_approval` with a payload digest bound
-to the task/attempt/revision, repository and PR number, expected old head SHA,
-snapshot digest, expected tree SHA, canonical delta digest, and commit message;
-preparation errors become `preparation_failed` with a bounded error code and a
-new revision can be requested. `preparing` operations are never approvable, and
-interrupted preparation resumes after broker restart. Poll
-`get_pull_request_update_status` instead of waiting on the request call. Human approval is required via the operator CLI (`inspect-update`,
-`list-updates`, `approve-update`, `reject-update`, `reconcile-update`).
+Co-located operation is not isolated production. The host can compromise both services. In API-direct `githubGateway` mode the API user and local-runner task processes share a Unix identity and can read the workload client key; this is not per-task or per-workload isolation. Network-enforced container egress remains unimplemented. Keep the local runner limited to trusted repositories and keep publication disabled for repositories whose real-environment ruleset/policy acceptance cannot be verified. See ADR-0034's assurance levels and residual risks.
 
-After approval the broker worker atomically claims the operation and calls
-`POST /v1/pull-requests/update-head/execute`. The gateway independently
-revalidates all preconditions and calls GitHub GraphQL `createCommitOnBranch`
-with `expectedHeadOid` so GitHub performs the server-side conditional head
-update without a force-push route. It verifies the returned commit's sole
-parent equals the expected old head and its tree equals the approved tree SHA.
-Ambiguous outcomes become `outcome_unknown` and are not retried automatically;
-`reconcile-update` reads the authoritative PR head/commit and records whether
-the approved commit was applied, not applied, or conflicts. Executable/mode
-changes, new untracked files, force pushes, default-branch pushes, and workflow
-changes are rejected. Existing PR private data/branch targets remain limited to
-allowlisted immutable repository IDs.
+## 7. Database upgrade and rollback
 
-## Database upgrade and rollback
+API and broker metadata migrations are forward-only (current schema v3 for API metadata and v10 for broker metadata). Before upgrading, stop the services and take a consistent backup of the API database (`INNER_LOOP_DATABASE`) or broker database and its journal directory.
 
-Broker metadata migrations are forward-only (schema v3 in the API metadata DB and
-broker schema v10). Before upgrading, stop the services and take a consistent
-backup of `${INNER_LOOP_DATABASE}` (or the configured broker database) and its
-journal directory. To roll back, stop the new binary, restore the pre-upgrade
-backup and journal over the upgraded files, and then start the previous binary;
-the restored database is compatible with the previous schema. Task metadata
-created or modified after the upgrade is not present in the restored backup, so
-export or preserve any needed post-upgrade task records before restoring; do not
-start the previous binary against an upgraded schema without restoring first.
+To roll back: stop the new binary, restore the pre-upgrade backup and journal over the upgraded files, then start the previous binary. Task metadata created or modified after the upgrade is not in the restored backup; preserve needed records before restoring. Do not start the previous binary against an upgraded schema without restoring first.

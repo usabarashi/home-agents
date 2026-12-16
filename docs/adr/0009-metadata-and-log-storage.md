@@ -8,6 +8,8 @@
 > This is a proposal. The store product, off-host log delivery, and remaining fields are unconfirmed. Restart option A is confirmed by ADR-0013. Implementation may trail this proposal, but it does not make it a decision.
 
 > Update (2026-12-08): ADR-0012 confirms that a session is exactly one task, so `session_id` equals `task_id`. The session response shape remains proposed.
+>
+> Implementation status (current): SQLite metadata and local JSONL logs are implemented and accepted by ADR-0027. The metadata schema now migrates through version 3 (attempt `prompt` added in version 2; task `repository_binding_json` added in version 3). Local and nspawn resume, `list_sessions`, and `get_session` are implemented; off-host log delivery and database-side retention remain deferred.
 
 ## Context
 

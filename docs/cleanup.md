@@ -5,6 +5,11 @@ one explicitly confirmed task. Reporting is read-only. Deletion and recovery
 are separate subcommands and require an explicit task, generation,
 confirmation, and `--apply`.
 
+> Production deletion and recovery remain prohibited until the local audit path
+> is verified in the deployment. Both write an audit start record before
+> destructive work, refuse to continue if it cannot be persisted, and exit
+> non-zero if the result record fails.
+
 ## Dry-run report
 
 ```sh
@@ -27,10 +32,6 @@ summary: candidates=1 skipped=1 errors=no
 ```
 
 ## Deletion command
-
-> Production deletion remains prohibited until the local audit path is verified
-> in the deployment. The command writes an audit start record before destructive
-> work and refuses if it cannot persist; a result-record failure exits non-zero.
 
 ```sh
 inner-loop-cleanup delete \
@@ -92,11 +93,6 @@ original_failure_at=... original_failure_operator="bob" original_failure_uid=100
 ```
 
 ## Recovery command
-
-> Production recovery remains prohibited until the local audit path is verified
-> in the deployment. The command writes an audit start record before destructive
-> work and refuses if it cannot persist; a result-record failure exits non-zero.
-
 
 ```sh
 inner-loop-cleanup recover \

@@ -6,12 +6,19 @@
 - Deciders: User (on acceptance)
 
 > This ADR reconsiders the credential custody and egress boundary in this
-> repository. It does not accept an implementation or change ADR-0033's
-> publication semantics. Publication remains disabled while ADR-0033 and this
-> ADR are Proposed. The current stop point is a **split-ready, middleware-first
-> design**; the design does not require an independent trust-domain deployment
-> as its starting point, and no current service authentication is changed by
-> this ADR.
+> repository. It does not change ADR-0033's status or make this ADR an Accepted
+> decision. Both ADRs remain Proposed; runtime GitHub access is default-off and
+> requires explicit broker/gateway configuration. The current stop point is a
+> **split-ready, middleware-first design**; the design does not require an
+> independent trust-domain deployment as its starting point, and no current
+> service authentication is changed by this ADR alone.
+>
+> Implementation status (current): the inner-loop legacy local GitHub App
+> broker mode was removed. The external gateway and its co-located Nginx/adapter
+> prototype are implemented in the infrastructure repository, and inner-loop
+> consumes them through the read-only `githubGateway` consumer and the
+> default-off broker `gateway-publication` mode. See the implementation status
+> section below for action-policy and prototype boundaries.
 
 ## Context
 
@@ -52,8 +59,10 @@ The current deployment does not meet that boundary:
 - The trusted control plane makes application-level policy decisions; the
   credential domain supplies upstream authority only for a specific permitted
   operation.
-- Inner-loop publication remains human-approved, single-use, and default-off
-  while ADR-0033 is Proposed. No automatic push, merge, or PR approval is added.
+- Inner-loop publication remains default-off while ADR-0033 is Proposed. Manual
+  publication, merge, and existing-PR updates are human-approved and single-use;
+  the explicit Task `publication.mode = "create_draft_pr"` flow auto-approves
+  only its own persisted automatic publication. No automatic merge is added.
 - The existing App permissions and installation-selection constraints remain
   least-privilege boundaries; centralizing custody must not merge materially
   different privileges into one omnipotent App.
@@ -136,7 +145,7 @@ This repository specifies the consumer-side contract for delegating
 credential-bearing GitHub operations to an infrastructure-managed gateway. It
 does not own the concrete proxy implementation.
 
-- `usabarashi/inner-loop` owns the delegation contract, consumer-side client
+- `usabarashi/home-agents` owns the delegation contract, consumer-side client
   integration, application-level approval and publication state, and consumer
   contract tests using a fake gateway.
 
@@ -269,7 +278,9 @@ duplicate execution: the trusted domain must enforce single consumption per
 unique publication ID and reject replayed approvals. When a network failure or
 other ambiguous outcome leaves upstream state unknown, reconcile the exact
 upstream state before any retry rather than re-executing blindly. Publication
-stays disabled by default until this boundary is implemented and accepted.
+stays default-off; the co-located prototype implements the boundary behind
+explicit configuration and gateway policy, while acceptance and independent
+trust-domain assurance remain pending.
 
 #### Authorization boundary and trust assumptions for write expansion
 
@@ -387,9 +398,13 @@ Until the migration criteria above are met:
   specifically intended repository or repositories; keep unrelated repositories
   on read-only credentials. Do not add repositories to a write-capable
   installation merely for convenience.
-- Keep publication and merge default-off, human-approved through the dedicated
-  operator boundary, single-use, and scoped to the approved object; do not add
-  automatic merge or admin/ruleset bypass. AI/tasks cannot self-approve.
+- Keep manual publication, merge, and existing-PR updates default-off,
+  human-approved through the dedicated operator boundary, single-use, and scoped
+  to the approved object; do not add automatic merge or admin/ruleset bypass.
+  AI/tasks cannot self-approve. The explicit Task
+  `publication.mode = "create_draft_pr"` flow is the only exception: it
+  auto-approves only its own persisted automatic publication subject to gateway
+  policy.
 - Give the workspace only read-only repository access through the gateway and
   never give GitHub credentials to the task. Keep the gateway client key
   accessible only to the broker service user.
@@ -417,22 +432,23 @@ dependency failed to build in the current remote-build environment. A later
 step added `githubBroker.mode = "gateway-publication"`: the broker keeps
 bindings, immutable snapshot capture, local commit preparation, operator
 approval, publication state, and reconciliation, but holds only a broker-only
-gateway mTLS key and delegates typed create-only draft-PR execution to the
-gateway. The gateway mints write tokens only inside that typed path and persists
+gateway mTLS key and delegates typed GitHub write operations (draft-PR
+creation, merge, and existing-PR updates) to the gateway. The gateway mints write tokens only inside that typed path and persists
 publication request digests/idempotency state; no generic push route exists.
 Legacy `public-read-only`, prompt-only, and API-direct `githubGateway` modes
 remain separate.
 
 For the current personal private test repository without GitHub rulesets, the
-gateway publication policy is explicitly the reduced
-`gateway-enforced-create-only` mode (new branch under the task namespace, base
-ref default branch, draft PR only, no branch update/force-push/delete). This is
+gateway configuration uses the reduced policy label
+`gateway-enforced-create-only` for create-only draft-PR behavior (new branch
+under the task namespace, base ref default branch, draft PR only, no branch
+update/force-push/delete), while explicit per-repository `actions` can also
+enable merge and existing-PR updates under their configured policies. This is
 not equivalent to ruleset-backed publication and does not satisfy the ADR-0033
-acceptance bar. The current policy mode, branch namespace, and workflow-path
-rejection in inner-loop snapshot checks are temporary prototype restrictions,
-not the intended final authorization boundary; the write-expansion design
-above requires moving permission and workflow policy enforcement into the
-gateway and validating it with negative tests before expanding operations.
+acceptance bar. Permission and workflow policy enforcement now live in the
+gateway across publication creation, existing-PR update, and merge routes;
+inner-loop snapshot workflow rejection was removed. This remains a prototype
+pending negative tests, real-environment verification, and acceptance.
 
 The boundary was tightened so Task status/log/session/workspace-edit/resume
 paths no longer perform live GitHub PR/head revalidation; they are local
@@ -446,11 +462,11 @@ delegated to a single broker advance operation so the API no longer interprets
 GitHub publication states.
 
 An explicit Task `publication.mode = "create_draft_pr"` intent can now
-automatically drive existing create-only draft-PR publication after successful
-Task execution: the API discovers/persists the immutable snapshot, the broker
-auto-approves the prepared publication under the configured gateway repository
-action policy, and the gateway remains the final enforcement point for
-create-only/workflow/branch constraints. This delegated write authority is
+automatically drive draft-PR creation after successful Task execution: the API
+discovers/persists the immutable snapshot, the broker auto-approves the
+prepared publication under the configured gateway repository action policy, and
+the gateway remains the final enforcement point for action/workflow/branch
+constraints. This delegated write authority is
 limited to that explicit create-draft-PR Task flow and explicitly enabled
 repository policy; the broker persists the opt-in intent and automatic
 publication marker, rejects manual publications from automatic approval, and
@@ -492,7 +508,7 @@ Proposed. The infrastructure implementation is deployed configuration only
 after the normal commit/build/deploy flow; this status note does not claim live
 activation or isolated assurance.
 
-### 6. Deferred work (explicitly not started now)
+### 6. Deferred work (remaining stages)
 
 - Envoy configuration, NixOS module, and gRPC `ext_authz` adapter implementation
 - Cloudflare Worker measurement/comparison
@@ -500,7 +516,9 @@ activation or isolated assurance.
 - Vault/OpenBao architecture or deployment (potential future key backend; not a
   gateway by itself)
 - Consumer migrations, local key retirement, network/firewall changes
-- GraphQL, generic Git push, and merge/update gateway operations
+- Generic Git push gateway route (the prototype exposes typed GraphQL
+  `createCommitOnBranch` update and merge operations behind action policy, not
+  a general push route)
 - Changes to other services' GitHub authentication/publication deployment
 
 Future implementation stages:
@@ -521,10 +539,11 @@ Future implementation stages:
    protocols, host networking, and internal service exposure.
 5. **Publication migration** — move sensitive approval enforcement and write
    credentials to the trusted domain; enable explicit publication only after
-   acceptance and real-environment tests. Read-only existing-PR checkout and
-   metadata/CI access can be evaluated first; merge and existing-PR update
-   support additionally require configurable gateway action policy, independent
-   execution-time validation, ADR revision, and negative tests.
+   acceptance and real-environment tests. The co-located prototype now includes
+   read-only existing-PR checkout, metadata/CI access, configurable gateway
+   action policy, independent execution-time validation for merge and
+   existing-PR update, and negative tests; ADR revision/acceptance and
+   independent trust-domain deployment remain pending.
 6. **Runner administration** — keep runner registration and GitHub Actions job
    credentials isolated from agent read/write identities.
 
@@ -554,8 +573,10 @@ Future implementation stages:
 - Gateway unavailability denies access; no local fallback credentials remain.
 - Audit records cover workload/session, repository ID, operation, policy
   version, decision, and upstream result, not secrets or sensitive bodies.
-- Inner-loop publication remains disabled default-off while ADR-0033 and this
-  ADR are Proposed.
+- Inner-loop GitHub writes and publication remain default-off while ADR-0033
+  and this ADR are Proposed; the configured co-located gateway prototype
+  implements operator-approved publication/merge/update and the explicit
+  `create_draft_pr` Task flow.
 
 ## Open questions
 

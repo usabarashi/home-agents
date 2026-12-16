@@ -7,6 +7,8 @@
 
 > The runner can execute tasks. A real Pi smoke test observed `agent_end`, `agent_settled`, exit code 0, and a succeeded task, but the final-message success rule is still unverified. This ADR records the current proposal; it does not settle JSON versus RPC mode. Local per-task session storage is implemented provisionally; nspawn session mounting is not.
 
+> Implementation status (current): per-task Pi sessions are retained and mounted for nspawn resume (ADR-0022); local and nspawn resume are implemented. Success detection still uses exit code 0; the final-message rule remains unverified.
+
 ## Context
 
 Phase (a) needs a local runner that starts Pi per task, streams output, observes completion, and supports cancellation and timeout. The implementation brief fixes the default model and the eventual session-persistence requirement, but not the exact Pi command line or session behavior.

@@ -6,6 +6,8 @@
 - Deciders: User (on acceptance)
 
 > The source memo has no schemas, error representation, or client-attribution method. This ADR is a draft; field names, types, and status codes are not settled. M1 may translate this draft into Servant types while keeping it `Proposed`, and breaking changes are acceptable until it is confirmed.
+>
+> Implementation status (current): the operational API contract and route list are documented in `docs/http-api.md`. The implemented API includes additional publication, pull-request CI/merge/update, workspace-editing, and session routes beyond this initial draft; nspawn resume is implemented by ADR-0022 rather than returning `501 resume_unavailable`, and terminal follow-up uses ADR-0028. Response fields and cursor details marked provisional remain subject to that contract.
 
 ## Context
 

@@ -20,7 +20,7 @@ A Nix flake provides the toolchain. Toolchain selection is a proposal in [`ADR-0
 nix develop
 ```
 
-This provides `cabal`, `ghc`, `nodejs_22`, `sqlite`, `tlaplus`, and related tools. The Haskell core is in `backend/`.
+This provides `cabal-install`, `ghc`, `nodejs_22`, `sqlite`, `tlaplus`, `git`, `jq`, `curl`, `actionlint`, `cabal2nix`, `prefetch-npm-deps`, `elmPackages.elm`, `elmPackages.elm-test`, and related tools. The Haskell core is in `backend/`.
 
 ```sh
 nix develop
@@ -41,7 +41,7 @@ Do not edit the lockfile by hand.
 
 ## Local runner
 
-`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. The local runner uses host Pi authentication and is limited to trusted local repositories. A repository allowlist selects a checkout; it is not a filesystem sandbox. JSONL logs and per-task Pi session data are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
+`InnerLoop.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. The local runner uses host Pi authentication and is limited to trusted local repositories. A repository allowlist selects a checkout in legacy mode; with a GitHub broker or gateway consumer, canonical GitHub URLs are resolved/checked out through that path. Neither local-runner path is a filesystem sandbox. JSONL logs and per-task Pi session data are written under the configured log root (default `var/inner-loop`); the invocation proposal is in [`ADR-0005`](./adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
 
 ## Cleanup dry run
 
@@ -49,7 +49,7 @@ Retained artifacts can be inspected with the operator-only command documented in
 
 ## NixOS module and VM tests
 
-`nix/module.nix` provides the NixOS service definition. It exposes `max_concurrency`, `cpu`, `memory`, `timeout`, `model`, API address/port, workspace/log roots, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `writeRepositories`, and the runner backend. The nspawn runner is available when `services.inner-loop.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. The backend remains opt-in. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
+`nix/module.nix` provides the NixOS service definition. It exposes `enable`, `package`, `address`, `port`, `home`, `workspaceRoot`, `logRoot`, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `piPath`, `model`, `max_concurrency`, `cpu`, `memory`, `timeout`, `runner`, `writeRepositories`, `allowedHosts`, `extraPackages`, `agentGhOpRef`, `containerHelper`, `mcp`, `githubBroker`, and `githubGateway` options. The nspawn runner is available when `services.inner-loop.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. `githubBroker` is default-off; see [deploy.md](./deploy.md) for its public-read-only and gateway-publication modes, and for the mutually exclusive read-only `githubGateway` consumer. The backend remains opt-in. The service runs as the dedicated `inner-loop` user with `HOME` defaulting to `/var/lib/inner-loop`; place Pi authentication there, or set `services.inner-loop.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.inner-loop.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
 
 The managed container system closure is built from the flake with the fake Pi used by the VM test:
 
@@ -76,19 +76,16 @@ scripts/check-tla.sh
 scripts/check-tla.sh specs/TaskStateMachine.small.cfg
 scripts/check-tla-traces.sh
 scripts/check-tla-mutations.sh
+scripts/check-container-helper-tla.sh
+scripts/check-launch-recovery-tla.sh
+scripts/check-launch-recovery-trace.sh
 scripts/check-repository-startup-tla.sh
 scripts/check-repository-startup-mutations.sh
 nix flake check
 ```
 
-The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` runs the Haskell test suite and TLA+ checks, and `.github/workflows/ci.yml` runs the Haskell tests, trace replay, startup model, and mutation checks.
+The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` runs the Haskell test suite and TLA+ checks on all supported systems; the module-evaluation check is defined only on Linux, so contributors on macOS must use a Linux host/CI to run it. `.github/workflows/ci.yml` runs the MCP tests, `cabal build/test`, helper-environment and TLA+ trace/startup/mutation checks, web tests, `nix flake check`, and the fake-Pi end-to-end script; its separate `nixos-test` job builds the NixOS/container VM test packages.
 
 ## Open decisions
 
-The source memo leaves several items undecided. Do not settle them unilaterally. Keep drafts in ADRs marked as proposals and wait for the user's confirmation.
-
-- Task state machine (restart behavior, parallel tasks and pi-optchat profiles)
-- Completion notification (polling is settled; the notification protocol is not)
-- pi-optchat adoption and storage design
-
-See the decision gates in [the implementation plan](./implementation-plan.md#6-open-decisions-and-gates).
+See [docs/adr/README.md](./adr/README.md) for the authoritative ADR status index. As of the current tree, ADR-0007 (remote MCP authentication), ADR-0008 (task egress isolation), ADR-0033 (GitHub App write broker/publication), and ADR-0034 (credential-aware gateway) remain Proposed; ADR-0010 and ADR-0020 are Rejected, ADR-0021 is Superseded, and the remaining ADRs are Accepted within their recorded scope. `docs/implementation-plan.md` is retained as a historical planning document; do not treat its milestone statuses or original repository layout as current behavior.

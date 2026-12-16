@@ -8,6 +8,11 @@
 > This ADR records a security-first first step for reclaiming retained
 > workspaces and sessions. It adds a read-only operator report. It does not
 > authorize deletion and does not provide an automatic cleanup path.
+>
+> Implementation status (current): the read-only report, explicit single-task
+> deletion/recovery (ADR-0025/0026), and local audit/audit-prune commands are
+> implemented in `inner-loop-cleanup`; automatic TTL deletion remains
+> prohibited and deployment audit verification remains required.
 
 ## Context
 
