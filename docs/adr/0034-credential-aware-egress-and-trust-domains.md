@@ -398,9 +398,13 @@ Until the migration criteria above are met:
   specifically intended repository or repositories; keep unrelated repositories
   on read-only credentials. Do not add repositories to a write-capable
   installation merely for convenience.
-- Keep publication and merge default-off, human-approved through the dedicated
-  operator boundary, single-use, and scoped to the approved object; do not add
-  automatic merge or admin/ruleset bypass. AI/tasks cannot self-approve.
+- Keep manual publication, merge, and existing-PR updates default-off,
+  human-approved through the dedicated operator boundary, single-use, and scoped
+  to the approved object; do not add automatic merge or admin/ruleset bypass.
+  AI/tasks cannot self-approve. The explicit Task
+  `publication.mode = "create_draft_pr"` flow is the only exception: it
+  auto-approves only its own persisted automatic publication subject to gateway
+  policy.
 - Give the workspace only read-only repository access through the gateway and
   never give GitHub credentials to the task. Keep the gateway client key
   accessible only to the broker service user.

@@ -184,7 +184,7 @@ outstanding tokens, invalidates approvals, and writes an audit event.
 
 ### 3. Publication request and operator approval
 
-There is no automatic publication. The requester path is:
+Publication is not automatic except for the explicit Task `publication.mode = "create_draft_pr"` opt-in, which auto-approves only its own persisted automatic publication subject to gateway policy; manual publication, merge, and update require operator approval and merge is never automatic. The manual requester path is:
 
 - `POST /v1/tasks/{task_id}/publications`
 - MCP `request_publication(task_id)`
@@ -267,10 +267,11 @@ existing branch only and do not modify title, body, or draft state, so operator
 edits on GitHub are not overwritten. Initial approval covers the exact commit
 and PR-creation payload; update approval covers the commit and the target PR's
 identity and expected head/base. The broker does not merge, mark ready for
-review, request reviewers, or change labels. An operator-approved merge of
-an existing PR, or Task checkout of an existing PR branch, is a separate
-extension described in §4.1; it is implemented behind gateway action policy and
-operator approval as a gated prototype, not as an Accepted decision.
+review, request reviewers, or change labels. Read-only Task checkout of an existing PR branch is resolved through the
+read-only gateway contract without operator approval. Operator-approved merge
+and existing-PR update are a separate extension described in §4.1; they are
+implemented behind gateway action policy as gated prototypes, not as an
+Accepted decision.
 
 ### 4. Branch, ref, PR, and race handling
 
@@ -338,12 +339,12 @@ safe on the trusted local runner.
 ### 4.1 Existing pull-request tasks and operator-approved merge (proposed extension)
 
 This section is a proposed extension with prototype implementations now present:
-the broker supports read-only existing-PR Task checkout/inspection and typed
-merge and existing-PR update paths behind deployment/gateway action policy and
-operator approval. Their use remains policy-gated and default-off; the runtime prototype
-implements them behind gateway action policy and operator approval, while
-ADR-0033 and ADR-0034 remain Proposed and the gateway policy and negative tests
-below still require acceptance.
+the broker supports read-only existing-PR Task checkout/inspection without
+operator approval, plus typed merge and existing-PR update paths behind
+deployment/gateway action policy and operator approval. Their use remains
+policy-gated and default-off; the runtime prototype implements them behind
+gateway action policy, while ADR-0033 and ADR-0034 remain Proposed and the
+gateway policy and negative tests below still require acceptance.
 
 - **Read-only PR Task first.** Task creation may reference an existing pull
   request only through a gateway-mediated contract that fixes the immutable

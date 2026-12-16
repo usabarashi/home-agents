@@ -18,8 +18,8 @@ See [`web/README.md`](../web/README.md) for build, test, and development-proxy c
 - The task view shows the initial prompt once, a timeline of instructions and run cards, an Agent-like conversation parsed from logs, task actions, collapsible execution details/raw logs, and a Workspace section.
 - The timeline is an instruction/run history, not an assistant transcript; the client does not fabricate assistant prose. The fixed resume prompt is shown as a resume event.
 - Conversation items interleave user prompts, assistant `message_end` text, tool execution cards, and stderr events by timestamp; run completion markers separate attempts. Raw logs remain available in Task details.
-- Logs load automatically when a task is selected, up to 20 pages of 1,000 entries. Selecting a task scrolls to newest content; while running, new logs follow only when near the bottom, and completion/final logs force the bottom.
-- A sticky bottom composer sends `POST /v1/tasks/{task_id}/messages`; Command/Ctrl+Enter sends. It is visible while running but disabled with an explanation, and keeps its draft until acceptance. It does not steer a running attempt.
+- Logs load automatically when a task is selected: one initial page plus up to 19 follow-up pages of 1,000 entries (20 pages total). While logs remain ready, the five-second poll continues fetching entries after the current cursor. Selecting a task scrolls to newest content; while running, new logs follow only when near the bottom, and completion/final logs force the bottom.
+- A sticky bottom composer sends `POST /v1/tasks/{task_id}/messages`; Command/Ctrl+Enter sends. It is visible while running but disabled with an explanation, and keeps its draft until acceptance while staying on the same task; selecting another task clears an unaccepted draft and returning to the original task does not restore it. It does not steer a running attempt.
 - The composer accepts an optional model for the next local attempt. Terminal tasks can also Resume from Task details for a fixed continuation without an instruction.
 - Creating, cancelling, resuming, sending follow-ups, and saving files are the only mutating operations. Resume and follow-ups support local and nspawn runners.
 
@@ -34,7 +34,7 @@ See [`web/README.md`](../web/README.md) for build, test, and development-proxy c
 
 For a terminal non-interrupted repository task, the Workspace section lists a directory (`GET /v1/tasks/{task_id}/files`), reads a text file (`GET .../file?path=...`), and saves with `PUT .../file` using the loaded content as `expected_content`.
 
-- Editing applies only to editable repository bindings; read-only broker/PR bindings and the shared workspace reject saves.
+- Listing, reading, and saving apply only to editable repository bindings; read-only broker/PR bindings return `409 workspace_read_only` and the shared workspace returns `409 workspace_not_editable` for these routes.
 - Only regular UTF-8 text files up to 96 KiB are editable. `.git`, traversal, symlinks, hardlinks, FIFOs, devices, and non-UTF-8 content are rejected.
 - Saves preserve file mode and are refused after a conflict (`409 file_conflict`). Uniform CRLF files preserve CRLF; mixed endings are normalized to LF with a visible editor notice.
 - A retained draft remains available for copying or explicit discard even when the listing fails or the task is not editable.

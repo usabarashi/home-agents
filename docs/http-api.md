@@ -26,7 +26,7 @@ INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
 - **Gateway consumer mode**: `INNER_LOOP_GITHUB_GATEWAY_URL`, `INNER_LOOP_GITHUB_GATEWAY_CA_FILE`, `INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE`, and `INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE` (optional `..._CURL` / `..._GIT`) enable the ADR-0034 read-only consumer. It is mutually exclusive with the broker socket; partial or invalid settings fail startup. Publication endpoints return `503 publication_unavailable`; workspace edits are read-only; there is no direct GitHub fallback.
 - **Disabled**: prompt-only tasks work without any broker, gateway, or GitHub App.
 
-Broker mode binds the task to resolved repository identity (and optional PR identity). Read-only bindings reject workspace save/edit with `409 workspace_read_only` and reject publication. While a task is active, the API GitHub lease loop periodically revalidates its repository binding and cancels the task on authorization or identity change (`INNER_LOOP_GITHUB_LEASE_SECONDS`, default 60). Terminal reads, workspace operations, and resume/message admission are local and do not call GitHub.
+Broker mode binds the task to resolved repository identity (and optional PR identity). Read-only bindings reject workspace save/edit with `409 workspace_read_only` and reject publication. In broker mode, while a task is active, the API GitHub lease loop periodically revalidates its repository binding and cancels the task on authorization or identity change (`INNER_LOOP_GITHUB_LEASE_SECONDS`, default 60). The API-direct `githubGateway` mode does not run this lease loop, so authorization changes after checkout do not automatically cancel a running task. Terminal reads, workspace operations, and resume/message admission are local and do not call GitHub.
 
 ## Routes
 
@@ -93,7 +93,7 @@ The broker persists the automatic intent and marker before preparation; automati
 
 ### Read-only PR Tasks and CI
 
-`pull_request` creates a read-only Task bound to fixed PR identity, base/head refs and SHAs; the broker inspects the PR and checks out `refs/pull/<n>/head` only after matching the bound head SHA. Task reads do not revalidate live PR head/base; active-task lease revalidation checks repository binding identity, and gateway write operations revalidate PR state. PR Tasks cannot publish or edit workspace.
+`pull_request` creates a read-only Task bound to fixed PR identity, base/head refs and SHAs; the broker inspects the PR and checks out `refs/pull/<n>/head` only after matching the bound head SHA. Task reads do not revalidate live PR head/base; broker active-task lease revalidation checks repository binding identity (API-direct `githubGateway` has no periodic lease loop), and gateway write operations revalidate PR state. PR Tasks cannot publish or edit workspace.
 
 `GET /pull-request-ci` asks the broker/gateway for normalized check runs and legacy commit statuses for the pinned head SHA. Missing permissions, incomplete pagination, malformed responses, or upstream errors produce explicit `unavailable`/incomplete evidence rather than success. Merge verification requires Checks: Read and Commit statuses: Read permissions.
 

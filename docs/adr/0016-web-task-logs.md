@@ -7,7 +7,7 @@
 
 > This ADR records a development-only read-only log view. It does not select a production hosting path, log retention policy, redaction policy, or streaming mechanism.
 >
-> Implementation status (current): the web client now loads logs automatically when a task is selected (up to 20 pages of 1,000 entries) and polls task/session updates every five seconds; it presents parsed assistant/tool/stderr events as described in ADR-0031 and `docs/web-ui.md`. SSE remains unadopted.
+> Implementation status (current): the web client loads logs immediately when a task is selected (one initial page plus up to 19 follow-up pages of 1,000 entries, 20 pages total) and polls task/session updates every five seconds; when logs remain ready, polling continues fetching entries after the current cursor. It presents parsed assistant/tool/stderr events as described in ADR-0031 and `docs/web-ui.md`. SSE remains unadopted.
 
 ## Context
 
