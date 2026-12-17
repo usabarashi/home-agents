@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-metadir="$(mktemp -d "${TMPDIR:-/tmp}/inner-loop-launch-recovery-tlc.XXXXXXXX")"
+metadir="$(mktemp -d "${TMPDIR:-/tmp}/home-agents-launch-recovery-tlc.XXXXXXXX")"
 trap 'rm -rf "$metadir"' EXIT
 
 tlc \

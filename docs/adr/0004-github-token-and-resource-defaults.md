@@ -7,7 +7,7 @@
 
 > The GitHub fine-grained token scope and the concrete values for `max_concurrency`, `cpu`, `memory`, and `timeout` are undecided. This ADR proposes placeholders and a calculation method so implementation can proceed. The values are not decisions.
 >
-> Implementation status (current): GitHub access is implemented through the GitHub App + external credential gateway path (ADR-0033/ADR-0034); the fine-grained-token/T1-T3 path above is not active in inner-loop. Per-Task `resources.cpu` and `resources.memory_mib` overrides are rejected. The NixOS service still exposes `services.inner-loop.cpu` and `.memory` as service-level options for the nspawn backend (ignored by the local runner); the runner clamps the effective timeout to 1-86400 seconds.
+> Implementation status (current): GitHub access is implemented through the GitHub App + external credential gateway path (ADR-0033/ADR-0034); the fine-grained-token/T1-T3 path above is not active in home-agents. Per-Task `resources.cpu` and `resources.memory_mib` overrides are rejected. The NixOS service still exposes `services.home-agents.cpu` and `.memory` as service-level options for the nspawn backend (ignored by the local runner); the runner clamps the effective timeout to 1-86400 seconds.
 
 ## Context
 

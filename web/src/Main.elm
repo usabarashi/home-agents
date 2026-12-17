@@ -2796,7 +2796,7 @@ view model =
                         ]
                         [ span [ attribute "aria-hidden" "true" ] [ text (if sidebarOpen then "«" else "»") ] ]
                     , div [ class "sidebar-brand" ]
-                        [ h1 [] [ text "inner-loop" ] ]
+                        [ h1 [] [ text "home-agents" ] ]
                     ]
                 , div [ class "sidebar-content" ]
                     [ nav [ class "sidebar-nav", attribute "aria-label" "Task navigation" ]
@@ -2873,7 +2873,7 @@ viewTopbar model =
                 _ ->
                     case model.projectFilter of
                         AllProjects ->
-                            "inner-loop"
+                            "home-agents"
 
                         filter ->
                             projectLabel filter
@@ -4909,10 +4909,10 @@ document model =
     { title =
         case model.status of
             Loaded detail ->
-                detail.session.taskId ++ " · inner-loop"
+                detail.session.taskId ++ " · home-agents"
 
             _ ->
-                "inner-loop"
+                "home-agents"
     , body = [ view model ]
     }
 

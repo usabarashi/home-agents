@@ -5,12 +5,12 @@ module Main (main) where
 import Control.Exception (IOException, catch)
 import Control.Monad (unless, when)
 import Foreign.C.Types (CUInt)
-import InnerLoop.Container.Helper
-import InnerLoop.Container.Nspawn
+import HomeAgents.Container.Helper
+import HomeAgents.Container.Nspawn
 import System.Environment (getArgs, getEnv, lookupEnv)
 import System.Exit (exitFailure)
 import qualified Data.Text as T
-import InnerLoop.Container.State (exitPath, writeExitRecord)
+import HomeAgents.Container.State (exitPath, writeExitRecord)
 import System.Posix.Files (getFdStatus, isSocket)
 import System.Posix.Process (getProcessID)
 import System.Posix.Types (Fd (..))
@@ -33,16 +33,16 @@ recordExit root task generation = do
 
 runHelper :: IO ()
 runHelper = do
-  socketPath <- readPathEnv "INNER_LOOP_HELPER_SOCKET"
-  allowedUid <- readIdEnv "INNER_LOOP_HELPER_UID"
-  allowedGid <- readIdEnv "INNER_LOOP_HELPER_GID"
-  workspaceRoot <- readPathEnv "INNER_LOOP_HELPER_WORKSPACE_ROOT"
-  rootfs <- readPathEnv "INNER_LOOP_HELPER_ROOTFS"
-  piPath <- readPathEnv "INNER_LOOP_HELPER_PI"
-  model <- readModelEnv "INNER_LOOP_HELPER_MODEL"
-  store <- readPathEnv "INNER_LOOP_HELPER_STORE"
-  timeoutSeconds <- readTimeoutEnv "INNER_LOOP_HELPER_TIMEOUT_SECONDS"
-  listeningFd <- readOptionalIdEnv "INNER_LOOP_HELPER_LISTEN_FD"
+  socketPath <- readPathEnv "HOME_AGENTS_HELPER_SOCKET"
+  allowedUid <- readIdEnv "HOME_AGENTS_HELPER_UID"
+  allowedGid <- readIdEnv "HOME_AGENTS_HELPER_GID"
+  workspaceRoot <- readPathEnv "HOME_AGENTS_HELPER_WORKSPACE_ROOT"
+  rootfs <- readPathEnv "HOME_AGENTS_HELPER_ROOTFS"
+  piPath <- readPathEnv "HOME_AGENTS_HELPER_PI"
+  model <- readModelEnv "HOME_AGENTS_HELPER_MODEL"
+  store <- readPathEnv "HOME_AGENTS_HELPER_STORE"
+  timeoutSeconds <- readTimeoutEnv "HOME_AGENTS_HELPER_TIMEOUT_SECONDS"
+  listeningFd <- readOptionalIdEnv "HOME_AGENTS_HELPER_LISTEN_FD"
   mapM_ validateActivation listeningFd
   actions <-
     nspawnActions
@@ -88,7 +88,7 @@ readIdEnv name = do
 
 validateActivation :: Int -> IO ()
 validateActivation fd = do
-  when (fd /= 3) (die "INNER_LOOP_HELPER_LISTEN_FD must be 3")
+  when (fd /= 3) (die "HOME_AGENTS_HELPER_LISTEN_FD must be 3")
   listenFds <- lookupEnv "LISTEN_FDS"
   listenPid <- lookupEnv "LISTEN_PID"
   currentPid <- getProcessID
@@ -97,8 +97,8 @@ validateActivation fd = do
     (Nothing, _) -> die "LISTEN_FDS is missing"
     (_, Nothing) -> die "LISTEN_PID is missing"
     _ -> die "invalid systemd socket activation environment"
-  status <- getFdStatus (Fd (fromIntegral fd)) `catch` \(err :: IOException) -> die ("INNER_LOOP_HELPER_LISTEN_FD: " <> show err)
-  unless (isSocket status) (die "INNER_LOOP_HELPER_LISTEN_FD is not a socket")
+  status <- getFdStatus (Fd (fromIntegral fd)) `catch` \(err :: IOException) -> die ("HOME_AGENTS_HELPER_LISTEN_FD: " <> show err)
+  unless (isSocket status) (die "HOME_AGENTS_HELPER_LISTEN_FD is not a socket")
 
 readOptionalIdEnv :: String -> IO (Maybe Int)
 readOptionalIdEnv name = do

@@ -1,4 +1,4 @@
-# inner-loop implementation plan
+# home-agents implementation plan
 
 > Historical planning document. The repository has since been renamed to
 > `home-agents` and substantial implementation has landed; current behavior and
@@ -8,7 +8,7 @@
 
 - Status: Archived planning draft
 - Date: 2026-11-30
-- Brief: [`../inner-loop-implementation-prompt.md`](../inner-loop-implementation-prompt.md)
+- Brief: [`../home-agents-implementation-prompt.md`](../home-agents-implementation-prompt.md)
 - Purpose: Turn the staged plan in brief section 3.2 into work units, validation methods, and decision gates. Do not add requirements that are not in the brief. Mark undecided items as proposals and do not treat them as decisions.
 
 ---
@@ -128,10 +128,10 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 
 #### M1-1 Types, state machine, store
 
-- Create the Haskell package `inner-loop-api` under `backend/`.
-- `InnerLoop.Types`: `TaskId`, `TaskState`, `TaskSpec`, `TaskStatus`, `LogEntry`, `ClientLabel`, `TaskError`.
-- `InnerLoop.StateMachine`: a pure transition function using ADR-0001's `Proposed` states.
-- `InnerLoop.Store`: task registration, state updates, log append. Phase (a) uses memory plus a JSONL file per `task_id`. SQLite is phase (e).
+- Create the Haskell package `home-agents-api` under `backend/`.
+- `HomeAgents.Types`: `TaskId`, `TaskState`, `TaskSpec`, `TaskStatus`, `LogEntry`, `ClientLabel`, `TaskError`.
+- `HomeAgents.StateMachine`: a pure transition function using ADR-0001's `Proposed` states.
+- `HomeAgents.Store`: task registration, state updates, log append. Phase (a) uses memory plus a JSONL file per `task_id`. SQLite is phase (e).
 - Store the requesting client as a self-declared label, not an authenticated identity.
 - Log sequence numbers are reconstructed from JSONL when logs are loaded; an incomplete final JSONL line is ignored and truncated before appending.
 - Unit tests: all transitions, terminal immutability, unknown stored state values, log append order.
@@ -141,8 +141,8 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 
 #### M1-2 Local Pi runner
 
-- Make `InnerLoop.Runner` an interface with minimal operations: `launch`, `cancel`, `wait`, `cleanup`.
-- `InnerLoop.Runner.LocalProcess`: launch Pi asynchronously in a working directory.
+- Make `HomeAgents.Runner` an interface with minimal operations: `launch`, `cancel`, `wait`, `cleanup`.
+- `HomeAgents.Runner.LocalProcess`: launch Pi asynchronously in a working directory.
   - Read JSONL from stdout and write normalized logs and state updates to the store.
   - Reap the child and record its exit code. Do not leave zombies.
   - Cancel by stopping the process group, then force-killing after a grace period.
@@ -156,7 +156,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 
 #### M1-3 Servant HTTP API
 
-- Define the Servant type in `InnerLoop.API`, starting from ADR-0002's `Proposed` contract.
+- Define the Servant type in `HomeAgents.API`, starting from ADR-0002's `Proposed` contract.
 - Phase (a) endpoints:
   - `POST /v1/tasks` (`start_task`) — return `task_id` immediately after acceptance.
   - `GET /v1/tasks/{task_id}` (`get_status`) — state, step, recent logs, changed files.
@@ -346,7 +346,7 @@ M3 is the shortest usable milestone. M4 and later follow M3, but the (d) design 
 home-agents/
 ├── flake.nix                     # devShell / NixOS module / checks (added per phase)
 ├── README.md
-├── inner-loop-implementation-prompt.md
+├── home-agents-implementation-prompt.md
 ├── docs/
 │   ├── implementation-plan.md    # this file
 │   ├── deploy.md                 # M3
@@ -358,9 +358,9 @@ home-agents/
 │       ├── 0004-github-token-and-resource-defaults.md
 │       └── ...                   # 0005 and later per phase
 ├── backend/                      # Haskell / Servant
-│   ├── inner-loop-api.cabal
+│   ├── home-agents-api.cabal
 │   ├── app/Main.hs
-│   ├── src/InnerLoop/
+│   ├── src/HomeAgents/
 │   │   ├── Types.hs
 │   │   ├── StateMachine.hs
 │   │   ├── Store.hs
@@ -462,7 +462,7 @@ home-agents/
 | TypeScript MCP adapter versus native Haskell MCP | Proposal | TypeScript in M1. Record the comparison in ADR-0002 |
 | `haskell.nix` versus nixpkgs `haskellPackages` | Under consideration | ADR-0003 (Proposed) |
 | Other MCP clients (Gemini, ChatGPT, Claude, Muse) | Unconfirmed | Out of initial scope |
-| Repository name `home-agents` | Decided | Renamed from `inner-loop` |
+| Repository name `home-agents` | Decided | Renamed from `home-agents` |
 
 ---
 

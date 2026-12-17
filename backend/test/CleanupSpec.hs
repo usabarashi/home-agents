@@ -21,15 +21,15 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..), addUTCTime)
-import qualified InnerLoop.Audit as Audit
-import InnerLoop.Cleanup
-import InnerLoop.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath, withResumeTaskLock)
-import InnerLoop.Container.State (LaunchPhase (..), LaunchRecord (..))
-import InnerLoop.MountId (MountId (..), mountIdAt, parseMountId, sameMount)
-import qualified InnerLoop.Retention as Retention
-import qualified InnerLoop.SafeDelete as SafeDelete
-import qualified InnerLoop.Container.State as State
-import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
+import qualified HomeAgents.Audit as Audit
+import HomeAgents.Cleanup
+import HomeAgents.Container.Resume (ClaimPhase (..), ResumeClaim (..), ResumeState (..), emptyResumeState, resumePath, withResumeTaskLock)
+import HomeAgents.Container.State (LaunchPhase (..), LaunchRecord (..))
+import HomeAgents.MountId (MountId (..), mountIdAt, parseMountId, sameMount)
+import qualified HomeAgents.Retention as Retention
+import qualified HomeAgents.SafeDelete as SafeDelete
+import qualified HomeAgents.Container.State as State
+import HomeAgents.Types (TaskId, mkTaskId, taskIdText)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -68,7 +68,7 @@ runSpec :: IO ()
 runSpec = hspec $ do
   describe "cleanup command" $ do
     it "rejects --apply without the delete subcommand" $ do
-      (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--apply"] ""
+      (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["--apply"] ""
       code `shouldBe` ExitFailure 2
       err `shouldContain` "requires the delete subcommand"
 
@@ -79,7 +79,7 @@ runSpec = hspec $ do
             path = Retention.retentionPath root task
         writeRetention root task record
         beforeBytes <- BS.readFile path
-        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        (code, out, err) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
         code `shouldBe` ExitSuccess
         err `shouldBe` ""
         out `shouldContain` "phase=Deleted"
@@ -88,7 +88,7 @@ runSpec = hspec $ do
 
     it "reports a missing retention record" $
       withStoppedTask $ \root task -> do
-        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        (code, out, _) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
         code `shouldBe` ExitFailure 1
         out `shouldContain` "state=none"
 
@@ -102,7 +102,7 @@ runSpec = hspec $ do
                 <> "\"retentionOperator\":\"test\",\"retentionError\":null}"
         createDirectoryIfMissing True (root </> "state" </> "retention")
         writeFile (Retention.retentionPath root task) json
-        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        (code, out, _) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "operator_uid=unknown"
 
@@ -110,7 +110,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         writeRetention root task
           (mkRetentionRecord (taskIdText task) 1 (addUTCTime (-31 * 86400) testNow) Retention.RetentionFailed testNow (Just testNow) "test-operator" (Just "delete_failed") (Just 42))
-        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        (code, out, _) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "phase=Failed"
         out `shouldContain` "error=delete_failed"
@@ -127,7 +127,7 @@ runSpec = hspec $ do
         createDirectoryIfMissing True (root </> "state" </> "retention")
         writeFile target json
         createSymbolicLink target (Retention.retentionPath root task)
-        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "retention record failed"
 
@@ -135,7 +135,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         let retentionDir = root </> "state" </> "retention"
         doesDirectoryExist retentionDir `shouldReturn` False
-        (code, _, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        (code, _, _) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
         code `shouldBe` ExitFailure 1
         doesDirectoryExist retentionDir `shouldReturn` False
 
@@ -143,7 +143,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         writeRetention root task
           (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "bad\nlabel" Nothing (Just 42))
-        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        (code, out, _) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "operator=\"bad\\nlabel\""
 
@@ -157,7 +157,7 @@ runSpec = hspec $ do
                 <> "\"retentionOperator\":\"test\",\"retentionError\":null}"
         createDirectoryIfMissing True (root </> "state" </> "retention")
         writeFile (Retention.retentionPath root task) json
-        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        (code, out, err) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "retention record failed"
         out `shouldNotContain` "task-other"
@@ -166,7 +166,7 @@ runSpec = hspec $ do
       withStoppedTask $ \root task -> do
         createDirectoryIfMissing True (root </> "state" </> "retention")
         writeFile (Retention.retentionPath root task) "not json"
-        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", T.unpack (taskIdText task)] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "retention record failed"
 
@@ -176,7 +176,7 @@ runSpec = hspec $ do
             record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test-operator" Nothing (Just 42)
         writeRetention root task record
         removeDirectoryRecursive (root </> rawTask)
-        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        (code, out, _) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "phase=Deleted"
 
@@ -185,7 +185,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, out, _) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1"]
             ""
         code `shouldBe` ExitSuccess
@@ -197,7 +197,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, out, _) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "2"]
             ""
         code `shouldBe` ExitFailure 1
@@ -208,7 +208,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, out, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
             ""
         code `shouldBe` ExitSuccess
@@ -230,7 +230,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--operator", "test-operator"]
             ""
         code `shouldBe` ExitFailure 2
@@ -242,7 +242,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--operator", "--apply", "--apply", "--confirm", rawTask]
             ""
         code `shouldBe` ExitFailure 2
@@ -255,7 +255,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--operator", "test-operator", "--confirm", "--apply"]
             ""
         code `shouldBe` ExitFailure 2
@@ -268,7 +268,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "   "]
             ""
         code `shouldBe` ExitFailure 2
@@ -278,7 +278,7 @@ runSpec = hspec $ do
     it "rejects duplicate workspace roots" $ do
       (code, _, err) <-
         readProcessWithExitCode
-          "inner-loop-cleanup"
+          "home-agents-cleanup"
           ["delete", "--workspace-root", "/tmp", "--workspace-root", "/var", "--task", "task-a", "--generation", "1"]
           ""
       code `shouldBe` ExitFailure 2
@@ -287,7 +287,7 @@ runSpec = hspec $ do
     it "rejects duplicate ttl options" $ do
       (code, _, err) <-
         readProcessWithExitCode
-          "inner-loop-cleanup"
+          "home-agents-cleanup"
           ["delete", "--workspace-root", "/tmp", "--ttl-days", "30", "--ttl-days", "60", "--task", "task-a", "--generation", "1"]
           ""
       code `shouldBe` ExitFailure 2
@@ -296,7 +296,7 @@ runSpec = hspec $ do
     it "rejects duplicate workspace roots in dry-run" $ do
       (code, _, err) <-
         readProcessWithExitCode
-          "inner-loop-cleanup"
+          "home-agents-cleanup"
           ["--workspace-root", "/tmp", "--workspace-root", "/var"]
           ""
       code `shouldBe` ExitFailure 2
@@ -305,7 +305,7 @@ runSpec = hspec $ do
     it "rejects duplicate ttl options in dry-run" $ do
       (code, _, err) <-
         readProcessWithExitCode
-          "inner-loop-cleanup"
+          "home-agents-cleanup"
           ["--workspace-root", "/tmp", "--ttl-days", "30", "--ttl-days", "60"]
           ""
       code `shouldBe` ExitFailure 2
@@ -314,7 +314,7 @@ runSpec = hspec $ do
     it "rejects duplicate task options" $ do
       (code, _, err) <-
         readProcessWithExitCode
-          "inner-loop-cleanup"
+          "home-agents-cleanup"
           ["delete", "--workspace-root", "/tmp", "--task", "task-a", "--task", "task-b", "--generation", "1"]
           ""
       code `shouldBe` ExitFailure 2
@@ -327,7 +327,7 @@ runSpec = hspec $ do
         beforeBytes <- BS.readFile session
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "2", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
             ""
         code `shouldBe` ExitFailure 1
@@ -341,7 +341,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", T.unpack (T.replicate 20000 "a")]
             ""
         code `shouldBe` ExitFailure 1
@@ -356,7 +356,7 @@ runSpec = hspec $ do
           (mkRetentionRecord (taskIdText task) 1 (addUTCTime (-31 * 86400) testNow) Retention.RetentionFailed testNow (Just testNow) "test" (Just "delete_failed") Nothing)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
             ""
         code `shouldBe` ExitFailure 1
@@ -366,19 +366,19 @@ runSpec = hspec $ do
     it "rejects a confirmation that differs from the task" $ do
       (code, _, err) <-
         readProcessWithExitCode
-          "inner-loop-cleanup"
+          "home-agents-cleanup"
           ["delete", "--workspace-root", "/tmp", "--task", "task-a", "--generation", "1", "--apply", "--confirm", "task-b", "--operator", "test-operator"]
           ""
       code `shouldBe` ExitFailure 2
       err `shouldContain` "must match"
 
     it "rejects an out-of-range ttl" $ do
-      (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--workspace-root", "/tmp", "--ttl-days", "18446744073709551617"] ""
+      (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["--workspace-root", "/tmp", "--ttl-days", "18446744073709551617"] ""
       code `shouldBe` ExitFailure 2
       err `shouldContain` "between 1 and 36500"
 
     it "rejects a relative workspace root" $ do
-      (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["--workspace-root", "relative"] ""
+      (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["--workspace-root", "relative"] ""
       code `shouldBe` ExitFailure 2
       err `shouldContain` "absolute"
 
@@ -480,7 +480,7 @@ runSpec = hspec $ do
         length (filter ((== taskIdText task) . cleanupTaskId) (cleanupItems report)) `shouldBe` 1
 
     it "discovers a resume-state-only orphan" $
-      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-cleanup" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         task <- taskId "task-4"
         createDirectoryIfMissing True (root </> "state")
@@ -489,7 +489,7 @@ runSpec = hspec $ do
         itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
 
     it "discovers a launch-marker-only orphan" $
-      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-cleanup" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         task <- taskId "task-5"
         createDirectoryIfMissing True (root </> "state")
@@ -498,7 +498,7 @@ runSpec = hspec $ do
         itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
 
     it "reports a state-only orphan" $
-      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-cleanup" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         task <- taskId "task-2"
         createDirectoryIfMissing True (root </> "state")
@@ -508,7 +508,7 @@ runSpec = hspec $ do
         itemFor task report `shouldSatisfy` excludedBy "workspace_missing"
 
     it "reports a session-only orphan" $
-      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-cleanup" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         task <- taskId "task-3"
         createDirectoryIfMissing True (root </> "sessions" </> T.unpack (taskIdText task))
@@ -522,7 +522,7 @@ runSpec = hspec $ do
         itemFor task report `shouldSatisfy` excludedBy "session_missing"
 
     it "excludes a symlinked workspace" $
-      withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-cleanup" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         task <- taskId "task-1"
         createDirectoryIfMissing True (root </> "outside")
@@ -541,7 +541,7 @@ runSpec = hspec $ do
         cleanupHadErrors report `shouldBe` True
 
     it "rejects a root with a symlink component" $
-      withSystemTempDirectory "inner-loop-cleanup" $ \base -> do
+      withSystemTempDirectory "home-agents-cleanup" $ \base -> do
         createDirectoryIfMissing True (base </> "real")
         createDirectoryLink (base </> "real") (base </> "link")
         result <- scanCleanupAt (base </> "link") 30 testNow
@@ -592,7 +592,7 @@ runSpec = hspec $ do
     it "shares the in-process gate across symlinked and real roots" $
       withStoppedTask $ \root task -> do
         cwd <- getCurrentDirectory
-        let linkRoot = cwd </> ("inner-loop-cleanup-link-" <> takeFileName root)
+        let linkRoot = cwd </> ("home-agents-cleanup-link-" <> takeFileName root)
         bracket
           (createDirectoryLink root linkRoot >> pure linkRoot)
           removeFile
@@ -955,7 +955,7 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
             ""
         code `shouldBe` ExitSuccess
@@ -983,7 +983,7 @@ runSpec = hspec $ do
         createDirectoryLink target (root </> "state" </> "audit")
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1", "--apply", "--confirm", T.unpack (taskIdText task), "--operator", "audit-operator"]
             ""
         code `shouldBe` ExitFailure 1
@@ -1004,7 +1004,7 @@ runSpec = hspec $ do
         setFileMode auditFile 0o644
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
             ""
         code `shouldBe` ExitFailure 1
@@ -1024,7 +1024,7 @@ runSpec = hspec $ do
         createSymbolicLink target auditFile
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
             ""
         code `shouldBe` ExitFailure 1
@@ -1044,7 +1044,7 @@ runSpec = hspec $ do
         createLink target auditFile
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
             ""
         code `shouldBe` ExitFailure 1
@@ -1063,7 +1063,7 @@ runSpec = hspec $ do
         setLock fd (WriteLock, AbsoluteSeek, 0, 0)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
             ""
         setLock fd (Unlock, AbsoluteSeek, 0, 0)
@@ -1083,7 +1083,7 @@ runSpec = hspec $ do
         setFileMode auditFile 0o600
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
             ""
         code `shouldBe` ExitFailure 1
@@ -1098,7 +1098,7 @@ runSpec = hspec $ do
           (mkRetentionRecord (taskIdText task) 1 (addUTCTime (-31 * 86400) testNow) Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["recover", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "recovery-operator"]
             ""
         code `shouldBe` ExitSuccess
@@ -1113,11 +1113,11 @@ runSpec = hspec $ do
         let rawTask = T.unpack (taskIdText task)
         (_, _, _) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "audit-operator"]
             ""
         before <- BS.readFile (Audit.auditLogPath root)
-        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        (code, out, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit", "--workspace-root", root] ""
         code `shouldBe` ExitSuccess
         err `shouldBe` ""
         out `shouldContain` "operation=delete"
@@ -1125,15 +1125,15 @@ runSpec = hspec $ do
         out `shouldContain` "result=completed"
         out `shouldContain` "audit events=2 shown=2"
         BS.readFile (Audit.auditLogPath root) `shouldReturn` before
-        (_, limited, _) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root, "--limit", "1"] ""
+        (_, limited, _) <- readProcessWithExitCode "home-agents-cleanup" ["audit", "--workspace-root", root, "--limit", "1"] ""
         limited `shouldContain` "result=completed"
         limited `shouldContain` "audit events=2 shown=1"
-        (_, reordered, _) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--limit", "1", "--workspace-root", root] ""
+        (_, reordered, _) <- readProcessWithExitCode "home-agents-cleanup" ["audit", "--limit", "1", "--workspace-root", root] ""
         reordered `shouldContain` "audit events=2 shown=1"
 
     it "reports an empty audit log" $
       withStoppedTask $ \root _ -> do
-        (code, out, _) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        (code, out, _) <- readProcessWithExitCode "home-agents-cleanup" ["audit", "--workspace-root", root] ""
         code `shouldBe` ExitSuccess
         out `shouldContain` "audit events=0 shown=0"
         doesDirectoryExist (root </> "state" </> "audit") `shouldReturn` False
@@ -1146,7 +1146,7 @@ runSpec = hspec $ do
         setFileMode auditDir 0o700
         BS.writeFile (Audit.auditLogPath root) (BL.toStrict (encode event))
         setFileMode (Audit.auditLogPath root) 0o600
-        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit", "--workspace-root", root] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "audit_corrupt"
 
@@ -1157,7 +1157,7 @@ runSpec = hspec $ do
         setFileMode auditDir 0o700
         writeFile (Audit.auditLogPath root) "not json"
         setFileMode (Audit.auditLogPath root) 0o600
-        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit", "--workspace-root", root] ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit", "--workspace-root", root] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "audit read failed"
 
@@ -1174,12 +1174,12 @@ runSpec = hspec $ do
         BS.writeFile (Audit.auditLogPath root) (BS.concat [BL.toStrict (encode event) <> "\n" | event <- [oldEvent "old-1", oldEvent "old-2", boundaryEvent, newEvent]])
         setFileMode (Audit.auditLogPath root) 0o600
         before <- BS.readFile (Audit.auditLogPath root)
-        (code, out, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"] ""
+        (code, out, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"] ""
         code `shouldBe` ExitSuccess
         err `shouldBe` ""
         out `shouldContain` "mode=dry-run pruned=2 retained=2"
         BS.readFile (Audit.auditLogPath root) `shouldReturn` before
-        (applyCode, applyOut, applyErr) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--reason", "90-day retention", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
+        (applyCode, applyOut, applyErr) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--reason", "90-day retention", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
         applyCode `shouldBe` ExitSuccess
         applyErr `shouldBe` ""
         applyOut `shouldContain` "mode=applied pruned=2 retained=3"
@@ -1207,7 +1207,7 @@ runSpec = hspec $ do
         setFileMode backup 0o600
         auditBefore <- BS.readFile (Audit.auditLogPath root)
         backupBefore <- BS.readFile backup
-        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "backup_exists"
         BS.readFile (Audit.auditLogPath root) `shouldReturn` auditBefore
@@ -1216,8 +1216,8 @@ runSpec = hspec $ do
     it "lets --workspace-root override the environment default" $
       withStoppedTask $ \root _ -> do
         env <- getEnvironment
-        let configured = ("INNER_LOOP_HELPER_WORKSPACE_ROOT", root) : filter ((/= "INNER_LOOP_HELPER_WORKSPACE_ROOT") . fst) env
-            command = (proc "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"]) {env = Just configured}
+        let configured = ("HOME_AGENTS_HELPER_WORKSPACE_ROOT", root) : filter ((/= "HOME_AGENTS_HELPER_WORKSPACE_ROOT") . fst) env
+            command = (proc "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"]) {env = Just configured}
         (code, out, err) <- readCreateProcessWithExitCode command ""
         code `shouldBe` ExitSuccess
         err `shouldBe` ""
@@ -1232,7 +1232,7 @@ runSpec = hspec $ do
         BS.writeFile (Audit.auditLogPath root) (BL.toStrict (encode event) <> "\n")
         setFileMode (Audit.auditLogPath root) 0o600
         before <- BS.readFile (Audit.auditLogPath root)
-        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2999-01-01T00:00:00Z"] ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2999-01-01T00:00:00Z"] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "--before must not be in the future"
         BS.readFile (Audit.auditLogPath root) `shouldReturn` before
@@ -1612,7 +1612,7 @@ runSpec = hspec $ do
           (mkRetentionRecord (taskIdText task) 1 (addUTCTime (-31 * 86400) testNow) Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing)
         (code, out, _) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["recover", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1"]
             ""
         code `shouldBe` ExitSuccess
@@ -1625,7 +1625,7 @@ runSpec = hspec $ do
           (mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleted testNow (Just testNow) "test" Nothing Nothing)
         (code, out, _) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["recover", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1"]
             ""
         code `shouldBe` ExitFailure 1
@@ -1637,10 +1637,10 @@ runSpec = hspec $ do
     it "requires an operator and confirmation to recover" $
       withStoppedTask $ \root task -> do
         let base = ["recover", "--workspace-root", root, "--task", T.unpack (taskIdText task), "--generation", "1"]
-        (code, _, err) <- readProcessWithExitCode "inner-loop-cleanup" (base <> ["--apply"]) ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" (base <> ["--apply"]) ""
         code `shouldBe` ExitFailure 2
         err `shouldContain` "--operator is required"
-        (code', _, err') <- readProcessWithExitCode "inner-loop-cleanup" (base <> ["--apply", "--operator", "second"]) ""
+        (code', _, err') <- readProcessWithExitCode "home-agents-cleanup" (base <> ["--apply", "--operator", "second"]) ""
         code' `shouldBe` ExitFailure 2
         err' `shouldContain` "--confirm is required"
 
@@ -1651,14 +1651,14 @@ runSpec = hspec $ do
           (mkRetentionRecord (taskIdText task) 1 (addUTCTime (-31 * 86400) testNow) Retention.RetentionFailed testNow (Just testNow) "first" (Just "delete_failed") Nothing)
         (code, _, err) <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["recover", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", "wrong", "--operator", "second"]
             ""
         code `shouldBe` ExitFailure 2
         err `shouldContain` "--confirm must match --task"
         (code', out, err') <-
           readProcessWithExitCode
-            "inner-loop-cleanup"
+            "home-agents-cleanup"
             ["recover", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "second"]
             ""
         code' `shouldBe` ExitSuccess
@@ -1672,7 +1672,7 @@ runSpec = hspec $ do
             Retention.retentionOperator record `shouldBe` "second"
             Retention.retentionOriginalFailure record `shouldSatisfy` maybe False ((== "first") . Retention.retentionFailureOperator)
           _ -> expectationFailure ("unexpected stored record: " <> show stored)
-        (_, inspected, _) <- readProcessWithExitCode "inner-loop-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        (_, inspected, _) <- readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
         inspected `shouldContain` "original_failure_operator=\"first\""
 
   describe "retention recovery boundary" $ do
@@ -1704,7 +1704,7 @@ runSpec = hspec $ do
 
     it "reads a mount id from a live descriptor on Linux" $
       when (os == "linux") $
-        withSystemTempDirectory "inner-loop-mount-id" $ \rawRoot -> do
+        withSystemTempDirectory "home-agents-mount-id" $ \rawRoot -> do
           root <- canonicalizePath rawRoot
           withRootFd root $ \fd -> do
             result <- mountIdAt fd
@@ -1714,7 +1714,7 @@ runSpec = hspec $ do
 
     it "rejects a same-device bind mount on Linux" $
       when (os == "linux") $
-        withSystemTempDirectory "inner-loop-bind-mount" $ \rawRoot -> do
+        withSystemTempDirectory "home-agents-bind-mount" $ \rawRoot -> do
           root <- canonicalizePath rawRoot
           let source = root </> "source"
               target = root </> "target"
@@ -1737,7 +1737,7 @@ runSpec = hspec $ do
 
   describe "safe deletion" $ do
     it "removes a directory tree without following symlinks" $
-      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-safe-delete" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         createDirectoryIfMissing True (root </> "task" </> "nested")
         writeFile (root </> "task" </> "file") "data"
@@ -1751,7 +1751,7 @@ runSpec = hspec $ do
         readFile (root </> "outside" </> "keep") `shouldReturn` "keep"
 
     it "refuses a symlinked target" $
-      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-safe-delete" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         createDirectory (root </> "outside")
         writeFile (root </> "outside" </> "keep") "keep"
@@ -1761,7 +1761,7 @@ runSpec = hspec $ do
         readFile (root </> "outside" </> "keep") `shouldReturn` "keep"
 
     it "deletes a FIFO inside the tree without blocking" $
-      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-safe-delete" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         createDirectory (root </> "task")
         createNamedPipe (root </> "task" </> "fifo") 0o600
@@ -1770,7 +1770,7 @@ runSpec = hspec $ do
         doesDirectoryExist (root </> "task") `shouldReturn` False
 
     it "refuses a non-directory target" $
-      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-safe-delete" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         writeFile (root </> "file") "keep"
         withRootFd root $ \fd ->
@@ -1778,7 +1778,7 @@ runSpec = hspec $ do
         readFile (root </> "file") `shouldReturn` "keep"
 
     it "rejects a name that is not a single directory entry" $
-      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-safe-delete" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         let sandbox = root </> "sandbox"
         createDirectory sandbox
@@ -1790,7 +1790,7 @@ runSpec = hspec $ do
           SafeDelete.deleteTreeAt fd (BS8.pack "\x12f") `shouldReturn` Left "unsafe_path"
 
     it "treats a missing target as already deleted" $
-      withSystemTempDirectory "inner-loop-safe-delete" $ \rawRoot -> do
+      withSystemTempDirectory "home-agents-safe-delete" $ \rawRoot -> do
         root <- canonicalizePath rawRoot
         withRootFd root $ \fd ->
           SafeDelete.deleteTreeAt fd "missing" `shouldReturn` Right ()
@@ -1965,7 +1965,7 @@ withStoppedTask = withStoppedTaskAt (addUTCTime (-31 * 86400) testNow)
 
 withStoppedTaskAt :: UTCTime -> (FilePath -> TaskId -> IO a) -> IO a
 withStoppedTaskAt modified action =
-  withSystemTempDirectory "inner-loop-cleanup" $ \rawRoot -> do
+  withSystemTempDirectory "home-agents-cleanup" $ \rawRoot -> do
     root <- canonicalizePath rawRoot
     task <- taskId "task-1"
     createDirectoryIfMissing True (root </> T.unpack (taskIdText task))
@@ -1983,7 +1983,7 @@ launchRecord task generation =
 
 launchRecordWith :: LaunchPhase -> TaskId -> Integer -> LaunchRecord
 launchRecordWith phase task generation =
-  LaunchRecord (taskIdText task) (taskIdText task) generation phase "inner-loop-task-1-1" Nothing Nothing
+  LaunchRecord (taskIdText task) (taskIdText task) generation phase "home-agents-task-1-1" Nothing Nothing
 
 stoppedState :: TaskId -> Integer -> ResumeState
 stoppedState task generation =

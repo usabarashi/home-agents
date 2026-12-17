@@ -7,26 +7,26 @@ The canonical task API. MCP and the web UI are clients of this API. The local ru
 Start the API on loopback:
 
 ```sh
-INNER_LOOP_WORKSPACE=/path/to/workspace cabal run inner-loop-server
+HOME_AGENTS_WORKSPACE=/path/to/workspace cabal run home-agents-server
 ```
 
-- `INNER_LOOP_WORKSPACE` (required): shared workspace when a task has no repository.
-- `INNER_LOOP_HOST` (`127.0.0.1`), `INNER_LOOP_PORT` (`8080`), and `INNER_LOOP_ALLOWED_HOSTS` (comma-separated `host:port` entries; not authentication).
-- `INNER_LOOP_PI_PATH` (`pi`), `INNER_LOOP_LOG_ROOT` (`var/inner-loop`), `INNER_LOOP_MODEL`.
-- `INNER_LOOP_MAX_CONCURRENCY` (1-64, default `2`) and `INNER_LOOP_TIMEOUT_SECONDS` (1-86400, default `1800`).
-- `INNER_LOOP_DATABASE`: SQLite metadata file. Without it, metadata is in memory. One API process per database.
-- `INNER_LOOP_WRITE_REPOSITORIES` and `INNER_LOOP_REPOSITORY_CLONE=1`: legacy trusted-local checkout path when no GitHub broker or gateway is configured.
+- `HOME_AGENTS_WORKSPACE` (required): shared workspace when a task has no repository.
+- `HOME_AGENTS_HOST` (`127.0.0.1`), `HOME_AGENTS_PORT` (`8080`), and `HOME_AGENTS_ALLOWED_HOSTS` (comma-separated `host:port` entries; not authentication).
+- `HOME_AGENTS_PI_PATH` (`pi`), `HOME_AGENTS_LOG_ROOT` (`var/home-agents`), `HOME_AGENTS_MODEL`.
+- `HOME_AGENTS_MAX_CONCURRENCY` (1-64, default `2`) and `HOME_AGENTS_TIMEOUT_SECONDS` (1-86400, default `1800`).
+- `HOME_AGENTS_DATABASE`: SQLite metadata file. Without it, metadata is in memory. One API process per database.
+- `HOME_AGENTS_WRITE_REPOSITORIES` and `HOME_AGENTS_REPOSITORY_CLONE=1`: legacy trusted-local checkout path when no GitHub broker or gateway is configured.
 
 ## GitHub access
 
-- **Legacy local mode**: `repository` is an allowlist ID from `INNER_LOOP_WRITE_REPOSITORIES`; checkout runs host-side. `research_repository` is rejected as unavailable.
-- **Broker mode**: `INNER_LOOP_GITHUB_REQUEST_SOCKET` connects the API to the broker; `repository` is an optional canonical GitHub URL (`https://github.com/<owner>/<repo>`). The broker process selects its mode through `INNER_LOOP_GITHUB_BROKER_MODE` (NixOS module default `gateway-publication`):
+- **Legacy local mode**: `repository` is an allowlist ID from `HOME_AGENTS_WRITE_REPOSITORIES`; checkout runs host-side. `research_repository` is rejected as unavailable.
+- **Broker mode**: `HOME_AGENTS_GITHUB_REQUEST_SOCKET` connects the API to the broker; `repository` is an optional canonical GitHub URL (`https://github.com/<owner>/<repo>`). The broker process selects its mode through `HOME_AGENTS_GITHUB_BROKER_MODE` (NixOS module default `gateway-publication`):
   - `public-read-only`: anonymous public repository resolution and checkout; private/missing/visibility-changed repositories fail closed; publication is disabled.
   - `gateway-publication`: repository reads and typed write operations go through the external credential gateway; gateway action policy, operator approval, and PR/CI rules apply.
-- **Gateway consumer mode**: `INNER_LOOP_GITHUB_GATEWAY_URL`, `INNER_LOOP_GITHUB_GATEWAY_CA_FILE`, `INNER_LOOP_GITHUB_GATEWAY_CLIENT_CERT_FILE`, and `INNER_LOOP_GITHUB_GATEWAY_CLIENT_KEY_FILE` (optional `..._CURL` / `..._GIT`) enable the ADR-0034 read-only consumer. It is mutually exclusive with the broker socket; partial or invalid settings fail startup. Publication endpoints return `503 publication_unavailable`; newly resolved gateway bindings are read-only and reject workspace edits, while a completed task carrying a legacy editable binding from broker mode remains locally editable without gateway revalidation. There is no direct GitHub fallback.
+- **Gateway consumer mode**: `HOME_AGENTS_GITHUB_GATEWAY_URL`, `HOME_AGENTS_GITHUB_GATEWAY_CA_FILE`, `HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE`, and `HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE` (optional `..._CURL` / `..._GIT`) enable the ADR-0034 read-only consumer. It is mutually exclusive with the broker socket; partial or invalid settings fail startup. Publication endpoints return `503 publication_unavailable`; newly resolved gateway bindings are read-only and reject workspace edits, while a completed task carrying a legacy editable binding from broker mode remains locally editable without gateway revalidation. There is no direct GitHub fallback.
 - **Disabled**: prompt-only tasks work without any broker, gateway, or GitHub App.
 
-Broker mode binds the task to resolved repository identity (and optional PR identity). Read-only bindings reject workspace save/edit with `409 workspace_read_only` and reject publication. In broker mode, while a task is active, the API GitHub lease loop periodically revalidates its repository binding and cancels the task on authorization or identity change (`INNER_LOOP_GITHUB_LEASE_SECONDS`, default 60). The API-direct `githubGateway` mode does not run this lease loop, so authorization changes after checkout do not automatically cancel a running task. Terminal reads, workspace operations, and resume/message admission are local and do not call GitHub.
+Broker mode binds the task to resolved repository identity (and optional PR identity). Read-only bindings reject workspace save/edit with `409 workspace_read_only` and reject publication. In broker mode, while a task is active, the API GitHub lease loop periodically revalidates its repository binding and cancels the task on authorization or identity change (`HOME_AGENTS_GITHUB_LEASE_SECONDS`, default 60). The API-direct `githubGateway` mode does not run this lease loop, so authorization changes after checkout do not automatically cancel a running task. Terminal reads, workspace operations, and resume/message admission are local and do not call GitHub.
 
 ## Routes
 
@@ -58,14 +58,14 @@ Broker mode binds the task to resolved repository identity (and optional PR iden
 - `resources.cpu` and `resources.memory_mib` are rejected with `400 invalid_request` because neither runner enforces them. `resources.timeout_seconds` must be positive; the runner clamps the effective timeout to 86400 seconds. The UI's 1-86400 limit is a UI guardrail only.
 - Cancelling a queued task returns `200` with `cancelled`; cancelling a live task returns `202` with `cancelling`. A terminal task returns `409 task_not_cancellable`.
 - A session is one task across all attempts (`session_id == task_id`, ADR-0012). `list_sessions` returns summaries newest first with a task-ID cursor (null at the end); `get_session` returns the task specification, attempt summaries, changed files, and log cursor. The summary `repository` is the canonical GitHub URL for broker/gateway tasks and the allowlist ID for legacy tasks.
-- With `INNER_LOOP_DATABASE`, metadata survives restart and JSONL logs are loaded from the log root. A pending journal in `<database>.journal` is replayed before loading tasks. Startup marks `starting`, `running`, and `cancelling` attempts as `interrupted` without relaunching them. Queued attempts without `resume_launch` stay queued and are not dispatched; cancel them explicitly. A queued `resume_launch` attempt is reconciled fence-first: a confirmed unclaimed fence fails with `startup_error`, while claimed/started/unconfirmed outcomes remain queued for manual reconciliation. A surviving old environment is not probed or stopped.
+- With `HOME_AGENTS_DATABASE`, metadata survives restart and JSONL logs are loaded from the log root. A pending journal in `<database>.journal` is replayed before loading tasks. Startup marks `starting`, `running`, and `cancelling` attempts as `interrupted` without relaunching them. Queued attempts without `resume_launch` stay queued and are not dispatched; cancel them explicitly. A queued `resume_launch` attempt is reconciled fence-first: a confirmed unclaimed fence fails with `startup_error`, while claimed/started/unconfirmed outcomes remain queued for manual reconciliation. A surviving old environment is not probed or stopped.
 - Without a database, task metadata is lost on restart.
 
 ## Resume, messages, and workspace editing
 
 `POST /resume` and `POST /messages` require a terminal, non-interrupted attempt, no live runner, and an unprivileged API process; they reuse the workspace and Pi session. Resume uses a fixed continuation prompt; messages uses the supplied prompt. A follow-up starts a new attempt and does not steer a running Pi process. The accepted prompt is stored on the attempt (`null` for schema-v1 migrated rows).
 
-- Local session files live under `<INNER_LOOP_LOG_ROOT>/pi-sessions/<task_id>`; missing/mismatched workspace or session headers return `409` instead of starting fresh (`resume_session_missing` for older tasks).
+- Local session files live under `<HOME_AGENTS_LOG_ROOT>/pi-sessions/<task_id>`; missing/mismatched workspace or session headers return `409` instead of starting fresh (`resume_session_missing` for older tasks).
 - Nspawn retains workspace/session under the helper root, requires exactly one matching session before a durable claim, and starts the next generation only after the claim. A retention record blocks resume (`409 resume_deleted`); unreadable state returns `409 resume_state_unreadable`.
 - An `interrupted` task returns `409 resume_interrupted_unverified`; automatic resume is not implemented.
 - An optional `model` on messages overrides only that local attempt. Nspawn returns `409 model_override_unavailable` because its helper uses a fixed model.

@@ -30,7 +30,7 @@ Inspect the helper artifacts under the configured helper root:
 
 ```sh
 : "${TASK:?Set TASK to the verified task ID}"
-HELPER_ROOT=/var/lib/inner-loop-helper
+HELPER_ROOT=/var/lib/home-agents-helper
 
 ls -l "$HELPER_ROOT/state/$TASK.json" \
       "$HELPER_ROOT/state/$TASK.resume.json" \
@@ -43,7 +43,7 @@ fences. Record those values before stopping the API. A retention record is
 checked with the read-only command:
 
 ```sh
-inner-loop-cleanup retention \
+home-agents-cleanup retention \
   --workspace-root "$HELPER_ROOT" \
   --task "$TASK"
 ```
@@ -65,7 +65,7 @@ configured helper. Confirm that cancelling the other tasks is acceptable before
 stopping the API.
 
 ```sh
-systemctl stop inner-loop
+systemctl stop home-agents
 ```
 
 After the API has stopped, re-read the helper launch and resume records and the
@@ -81,11 +81,11 @@ while SQLite still shows the older `queued` attempt; applying reconciliation
 replaces that per-task intent with a new metadata update, preventing the old
 intent from replaying at startup. If any intent is pending, keep the task
 quarantined until it is resolved. For the NixOS module default
-(`/var/lib/inner-loop/state.db`), the journal directory is
-`/var/lib/inner-loop/state.db.journal`; adjust paths for `INNER_LOOP_DATABASE`:
+(`/var/lib/home-agents/state.db`), the journal directory is
+`/var/lib/home-agents/state.db.journal`; adjust paths for `HOME_AGENTS_DATABASE`:
 
 ```sh
-DATABASE=/var/lib/inner-loop/state.db
+DATABASE=/var/lib/home-agents/state.db
 ls -la "$DATABASE.journal"
 sqlite3 -readonly "$DATABASE" \
   "select attempt_id, state, step from attempts where task_id = '$TASK' order by ordinal desc limit 1;"
@@ -96,12 +96,12 @@ unit until it is identified as belonging to this task.
 
 ## 3. Stop or confirm the old writer
 
-The nspawn unit name is `inner-loop-<task-id>-<generation>`:
+The nspawn unit name is `home-agents-<task-id>-<generation>`:
 
 ```sh
 : "${TASK:?Set TASK to the verified task ID}"
 : "${GENERATION:?Set GENERATION to the verified generation}"
-UNIT="inner-loop-$TASK-$GENERATION"
+UNIT="home-agents-$TASK-$GENERATION"
 systemctl status "$UNIT"
 ```
 
@@ -140,7 +140,7 @@ After the old writer is proven gone, use the local reconcile command. Without
 : "${DATABASE:?Set DATABASE to the metadata database}"
 : "${LOG_ROOT:?Set LOG_ROOT to the API log root}"
 
-inner-loop-reconcile \
+home-agents-reconcile \
   --database "$DATABASE" \
   --log-root "$LOG_ROOT" \
   --task "$TASK" \
@@ -149,11 +149,11 @@ inner-loop-reconcile \
 ```
 
 Use the API's configured log root, not a guessed sibling path. The Nix module
-default is `/var/lib/inner-loop/logs`. Apply the transition with the same
+default is `/var/lib/home-agents/logs`. Apply the transition with the same
 verified values:
 
 ```sh
-inner-loop-reconcile \
+home-agents-reconcile \
   --database "$DATABASE" \
   --log-root "$LOG_ROOT" \
   --task "$TASK" \

@@ -7,11 +7,11 @@ import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import InnerLoop.GitHub.Audit (BrokerAuditEvent (..))
-import InnerLoop.GitHub.BrokerStore
-import InnerLoop.GitHub.Publication
-import InnerLoop.GitHub (RepositoryCapability (..))
-import InnerLoop.Types (AttemptId, TaskId, mkAttemptId, mkTaskId)
+import HomeAgents.GitHub.Audit (BrokerAuditEvent (..))
+import HomeAgents.GitHub.BrokerStore
+import HomeAgents.GitHub.Publication
+import HomeAgents.GitHub (RepositoryCapability (..))
+import HomeAgents.Types (AttemptId, TaskId, mkAttemptId, mkTaskId)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
@@ -244,7 +244,7 @@ clockFromRef ref =
 
 withOrchestrator :: (BrokerStore -> IORef [String] -> IO a) -> IO a
 withOrchestrator action =
-  withSystemTempDirectory "inner-loop-publication" $ \directory -> do
+  withSystemTempDirectory "home-agents-publication" $ \directory -> do
     store <- openBrokerStore (directory </> "broker.db") >>= either (\err -> expectationFailure (show err) >> fail "unreachable") pure
     calls <- newIORef []
     result <- action store calls

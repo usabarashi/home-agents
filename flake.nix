@@ -1,5 +1,5 @@
 {
-  description = "inner-loop: self-hosted inner loop for coding agents";
+  description = "home-agents: self-hosted inner loop for coding agents";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -40,7 +40,7 @@
         pkgs:
         {
           default = haskellPackage pkgs;
-          inner-loop-api = haskellPackage pkgs;
+          home-agents-api = haskellPackage pkgs;
           mcp-adapter = import ./nix/mcp-adapter.nix { inherit pkgs; };
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -143,13 +143,13 @@
                   fsType = "ext4";
                 };
                 system.stateVersion = "24.05";
-                services.inner-loop = {
+                services.home-agents = {
                   enable = true;
                   package = pkgs.hello;
                   piPath = "/bin/pi";
-                  home = "/srv/inner-loop-home";
-                  workspaceRoot = "/srv/inner-loop-workspace";
-                  logRoot = "/srv/inner-loop-logs";
+                  home = "/srv/home-agents-home";
+                  workspaceRoot = "/srv/home-agents-workspace";
+                  logRoot = "/srv/home-agents-logs";
                   containerHelper = {
                     enable = true;
                     rootfs = "/tmp/rootfs";
@@ -158,7 +158,7 @@
                     enable = true;
                     package = pkgs.hello;
                     address = "0.0.0.0";
-                    allowedHosts = [ "inner-loop.test" ];
+                    allowedHosts = [ "home-agents.test" ];
                   };
                 };
               };
@@ -174,46 +174,46 @@
                 builtins.any
                   (entry:
                     nixpkgs.lib.hasPrefix
-                      "services.inner-loop.containerHelper.workspaceRoot must not be equal to or under a user-writable directory."
+                      "services.home-agents.containerHelper.workspaceRoot must not be equal to or under a user-writable directory."
                       entry.message)
                   (builtins.filter (entry: !entry.assertion) (assertions extra));
               mcpFailure = extra:
                 builtins.any
                   (entry:
                     nixpkgs.lib.hasPrefix
-                      "A non-loopback services.inner-loop.mcp.address requires services.inner-loop.mcp.allowedHosts."
+                      "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts."
                       entry.message)
                   (builtins.filter (entry: !entry.assertion) (assertions extra));
               rejectsWorkspace = extra: workspaceFailure extra;
               rejectsMcp = hosts: mcpFailure {
-                services.inner-loop.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
+                services.home-agents.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
               };
               safe = !(workspaceFailure { }) && !(mcpFailure { });
             in
             if
               safe
-              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home"; }
-              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-workspace"; }
-              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-logs"; }
-              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/child"; }
-              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv//inner-loop-home/./child"; }
-              && rejectsWorkspace { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home/../other"; }
-              && rejectsWorkspace { services.inner-loop.home = nixpkgs.lib.mkForce "/"; }
-              && !(workspaceFailure { services.inner-loop.containerHelper.workspaceRoot = "/srv/inner-loop-home-other"; })
+              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home"; }
+              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-workspace"; }
+              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-logs"; }
+              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/child"; }
+              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv//home-agents-home/./child"; }
+              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/../other"; }
+              && rejectsWorkspace { services.home-agents.home = nixpkgs.lib.mkForce "/"; }
+              && !(workspaceFailure { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home-other"; })
               && rejectsMcp [ ]
               && rejectsMcp [ "" ]
               && rejectsMcp [ "   " ]
               && rejectsMcp [ " , " ]
               && rejectsMcp [ "a,b" ]
-              && !(rejectsMcp [ "inner-loop.test" ])
+              && !(rejectsMcp [ "home-agents.test" ])
             then
-              pkgs.runCommand "inner-loop-module-eval" { } "touch $out"
+              pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else
-              throw "inner-loop module assertions did not reject unsafe workspace paths";
+              throw "home-agents module assertions did not reject unsafe workspace paths";
         }
         // {
           tla =
-          pkgs.runCommand "inner-loop-tla"
+          pkgs.runCommand "home-agents-tla"
             {
               nativeBuildInputs = [
                 pkgs.nodejs_22

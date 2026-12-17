@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 base="${TMPDIR:-/tmp}"
 base="${base%/}"
-tmp="$(mktemp -d "$base/inner-loop-startup-mutations.XXXXXXXX")"
+tmp="$(mktemp -d "$base/home-agents-startup-mutations.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 mutate() {
@@ -41,7 +41,7 @@ NODE
   }
 }
 
-baseline="$(mktemp -d "$base/inner-loop-startup-baseline.XXXXXXXX")"
+baseline="$(mktemp -d "$base/home-agents-startup-baseline.XXXXXXXX")"
 trap 'rm -rf "$tmp" "$baseline"' EXIT
 if ! tlc \
   -config specs/RepositoryStartup.cfg \

@@ -8,8 +8,8 @@ import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Char (isControl)
 import Data.Text (Text)
 import qualified Data.Text as T
-import InnerLoop.GitHub.Broker
-import InnerLoop.Types (TaskId, mkTaskId)
+import HomeAgents.GitHub.Broker
+import HomeAgents.Types (TaskId, mkTaskId)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure, exitSuccess)
 import System.IO (hPutStrLn, stderr)
@@ -40,7 +40,7 @@ data Options = Options
 
 main :: IO ()
 main = do
-  envSocket <- lookupEnv "INNER_LOOP_GITHUB_OPERATOR_SOCKET"
+  envSocket <- lookupEnv "HOME_AGENTS_GITHUB_OPERATOR_SOCKET"
   args <- getArgs
   case parseOptions envSocket args of
     Left message -> die message
@@ -50,7 +50,7 @@ runCommand :: Options -> IO ()
 runCommand options = do
   socketPath <- case optionsSocketPath options of
     Just path -> pure path
-    Nothing -> die "operator socket path is required (--socket or INNER_LOOP_GITHUB_OPERATOR_SOCKET)"
+    Nothing -> die "operator socket path is required (--socket or HOME_AGENTS_GITHUB_OPERATOR_SOCKET)"
   validateSocketPath socketPath
   let request = case optionsCommand options of
         CommandInspect operationId -> OperatorInspectPublication operationId
@@ -125,7 +125,7 @@ parseOptions envSocket = go Nothing
     parseCommand ["reject-update", operationId] = CommandRejectPullRequestUpdate <$> validateToken "operation_id" operationId
     parseCommand ["reconcile-update", operationId] = CommandReconcilePullRequestUpdate <$> validateToken "operation_id" operationId
     parseCommand _ =
-      Left "usage: inner-loop-github-operator [--socket PATH] (inspect OP | list TASK | approve OP DIGEST | reject OP | include OP PATH... | inspect-merge OP | list-merges TASK | approve-merge OP DIGEST | reject-merge OP | reconcile-merge OP | inspect-update OP | list-updates TASK | approve-update OP DIGEST | reject-update OP | reconcile-update OP)"
+      Left "usage: home-agents-github-operator [--socket PATH] (inspect OP | list TASK | approve OP DIGEST | reject OP | include OP PATH... | inspect-merge OP | list-merges TASK | approve-merge OP DIGEST | reject-merge OP | reconcile-merge OP | inspect-update OP | list-updates TASK | approve-update OP DIGEST | reject-update OP | reconcile-update OP)"
 
 validateTaskId :: String -> Either String TaskId
 validateTaskId raw =

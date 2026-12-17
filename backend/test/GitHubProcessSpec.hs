@@ -2,8 +2,8 @@
 
 module GitHubProcessSpec (spec) where
 
-import InnerLoop.GitHub.Client (GitHubHttpMethod (..), GitHubHttpRequest (..), GitHubHttpResponse)
-import InnerLoop.GitHub.Process
+import HomeAgents.GitHub.Client (GitHubHttpMethod (..), GitHubHttpRequest (..), GitHubHttpResponse)
+import HomeAgents.GitHub.Process
 import Test.Hspec
 
 spec :: Spec

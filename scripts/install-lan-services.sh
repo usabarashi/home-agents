@@ -8,8 +8,8 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-state=/var/lib/inner-loop-lan
-chain=INNER_LOOP_LAN
+state=/var/lib/home-agents-lan
+chain=HOME_AGENTS_LAN
 api_port="${API_PORT:-18080}"
 mcp_port="${MCP_PORT:-18090}"
 client_cidr="${CLIENT_CIDR:-}"
@@ -65,7 +65,7 @@ case "$client_cidr" in
 esac
 
 services_stopped() {
-  for unit in inner-loop-api-lan.service inner-loop-mcp-lan.service; do
+  for unit in home-agents-api-lan.service home-agents-mcp-lan.service; do
     active_state="$(systemctl show -p ActiveState --value "$unit" 2>/dev/null)" || return 1
     case "$active_state" in
       inactive | failed) ;;
@@ -76,7 +76,7 @@ services_stopped() {
 }
 
 stop_services() {
-  for unit in inner-loop-api-lan.service inner-loop-mcp-lan.service; do
+  for unit in home-agents-api-lan.service home-agents-mcp-lan.service; do
     systemctl stop "$unit" 2>/dev/null || true
     systemctl reset-failed "$unit" 2>/dev/null || true
   done
@@ -115,19 +115,19 @@ if [ "${1:-}" = "--cleanup" ]; then
     exit 1
   fi
   if ! stop_services; then
-    echo "refusing to remove firewall rules while an inner-loop LAN unit is not confirmed stopped" >&2
+    echo "refusing to remove firewall rules while an home-agents LAN unit is not confirmed stopped" >&2
     exit 1
   fi
   clear_firewall
   rm -rf "$state"
-  rm -rf "/var/lib/private/inner-loop-lan"
+  rm -rf "/var/lib/private/home-agents-lan"
   echo "Stopped LAN services and removed the installer-owned firewall chain."
   exit 0
 fi
 
 api="$(nix eval --raw .#packages.x86_64-linux.default.outPath)"
 mcp="$(nix eval --raw .#packages.x86_64-linux.mcp-adapter.outPath)"
-pi_path="${PI_PATH:-/opt/inner-loop/bin/pi}"
+pi_path="${PI_PATH:-/opt/home-agents/bin/pi}"
 
 if [ ! -x "$pi_path" ]; then
   echo "Pi executable not found or not executable: $pi_path" >&2
@@ -161,7 +161,7 @@ if ! check_direct_rules; then
 fi
 
 if ! stop_services; then
-  echo "refusing to change firewall rules while an inner-loop LAN unit is not confirmed stopped" >&2
+  echo "refusing to change firewall rules while an home-agents LAN unit is not confirmed stopped" >&2
   exit 1
 fi
 
@@ -181,33 +181,33 @@ else
 fi
 
 start_services() {
-  systemd-run --unit=inner-loop-api-lan \
+  systemd-run --unit=home-agents-api-lan \
     --property=Restart=on-failure \
     --property=DynamicUser=yes \
-    --property=StateDirectory=inner-loop-lan \
+    --property=StateDirectory=home-agents-lan \
     --property=WorkingDirectory="$state" \
     --property=ExecStartPre="$(command -v mkdir) -p $state/workspace $state/logs" \
     --setenv=HOME="$state" \
-    --setenv=INNER_LOOP_HOST=127.0.0.1 \
-    --setenv=INNER_LOOP_PORT="$api_port" \
-    --setenv=INNER_LOOP_WORKSPACE="$state/workspace" \
-    --setenv=INNER_LOOP_LOG_ROOT="$state/logs" \
-    --setenv=INNER_LOOP_PI_PATH="$pi_path" \
-    --setenv=INNER_LOOP_MODEL=test/model \
-    --setenv=INNER_LOOP_MAX_CONCURRENCY=1 \
-    --setenv=INNER_LOOP_TIMEOUT_SECONDS=60 \
-    "$api/bin/inner-loop-server" || return 1
+    --setenv=HOME_AGENTS_HOST=127.0.0.1 \
+    --setenv=HOME_AGENTS_PORT="$api_port" \
+    --setenv=HOME_AGENTS_WORKSPACE="$state/workspace" \
+    --setenv=HOME_AGENTS_LOG_ROOT="$state/logs" \
+    --setenv=HOME_AGENTS_PI_PATH="$pi_path" \
+    --setenv=HOME_AGENTS_MODEL=test/model \
+    --setenv=HOME_AGENTS_MAX_CONCURRENCY=1 \
+    --setenv=HOME_AGENTS_TIMEOUT_SECONDS=60 \
+    "$api/bin/home-agents-server" || return 1
 
-  systemd-run --unit=inner-loop-mcp-lan \
+  systemd-run --unit=home-agents-mcp-lan \
     --property=Restart=on-failure \
     --property=DynamicUser=yes \
-    --property=After=inner-loop-api-lan.service \
-    --setenv=INNER_LOOP_API_URL="http://127.0.0.1:$api_port" \
-    --setenv=INNER_LOOP_MCP_HOST=0.0.0.0 \
-    --setenv=INNER_LOOP_MCP_ALLOWED_HOSTS="$allowed_hosts" \
-    --setenv=INNER_LOOP_MCP_PORT="$mcp_port" \
-    --setenv=INNER_LOOP_CLIENT_LABEL=lan-mcp \
-    "$mcp/bin/inner-loop-mcp-adapter" || return 1
+    --property=After=home-agents-api-lan.service \
+    --setenv=HOME_AGENTS_API_URL="http://127.0.0.1:$api_port" \
+    --setenv=HOME_AGENTS_MCP_HOST=0.0.0.0 \
+    --setenv=HOME_AGENTS_MCP_ALLOWED_HOSTS="$allowed_hosts" \
+    --setenv=HOME_AGENTS_MCP_PORT="$mcp_port" \
+    --setenv=HOME_AGENTS_CLIENT_LABEL=lan-mcp \
+    "$mcp/bin/home-agents-mcp-adapter" || return 1
 
   local attempt
   for attempt in {1..20}; do
@@ -222,9 +222,9 @@ start_services() {
 
 if ! start_services; then
   echo "LAN services failed to start; rolling back only after both units stop." >&2
-  systemctl status inner-loop-api-lan.service inner-loop-mcp-lan.service --no-pager >&2 || true
+  systemctl status home-agents-api-lan.service home-agents-mcp-lan.service --no-pager >&2 || true
   if ! stop_services; then
-    echo "refusing to remove firewall rules while an inner-loop LAN unit is not confirmed stopped" >&2
+    echo "refusing to remove firewall rules while an home-agents LAN unit is not confirmed stopped" >&2
     exit 1
   fi
   clear_firewall

@@ -25,15 +25,15 @@ import System.Posix.Signals (nullSignal, signalProcess)
 import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import InnerLoop.API
-import InnerLoop.GitHub.Gateway (GitHubGatewayConfig (..))
-import InnerLoop.Container.Resume (ClaimPhase (..))
-import InnerLoop.Persistence (loadPersistedStore, openPersistence)
-import InnerLoop.Repository (RepositoryPolicy (..))
-import InnerLoop.Runner
-import InnerLoop.StateMachine (TaskEvent (..))
-import InnerLoop.Store (appendLogMessage, applyTaskEvent, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
-import InnerLoop.Types
+import HomeAgents.API
+import HomeAgents.GitHub.Gateway (GitHubGatewayConfig (..))
+import HomeAgents.Container.Resume (ClaimPhase (..))
+import HomeAgents.Persistence (loadPersistedStore, openPersistence)
+import HomeAgents.Repository (RepositoryPolicy (..))
+import HomeAgents.Runner
+import HomeAgents.StateMachine (TaskEvent (..))
+import HomeAgents.Store (appendLogMessage, applyTaskEvent, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
+import HomeAgents.Types
 import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status403, status413, status500, status501, status502, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
@@ -1122,7 +1122,7 @@ spec = describe "HTTP API" $ do
       Left err -> expectationFailure (show err)
       Right content -> content `shouldSatisfy` (\value -> value == "first" || value == "second")
     entries <- listDirectory workspace
-    filter (isPrefixOf ".inner-loop-save-") entries `shouldBe` []
+    filter (isPrefixOf ".home-agents-save-") entries `shouldBe` []
 
   it "keeps a human save in the workspace used by the next instruction" $ withResumeApi $ \env sessionRoot _ _ -> do
     let tid = either (error . show) id (mkTaskId "task-repo")
@@ -1346,7 +1346,7 @@ withApi = withApiWithHook (\_ -> pure ())
 
 withApiWithHook :: (TaskId -> IO ()) -> (AppEnv -> IO a) -> IO a
 withApiWithHook beforeLaunch action =
-  withSystemTempDirectory "inner-loop-api" $ \directory -> do
+  withSystemTempDirectory "home-agents-api" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
@@ -1359,7 +1359,7 @@ withApiWithHook beforeLaunch action =
 
 withGatewayApi :: (AppEnv -> IO a) -> IO a
 withGatewayApi action =
-  withSystemTempDirectory "inner-loop-api-gateway" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-gateway" $ \directory -> do
     let gatewayDirectory = directory </> "gateway"
         fixturesDirectory = gatewayDirectory </> "fixtures"
         piPath = directory </> "pi"
@@ -1467,7 +1467,7 @@ gatewayDirectoryFor env = case apiGitHubAccess (envApiConfig env) of
 
 withPersistedApi :: (AppEnv -> IO a) -> IO a
 withPersistedApi action =
-  withSystemTempDirectory "inner-loop-api-persisted" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-persisted" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
@@ -1487,7 +1487,7 @@ withRepositoryApi = withRepositoryApiHook (\_ -> pure ())
 
 withRepositoryApiHook :: (TaskId -> IO ()) -> (AppEnv -> IO a) -> IO a
 withRepositoryApiHook beforeLaunch action =
-  withSystemTempDirectory "inner-loop-api-repository" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-repository" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
         source = directory </> "source"
@@ -1507,7 +1507,7 @@ withRepositoryApiHook beforeLaunch action =
 
 withRepositoryApiBrokenLog :: (AppEnv -> IO a) -> IO a
 withRepositoryApiBrokenLog action =
-  withSystemTempDirectory "inner-loop-api-broken-repository-log" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-broken-repository-log" $ \directory -> do
     let workspace = directory </> "workspace"
         source = directory </> "source"
         blocker = directory </> "blocker"
@@ -1529,7 +1529,7 @@ withRepositoryApiBrokenLog action =
 
 withSlowRepositoryApi :: Int -> (AppEnv -> FilePath -> IO a) -> IO a
 withSlowRepositoryApi timeoutMicros action =
-  withSystemTempDirectory "inner-loop-api-slow-repository" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-slow-repository" $ \directory -> do
     let workspace = directory </> "workspace"
         fakeBin = directory </> "bin"
         fakeGit = fakeBin </> "git"
@@ -1549,7 +1549,7 @@ withSlowRepositoryApi timeoutMicros action =
 
 withApiAtLogRoot :: (AppEnv -> IO a) -> IO a
 withApiAtLogRoot action =
-  withSystemTempDirectory "inner-loop-api-broken-log" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-broken-log" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
         blocker = directory </> "blocker"
@@ -1564,7 +1564,7 @@ withApiAtLogRoot action =
 
 withNspawnResumeSlotApi :: (AppEnv -> IORef Int -> FilePath -> MVar () -> IO a) -> IO a
 withNspawnResumeSlotApi action =
-  withSystemTempDirectory "inner-loop-api-nspawn-slot" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-nspawn-slot" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
         readyPath = directory </> "ready"
@@ -1600,7 +1600,7 @@ withNspawnResumeSlotApi action =
 
 withNspawnResumeShutdownApi :: (AppEnv -> MVar () -> IO a) -> IO a
 withNspawnResumeShutdownApi action =
-  withSystemTempDirectory "inner-loop-api-nspawn-shutdown" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-nspawn-shutdown" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
@@ -1626,7 +1626,7 @@ withNspawnResumeShutdownApi action =
 
 withNspawnResumeClaimFailureApi :: (AppEnv -> IO a) -> IO a
 withNspawnResumeClaimFailureApi action =
-  withSystemTempDirectory "inner-loop-api-nspawn-claim-failure" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-nspawn-claim-failure" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
@@ -1648,7 +1648,7 @@ withNspawnResumeClaimFailureApi action =
 
 withNspawnResumeStartFailureApi :: (AppEnv -> IO a) -> IO a
 withNspawnResumeStartFailureApi action =
-  withSystemTempDirectory "inner-loop-api-nspawn-start-failure" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-nspawn-start-failure" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
@@ -1684,7 +1684,7 @@ withNspawnResumeStatusApi supported statusResult =
 
 withNspawnResumeStatusSequenceApi :: Bool -> [Either String (Maybe Integer)] -> (AppEnv -> IO a) -> IO a
 withNspawnResumeStatusSequenceApi supported statuses action =
-  withSystemTempDirectory "inner-loop-api-nspawn-resume" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-nspawn-resume" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
@@ -1716,7 +1716,7 @@ withNspawnResumeStatusSequenceApi supported statuses action =
 
 withNspawnMessageApi :: (AppEnv -> IORef (Maybe Text) -> IO a) -> IO a
 withNspawnMessageApi action =
-  withSystemTempDirectory "inner-loop-api-nspawn-message" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-nspawn-message" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
@@ -1741,7 +1741,7 @@ withNspawnMessageApi action =
 
 withResumeApi :: (AppEnv -> FilePath -> FilePath -> FilePath -> IO a) -> IO a
 withResumeApi action =
-  withSystemTempDirectory "inner-loop-api-resume" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-resume" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
         sessionRoot = directory </> "sessions"
@@ -1794,7 +1794,7 @@ withResumeApi action =
 
 withResumeLaunchFailureApi :: (AppEnv -> IO a) -> IO a
 withResumeLaunchFailureApi action =
-  withSystemTempDirectory "inner-loop-api-resume-failure" $ \directory -> do
+  withSystemTempDirectory "home-agents-api-resume-failure" $ \directory -> do
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
         sessionRoot = directory </> "sessions"
@@ -1849,7 +1849,7 @@ startTaskWithClient env client body =
               { requestMethod = methodPost
               , rawPathInfo = "/v1/tasks"
               , pathInfo = ["v1", "tasks"]
-              , requestHeaders = [(hHost, testHost), (hContentType, "application/json"), ("X-Inner-Loop-Client", TE.encodeUtf8 client)]
+              , requestHeaders = [(hHost, testHost), (hContentType, "application/json"), ("X-Home-Agents-Client", TE.encodeUtf8 client)]
               }
             (encode body)
         )

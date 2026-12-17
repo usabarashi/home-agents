@@ -290,7 +290,7 @@ test("sends the client label and maps API errors", async () => {
   const api = createApiClient(config, fakeFetch);
   assert.deepEqual(await api.startTask({ prompt: "hello" }), { task_id: "task-1" });
   assert.equal(requests[0].url, "http://127.0.0.1:8080/v1/tasks");
-  assert.equal(new Headers(requests[0].init.headers).get("X-Inner-Loop-Client"), "test-client");
+  assert.equal(new Headers(requests[0].init.headers).get("X-Home-Agents-Client"), "test-client");
   assert.deepEqual(JSON.parse(String(requests[0].init.body)), { prompt: "hello" });
 
   const errorFetch = (async () =>

@@ -7,7 +7,7 @@ const api = createApiClient(config);
 const app = createAdapterApp(config, api);
 
 const httpServer = app.listen(config.port, config.host, () => {
-  console.log(`inner-loop MCP adapter listening on http://${config.host}:${config.port}/mcp`);
+  console.log(`home-agents MCP adapter listening on http://${config.host}:${config.port}/mcp`);
 });
 
 function shutdown(): void {

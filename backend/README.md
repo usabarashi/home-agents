@@ -1,6 +1,6 @@
-# inner-loop-api
+# home-agents-api
 
-`default.nix` is generated from `inner-loop-api.cabal` by `cabal2nix`. Regenerate it from the repository root after changing dependencies:
+`default.nix` is generated from `home-agents-api.cabal` by `cabal2nix`. Regenerate it from the repository root after changing dependencies:
 
 ```sh
 (

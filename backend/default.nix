@@ -4,7 +4,7 @@
 , temporary, text, time, unix, wai, wai-extra, warp
 }:
 mkDerivation {
-  pname = "inner-loop-api";
+  pname = "home-agents-api";
   version = "0.1.0.0";
   src = ./.;
   isLibrary = true;
@@ -22,6 +22,6 @@ mkDerivation {
     http-types network process sqlite-simple stm temporary text time
     unix wai wai-extra
   ];
-  description = "HTTP API core for inner-loop";
+  description = "HTTP API core for home-agents";
   license = "unknown";
 }

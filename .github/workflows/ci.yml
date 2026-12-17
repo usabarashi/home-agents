@@ -61,20 +61,21 @@ jobs:
     needs: [changes, mcp]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5.1.0
       - run: git clean -ffdx
       - uses: actions/cache@v6.1.0
         with:
           path: |
-            ~/.cache/inner-loop-cabal/packages
-            ~/.cache/inner-loop-cabal/store
-          key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
+            ~/.cache/home-agents-cabal/packages
+            ~/.cache/home-agents-cabal/store
+          key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
           restore-keys: |
-            cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock', 'flake.nix') }}-
+            cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+            cabal-${{ runner.name }}-${{ runner.os }}-
       - run: |
-          export CABAL_DIR="$HOME/.cache/inner-loop-cabal"
+          export CABAL_DIR="$HOME/.cache/home-agents-cabal"
           mkdir -p "$CABAL_DIR"
           printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$CABAL_DIR/config"
           nix develop .#default --command bash -c 'cabal update && cabal build all && cabal test all && bash scripts/check-helper-env.sh && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-repository-startup-tla.sh && bash scripts/check-repository-startup-mutations.sh && bash scripts/check-tla-mutations.sh && cd web && ./build.sh && elm-test && node --test dev-server.test.mjs'

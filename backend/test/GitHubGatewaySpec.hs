@@ -13,14 +13,14 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import InnerLoop.GitHub
-import InnerLoop.GitHub.BrokerStore (PullRequestUpdateRecord (..), UpdateState (..))
-import InnerLoop.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate)
-import InnerLoop.GitHub.Sha256 (sha256Hex)
-import InnerLoop.GitHub.Snapshot (BaseFile (..))
-import InnerLoop.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
-import InnerLoop.GitHub.Gateway
-import InnerLoop.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCheckRun (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskPullRequestBinding (..), mkAttemptId, mkTaskId, taskIdText)
+import HomeAgents.GitHub
+import HomeAgents.GitHub.BrokerStore (PullRequestUpdateRecord (..), UpdateState (..))
+import HomeAgents.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate)
+import HomeAgents.GitHub.Sha256 (sha256Hex)
+import HomeAgents.GitHub.Snapshot (BaseFile (..))
+import HomeAgents.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
+import HomeAgents.GitHub.Gateway
+import HomeAgents.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCheckRun (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskPullRequestBinding (..), mkAttemptId, mkTaskId, taskIdText)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, removePathForcibly)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -282,7 +282,7 @@ spec = describe "external GitHub credential gateway consumer" $ do
             , pruSnapshotDigest = snapshotDigest
             , pruTreeSha = T.replicate 40 "c"
             , pruDeltaDigest = T.replicate 64 "f"
-            , pruCommitMessage = "inner-loop: update pull request\n\nOperation: update-task-update-mismatch-1"
+            , pruCommitMessage = "home-agents: update pull request\n\nOperation: update-task-update-mismatch-1"
             , pruPayloadDigest = T.replicate 64 "e"
             , pruPolicyDigest = ""
             , pruState = UpdateApproved
@@ -334,7 +334,7 @@ spec = describe "external GitHub credential gateway consumer" $ do
             , updatePullRequestNumber = 7
             , updateExpectedHeadSha = T.replicate 40 "a"
             , updateTreeSha = T.replicate 40 "c"
-            , updateCommitMessage = "inner-loop: update pull request\n\nOperation: update-task-1-1"
+            , updateCommitMessage = "home-agents: update pull request\n\nOperation: update-task-1-1"
             }
         additions = [("scala/build.sbt", "Zml4ZWQK", "100644")]
         deletions = ["scala/old.scala"]
@@ -529,7 +529,7 @@ data Fixture = Fixture
   }
 
 withGatewayFixture :: (Fixture -> IO a) -> IO a
-withGatewayFixture action = withSystemTempDirectory "inner-loop-gateway" $ \directory -> do
+withGatewayFixture action = withSystemTempDirectory "home-agents-gateway" $ \directory -> do
   let fixtures = directory </> "fixtures"
       curlPath = fixtures </> "fake-curl"
       gitPath = fixtures </> "fake-git"

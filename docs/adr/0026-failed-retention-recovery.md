@@ -18,7 +18,7 @@ still be partially deleted. Neither preserves the original failure evidence.
 
 ## Proposal
 
-Add a single-task `inner-loop-cleanup recover` subcommand. It requires an
+Add a single-task `home-agents-cleanup recover` subcommand. It requires an
 absolute workspace root, a task ID, a generation, and, with `--apply`, an
 operator label and a `--confirm` value equal to the task ID. Without `--apply`
 it only prints whether the record is recoverable.

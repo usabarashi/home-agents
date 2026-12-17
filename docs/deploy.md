@@ -4,7 +4,7 @@
 - Date: 2026-12-07
 - Scope: Application deployment, MCP ingress requirements, and a public-agent example
 
-This document defines what the inner-loop application expects from a deployment. Infrastructure owns public ingress and the concrete credential gateway. For the full API contract see [`http-api.md`](./http-api.md); for GitHub design history and boundaries see ADR-0033 and ADR-0034.
+This document defines what the home-agents application expects from a deployment. Infrastructure owns public ingress and the concrete credential gateway. For the full API contract see [`http-api.md`](./http-api.md); for GitHub design history and boundaries see ADR-0033 and ADR-0034.
 
 ## 1. Application contract
 
@@ -31,33 +31,33 @@ The flake exposes `nixosModules.default`. Replace the placeholder hostnames and 
 
 ```nix
 {
-  inputs.inner-loop.url = "path:/srv/inner-loop";
+  inputs.home-agents.url = "path:/srv/home-agents";
 
-  outputs = { self, nixpkgs, inner-loop, ... }: {
+  outputs = { self, nixpkgs, home-agents, ... }: {
     nixosConfigurations.server = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
-      specialArgs = { inherit inner-loop; };
+      specialArgs = { inherit home-agents; };
       modules = [
         ./hardware-configuration.nix
         ./configuration.nix
-        inner-loop.nixosModules.default
+        home-agents.nixosModules.default
         {
-          services.inner-loop = {
+          services.home-agents = {
             enable = true;
-            package = inner-loop.packages.x86_64-linux.default;
+            package = home-agents.packages.x86_64-linux.default;
             address = "127.0.0.1";
             port = 18080;
             runner = "nspawn";
             piPath = "/run/current-system/sw/bin/pi";
-            workspaceRoot = "/var/lib/inner-loop/workspace";
-            logRoot = "/var/lib/inner-loop/logs";
+            workspaceRoot = "/var/lib/home-agents/workspace";
+            logRoot = "/var/lib/home-agents/logs";
             containerHelper = {
               enable = true;
-              rootfs = inner-loop.packages.x86_64-linux.container-rootfs;
+              rootfs = home-agents.packages.x86_64-linux.container-rootfs;
             };
             mcp = {
               enable = true;
-              package = inner-loop.packages.x86_64-linux.mcp-adapter;
+              package = home-agents.packages.x86_64-linux.mcp-adapter;
               address = "127.0.0.1";
               port = 18090;
               apiUrl = "http://127.0.0.1:18080";
@@ -71,7 +71,7 @@ The flake exposes `nixosModules.default`. Replace the placeholder hostnames and 
 }
 ```
 
-The module requires `services.inner-loop.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
+The module requires `services.home-agents.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
 
 ## 3. Public personal-agent example
 
@@ -96,7 +96,7 @@ The container rootfs needs Pi and its runtime dependencies. Do not pass Pi crede
 ## 5. Verification
 
 - `nix flake check` on the host configuration.
-- `systemctl status inner-loop inner-loop-mcp`.
+- `systemctl status home-agents home-agents-mcp`.
 - An unauthenticated request to the public hostname is rejected; an authenticated MCP `initialize` succeeds.
 - Direct connections from an external host to the API and MCP ports fail.
 - A controlled fake-Pi task reaches `succeeded` (`failed` is not a pass).
@@ -108,13 +108,13 @@ GitHub access is optional. `githubBroker.enable` is `false` by default; prompt-o
 
 ### Broker modes
 
-`services.inner-loop.githubBroker` creates a dedicated broker user/group, state directory, request socket under `/run/inner-loop-github-broker`, and (in `gateway-publication` mode) an operator socket. `operatorUser` defaults to `root`; the API user is added to the broker group for socket access.
+`services.home-agents.githubBroker` creates a dedicated broker user/group, state directory, request socket under `/run/home-agents-github-broker`, and (in `gateway-publication` mode) an operator socket. `operatorUser` defaults to `root`; the API user is added to the broker group for socket access.
 
-- `mode = "gateway-publication"` (default): delegates GitHub reads and typed write/merge/update operations to the external credential gateway configured with `gatewayUrl`, runtime mTLS CA/client certificate/client key files, and a non-empty `gatewayPublicationRepositoryIds` list. No GitHub App private key or token minting lives in inner-loop; the gateway is the final policy enforcement point. Other repositories remain read-only.
+- `mode = "gateway-publication"` (default): delegates GitHub reads and typed write/merge/update operations to the external credential gateway configured with `gatewayUrl`, runtime mTLS CA/client certificate/client key files, and a non-empty `gatewayPublicationRepositoryIds` list. No GitHub App private key or token minting lives in home-agents; the gateway is the final policy enforcement point. Other repositories remain read-only.
 - `mode = "public-read-only"`: requires no gateway settings or operator socket. Resolves and checks out public repositories anonymously as read-only bindings; private, missing, renamed, or visibility-changed repositories fail closed. Publication is always disabled; local-runner tasks still execute repository code with host authentication, so use only trusted repositories.
 
 ```nix
-services.inner-loop.githubBroker = {
+services.home-agents.githubBroker = {
   enable = true;
   mode = "gateway-publication";
   operatorUser = "root";
@@ -130,7 +130,7 @@ Module assertions require HTTPS origins without userinfo/query/fragment/trailing
 
 ### External read-only gateway consumer
 
-`services.inner-loop.githubGateway` enables the API-direct read-only consumer. It resolves canonical repository URLs and clones through the gateway using isolated Git configuration; newly resolved gateway bindings are read-only and reject workspace edits, publication endpoints return `503 publication_unavailable`, and no local broker or direct GitHub fallback is used. Runtime env equivalents: `INNER_LOOP_GITHUB_GATEWAY_URL`, `..._CA_FILE`, `..._CLIENT_CERT_FILE`, `..._CLIENT_KEY_FILE`, and optional `..._CURL` / `..._GIT`.
+`services.home-agents.githubGateway` enables the API-direct read-only consumer. It resolves canonical repository URLs and clones through the gateway using isolated Git configuration; newly resolved gateway bindings are read-only and reject workspace edits, publication endpoints return `503 publication_unavailable`, and no local broker or direct GitHub fallback is used. Runtime env equivalents: `HOME_AGENTS_GITHUB_GATEWAY_URL`, `..._CA_FILE`, `..._CLIENT_CERT_FILE`, `..._CLIENT_KEY_FILE`, and optional `..._CURL` / `..._GIT`.
 
 Fresh clone happens at task creation. The API-direct `githubGateway` mode does not run a periodic lease/revalidation loop or automatically cancel a running task if repository authorization changes after checkout; terminal-task reads, workspace operations, and resume/message admission reuse the existing workspace. In broker mode, the API lease loop performs periodic repository revalidation and cancellation. A completed task carrying a legacy editable binding can still edit its local workspace without gateway revalidation; publication remains unavailable, and pending broker publications are not resumed in this mode. Gateway outage, denied repositories, identity changes, and invalid responses fail closed. In this mode the local broker service, operator socket, and broker publication workers are not configured.
 
@@ -147,26 +147,26 @@ Gateway actions are explicit per repository: `read`, `create_draft_pr`, `merge_p
 Operator commands (publication operation IDs are `publication-<task-id>-<revision>`):
 
 ```sh
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect publication-<task-id>-1
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list <task-id>
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve publication-<task-id>-1 <digest>
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject publication-<task-id>-1
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock include publication-<task-id>-1 PATH...
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock inspect publication-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock list <task-id>
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock approve publication-<task-id>-1 <digest>
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock reject publication-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock include publication-<task-id>-1 PATH...
 
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect-merge merge-<task-id>-1
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve-merge merge-<task-id>-1 <payload-digest>
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject-merge merge-<task-id>-1
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list-merges <task-id>
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reconcile-merge merge-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock inspect-merge merge-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock approve-merge merge-<task-id>-1 <payload-digest>
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock reject-merge merge-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock list-merges <task-id>
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock reconcile-merge merge-<task-id>-1
 
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock inspect-update update-<task-id>-1
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock approve-update update-<task-id>-1 <payload-digest>
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reject-update update-<task-id>-1
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock list-updates <task-id>
-inner-loop-github-operator --socket /run/inner-loop-github-broker/operator.sock reconcile-update update-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock inspect-update update-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock approve-update update-<task-id>-1 <payload-digest>
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock reject-update update-<task-id>-1
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock list-updates <task-id>
+home-agents-github-operator --socket /run/home-agents-github-broker/operator.sock reconcile-update update-<task-id>-1
 ```
 
-Use `--socket` or `INNER_LOOP_GITHUB_OPERATOR_SOCKET`. Publication operations use `inspect`/`list`/`approve`/`reject`/`include`; merge and update use the subcommands shown above.
+Use `--socket` or `HOME_AGENTS_GITHUB_OPERATOR_SOCKET`. Publication operations use `inspect`/`list`/`approve`/`reject`/`include`; merge and update use the subcommands shown above.
 
 ### Trust boundary and limitations
 
@@ -174,6 +174,6 @@ Co-located operation is not isolated production. The host can compromise both se
 
 ## 7. Database upgrade and rollback
 
-API and broker metadata migrations are forward-only (current schema v3 for API metadata and v10 for broker metadata). Before upgrading, stop the services and take a consistent backup of the API database (`INNER_LOOP_DATABASE`) or broker database and its journal directory.
+API and broker metadata migrations are forward-only (current schema v3 for API metadata and v10 for broker metadata). Before upgrading, stop the services and take a consistent backup of the API database (`HOME_AGENTS_DATABASE`) or broker database and its journal directory.
 
 To roll back: stop the new binary, restore the pre-upgrade backup and journal over the upgraded files, then start the previous binary. Task metadata created or modified after the upgrade is not in the restored backup; preserve needed records before restoring. Do not start the previous binary against an upgraded schema without restoring first.

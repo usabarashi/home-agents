@@ -1,6 +1,6 @@
 # Retention cleanup
 
-`inner-loop-cleanup` reports retained task artifacts and can delete or recover
+`home-agents-cleanup` reports retained task artifacts and can delete or recover
 one explicitly confirmed task. Reporting is read-only. Deletion and recovery
 are separate subcommands and require an explicit task, generation,
 confirmation, and `--apply`.
@@ -13,18 +13,18 @@ confirmation, and `--apply`.
 ## Dry-run report
 
 ```sh
-cabal run inner-loop-cleanup -- \
-  --workspace-root /var/lib/inner-loop-helper \
+cabal run home-agents-cleanup -- \
+  --workspace-root /var/lib/home-agents-helper \
   --ttl-days 30
 ```
 
-`--workspace-root` defaults to `INNER_LOOP_HELPER_WORKSPACE_ROOT` when the flag is
+`--workspace-root` defaults to `HOME_AGENTS_HELPER_WORKSPACE_ROOT` when the flag is
 omitted. `--ttl-days` defaults to 30 and must be between 1 and 36500.
 
 The report contains:
 
 ```text
-cleanup dry run: mode=dry-run deletion_authorized=false root=/var/lib/inner-loop-helper
+cleanup dry run: mode=dry-run deletion_authorized=false root=/var/lib/home-agents-helper
 ttl_days=30 cutoff=... age_source=resume_stopped_at
 CANDIDATE task=task-... generation=1 stopped_at=...
 SKIP task=task-... reason=not_old_enough
@@ -34,8 +34,8 @@ summary: candidates=1 skipped=1 errors=no
 ## Deletion command
 
 ```sh
-inner-loop-cleanup delete \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup delete \
+  --workspace-root /var/lib/home-agents-helper \
   --task task-... \
   --generation 1
 ```
@@ -44,8 +44,8 @@ Without `--apply` this runs the single-task preflight and prints either the
 ready plan or the exclusion reason. It never deletes in this mode.
 
 ```sh
-inner-loop-cleanup delete \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup delete \
+  --workspace-root /var/lib/home-agents-helper \
   --task task-... \
   --generation 1 \
   --operator alice \
@@ -67,8 +67,8 @@ clearing are not implemented.
 ## Record inspection
 
 ```sh
-inner-loop-cleanup retention \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup retention \
+  --workspace-root /var/lib/home-agents-helper \
   --task task-...
 ```
 
@@ -95,8 +95,8 @@ original_failure_at=... original_failure_operator="bob" original_failure_uid=100
 ## Recovery command
 
 ```sh
-inner-loop-cleanup recover \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup recover \
+  --workspace-root /var/lib/home-agents-helper \
   --task task-... \
   --generation 1
 ```
@@ -107,8 +107,8 @@ original-failure snapshot after an interrupted recovery. Other phases are
 refused.
 
 ```sh
-inner-loop-cleanup recover \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup recover \
+  --workspace-root /var/lib/home-agents-helper \
   --task task-... \
   --generation 1 \
   --operator alice \
@@ -132,8 +132,8 @@ It does not perform a full TTL re-check. It is not automatic, bulk, or forced.
 ## Audit inspection
 
 ```sh
-inner-loop-cleanup audit \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup audit \
+  --workspace-root /var/lib/home-agents-helper \
   --limit 20
 ```
 
@@ -151,8 +151,8 @@ audit events=2 shown=2
 ## Audit retention pruning
 
 ```sh
-inner-loop-cleanup audit-prune \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup audit-prune \
+  --workspace-root /var/lib/home-agents-helper \
   --before 2026-09-01T00:00:00Z
 ```
 
@@ -161,8 +161,8 @@ leaves the log unchanged. Applying the rewrite requires an operator and a
 confirmation equal to the timestamp:
 
 ```sh
-inner-loop-cleanup audit-prune \
-  --workspace-root /var/lib/inner-loop-helper \
+home-agents-cleanup audit-prune \
+  --workspace-root /var/lib/home-agents-helper \
   --before 2026-09-01T00:00:00Z \
   --apply \
   --operator alice \

@@ -7,10 +7,10 @@ import Control.Exception (bracket)
 import Control.Monad (unless)
 import Data.Text (Text)
 import qualified Data.Text as T
-import InnerLoop.Persistence (closePersistence, loadPersistedStore, openPersistence, persistenceErrorText)
-import InnerLoop.Reconcile (applyReconcile, reconcilePreflight)
-import InnerLoop.Store (storeErrorText)
-import InnerLoop.Types (AttemptId, TaskId, attemptIdText, mkAttemptId, mkTaskId, taskIdText)
+import HomeAgents.Persistence (closePersistence, loadPersistedStore, openPersistence, persistenceErrorText)
+import HomeAgents.Reconcile (applyReconcile, reconcilePreflight)
+import HomeAgents.Store (storeErrorText)
+import HomeAgents.Types (AttemptId, TaskId, attemptIdText, mkAttemptId, mkTaskId, taskIdText)
 import System.Directory (doesFileExist)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitSuccess, exitWith, ExitCode (ExitFailure))
@@ -28,8 +28,8 @@ data Options = Options
 main :: IO ()
 main = do
   args <- getArgs
-  database <- lookupEnv "INNER_LOOP_DATABASE"
-  logRoot <- lookupEnv "INNER_LOOP_LOG_ROOT"
+  database <- lookupEnv "HOME_AGENTS_DATABASE"
+  logRoot <- lookupEnv "HOME_AGENTS_LOG_ROOT"
   case parseOptions database logRoot args of
     Left message -> usageError message
     Right options -> runReconcile options
@@ -130,7 +130,7 @@ runReconcile options = do
                       exitSuccess
 
 reconcileUsage :: String
-reconcileUsage = "usage: inner-loop-reconcile --database PATH --log-root PATH --task ID --attempt ID [--reason TEXT] [--apply --confirm ID]"
+reconcileUsage = "usage: home-agents-reconcile --database PATH --log-root PATH --task ID --attempt ID [--reason TEXT] [--apply --confirm ID]"
 
 failWith :: String -> IO a
 failWith message = do

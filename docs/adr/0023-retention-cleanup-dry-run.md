@@ -11,7 +11,7 @@
 >
 > Implementation status (current): the read-only report, explicit single-task
 > deletion/recovery (ADR-0025/0026), and local audit/audit-prune commands are
-> implemented in `inner-loop-cleanup`; automatic TTL deletion remains
+> implemented in `home-agents-cleanup`; automatic TTL deletion remains
 > prohibited and deployment audit verification remains required.
 
 ## Context
@@ -38,7 +38,7 @@ a fence, or a failed state write can all make the evidence stale.
 - Retention cleanup is disabled by default. There is no timer, service, HTTP
   endpoint, MCP tool, or automatic deletion in this slice.
 - The first implementation is the operator-only command
-  `inner-loop-cleanup`. It is a dry-run report. `--apply` is rejected.
+  `home-agents-cleanup`. It is a dry-run report. `--apply` is rejected.
 - The command reports candidates and exclusions; it does not delete, rename,
   or modify task files.
 - Installing or running the command is not authentication or authorization.
@@ -85,7 +85,7 @@ deletion, and a later deletion path must revalidate it under the same lock.
 The helper root and its task state are security-sensitive. The report:
 
 - requires an absolute workspace root supplied by the operator or
-  `INNER_LOOP_HELPER_WORKSPACE_ROOT`;
+  `HOME_AGENTS_HELPER_WORKSPACE_ROOT`;
 - opens the root and each child relative to an already-open directory descriptor
   with `O_NOFOLLOW`;
 - checks the opened object with `fstat` and accepts only regular files or

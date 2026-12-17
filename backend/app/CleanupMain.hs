@@ -9,11 +9,11 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, parseTimeM)
-import InnerLoop.Audit (AuditEvent (..), AuditResult (..), appendAuditEvent)
-import qualified InnerLoop.Audit as Audit
-import InnerLoop.Cleanup
-import qualified InnerLoop.Retention as Retention
-import InnerLoop.Types (TaskId, mkTaskId, taskIdText)
+import HomeAgents.Audit (AuditEvent (..), AuditResult (..), appendAuditEvent)
+import qualified HomeAgents.Audit as Audit
+import HomeAgents.Cleanup
+import qualified HomeAgents.Retention as Retention
+import HomeAgents.Types (TaskId, mkTaskId, taskIdText)
 import System.Environment (getArgs, lookupEnv)
 import System.Posix.Process (getProcessID)
 import System.Posix.User (getEffectiveUserID)
@@ -69,7 +69,7 @@ data RecoverOptions = RecoverOptions
 main :: IO ()
 main = do
   args <- getArgs
-  envRoot <- lookupEnv "INNER_LOOP_HELPER_WORKSPACE_ROOT"
+  envRoot <- lookupEnv "HOME_AGENTS_HELPER_WORKSPACE_ROOT"
   case parseCommand envRoot args of
     Left message -> usageError message
     Right (DryRun options) -> runDryRun options
@@ -738,23 +738,23 @@ usageError message = do
   exitWith (ExitFailure 2)
 
 dryRunUsage :: String
-dryRunUsage = "usage: inner-loop-cleanup --workspace-root PATH [--ttl-days DAYS]"
+dryRunUsage = "usage: home-agents-cleanup --workspace-root PATH [--ttl-days DAYS]"
 
 retentionUsage :: String
-retentionUsage = "usage: inner-loop-cleanup retention --workspace-root PATH --task ID"
+retentionUsage = "usage: home-agents-cleanup retention --workspace-root PATH --task ID"
 
 auditUsage :: String
-auditUsage = "usage: inner-loop-cleanup audit --workspace-root PATH [--limit N]"
+auditUsage = "usage: home-agents-cleanup audit --workspace-root PATH [--limit N]"
 
 pruneUsage :: String
-pruneUsage = "usage: inner-loop-cleanup audit-prune --workspace-root PATH --before TIMESTAMP [--apply --operator NAME --confirm TIMESTAMP] [--reason TEXT]"
+pruneUsage = "usage: home-agents-cleanup audit-prune --workspace-root PATH --before TIMESTAMP [--apply --operator NAME --confirm TIMESTAMP] [--reason TEXT]"
 
 deleteUsage :: String
 deleteUsage =
-  "usage: inner-loop-cleanup delete --workspace-root PATH --task ID --generation N "
+  "usage: home-agents-cleanup delete --workspace-root PATH --task ID --generation N "
     <> "[--ttl-days DAYS] [--apply --confirm ID --operator LABEL]"
 
 recoverUsage :: String
 recoverUsage =
-  "usage: inner-loop-cleanup recover --workspace-root PATH --task ID --generation N "
+  "usage: home-agents-cleanup recover --workspace-root PATH --task ID --generation N "
     <> "[--apply --confirm ID --operator LABEL]"

@@ -52,7 +52,7 @@ The current flake provides only `devShells` and `formatter`. The following is th
 ```nix
 {
   devShells.<system>.default = ...;
-  packages.<system>.inner-loop-api = ...;
+  packages.<system>.home-agents-api = ...;
   nixosModules.default = ...;
   checks.<system> = ...;
   formatter.<system> = ...;

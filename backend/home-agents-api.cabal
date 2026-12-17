@@ -1,0 +1,302 @@
+cabal-version: 3.0
+name: home-agents-api
+version: 0.1.0.0
+synopsis: HTTP API core for home-agents
+build-type: Simple
+
+library
+  hs-source-dirs: src
+  c-sources: cbits/workspace.c
+  exposed-modules:
+      HomeAgents.Types
+      HomeAgents.Audit
+      HomeAgents.Config
+      HomeAgents.GitHub
+      HomeAgents.GitHub.Audit
+      HomeAgents.GitHub.Broker
+      HomeAgents.GitHub.Checkout
+      HomeAgents.GitHub.BrokerStore
+      HomeAgents.GitHub.Client
+      HomeAgents.GitHub.Gateway
+      HomeAgents.GitHub.GatewayPublication
+      HomeAgents.GitHub.GatewayPullRequestUpdate
+      HomeAgents.GitHub.Git
+      HomeAgents.GitHub.Process
+      HomeAgents.GitHub.Publication
+      HomeAgents.GitHub.Sha256
+      HomeAgents.GitHub.Snapshot
+      HomeAgents.GitHub.SnapshotProvider
+      HomeAgents.GitHub.WorkspaceState
+      HomeAgents.PiSession
+      HomeAgents.Container
+      HomeAgents.Container.Helper
+      HomeAgents.Container.Nspawn
+      HomeAgents.Container.Client
+      HomeAgents.Container.Resume
+      HomeAgents.Container.Runner
+      HomeAgents.Container.State
+      HomeAgents.Container.Unit
+      HomeAgents.StateMachine
+      HomeAgents.Store
+      HomeAgents.Repository
+      HomeAgents.MountId
+      HomeAgents.Retention
+      HomeAgents.SafeDelete
+      HomeAgents.Persistence
+      HomeAgents.Reconcile
+      HomeAgents.Workspace
+      HomeAgents.Runner
+      HomeAgents.API
+      HomeAgents.Cleanup
+  build-depends:
+      base >=4.18 && <5
+    , aeson >=2.2
+    , bytestring
+    , containers
+    , dbus >=1.4
+    , directory
+    , filepath
+    , http-types
+    , mtl
+    , network
+    , process
+    , servant
+    , servant-server
+    , sop-core
+    , sqlite-simple
+    , stm
+    , text
+    , time
+    , unix
+    , wai
+  default-language: GHC2021
+  ghc-options: -Wall -Wcompat
+
+test-suite spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: Spec.hs
+  other-modules:
+      PersistenceSpec
+      GitHubSpec
+      BrokerStoreSpec
+      BrokerSpec
+      GitHubClientSpec
+      GitHubProcessSpec
+      GitHubGatewaySpec
+      GitHubAuditSpec
+      GitHubGitSpec
+      PublicationSpec
+      WorkspaceStateSpec
+      GitHubSnapshotSpec
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , dbus >=1.4
+    , directory
+    , filepath
+    , hspec
+    , home-agents-api
+    , network
+    , process
+    , sqlite-simple
+    , stm
+    , temporary
+    , text
+    , time
+    , unix
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable trace-replay
+  hs-source-dirs: app
+  main-is: TraceReplay.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , home-agents-api
+    , text
+    , time
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+test-suite cleanup-spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: CleanupSpec.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , hspec
+    , home-agents-api
+    , process
+    , temporary
+    , text
+    , time
+    , unix
+  build-tool-depends:
+      home-agents-api:home-agents-cleanup
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+test-suite startup-spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: StartupSpec.hs
+  build-depends:
+      base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , hspec
+    , home-agents-api
+    , network
+    , process
+    , stm
+    , temporary
+    , text
+    , time
+    , unix
+  build-tool-depends:
+      home-agents-api:home-agents-server
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+test-suite api-spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: ApiSpec.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , hspec
+    , http-types
+    , home-agents-api
+    , process
+    , stm
+    , temporary
+    , text
+    , time
+    , unix
+    , wai
+    , wai-extra
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+test-suite reconcile-spec
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: ReconcileSpec.hs
+  build-depends:
+      base
+    , directory
+    , filepath
+    , hspec
+    , home-agents-api
+    , process
+    , stm
+    , temporary
+    , text
+    , time
+  build-tool-depends:
+      home-agents-api:home-agents-reconcile
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable home-agents-cleanup
+  hs-source-dirs: app
+  main-is: CleanupMain.hs
+  build-depends:
+      base
+    , directory
+    , filepath
+    , home-agents-api
+    , text
+    , time
+    , unix
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable home-agents-reconcile
+  hs-source-dirs: app
+  main-is: ReconcileMain.hs
+  build-depends:
+      base
+    , directory
+    , filepath
+    , home-agents-api
+    , stm
+    , text
+    , time
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable home-agents-container-helper
+  hs-source-dirs: app
+  main-is: ContainerHelperMain.hs
+  build-depends:
+      base
+    , home-agents-api
+    , text
+    , unix
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable home-agents-server
+  hs-source-dirs: app
+  main-is: Main.hs
+  build-depends:
+      base
+    , bytestring
+    , directory
+    , filepath
+    , home-agents-api
+    , stm
+    , text
+    , unix
+    , warp
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable home-agents-github-broker
+  hs-source-dirs: app
+  main-is: GitHubBrokerMain.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , home-agents-api
+    , text
+    , time
+    , unix
+  default-language: GHC2021
+  ghc-options: -Wall -threaded
+
+executable home-agents-github-operator
+  hs-source-dirs: app
+  main-is: GitHubOperatorMain.hs
+  build-depends:
+      base
+    , aeson
+    , bytestring
+    , home-agents-api
+    , text
+    , unix
+  default-language: GHC2021
+  ghc-options: -Wall -threaded

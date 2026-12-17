@@ -1,6 +1,6 @@
 { pkgs }:
 pkgs.buildNpmPackage {
-  pname = "inner-loop-mcp-adapter";
+  pname = "home-agents-mcp-adapter";
   version = "0.1.0";
   src = ../mcp-adapter;
   npmDepsHash = "sha256-zNCdEjicsMuGwyi2PItVMrptfN2xv9cuNjH4F7PsIUE=";
@@ -13,7 +13,7 @@ pkgs.buildNpmPackage {
     cp -r dist $out/lib/dist
     cp package.json $out/lib/package.json
     cp -r node_modules $out/lib/node_modules
-    makeWrapper ${pkgs.nodejs_22}/bin/node $out/bin/inner-loop-mcp-adapter \
+    makeWrapper ${pkgs.nodejs_22}/bin/node $out/bin/home-agents-mcp-adapter \
       --add-flags "$out/lib/dist/src/main.js"
     runHook postInstall
   '';

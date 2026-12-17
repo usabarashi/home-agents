@@ -12,9 +12,9 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
-import InnerLoop.StateMachine (TaskEvent (..))
-import InnerLoop.Store
-import InnerLoop.Types
+import HomeAgents.StateMachine (TaskEvent (..))
+import HomeAgents.Store
+import HomeAgents.Types
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
 import System.IO (hPutStrLn, stderr)

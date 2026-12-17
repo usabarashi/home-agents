@@ -18,7 +18,7 @@ attempt.
 
 The task runner creates a per-task workspace only when the request supplies an
 allowlisted repository. Tasks without a repository run in the shared
-`INNER_LOOP_WORKSPACE`. A file API over that shared directory would let one task
+`HOME_AGENTS_WORKSPACE`. A file API over that shared directory would let one task
 edit another task's files, so this slice excludes it.
 
 A follow-up attempt and a save both mutate the same workspace. A check such as

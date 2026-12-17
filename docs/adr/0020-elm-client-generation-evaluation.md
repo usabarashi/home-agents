@@ -112,8 +112,8 @@ these becomes available:
 - `docs/implementation-plan.md`, M6 work item 1
 - `web/src/Api.elm`
 - `web/tests/ApiTest.elm`
-- `backend/src/InnerLoop/API.hs`
-- `backend/src/InnerLoop/Types.hs`
+- `backend/src/HomeAgents/API.hs`
+- `backend/src/HomeAgents/Types.hs`
 
 ## Status note
 

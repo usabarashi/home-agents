@@ -1,6 +1,6 @@
 { pkgs, package, rootfs }:
 let
-  testRootfs = pkgs.runCommand "inner-loop-api-resume-rootfs" { } ''
+  testRootfs = pkgs.runCommand "home-agents-api-resume-rootfs" { } ''
     cp -r ${rootfs} $out
     chmod -R u+w $out
     rm -f $out/bin/pi
@@ -42,16 +42,16 @@ EOP
   '';
 in
 pkgs.testers.nixosTest {
-  name = "inner-loop-api-nspawn-resume";
+  name = "home-agents-api-nspawn-resume";
   nodes.machine = { ... }: {
     imports = [ ../module.nix ];
-    services.inner-loop = {
+    services.home-agents = {
       enable = true;
       inherit package;
       runner = "nspawn";
       piPath = "/bin/pi";
       model = "test/model";
-      home = "/var/lib/inner-loop-test-home";
+      home = "/var/lib/home-agents-test-home";
       containerHelper = { enable = true; rootfs = testRootfs; };
     };
   };
@@ -60,14 +60,14 @@ pkgs.testers.nixosTest {
     import shlex
     import time
 
-    machine.wait_for_unit("inner-loop-container-helper.socket")
-    machine.wait_for_unit("inner-loop.service")
+    machine.wait_for_unit("home-agents-container-helper.socket")
+    machine.wait_for_unit("home-agents.service")
     machine.wait_for_open_port(8080)
 
     def post(path, body):
         return machine.succeed(
             "${pkgs.curl}/bin/curl --fail-with-body -sS -X POST http://127.0.0.1:8080" + path + " "
-            "-H 'Content-Type: application/json' -H 'X-Inner-Loop-Client: nixos-test' "
+            "-H 'Content-Type: application/json' -H 'X-Home-Agents-Client: nixos-test' "
             "--data " + shlex.quote(body))
 
     def task_state(task_id):
@@ -76,14 +76,14 @@ pkgs.testers.nixosTest {
             + " | ${pkgs.jq}/bin/jq -r .state").strip()
 
     def diagnose(task_id):
-        task_root = "/var/lib/inner-loop-helper/" + task_id
+        task_root = "/var/lib/home-agents-helper/" + task_id
         print("task detail: " + machine.succeed("${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/v1/tasks/" + task_id))
         print("task logs: " + machine.succeed("${pkgs.curl}/bin/curl -fsS 'http://127.0.0.1:8080/v1/tasks/" + task_id + "/logs?limit=100'"))
-        print("api journal: " + machine.succeed("journalctl -u inner-loop --no-pager -n 100"))
-        print("helper journal: " + machine.succeed("journalctl -u inner-loop-container-helper --no-pager -n 100"))
-        print("task journal: " + machine.succeed("journalctl -u 'inner-loop-task-*' --no-pager -n 200 || true"))
-        print("task units: " + machine.succeed("systemctl list-units 'inner-loop-task-*' --all --no-pager || true"))
-        print("task tree: " + machine.succeed("find " + shlex.quote("/var/lib/inner-loop-helper") + " -maxdepth 3 -path *" + task_id + "* -printf '%M %u:%g %p\\n'"))
+        print("api journal: " + machine.succeed("journalctl -u home-agents --no-pager -n 100"))
+        print("helper journal: " + machine.succeed("journalctl -u home-agents-container-helper --no-pager -n 100"))
+        print("task journal: " + machine.succeed("journalctl -u 'home-agents-task-*' --no-pager -n 200 || true"))
+        print("task units: " + machine.succeed("systemctl list-units 'home-agents-task-*' --all --no-pager || true"))
+        print("task tree: " + machine.succeed("find " + shlex.quote("/var/lib/home-agents-helper") + " -maxdepth 3 -path *" + task_id + "* -printf '%M %u:%g %p\\n'"))
         stderr_path = task_root + "/pi-stderr"
         if machine.execute("test -f " + shlex.quote(stderr_path))[0] == 0:
             print("pi stderr: " + machine.succeed("cat " + shlex.quote(stderr_path)))
@@ -100,10 +100,10 @@ pkgs.testers.nixosTest {
 
     response = json.loads(post("/v1/tasks", '{"prompt":"first"}'))
     task_id = response["task_id"]
-    workspace = "/var/lib/inner-loop-helper/" + task_id
-    session_file = "/var/lib/inner-loop-helper/sessions/" + task_id + "/session.jsonl"
+    workspace = "/var/lib/home-agents-helper/" + task_id
+    session_file = "/var/lib/home-agents-helper/sessions/" + task_id + "/session.jsonl"
     machine.wait_for_file(workspace + "/.first-ready")
-    first_unit = "inner-loop-" + task_id + "-1.service"
+    first_unit = "home-agents-" + task_id + "-1.service"
     first_invocation = machine.succeed("systemctl show -p InvocationID --value " + shlex.quote(first_unit)).strip()
     assert first_invocation, first_unit
     machine.succeed("printf x > " + shlex.quote(workspace + "/.first-release"))
@@ -120,7 +120,7 @@ pkgs.testers.nixosTest {
     assert response["task_id"] == task_id, response
     assert response["state"] == "queued", response
     machine.wait_for_file(workspace + "/.resume-ready")
-    second_unit = "inner-loop-" + task_id + "-2.service"
+    second_unit = "home-agents-" + task_id + "-2.service"
     second_invocation = machine.succeed("systemctl show -p InvocationID --value " + shlex.quote(second_unit)).strip()
     assert second_invocation, second_unit
     assert second_invocation != first_invocation, (first_invocation, second_invocation)

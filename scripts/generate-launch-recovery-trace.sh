@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 tmpdir="${TMPDIR:-/tmp}"; tmpdir="${tmpdir%/}"
 dir="${1:-specs}"
 
-metadir="$(mktemp -d "$tmpdir/inner-loop-launch-table.XXXXXXXX")"
-log="$(mktemp "$tmpdir/inner-loop-launch-table-log.XXXXXXXX")"
+metadir="$(mktemp -d "$tmpdir/home-agents-launch-table.XXXXXXXX")"
+log="$(mktemp "$tmpdir/home-agents-launch-table-log.XXXXXXXX")"
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ]; then

@@ -72,7 +72,7 @@ function success(value: unknown): CallToolResult {
 }
 
 function failure(error: unknown): CallToolResult {
-  const message = error instanceof ApiError ? `${error.code}: ${error.message}` : "inner-loop request failed";
+  const message = error instanceof ApiError ? `${error.code}: ${error.message}` : "home-agents request failed";
   return {
     isError: true,
     content: [{ type: "text", text: message }],
@@ -80,13 +80,13 @@ function failure(error: unknown): CallToolResult {
 }
 
 export function createMcpServer(api: ApiClient): McpServer {
-  const server = new McpServer({ name: "inner-loop", version: "0.1.0" });
+  const server = new McpServer({ name: "home-agents", version: "0.1.0" });
 
   server.registerTool(
     "start_task",
     {
       title: "Start task",
-      description: "Submit a coding task to inner-loop and return its task ID.",
+      description: "Submit a coding task to home-agents and return its task ID.",
       inputSchema: startTaskSchema,
     },
     async (input) => {
