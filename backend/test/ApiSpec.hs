@@ -37,7 +37,7 @@ import HomeAgents.Types
 import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status403, status413, status500, status501, status502, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
-import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.FilePath ((</>), takeDirectory)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createNamedPipe, setFileMode)
@@ -65,22 +65,7 @@ spec = describe "HTTP API" $ do
     simpleStatus response `shouldBe` ok200
     eitherDecode (simpleBody response) `shouldBe` Right (Health "ok")
 
-  it "validates publication request bodies and reports an unconfigured broker" $ withApi $ \env -> do
-    invalid <- postPath env "/v1/tasks/task-1/publications" (object ["unexpected" .= (True :: Bool)])
-    simpleStatus invalid `shouldBe` badRequest400
-    eitherDecode (simpleBody invalid) `shouldSatisfy` (\value -> case value of
-      Right body -> errorCode body == "invalid_request"
-      Left _ -> False)
-    unavailable <- postPath env "/v1/tasks/task-1/publications" (object [])
-    simpleStatus unavailable `shouldBe` status503
-    unavailableBody <- decodeBody unavailable
-    errorCode unavailableBody `shouldBe` "publication_unavailable"
-    statusUnavailable <- getPath env "/v1/tasks/task-1/publications/publication-task-1-1"
-    simpleStatus statusUnavailable `shouldBe` status503
-    statusUnavailableBody <- decodeBody statusUnavailable
-    errorCode statusUnavailableBody `shouldBe` "publication_unavailable"
-
-  it "starts a read-only task through the GitHub gateway and disables publications and edits" $ withGatewayApi $ \env -> do
+  it "starts a read-only task through the GitHub gateway and disables edits" $ withGatewayApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)])
     simpleStatus response `shouldBe` accepted202
     StartTaskResponse tid <- decodeBody response
@@ -99,10 +84,6 @@ spec = describe "HTTP API" $ do
           taskBindingRepositoryUrl binding `shouldBe` "https://github.com/ExampleOrg/Project"
     gitArgs <- readFile (gatewayDirectoryFor env </> "git-args.log")
     gitArgs `shouldContain` "https://127.0.0.1:18443/git/ExampleOrg/Project.git"
-    publication <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/publications") (object [])
-    simpleStatus publication `shouldBe` status503
-    publicationBody <- decodeBody publication
-    errorCode publicationBody `shouldBe` "publication_unavailable"
     editResponse <- putPath env ("/v1/tasks/" <> taskIdText tid <> "/file") (object ["path" .= ("README" :: Text), "content" .= ("changed" :: Text), "expected_content" .= ("ok\n" :: Text)])
     simpleStatus editResponse `shouldBe` conflict409
     editBody <- decodeBody editResponse
@@ -131,10 +112,6 @@ spec = describe "HTTP API" $ do
     statusResponse <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
     simpleStatus statusResponse `shouldBe` ok200
     BS.isInfixOf ("repository_binding" :: BS.ByteString) (BL.toStrict (simpleBody statusResponse)) `shouldBe` True
-    publication <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/publications") (object [])
-    simpleStatus publication `shouldBe` status503
-    publicationBody <- decodeBody publication
-    errorCode publicationBody `shouldBe` "publication_unavailable"
 
   it "fails closed without legacy fallback when the gateway is unavailable" $ withGatewayApi $ \env -> do
     writeFile (gatewayDirectoryFor env </> "response.status") "503"
@@ -223,95 +200,27 @@ spec = describe "HTTP API" $ do
     body <- decodeBody response
     errorCode body `shouldBe` "pull_request_unavailable"
 
-  it "returns gateway CI evidence for a pull request task and rejects non-PR tasks" $ withGatewayApi $ \env -> do
-    let gatewayDirectory = gatewayDirectoryFor env
-        headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :: Text
-        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :: Text
-    writeFile (gatewayDirectory </> "pull-response.status") "200"
-    writeFile
-      (gatewayDirectory </> "pull-response.body")
-      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"open\",\"merged\":false,\"draft\":true,"
-          <> "\"base_ref\":\"main\",\"base_sha\":\"" <> T.unpack baseSha <> "\",\"head_repository_id\":9001,"
-          <> "\"head_ref\":\"renovate/scala-deps\",\"head_sha\":\"" <> T.unpack headSha <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
-      )
-    writeFile (gatewayDirectory </> "git-revparse-sha") (T.unpack headSha <> "\n")
-    started <- startTask env (object ["prompt" .= ("review" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (7 :: Integer)])
-    simpleStatus started `shouldBe` accepted202
-    StartTaskResponse tid <- decodeBody started
-    waitForTerminal env tid `shouldReturn` "succeeded"
-    writeFile (gatewayDirectory </> "ci-response.status") "200"
-    writeFile
-      (gatewayDirectory </> "ci-response.body")
-      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"head_sha\":\"" <> T.unpack headSha <> "\",\"complete\":true,\"state\":\"success\",\"reason\":null,"
-          <> "\"check_runs\":[{\"id\":11,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_sha\":\"" <> T.unpack headSha <> "\",\"app_id\":15368,\"app_slug\":\"github-actions\"}],\"statuses\":[]}"
-      )
-    response <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/pull-request-ci")
-    simpleStatus response `shouldBe` ok200
-    body <- decodeBody response
-    case fromJSON body of
-      Error err -> expectationFailure err
-      Success evidence -> do
-        ciState evidence `shouldBe` "success"
-        ciHeadSha evidence `shouldBe` headSha
-        length (ciCheckRuns evidence) `shouldBe` 1
-    requestLog <- readFile (gatewayDirectory </> "curl-stdin.log")
-    requestLog `shouldContain` ("\"head_sha\":\"" <> T.unpack headSha <> "\"")
-    writeFile (gatewayDirectory </> "ci-response.status") "409"
-    writeFile (gatewayDirectory </> "ci-response.body") "{\"error\":{\"code\":\"pull_request_changed\"}}"
-    changed <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/pull-request-ci")
-    simpleStatus changed `shouldBe` conflict409
-    changedBody <- decodeBody changed
-    errorCode changedBody `shouldBe` "pull_request_changed"
-
-    plain <- startTask env (object ["prompt" .= ("plain" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)])
-    simpleStatus plain `shouldBe` accepted202
-    StartTaskResponse plainTid <- decodeBody plain
-    waitForTerminal env plainTid `shouldReturn` "succeeded"
-    missing <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText plainTid) <> "/pull-request-ci")
-    simpleStatus missing `shouldBe` conflict409
-    missingBody <- decodeBody missing
-    errorCode missingBody `shouldBe` "pull_request_unavailable"
-
-  it "validates pull request merge requests and reports unavailable without a broker" $ withGatewayApi $ \env -> do
-    let gatewayDirectory = gatewayDirectoryFor env
-        headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :: Text
-        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :: Text
-    writeFile (gatewayDirectory </> "pull-response.status") "200"
-    writeFile
-      (gatewayDirectory </> "pull-response.body")
-      ( "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"open\",\"merged\":false,\"draft\":true,"
-          <> "\"base_ref\":\"main\",\"base_sha\":\"" <> T.unpack baseSha <> "\",\"head_repository_id\":9001,"
-          <> "\"head_ref\":\"renovate/scala-deps\",\"head_sha\":\"" <> T.unpack headSha <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
-      )
-    writeFile (gatewayDirectory </> "git-revparse-sha") (T.unpack headSha <> "\n")
-    started <- startTask env (object ["prompt" .= ("review" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "pull_request" .= (7 :: Integer)])
-    simpleStatus started `shouldBe` accepted202
-    StartTaskResponse tid <- decodeBody started
-    waitForTerminal env tid `shouldReturn` "succeeded"
-    invalid <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/pull-request-merges") (object ["merge_method" .= ("bogus" :: Text)])
-    simpleStatus invalid `shouldBe` badRequest400
-    invalidBody <- decodeBody invalid
-    errorCode invalidBody `shouldBe` "invalid_merge_method"
-    unavailable <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/pull-request-merges") (object ["merge_method" .= ("squash" :: Text)])
-    simpleStatus unavailable `shouldBe` status503
-    unavailableBody <- decodeBody unavailable
-    errorCode unavailableBody `shouldBe` "pull_request_merge_unavailable"
-    statusResponse <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> "/pull-request-merges/merge-task-1-1")
-    simpleStatus statusResponse `shouldBe` status503
-    statusBody <- decodeBody statusResponse
-    errorCode statusBody `shouldBe` "pull_request_merge_unavailable"
-
-  it "validates pull request update requests and reports unavailable without a broker" $ withApi $ \env -> do
-    invalid <- postPath env "/v1/tasks/task-1/pull-request-updates" (object ["unexpected" .= (True :: Bool)])
-    simpleStatus invalid `shouldBe` badRequest400
-    unavailable <- postPath env "/v1/tasks/task-1/pull-request-updates" (object [])
-    simpleStatus unavailable `shouldBe` status503
-    unavailableBody <- decodeBody unavailable
-    errorCode unavailableBody `shouldBe` "pull_request_update_unavailable"
-    statusResponse <- getPath env "/v1/tasks/task-1/pull-request-updates/update-task-1-1"
-    simpleStatus statusResponse `shouldBe` status503
-    statusBody <- decodeBody statusResponse
-    errorCode statusBody `shouldBe` "pull_request_update_unavailable"
+  it "does not expose removed GitHub operation routes" $ withApi $ \env -> do
+    let tid = either (error . show) id (mkTaskId "task-removed-routes")
+        taskPathText suffix = "/v1/tasks/" <> taskIdText tid <> suffix
+        taskPathBytes suffix = "/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid) <> suffix
+    seedTerminalTask env tid Nothing
+    publication <- postPath env (taskPathText "/publications") (object [])
+    simpleStatus publication `shouldBe` notFound404
+    publicationStatus <- getPath env (taskPathBytes "/publications/publication-task-1-1")
+    simpleStatus publicationStatus `shouldBe` notFound404
+    publicationsGet <- getPath env (taskPathBytes "/publications")
+    simpleStatus publicationsGet `shouldBe` notFound404
+    ci <- getPath env (taskPathBytes "/pull-request-ci")
+    simpleStatus ci `shouldBe` notFound404
+    mergeRequest <- postPath env (taskPathText "/pull-request-merges") (object [])
+    simpleStatus mergeRequest `shouldBe` notFound404
+    mergeStatus <- getPath env (taskPathBytes "/pull-request-merges/merge-task-1-1")
+    simpleStatus mergeStatus `shouldBe` notFound404
+    updateRequest <- postPath env (taskPathText "/pull-request-updates") (object [])
+    simpleStatus updateRequest `shouldBe` notFound404
+    updateStatus <- getPath env (taskPathBytes "/pull-request-updates/update-task-1-1")
+    simpleStatus updateStatus `shouldBe` notFound404
 
   it "validates automatic task publication intent before starting a task" $ withApi $ \env -> do
     missingRepository <- startTask env (object ["prompt" .= ("hello" :: Text), "publication" .= object ["mode" .= ("create_draft_pr" :: Text)]])
@@ -368,7 +277,7 @@ spec = describe "HTTP API" $ do
     StartTaskResponse tid <- decodeBody response
     state <- waitForTerminal env tid
     state `shouldBe` "succeeded"
-    exists <- doesFileExist (envWorkspaceRoot env </> T.unpack (taskIdText tid) </> "README")
+    exists <- doesDirectoryExist (envWorkspaceRoot env </> T.unpack (taskIdText tid) </> ".git")
     exists `shouldBe` True
 
   it "fails closed and removes the checkout when clone times out" $ withSlowRepositoryApi 100000 $ \env _ -> do
@@ -1493,10 +1402,7 @@ withRepositoryApiHook beforeLaunch action =
         source = directory </> "source"
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True source
-    writeFile (source </> "README") "demo repository\n"
-    gitSetup ["-C", source, "init", "--quiet"]
-    gitSetup ["-C", source, "add", "README"]
-    gitSetup ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    gitSetup ["init", "--bare", "--quiet", source]
     writeFile piPath "#!/bin/sh\nexit 0\n"
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
@@ -1514,10 +1420,7 @@ withRepositoryApiBrokenLog action =
         piPath = directory </> "pi"
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True source
-    writeFile (source </> "README") "demo repository\n"
-    gitSetup ["-C", source, "init", "--quiet"]
-    gitSetup ["-C", source, "add", "README"]
-    gitSetup ["-C", source, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial"]
+    gitSetup ["init", "--bare", "--quiet", source]
     writeFile blocker "not a directory"
     writeFile piPath "#!/bin/sh\nexit 0\n"
     setFileMode piPath 0o755

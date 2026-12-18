@@ -27,6 +27,7 @@ import System.Posix.Types (CPid)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (NoStream), createProcess, getPid, proc, terminateProcess, waitForProcess)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Timeout (timeout)
+import HomeAgents.Config (filterGitConfigEnvironment)
 import HomeAgents.Types (TaskId, taskIdText)
 
 data RepositoryPolicy = RepositoryPolicy
@@ -179,10 +180,7 @@ cloneEnvironment policy home = do
          , ("SSH_ASKPASS", "/bin/false")
          ]
   where
-    inheritedKey key =
-      key `elem` allowedInherited
-        || "GIT_CONFIG_KEY_" `isPrefixOf` key
-        || "GIT_CONFIG_VALUE_" `isPrefixOf` key
+    inheritedKey key = key `elem` allowedInherited
     allowedInherited =
       [ "PATH"
       , "TMPDIR"

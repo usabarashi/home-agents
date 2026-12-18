@@ -57,6 +57,7 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import HomeAgents.Config (filterGitConfigEnvironment)
 import HomeAgents.Container.Resume (ClaimPhase)
 import HomeAgents.Persistence
 import HomeAgents.StateMachine (TaskEvent (..))
@@ -223,17 +224,18 @@ allowedEnvironmentKeys =
   , "NO_PROXY"
   , "no_proxy"
   , "NODE_USE_ENV_PROXY"
-  , "GIT_CONFIG_COUNT"
   , "GIT_CONFIG_NOSYSTEM"
   , "GIT_CONFIG_GLOBAL"
   , "GIT_TERMINAL_PROMPT"
   ]
 
 safeEnvironment :: IO [(String, String)]
-safeEnvironment = filter safe <$> getEnvironment
+safeEnvironment = do
+  environment <- getEnvironment
+  pure (filter safe environment ++ filterGitConfigEnvironment environment)
   where
     safe (key, value) =
-      (key `elem` allowedEnvironmentKeys || "GIT_CONFIG_KEY_" `isPrefixOf` key || "GIT_CONFIG_VALUE_" `isPrefixOf` key)
+      key `elem` allowedEnvironmentKeys
         && (key /= "AGENT_GH_OP_REF" || "op://" `isPrefixOf` value)
 
 defaultRunnerConfig :: FilePath -> FilePath -> RunnerConfig
