@@ -215,13 +215,25 @@ allowedEnvironmentKeys =
   , "SSL_CERT_FILE"
   , "SSL_CERT_DIR"
   , "NIX_SSL_CERT_FILE"
+  , "GITHUB_PROXY_URL"
+  , "HTTP_PROXY"
+  , "HTTPS_PROXY"
+  , "http_proxy"
+  , "https_proxy"
+  , "NO_PROXY"
+  , "no_proxy"
+  , "NODE_USE_ENV_PROXY"
+  , "GIT_CONFIG_COUNT"
+  , "GIT_CONFIG_NOSYSTEM"
+  , "GIT_CONFIG_GLOBAL"
+  , "GIT_TERMINAL_PROMPT"
   ]
 
 safeEnvironment :: IO [(String, String)]
 safeEnvironment = filter safe <$> getEnvironment
   where
     safe (key, value) =
-      key `elem` allowedEnvironmentKeys
+      (key `elem` allowedEnvironmentKeys || "GIT_CONFIG_KEY_" `isPrefixOf` key || "GIT_CONFIG_VALUE_" `isPrefixOf` key)
         && (key /= "AGENT_GH_OP_REF" || "op://" `isPrefixOf` value)
 
 defaultRunnerConfig :: FilePath -> FilePath -> RunnerConfig

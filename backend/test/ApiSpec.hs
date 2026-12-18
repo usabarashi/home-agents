@@ -321,9 +321,9 @@ spec = describe "HTTP API" $ do
     invalidMode <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "publication" .= object ["mode" .= ("merge" :: Text)]])
     simpleStatus invalidMode `shouldBe` badRequest400
     withRepo <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text), "publication" .= object ["mode" .= ("create_draft_pr" :: Text)]])
-    simpleStatus withRepo `shouldBe` conflict409
+    simpleStatus withRepo `shouldBe` badRequest400
     withRepoBody <- decodeBody withRepo
-    errorCode withRepoBody `shouldBe` "task_publication_unavailable"
+    errorCode withRepoBody `shouldBe` "repository_unavailable"
 
   it "rejects an empty prompt" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("" :: Text)])

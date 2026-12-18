@@ -11,6 +11,7 @@ module HomeAgents.Repository
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, mask, onException, try)
 import Control.Monad (void)
+import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -58,10 +59,12 @@ prepareRepository policy root tid (Just repositoryId)
   | not (repositoryCloneEnabled policy) = pure (Left RepositoryProvisioningUnavailable)
   | otherwise =
       case Map.lookup repositoryId (repositoryWriteMap policy) of
-        Nothing -> pure (Left RepositoryNotAllowed)
         Just url
           | not (validCloneUrl policy url) -> pure (Left RepositoryNotAllowed)
           | otherwise -> cloneInto policy root tid url
+        Nothing
+          | "https://" `T.isPrefixOf` repositoryId && validCloneUrl policy repositoryId -> cloneInto policy root tid repositoryId
+          | otherwise -> pure (Left RepositoryNotAllowed)
 
 cloneInto :: RepositoryPolicy -> FilePath -> TaskId -> Text -> IO (Either RepositoryError FilePath)
 cloneInto policy root tid url = mask $ \restore -> do
@@ -164,7 +167,7 @@ cleanup target = do
 cloneEnvironment :: RepositoryPolicy -> FilePath -> IO [(String, String)]
 cloneEnvironment policy home = do
   current <- getEnvironment
-  let inherited = filter (\(key, _) -> key `elem` allowedInherited) current
+  let inherited = filter (\(key, _) -> inheritedKey key) current
   pure $
     inherited
       ++ [ ("HOME", home)
@@ -176,6 +179,10 @@ cloneEnvironment policy home = do
          , ("SSH_ASKPASS", "/bin/false")
          ]
   where
+    inheritedKey key =
+      key `elem` allowedInherited
+        || "GIT_CONFIG_KEY_" `isPrefixOf` key
+        || "GIT_CONFIG_VALUE_" `isPrefixOf` key
     allowedInherited =
       [ "PATH"
       , "TMPDIR"

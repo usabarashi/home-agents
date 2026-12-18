@@ -5,7 +5,7 @@ export interface StartTaskInput {
   repository?: string;
   research_repository?: string;
   pull_request?: number;
-  publication?: { mode: "create_draft_pr" };
+  publication?: { mode: "create_draft_pr" | "create_pr" };
   model?: string;
   resources?: {
     cpu?: number;
@@ -39,13 +39,6 @@ export interface ApiClient {
   resumeTask(taskId: string): Promise<ResumeTaskResponse>;
   listSessions(input: ListSessionsInput): Promise<unknown>;
   getSession(sessionId: string): Promise<unknown>;
-  requestPublication(taskId: string): Promise<unknown>;
-  getPublicationStatus(taskId: string, operationId: string): Promise<unknown>;
-  getPullRequestCi(taskId: string): Promise<unknown>;
-  requestPullRequestMerge(taskId: string, mergeMethod?: string): Promise<unknown>;
-  getPullRequestMergeStatus(taskId: string, operationId: string): Promise<unknown>;
-  requestPullRequestUpdate(taskId: string): Promise<unknown>;
-  getPullRequestUpdateStatus(taskId: string, operationId: string): Promise<unknown>;
 }
 
 export class ApiError extends Error {
@@ -145,77 +138,6 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
     },
     getSession(sessionId) {
       return request(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, "home-agents API request timed out");
-    },
-    async requestPublication(taskId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
-      return request(
-        `/v1/tasks/${encodeURIComponent(taskId)}/publications`,
-        { method: "POST", body: "{}" },
-        "home-agents API request timed out; publication request may have succeeded",
-      );
-    },
-    getPublicationStatus(taskId, operationId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
-      return request(
-        `/v1/tasks/${encodeURIComponent(taskId)}/publications/${encodeURIComponent(operationId)}`,
-        { method: "GET" },
-        "home-agents API request timed out",
-      );
-    },
-    getPullRequestCi(taskId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
-      return request(
-        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-ci`,
-        { method: "GET" },
-        "home-agents API request timed out",
-      );
-    },
-    requestPullRequestMerge(taskId, mergeMethod) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
-      const body = mergeMethod === undefined ? {} : { merge_method: mergeMethod };
-      return request(
-        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-merges`,
-        { method: "POST", body: JSON.stringify(body) },
-        "home-agents API request timed out; merge request may have succeeded",
-      );
-    },
-    getPullRequestMergeStatus(taskId, operationId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
-      return request(
-        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-merges/${encodeURIComponent(operationId)}`,
-        { method: "GET" },
-        "home-agents API request timed out",
-      );
-    },
-    requestPullRequestUpdate(taskId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
-      return request(
-        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-updates`,
-        { method: "POST", body: "{}" },
-        "home-agents API request timed out; pull request update request may have succeeded",
-      );
-    },
-    getPullRequestUpdateStatus(taskId, operationId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
-      return request(
-        `/v1/tasks/${encodeURIComponent(taskId)}/pull-request-updates/${encodeURIComponent(operationId)}`,
-        { method: "GET" },
-        "home-agents API request timed out",
-      );
     },
   };
 }

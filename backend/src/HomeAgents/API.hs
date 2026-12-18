@@ -152,7 +152,7 @@ parsePublicationIntent (Just (Object objectValue))
   | KM.size objectValue == 1 =
       case KM.lookup "mode" objectValue of
         Just (String mode)
-          | mode == "create_draft_pr" -> pure (Just mode)
+          | mode == "create_draft_pr" || mode == "create_pr" -> pure (Just mode)
         _ -> fail "unsupported publication mode"
   | otherwise = fail "invalid publication intent"
 parsePublicationIntent _ = fail "invalid publication intent"
@@ -955,11 +955,16 @@ startPrepared env request client now tid aid = mask $ \restore -> do
                   if taskBindingCapability binding == TaskRepositoryEditable
                     then Just binding {taskBindingPublicationMode = startPublicationMode request}
                     else Nothing
+          publicationHandledByTask =
+            case (startPublicationMode request, apiGitHubAccess (envApiConfig env)) of
+              (Just _, GitHubAccessDisabled) -> True
+              _ -> False
       case (startPublicationMode request, rawReferenceBinding, repositoryBinding) of
-        (Just _, _, Nothing) -> do
-          when (isJust (startRepository request)) $
-            void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
-          pure (Left (status409, "task_publication_unavailable", "repository is not editable for automatic publication"))
+        (Just _, _, Nothing)
+          | not publicationHandledByTask -> do
+              when (isJust (startRepository request)) $
+                void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+              pure (Left (status409, "task_publication_unavailable", "repository is not editable for automatic publication"))
         (Just mode, _, Just _) ->
           case apiGitHubAccess (envApiConfig env) of
             GitHubAccessBroker socketPath -> do
@@ -1002,11 +1007,17 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               Just binding -> Just (taskBindingRepositoryUrl binding)
               Nothing -> startRepository request
           promptText =
-            case startPublicationMode request of
-              Nothing -> startPrompt request
-              Just _ ->
+            case (startPublicationMode request, apiGitHubAccess (envApiConfig env)) of
+              (Just mode, GitHubAccessDisabled) ->
+                let draftFlag = if mode == "create_draft_pr" then " --draft" else "" :: Text
+                 in startPrompt request
+                      <> "\n\nAfter finishing the task, commit your changes, push a new branch, and create a pull request with `create-pr --repo OWNER/REPO --head BRANCH --base BASE --title TITLE --body BODY"
+                      <> draftFlag
+                      <> "`. Leave no untracked build artifacts such as node_modules or caches."
+              (Just _, _) ->
                 startPrompt request
                   <> "\n\nAfter this task finishes successfully, the workspace changes will be automatically published as a draft pull request. Leave no untracked build artifacts such as node_modules or caches."
+              _ -> startPrompt request
           spec =
             TaskSpec
               { taskPrompt = promptText
@@ -1092,9 +1103,6 @@ startHandler env request clientHeader = do
       throwApiError status400 "invalid_request" "publication requires repository"
     when (isJust (startPullRequest request)) $
       throwApiError status400 "invalid_request" "automatic publication cannot be combined with pull_request"
-    case apiGitHubAccess (envApiConfig env) of
-      GitHubAccessBroker _ -> pure ()
-      _ -> throwApiError status409 "task_publication_unavailable" "automatic task publication requires the GitHub broker"
   when (isJust (startRepository request) && helperResumeConfigured (runnerConfig (envRunner env))) $
     throwApiError status409 "repository_checkout_unavailable" "repository checkout is not supported by this runner"
   when (isJust (startRepository request) && isJust (startResearchRepository request)) $
