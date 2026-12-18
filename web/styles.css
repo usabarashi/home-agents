@@ -1059,7 +1059,6 @@ dd {
   border-color: #aaa79f;
 }
 
-/* Visual system */
 :root {
   --bg: #f6f6f3;
   --panel: #ffffff;
@@ -1662,7 +1661,6 @@ dd {
   }
 }
 
-/* Layout refinement */
 .page,
 .page.sidebar-expanded {
   grid-template-columns: 18rem minmax(0, 1fr);
@@ -1715,7 +1713,6 @@ dd {
   }
 }
 
-/* Final layout alignment */
 .sidebar-controls {
   min-height: 3.25rem;
   box-sizing: border-box;
@@ -2099,7 +2096,6 @@ details summary::marker {
   }
 }
 
-/* Recent task list */
 .detail-body {
   padding-right: 0;
   padding-left: 0;

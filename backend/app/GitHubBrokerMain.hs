@@ -5,13 +5,10 @@ module Main (main) where
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Exception (IOException, bracket, finally, onException, try)
 import Control.Monad (void)
-import Data.Aeson (eitherDecodeStrict')
 import Data.Char (isDigit, isSpace)
-import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..), parseRepositoryUrl)
 import HomeAgents.GitHub.Broker
@@ -46,7 +43,6 @@ data BrokerAppConfig = BrokerAppConfig
   , configApiBaseUrl :: Text
   , configCurlPath :: FilePath
   , configGatewayConfig :: Maybe GitHubGatewayConfig
-  , configGatewayPublicationRepositoryIds :: Set Integer
   , configCheckoutRoot :: FilePath
   , configStateRoot :: FilePath
   }
@@ -97,7 +93,6 @@ main = do
               Just gatewayConfig ->
                 gatewayResolveRepositoryWithPublication
                   gatewayConfig
-                  (configGatewayPublicationRepositoryIds config)
                   repositoryUrl
               Nothing -> pure (Left "github_unavailable")
         gatewayCheckout tid binding =
@@ -269,20 +264,8 @@ main = do
                           resolved <- resolveForMode url
                           case resolved of
                             Left err -> pure (Left err)
-                            Right resolution -> do
-                              let identityMatches =
-                                    resolvedRepositoryId resolution == bindingRepositoryId binding
-                                      && resolvedRepositoryOwnerId resolution == bindingOwnerId binding
-                                      && resolvedRepositoryOwnerLogin resolution == bindingOwnerLogin binding
-                                      && resolvedRepositoryName resolution == bindingRepositoryName binding
-                                      && resolvedRepositoryDefaultBranch resolution == bindingDefaultBranch binding
-                                  capabilityMatches =
-                                    case bindingPullRequest binding of
-                                      Just _ -> bindingCapability binding == RepositoryReadOnly
-                                      Nothing ->
-                                        resolvedRepositoryInstallationId resolution == bindingInstallationId binding
-                                          && resolvedRepositoryCapability resolution == bindingCapability binding
-                              if identityMatches && capabilityMatches
+                            Right resolution ->
+                              if bindingMatchesResolution binding resolution
                                 then pure (Right ())
                                 else pure (Left "repository_identity_changed")
                   , brokerListNewWorkspaceFiles = \tid -> do
@@ -405,7 +388,6 @@ parseConfigEnv env = do
           , configApiBaseUrl = apiBase
           , configCurlPath = curlPath
           , configGatewayConfig = Nothing
-          , configGatewayPublicationRepositoryIds = Set.empty
           , configCheckoutRoot = checkoutRoot
           , configStateRoot = stateRoot
           }
@@ -439,7 +421,6 @@ parseConfigEnv env = do
       case validateGitHubGatewayConfig gatewayConfig of
         Left err -> Left (T.unpack err)
         Right () -> Right ()
-      publicationIds <- parsePublicationRepositoryIds env
       pure
         BrokerAppConfig
           { configBrokerMode = GatewayPublicationMode
@@ -451,7 +432,6 @@ parseConfigEnv env = do
           , configApiBaseUrl = apiBase
           , configCurlPath = curlPath
           , configGatewayConfig = Just gatewayConfig
-          , configGatewayPublicationRepositoryIds = publicationIds
           , configCheckoutRoot = checkoutRoot
           , configStateRoot = stateRoot
           }
@@ -460,14 +440,6 @@ parseConfigEnv env = do
       case lookup name vars of
         Nothing -> Right ()
         Just _ -> Left (name <> " must not be set in gateway-publication mode")
-    parsePublicationRepositoryIds vars = do
-      raw <- requireNonEmpty vars "HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS"
-      case eitherDecodeStrict' (TE.encodeUtf8 (T.pack raw)) :: Either String [Integer] of
-        Left err -> Left ("invalid HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS JSON: " <> err)
-        Right ids
-          | null ids -> Left "HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must not be empty"
-          | any (<= 0) ids -> Left "HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS must be positive"
-          | otherwise -> Right (Set.fromList ids)
     rejectEnv vars name =
       case lookup name vars of
         Nothing -> Right ()
