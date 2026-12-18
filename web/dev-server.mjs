@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { createReadStream, statSync } from "node:fs";
+import { createReadStream, realpathSync, statSync } from "node:fs";
 import http from "node:http";
-import { extname, resolve } from "node:path";
+import { extname, isAbsolute, relative as relativePath, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const webRoot = resolve(fileURLToPath(new URL(".", import.meta.url)));
@@ -25,8 +25,17 @@ const mimeTypes = new Map([
   [".js", "text/javascript; charset=utf-8"],
 ]);
 
+const securityHeaders = {
+  "x-frame-options": "DENY",
+  "content-security-policy": "frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+};
+
 export function createInspectorServer({ apiBase, root = webRoot, createTimeoutMillis = 190000 }) {
   return http.createServer((request, response) => {
+    for (const [name, value] of Object.entries(securityHeaders)) {
+      response.setHeader(name, value);
+    }
     if (!isLoopbackAuthority(request.headers.host, request.socket.localPort)) {
       sendJson(response, 400, { error: { code: "invalid_host", message: "invalid Host header" } });
       return;
@@ -63,18 +72,12 @@ function serveStatic(request, response, root) {
     return;
   }
   const relative = requestPath === "/" ? "index.html" : requestPath.slice(1);
-  const filePath = resolve(root, relative);
-  if (!filePath.startsWith(root + "/")) {
-    sendText(response, 404, "not found\n");
-    return;
-  }
-
   try {
-    serveFile(filePath, request, response);
+    serveStaticFile(root, relative, request, response);
   } catch {
     if (taskUiRoute.test(requestPath)) {
       try {
-        serveFile(resolve(root, "index.html"), request, response);
+        serveStaticFile(root, "index.html", request, response);
       } catch {
         sendText(response, 404, "not found\n");
       }
@@ -82,6 +85,28 @@ function serveStatic(request, response, root) {
       sendText(response, 404, "not found\n");
     }
   }
+}
+
+function isAllowedStaticPath(relative) {
+  if (relative === "index.html" || relative === "styles.css") return true;
+  return relative.startsWith("dist/") && relative.length > "dist/".length;
+}
+
+function isWithinRoot(root, candidate) {
+  const rel = relativePath(root, candidate);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function serveStaticFile(root, relative, request, response) {
+  if (!isAllowedStaticPath(relative)) throw new Error("not allowed");
+  const filePath = resolve(root, relative);
+  if (!isWithinRoot(root, filePath)) throw new Error("not allowed");
+
+  const realRoot = realpathSync(root);
+  const realFilePath = realpathSync(filePath);
+  if (!isWithinRoot(realRoot, realFilePath)) throw new Error("not allowed");
+
+  serveFile(realFilePath, request, response);
 }
 
 function serveFile(filePath, request, response) {
@@ -177,10 +202,7 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
       },
     },
     (upstreamResponse) => {
-      response.writeHead(upstreamResponse.statusCode ?? 502, {
-        "content-type": upstreamResponse.headers["content-type"] ?? "application/json",
-        "cache-control": "no-store",
-      });
+      writeProxyResponseHead(response, upstreamResponse);
       upstreamResponse.pipe(response);
       upstreamResponse.on("close", () => {
         if (!upstreamResponse.complete) response.destroy();
@@ -196,6 +218,13 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
   });
 
   request.pipe(upstream);
+}
+
+function writeProxyResponseHead(response, upstreamResponse) {
+  response.writeHead(upstreamResponse.statusCode ?? 502, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
 }
 
 function sendMethodNotAllowed(response, rawUrl, message) {
@@ -315,10 +344,7 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
         },
       },
       (upstreamResponse) => {
-        response.writeHead(upstreamResponse.statusCode ?? 502, {
-          "content-type": upstreamResponse.headers["content-type"] ?? "application/json",
-          "cache-control": "no-store",
-        });
+        writeProxyResponseHead(response, upstreamResponse);
         upstreamResponse.pipe(response);
         upstreamResponse.on("end", () => clearTimeout(deadline));
         upstreamResponse.on("close", () => {
@@ -360,10 +386,7 @@ function proxyTaskAction(request, response, apiBase, taskId, action, extraHeader
       },
     },
     (upstreamResponse) => {
-      response.writeHead(upstreamResponse.statusCode ?? 502, {
-        "content-type": upstreamResponse.headers["content-type"] ?? "application/json",
-        "cache-control": "no-store",
-      });
+      writeProxyResponseHead(response, upstreamResponse);
       upstreamResponse.pipe(response);
       upstreamResponse.on("close", () => {
         if (!upstreamResponse.complete) response.destroy();

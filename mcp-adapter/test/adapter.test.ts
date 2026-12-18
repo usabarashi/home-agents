@@ -132,7 +132,14 @@ test("resumes a task and returns its new attempt", async () => {
 });
 
 test("lists sessions with pagination input", async () => {
-  await withMcpClient(fakeApi(), async (client) => {
+  let received: unknown;
+  const api = fakeApi({
+    async listSessions(input) {
+      received = input;
+      return { items: [], next_cursor: null };
+    },
+  });
+  await withMcpClient(api, async (client) => {
     const result = await client.callTool({
       name: "list_sessions",
       arguments: { limit: 10, cursor: "task-1" },
@@ -142,8 +149,8 @@ test("lists sessions with pagination input", async () => {
     assert.deepEqual(JSON.parse(content[0].text), {
       items: [],
       next_cursor: null,
-      input: { limit: 10, cursor: "task-1" },
     });
+    assert.deepEqual(received, { limit: 10, cursor: "task-1" });
   });
 });
 
@@ -207,10 +214,16 @@ test("rejects invalid tool input", async () => {
     assert.equal(missingPrompt.isError, true);
     const emptyTaskId = await client.callTool({ name: "get_status", arguments: { task_id: "" } });
     assert.equal(emptyTaskId.isError, true);
+    const dotTaskId = await client.callTool({ name: "get_status", arguments: { task_id: ".." } });
+    assert.equal(dotTaskId.isError, true);
     const invalidLimit = await client.callTool({ name: "list_sessions", arguments: { limit: 0 } });
     assert.equal(invalidLimit.isError, true);
+    const dotCursor = await client.callTool({ name: "list_sessions", arguments: { cursor: ".." } });
+    assert.equal(dotCursor.isError, true);
     const emptySessionId = await client.callTool({ name: "get_session", arguments: { session_id: "" } });
     assert.equal(emptySessionId.isError, true);
+    const dotSessionId = await client.callTool({ name: "get_session", arguments: { session_id: ".." } });
+    assert.equal(dotSessionId.isError, true);
     const emptyResumeId = await client.callTool({ name: "resume_task", arguments: { task_id: "" } });
     assert.equal(emptyResumeId.isError, true);
     const dotResumeId = await client.callTool({ name: "resume_task", arguments: { task_id: ".." } });
@@ -219,6 +232,33 @@ test("rejects invalid tool input", async () => {
     assert.equal(surrogateResumeId.isError, true);
     const missingOperationId = await client.callTool({ name: "get_publication_status", arguments: { task_id: "task-1" } });
     assert.equal(missingOperationId.isError, true);
+    const dotOperationId = await client.callTool({
+      name: "get_publication_status",
+      arguments: { task_id: "task-1", operation_id: ".." },
+    });
+    assert.equal(dotOperationId.isError, true);
+    const oversizedPrompt = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "x".repeat(131073) },
+    });
+    assert.equal(oversizedPrompt.isError, true);
+    const oversizedRepository = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "hello", repository: "x".repeat(2049) },
+    });
+    assert.equal(oversizedRepository.isError, true);
+    const oversizedModel = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "hello", model: "x".repeat(129) },
+    });
+    assert.equal(oversizedModel.isError, true);
+    for (const resource of ["cpu", "memory_mib", "timeout_seconds"]) {
+      const oversizedResource = await client.callTool({
+        name: "start_task",
+        arguments: { prompt: "hello", resources: { [resource]: 86401 } },
+      });
+      assert.equal(oversizedResource.isError, true);
+    }
   });
 });
 
@@ -366,7 +406,7 @@ test("rejects mismatched resume responses and dot-segment IDs", async () => {
   assert.equal(called, false);
 });
 
-test("requests publication status with encoded IDs", async () => {
+test("requests publication status with validated IDs", async () => {
   const requests: string[] = [];
   const fakeFetch = (async (url: string | URL | Request) => {
     requests.push(String(url));
@@ -376,14 +416,14 @@ test("requests publication status with encoded IDs", async () => {
     });
   }) as typeof fetch;
   const api = createApiClient(config, fakeFetch);
-  assert.deepEqual(await api.getPublicationStatus("task-1", "publication/task-1-1"), {
+  assert.deepEqual(await api.getPublicationStatus("task-1", "publication-task-1-1"), {
     operation_id: "publication-task-1-1",
     state: "snapshot_ready",
   });
-  assert.deepEqual(requests, ["http://127.0.0.1:8080/v1/tasks/task-1/publications/publication%2Ftask-1-1"]);
+  assert.deepEqual(requests, ["http://127.0.0.1:8080/v1/tasks/task-1/publications/publication-task-1-1"]);
 });
 
-test("requests sessions with pagination and encoded IDs", async () => {
+test("requests sessions with pagination and validated IDs", async () => {
   const requests: string[] = [];
   const fakeFetch = (async (url: string | URL | Request) => {
     requests.push(String(url));
@@ -392,11 +432,11 @@ test("requests sessions with pagination and encoded IDs", async () => {
   const api = createApiClient(config, fakeFetch);
   await api.listSessions({ limit: 10, cursor: "task-1" });
   await api.listSessions({});
-  await api.getSession("task/1");
+  await api.getSession("task-1");
   assert.deepEqual(requests, [
     "http://127.0.0.1:8080/v1/sessions?limit=10&cursor=task-1",
     "http://127.0.0.1:8080/v1/sessions",
-    "http://127.0.0.1:8080/v1/sessions/task%2F1",
+    "http://127.0.0.1:8080/v1/sessions/task-1",
   ]);
 });
 
@@ -410,5 +450,128 @@ test("maps network failures to a generic API error", async () => {
     assert.equal(error.code, "api_unavailable");
     assert.doesNotMatch(error.message, /connection refused/);
     return true;
+  });
+});
+
+test("rejects invalid IDs before calling fetch in the API client", async () => {
+  let called = false;
+  const api = createApiClient(
+    config,
+    (async () => {
+      called = true;
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch,
+  );
+  for (const operation of [
+    () => api.getStatus(".."),
+    () => api.getSession("task/1"),
+    () => api.listSessions({ cursor: ".." }),
+    () => api.getPublicationStatus("task-1", ".."),
+    () => api.getPublicationStatus("task-1", "publication/task-1-1"),
+    () => api.getPullRequestMergeStatus("task-1", "a".repeat(257)),
+    () => api.getPullRequestUpdateStatus("task-1", "bad id"),
+  ]) {
+    await assert.rejects(operation(), (error: unknown) => {
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.code, "invalid_request");
+      return true;
+    });
+  }
+  assert.equal(called, false);
+});
+
+test("allowlists backend error codes and replaces backend messages", async () => {
+  const secret = "/home/operator/private/internal/path";
+  const knownApi = createApiClient(
+    config,
+    (async () =>
+      new Response(JSON.stringify({ error: { code: "task_not_found", message: secret } }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch,
+  );
+  await assert.rejects(knownApi.getStatus("task-missing"), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "task_not_found");
+    assert.equal(error.status, 404);
+    assert.doesNotMatch(error.message, /private|internal\/path/);
+    return true;
+  });
+
+  const unknownApi = createApiClient(
+    config,
+    (async () =>
+      new Response(JSON.stringify({ error: { code: "secret_debug_code", message: secret } }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch,
+  );
+  await assert.rejects(unknownApi.getStatus("task-1"), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "http_error");
+    assert.equal(error.status, 500);
+    assert.doesNotMatch(error.message, /secret_debug_code|private|internal\/path/);
+    return true;
+  });
+});
+
+test("does not expose backend error messages over MCP", async () => {
+  const api = fakeApi({
+    async getStatus() {
+      throw new ApiError("task_not_found", "/home/operator/private/path", 404);
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const result = await client.callTool({ name: "get_status", arguments: { task_id: "task-1" } });
+    assert.equal(result.isError, true);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.match(content[0].text, /^task_not_found: task not found$/);
+    assert.doesNotMatch(content[0].text, /private/);
+  });
+});
+
+test("projects success responses to documented fields", async () => {
+  const api = fakeApi({
+    async startTask() {
+      return { task_id: "task-1", future_secret: "do not expose" } as { task_id: string };
+    },
+    async getStatus(taskId) {
+      return {
+        task_id: taskId,
+        state: "running",
+        client: { label: "test", internal: "hidden" },
+        future_secret: "do not expose",
+      };
+    },
+    async getPullRequestCi(taskId) {
+      return {
+        task_id: taskId,
+        head_sha: "b".repeat(40),
+        complete: true,
+        state: "success",
+        check_runs: [{ id: 1, name: "ci", status: "completed", future_secret: "hidden" }],
+        future_secret: "do not expose",
+      };
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const start = await client.callTool({ name: "start_task", arguments: { prompt: "hello" } });
+    assert.deepEqual(JSON.parse((start.content as Array<{ text: string }>)[0].text), { task_id: "task-1" });
+
+    const status = await client.callTool({ name: "get_status", arguments: { task_id: "task-1" } });
+    assert.deepEqual(JSON.parse((status.content as Array<{ text: string }>)[0].text), {
+      task_id: "task-1",
+      state: "running",
+      client: { label: "test" },
+    });
+
+    const ci = await client.callTool({ name: "get_pull_request_ci", arguments: { task_id: "task-1" } });
+    assert.deepEqual(JSON.parse((ci.content as Array<{ text: string }>)[0].text), {
+      task_id: "task-1",
+      head_sha: "b".repeat(40),
+      complete: true,
+      state: "success",
+      check_runs: [{ id: 1, name: "ci", status: "completed" }],
+    });
   });
 });

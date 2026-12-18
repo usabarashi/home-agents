@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Express } from "express";
+import type { Express, Response } from "express";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -12,6 +12,7 @@ interface Session {
   transport: StreamableHTTPServerTransport;
   server: McpServer;
   lastSeen: number;
+  activeRequests: number;
 }
 
 function sessionIdOf(request: { headers: Record<string, string | string[] | undefined> }): string | undefined {
@@ -30,7 +31,7 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
   const cleanupExpiredSessions = (): void => {
     const cutoff = Date.now() - config.sessionTtlMs;
     for (const [id, session] of sessions) {
-      if (session.lastSeen < cutoff) {
+      if (session.activeRequests === 0 && session.lastSeen < cutoff) {
         sessions.delete(id);
         void session.server.close().catch(() => undefined);
       }
@@ -49,6 +50,31 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
     session.lastSeen = Date.now();
   }
 
+  async function runSessionRequest(
+    session: Session,
+    response: Response,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    touch(session);
+    session.activeRequests += 1;
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      session.activeRequests -= 1;
+      touch(session);
+    };
+    response.once("finish", release);
+    response.once("close", release);
+    try {
+      await action();
+    } catch {
+      failTransportResponse(response);
+    } finally {
+      release();
+    }
+  }
+
   app.get("/healthz", (_request, response) => {
     response.json({ status: "ok" });
   });
@@ -58,12 +84,7 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
     const sessionId = sessionIdOf(request);
     const existing = sessionId === undefined ? undefined : sessions.get(sessionId);
     if (existing !== undefined) {
-      touch(existing);
-      try {
-        await existing.transport.handleRequest(request, response, request.body);
-      } catch {
-        failTransportResponse(response);
-      }
+      await runSessionRequest(existing, response, () => existing.transport.handleRequest(request, response, request.body));
       return;
     }
     if (sessionId !== undefined || !isInitializeRequest(request.body)) {
@@ -85,7 +106,7 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       await server.connect(transport);
       await transport.handleRequest(request, response, request.body);
       if (transport.sessionId !== undefined) {
-        sessions.set(transport.sessionId, { transport, server, lastSeen: Date.now() });
+        sessions.set(transport.sessionId, { transport, server, lastSeen: Date.now(), activeRequests: 0 });
       }
     } catch {
       try {
@@ -110,12 +131,7 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       response.status(400).json({ error: "invalid_mcp_session" });
       return;
     }
-    touch(session);
-    try {
-      await session.transport.handleRequest(request, response);
-    } catch {
-      failTransportResponse(response);
-    }
+    await runSessionRequest(session, response, () => session.transport.handleRequest(request, response));
   });
 
   app.delete("/mcp", async (request, response) => {
@@ -126,12 +142,7 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       response.status(400).json({ error: "invalid_mcp_session" });
       return;
     }
-    touch(session);
-    try {
-      await session.transport.handleRequest(request, response);
-    } catch {
-      failTransportResponse(response);
-    }
+    await runSessionRequest(session, response, () => session.transport.handleRequest(request, response));
   });
 
   return app;

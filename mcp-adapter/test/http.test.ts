@@ -87,3 +87,45 @@ test("fails transport responses before and after headers", () => {
   failTransportResponse(response);
   assert.equal(destroyed, false);
 });
+
+test("keeps a session alive while a request is in flight beyond the TTL", async () => {
+  const shortTtlConfig: AdapterConfig = { ...config, sessionTtlMs: 50 };
+  const api = createApiClient(shortTtlConfig, (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return new Response(JSON.stringify({ task_id: "task-1", state: "running" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch);
+  const app = createAdapterApp(shortTtlConfig, api);
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`));
+  const client = new Client({ name: "ttl-test", version: "0.1.0" });
+
+  try {
+    await client.connect(transport);
+    const result = await client.callTool({
+      name: "get_status",
+      arguments: { task_id: "task-1" },
+    });
+    assert.equal(result.isError, undefined);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(content[0].text), { task_id: "task-1", state: "running" });
+  } finally {
+    try {
+      await client.close();
+    } finally {
+      try {
+        await transport.close();
+      } finally {
+        try {
+          await closeAdapterSessions(app);
+        } finally {
+          await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+        }
+      }
+    }
+  }
+});
