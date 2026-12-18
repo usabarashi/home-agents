@@ -188,6 +188,30 @@
               rejectsMcp = hosts: mcpFailure {
                 services.home-agents.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
               };
+              assertionFailure = message: extra:
+                builtins.any
+                  (entry:
+                    nixpkgs.lib.hasPrefix message entry.message)
+                  (builtins.filter (entry: !entry.assertion) (assertions extra));
+              brokerBase = broker: {
+                services.home-agents.githubBroker = {
+                  enable = true;
+                  mode = "public-read-only";
+                } // broker;
+              };
+              gatewayBase = {
+                services.home-agents.githubGateway = {
+                  enable = true;
+                  url = "https://gateway.example";
+                  caFile = "/run/gateway/ca.crt";
+                  clientCertificateFile = "/run/gateway/client.crt";
+                  clientKeyFile = "/run/gateway/client.key";
+                };
+              };
+              gatewayWith = url: {
+                services.home-agents.githubGateway =
+                  gatewayBase.services.home-agents.githubGateway // { inherit url; };
+              };
               safe = !(workspaceFailure { }) && !(mcpFailure { });
             in
             if
@@ -206,6 +230,88 @@
               && rejectsMcp [ " , " ]
               && rejectsMcp [ "a,b" ]
               && !(rejectsMcp [ "home-agents.test" ])
+              && assertionFailure "services.home-agents.user must not be root." {
+                services.home-agents.user = "root";
+              }
+              && assertionFailure "services.home-agents.group must not be root." {
+                services.home-agents.group = "root";
+              }
+              && assertionFailure "services.home-agents.containerHelper.workspaceRoot must not be /." {
+                services.home-agents.containerHelper.workspaceRoot = "/";
+              }
+              && assertionFailure "services.home-agents.allowedHosts entries must be non-empty and must not contain commas." {
+                services.home-agents.allowedHosts = [ "a,b" ];
+              }
+              && assertionFailure "services.home-agents.allowedHosts entries must be non-empty and must not contain commas." {
+                services.home-agents.allowedHosts = [ " " ];
+              }
+              && assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "http://mcp.example:8080";
+              }
+              && assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "http://127.0.0.1.evil:8080";
+              }
+              && assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "https://mcp.example/path";
+              }
+              && !(assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "https://mcp.example";
+              })
+              && !(assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "http://localhost:8080";
+              })
+              && assertionFailure "services.home-agents.mcp.port must be distinct" {
+                services.home-agents.mcp.port = nixpkgs.lib.mkForce 8080;
+              }
+              && !(assertionFailure "services.home-agents.githubBroker.user must not be root." (brokerBase { }))
+              && assertionFailure "services.home-agents.githubBroker.user must not be root." (brokerBase {
+                user = "root";
+              })
+              && assertionFailure "services.home-agents.githubBroker.group must not be root." (brokerBase {
+                group = "root";
+              })
+              && assertionFailure "services.home-agents.githubBroker.group must be distinct from services.home-agents.group." (brokerBase {
+                group = "home-agents";
+              })
+              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
+                databasePath = "/srv/home-agents-home/broker.db";
+              })
+              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
+                databasePath = "/srv/home-agents-workspace/broker.db";
+              })
+              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
+                databasePath = "/srv/home-agents-logs/broker.db";
+              })
+              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
+                databasePath = "/nix/store/example/broker.db";
+              })
+              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
+                databasePath = "/broker.db";
+              })
+              && !(assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
+                databasePath = "/var/lib/custom-broker/broker.db";
+              }))
+              && assertionFailure "services.home-agents.githubBroker.socketDirectory must not overlap" (brokerBase {
+                socketDirectory = "/run/home-agents";
+              })
+              && assertionFailure "services.home-agents.githubBroker.socketDirectory must not overlap" (brokerBase {
+                socketDirectory = "/run/home-agents/nested";
+              })
+              && assertionFailure "services.home-agents.githubBroker.databasePath and socketDirectory must be absolute" (brokerBase {
+                socketDirectory = "/run/../etc";
+              })
+              && !(assertionFailure "services.home-agents.githubBroker.socketDirectory must not overlap" (brokerBase {
+                socketDirectory = "/run/home-agents-github-broker";
+              }))
+              && assertionFailure "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin" (brokerBase {
+                apiBaseUrl = "https://api.github.com/v1";
+              })
+              && assertionFailure "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin" (brokerBase {
+                apiBaseUrl = "https://api.github.com\n";
+              })
+              && assertionFailure "services.home-agents.githubGateway.url must be an HTTPS origin" (gatewayWith "https://gateway.example/v1")
+              && assertionFailure "services.home-agents.githubGateway.url must be an HTTPS origin" (gatewayWith "https://gateway.example\n")
+              && !(assertionFailure "services.home-agents.githubGateway.url must be an HTTPS origin" gatewayBase)
             then
               pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else

@@ -7,6 +7,31 @@
 let
   cfg = config.services.home-agents;
   databaseDirectory = if cfg.databasePath == null then null else builtins.dirOf cfg.databasePath;
+  brokerDatabaseDirectory =
+    if cfg.githubBroker.databasePath == "" then "/" else builtins.dirOf cfg.githubBroker.databasePath;
+  brokerStateRoot = "${brokerDatabaseDirectory}/state";
+  pathParts = value:
+    builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
+  normalizePath = value: "/" + lib.concatStringsSep "/" (pathParts value);
+  hasParentSegment = value: builtins.any (part: part == "..") (lib.splitString "/" (toString value));
+  isNormalAbsolutePath = value: lib.hasPrefix "/" (toString value) && !(hasParentSegment value);
+  isCanonicalAbsolutePath = value: isNormalAbsolutePath value && normalizePath value == toString value;
+  isWithinOrEqual = base: candidate:
+    let
+      baseNorm = normalizePath base;
+      candidateNorm = normalizePath candidate;
+    in
+    baseNorm == "/" || baseNorm == candidateNorm || lib.hasPrefix "${baseNorm}/" candidateNorm;
+  hasUnsafeUrlChar = value:
+    builtins.any (char: lib.hasInfix char value) [ " " "\t" "\n" "\r" "\\" ];
+  validHttpsOrigin = value:
+    builtins.match "https://[^/?#@[:space:][:cntrl:]]+" value != null
+    && !(hasUnsafeUrlChar value);
+  loopbackUrlAuthority =
+    "(${lib.concatStringsSep "|" (map lib.escapeRegex [ "127.0.0.1" "localhost" "::1" "[::1]" ])})(:[0-9]+)?";
+  validMcpApiUrl = value:
+    validHttpsOrigin value
+    || builtins.match "http://${loopbackUrlAuthority}" value != null;
   loopbackHost =
     cfg.address == "127.0.0.1"
     || cfg.address == "localhost"
@@ -38,6 +63,10 @@ let
     && !(lib.hasInfix "\r" url);
 in
 {
+  imports = [
+    (lib.mkRenamedOptionModule [ "services" "home-agents" "max_concurrency" ] [ "services" "home-agents" "maxConcurrency" ])
+  ];
+
   options.services.home-agents = {
     enable = lib.mkEnableOption "home-agents task API";
 
@@ -77,15 +106,15 @@ in
     };
 
     workspaceRoot = lib.mkOption {
-      type = lib.types.path;
+      type = lib.types.externalPath;
       default = "/var/lib/home-agents/workspace";
-      description = "Working directory containing the repositories tasks may modify.";
+      description = "Working directory containing the repositories tasks may modify. Must be an absolute host path outside the Nix store.";
     };
 
     logRoot = lib.mkOption {
-      type = lib.types.path;
+      type = lib.types.externalPath;
       default = "/var/lib/home-agents/logs";
-      description = "Root for per-task JSONL logs and local-runner Pi session data.";
+      description = "Root for per-task JSONL logs and local-runner Pi session data. Must be an absolute host path outside the Nix store.";
     };
 
     databasePath = lib.mkOption {
@@ -106,7 +135,7 @@ in
       description = "Absolute Pi executable path, or a command available on the service PATH.";
     };
 
-    max_concurrency = lib.mkOption {
+    maxConcurrency = lib.mkOption {
       type = lib.types.ints.between 1 64;
       default = 2;
       description = "Maximum number of concurrently running tasks.";
@@ -312,14 +341,14 @@ in
         description = "Unix socket used by the API to reach the root container helper.";
       };
       rootfs = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr (lib.types.either lib.types.pathInStore lib.types.externalPath);
         default = null;
-        description = "Prepared nspawn root filesystem. Required when the helper is enabled.";
+        description = "Prepared nspawn root filesystem. Required when the helper is enabled. Must be an absolute path; pass a string path for a runtime filesystem outside the Nix store, or a store path/derivation for an immutable image.";
       };
       workspaceRoot = lib.mkOption {
-        type = lib.types.path;
+        type = lib.types.externalPath;
         default = "/var/lib/home-agents-helper";
-        description = "Root-owned parent for task workspaces created by the helper. The API user must not be able to replace it.";
+        description = "Root-owned parent for task workspaces created by the helper. The API user must not be able to replace it. Must be an absolute host path outside the Nix store.";
       };
       store = lib.mkOption {
         type = lib.types.str;
@@ -337,6 +366,14 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = cfg.user != "root";
+        message = "services.home-agents.user must not be root.";
+      }
+      {
+        assertion = cfg.group != "root";
+        message = "services.home-agents.group must not be root.";
+      }
+      {
         assertion = cfg.runner == "local" || cfg.containerHelper.enable;
         message = "The nspawn runner requires services.home-agents.containerHelper.enable.";
       }
@@ -345,8 +382,20 @@ in
         message = "A non-loopback API address requires services.home-agents.allowedHosts.";
       }
       {
+        assertion = builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.allowedHosts;
+        message = "services.home-agents.allowedHosts entries must be non-empty and must not contain commas.";
+      }
+      {
         assertion = !cfg.mcp.enable || cfg.mcp.package != null;
         message = "services.home-agents.mcp.package is required when the MCP adapter is enabled.";
+      }
+      {
+        assertion = !cfg.mcp.enable || validMcpApiUrl cfg.mcp.apiUrl;
+        message = "services.home-agents.mcp.apiUrl must be an HTTPS origin, or an HTTP origin on a loopback host, without a path, userinfo, query, fragment, or whitespace.";
+      }
+      {
+        assertion = !(cfg.mcp.enable && cfg.mcp.port == cfg.port);
+        message = "services.home-agents.mcp.port must be distinct from services.home-agents.port when MCP is enabled.";
       }
       {
         assertion =
@@ -357,6 +406,10 @@ in
             && builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts
           );
         message = "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts.";
+      }
+      {
+        assertion = !cfg.mcp.enable || builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts;
+        message = "services.home-agents.mcp.allowedHosts entries must be non-empty and must not contain commas.";
       }
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
@@ -372,6 +425,12 @@ in
       {
         assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;
         message = "services.home-agents.piPath must be absolute when the container helper is enabled.";
+      }
+      {
+        assertion =
+          !cfg.containerHelper.enable
+          || normalizePath cfg.containerHelper.workspaceRoot != "/";
+        message = "services.home-agents.containerHelper.workspaceRoot must not be /.";
       }
       {
         assertion =
@@ -439,16 +498,25 @@ in
 
 
       {
+        assertion = !cfg.githubBroker.enable || cfg.githubBroker.user != "root";
+        message = "services.home-agents.githubBroker.user must not be root.";
+      }
+      {
+        assertion = !cfg.githubBroker.enable || cfg.githubBroker.group != "root";
+        message = "services.home-agents.githubBroker.group must not be root.";
+      }
+      {
+        assertion = !cfg.githubBroker.enable || cfg.githubBroker.group != cfg.group;
+        message = "services.home-agents.githubBroker.group must be distinct from services.home-agents.group.";
+      }
+      {
         assertion =
           !cfg.githubBroker.enable
           || (
             lib.hasPrefix "https://" cfg.githubBroker.apiBaseUrl
-            && !(lib.hasInfix "@" cfg.githubBroker.apiBaseUrl)
-            && !(lib.hasInfix "?" cfg.githubBroker.apiBaseUrl)
-            && !(lib.hasInfix "#" cfg.githubBroker.apiBaseUrl)
-            && !(lib.hasInfix " " cfg.githubBroker.apiBaseUrl)
+            && validHttpsOrigin cfg.githubBroker.apiBaseUrl
           );
-        message = "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin without userinfo, query, fragment, or spaces.";
+        message = "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin without a path, userinfo, query, fragment, or whitespace.";
       }
       {
         assertion =
@@ -464,10 +532,40 @@ in
           !cfg.githubBroker.enable
           || (
             lib.hasPrefix "/" cfg.githubBroker.databasePath
-            && lib.hasPrefix "/" cfg.githubBroker.socketDirectory
+            && isNormalAbsolutePath cfg.githubBroker.socketDirectory
+            && cfg.githubBroker.socketDirectory != "/run/"
             && lib.hasPrefix "/run/" cfg.githubBroker.socketDirectory
           );
         message = "services.home-agents.githubBroker.databasePath and socketDirectory must be absolute and socketDirectory must be under /run.";
+      }
+      {
+        assertion =
+          !cfg.githubBroker.enable
+          || (
+            let
+              path = cfg.githubBroker.databasePath;
+              userWritable =
+                [
+                  cfg.home
+                  cfg.workspaceRoot
+                  cfg.logRoot
+                ]
+                ++ lib.optional (cfg.databasePath != null) (builtins.dirOf cfg.databasePath);
+            in
+            isCanonicalAbsolutePath path
+            && !(lib.hasSuffix "/" path)
+            && brokerDatabaseDirectory != "/"
+            && !(lib.hasPrefix "/nix/store/" (normalizePath path))
+            && !(builtins.any (base: isWithinOrEqual base path) userWritable)
+            && (cfg.databasePath == null || normalizePath path != normalizePath cfg.databasePath)
+          );
+        message = "services.home-agents.githubBroker.databasePath must be an absolute file path outside user-writable directories and the Nix store, with a dedicated parent directory.";
+      }
+      {
+        assertion =
+          !cfg.githubBroker.enable
+          || !(isWithinOrEqual "/run/home-agents" cfg.githubBroker.socketDirectory);
+        message = "services.home-agents.githubBroker.socketDirectory must not overlap /run/home-agents reserved for the container helper.";
       }
       {
         assertion =
@@ -488,14 +586,9 @@ in
           || cfg.githubBroker.mode != "gateway-publication"
           || (
             lib.hasPrefix "https://" cfg.githubBroker.gatewayUrl
-            && !(lib.hasSuffix "/" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "@" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "?" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "#" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix " " cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "\t" cfg.githubBroker.gatewayUrl)
+            && validHttpsOrigin cfg.githubBroker.gatewayUrl
           );
-        message = "services.home-agents.githubBroker.gatewayUrl must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
+        message = "services.home-agents.githubBroker.gatewayUrl must be an HTTPS origin without a path, userinfo, query, fragment, or whitespace.";
       }
       {
         assertion =
@@ -523,14 +616,9 @@ in
           !cfg.githubGateway.enable
           || (
             lib.hasPrefix "https://" cfg.githubGateway.url
-            && !(lib.hasSuffix "/" cfg.githubGateway.url)
-            && !(lib.hasInfix "@" cfg.githubGateway.url)
-            && !(lib.hasInfix "?" cfg.githubGateway.url)
-            && !(lib.hasInfix "#" cfg.githubGateway.url)
-            && !(lib.hasInfix " " cfg.githubGateway.url)
-            && !(lib.hasInfix "\t" cfg.githubGateway.url)
+            && validHttpsOrigin cfg.githubGateway.url
           );
-        message = "services.home-agents.githubGateway.url must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
+        message = "services.home-agents.githubGateway.url must be an HTTPS origin without a path, userinfo, query, fragment, or whitespace.";
       }
       {
         assertion =
@@ -554,21 +642,31 @@ in
       lib.optional (cfg.runner == "local" && (cfg.cpu != 2 || cfg.memory != 4096))
         "services.home-agents.cpu and .memory are ignored by the local runner; they apply to the nspawn backend.";
 
-    users.groups.${cfg.group} = { };
-    users.users.${cfg.user} = {
-      isSystemUser = true;
-      group = cfg.group;
-      home = cfg.home;
-      createHome = false;
-      extraGroups = lib.optional cfg.githubBroker.enable cfg.githubBroker.group;
-    };
-    users.groups.${cfg.githubBroker.group} = lib.mkIf cfg.githubBroker.enable { };
-    users.users.${cfg.githubBroker.user} = lib.mkIf cfg.githubBroker.enable {
-      isSystemUser = true;
-      group = cfg.githubBroker.group;
-      home = "/var/lib/home-agents-github-broker";
-      createHome = false;
-    };
+    users.groups = lib.mkMerge [
+      (lib.mkIf (cfg.group != "root") { ${cfg.group} = { }; })
+      (lib.mkIf (cfg.githubBroker.enable && cfg.githubBroker.group != "root" && cfg.githubBroker.group != cfg.group) {
+        ${cfg.githubBroker.group} = { };
+      })
+    ];
+    users.users = lib.mkMerge [
+      (lib.mkIf (cfg.user != "root") {
+        ${cfg.user} = {
+          isSystemUser = true;
+          group = cfg.group;
+          home = cfg.home;
+          createHome = false;
+          extraGroups = lib.optional (cfg.githubBroker.enable && cfg.githubBroker.group != cfg.group) cfg.githubBroker.group;
+        };
+      })
+      (lib.mkIf (cfg.githubBroker.enable && cfg.githubBroker.user != "root" && cfg.githubBroker.user != cfg.user) {
+        ${cfg.githubBroker.user} = {
+          isSystemUser = true;
+          group = cfg.githubBroker.group;
+          home = brokerDatabaseDirectory;
+          createHome = false;
+        };
+      })
+    ];
 
     systemd.tmpfiles.rules = [
       (if cfg.githubBroker.enable then "d ${cfg.home} 0710 ${cfg.user} ${cfg.githubBroker.group} -" else "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -")
@@ -580,10 +678,10 @@ in
     ++ lib.optionals cfg.githubBroker.enable [
       "z ${cfg.home} 0710 ${cfg.user} ${cfg.githubBroker.group} -"
       "z ${cfg.workspaceRoot} 2770 ${cfg.user} ${cfg.githubBroker.group} -"
-    ]
-    ++ lib.optional cfg.githubBroker.enable "d /var/lib/home-agents-github-broker 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
-    ++ lib.optional cfg.githubBroker.enable "d /var/lib/home-agents-github-broker/state 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
-    ++ lib.optional cfg.githubBroker.enable "d ${cfg.githubBroker.socketDirectory} 0750 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -";
+      "d ${brokerDatabaseDirectory} 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
+      "d ${brokerStateRoot} 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
+      "d ${cfg.githubBroker.socketDirectory} 0750 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
+    ];
 
     systemd.sockets.home-agents-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "home-agents container helper socket";
@@ -698,7 +796,8 @@ in
         UMask = "0007";
         ReadWritePaths = [
           cfg.githubBroker.socketDirectory
-          (builtins.dirOf cfg.githubBroker.databasePath)
+          brokerDatabaseDirectory
+          brokerStateRoot
           cfg.workspaceRoot
         ];
       };
@@ -714,7 +813,7 @@ in
         HOME_AGENTS_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
         HOME_AGENTS_GITHUB_API_BASE_URL = cfg.githubBroker.apiBaseUrl;
         HOME_AGENTS_GITHUB_CHECKOUT_ROOT = cfg.workspaceRoot;
-        HOME_AGENTS_GITHUB_STATE_ROOT = "/var/lib/home-agents-github-broker/state";
+        HOME_AGENTS_GITHUB_STATE_ROOT = brokerStateRoot;
         HOME_AGENTS_GITHUB_CURL = "${pkgs.curl}/bin/curl";
       } // lib.optionalAttrs (cfg.githubBroker.mode != "public-read-only") {
         HOME_AGENTS_GITHUB_OPERATOR_SOCKET = "${cfg.githubBroker.socketDirectory}/operator.sock";
@@ -769,7 +868,7 @@ in
         HOME_AGENTS_LOG_ROOT = cfg.logRoot;
         HOME_AGENTS_PI_PATH = cfg.piPath;
         HOME_AGENTS_MODEL = cfg.model;
-        HOME_AGENTS_MAX_CONCURRENCY = toString cfg.max_concurrency;
+        HOME_AGENTS_MAX_CONCURRENCY = toString cfg.maxConcurrency;
         HOME_AGENTS_TIMEOUT_SECONDS = toString cfg.timeout;
         HOME_AGENTS_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
         HOME_AGENTS_WRITE_REPOSITORIES = builtins.toJSON cfg.writeRepositories;
