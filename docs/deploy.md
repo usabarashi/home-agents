@@ -99,6 +99,7 @@ The container rootfs needs Pi and its runtime dependencies. Do not pass Pi crede
 - `systemctl status home-agents home-agents-mcp`.
 - An unauthenticated request to the public hostname is rejected; an authenticated MCP `initialize` succeeds.
 - Direct connections from an external host to the API and MCP ports fail.
+- Direct outbound connections from a task to non-proxy destinations fail; only the loopback gateway and Web proxy ports are reachable.
 - A controlled fake-Pi task reaches `succeeded` (`failed` is not a pass).
 - No ingress secret or model credential appears in the Nix store, application environment, or container environment.
 
@@ -118,12 +119,7 @@ GitHub access is optional. The current deployment gives tasks a workspace throug
 
 ### Trust boundary and limitations
 
-The home-agents service is restricted to loopback network access with systemd
-`IPAddressAllow=localhost` / `IPAddressDeny=any`. Tasks reach GitHub only through
-the loopback gateway and reach the general Web only through the credential-less
-loopback forward proxy; direct external connections fail. The forward proxy
-rejects private, loopback, link-local, metadata, and GitHub destinations, checks
-all resolved addresses, and allows only HTTP GET/HEAD and HTTPS CONNECT/443.
+The deployment must restrict the service to loopback with host policy (for example systemd `IPAddressAllow=localhost` / `IPAddressDeny=any` plus per-port egress rules) and provide a credential-less loopback Web forward proxy. The module itself configures neither the network policy nor proxy processes; the host configuration supplies them, and verification must confirm that direct task outbound connections fail.
 
 The local runner still executes task processes under the same host user as the
 service. Task-level process/filesystem isolation is not provided by this
@@ -134,5 +130,7 @@ nspawn/filesystem isolation is enabled for every task.
 ## 7. Database upgrade and rollback
 
 API metadata migrations are forward-only (current schema v3). Before upgrading, stop the service and take a consistent backup of the API database (`HOME_AGENTS_DATABASE`) and its journal directory.
+
+Before switching from a deployment that ran the broker group on shared workspace checkouts, migrate retained workspace directory ownership to the API user and group (or otherwise confirm those directories are accessible). Database migration alone does not change workspace ownership, and resume or cleanup will fail on directories the API user cannot access.
 
 To roll back: stop the new binary, restore the pre-upgrade backup and journal over the upgraded files, then start the previous binary. Task metadata created or modified after the upgrade is not in the restored backup; preserve needed records before restoring. Do not start the previous binary against an upgraded schema without restoring first.

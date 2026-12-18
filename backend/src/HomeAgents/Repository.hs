@@ -168,11 +168,11 @@ cleanup target = do
 cloneEnvironment :: RepositoryPolicy -> FilePath -> IO [(String, String)]
 cloneEnvironment policy home = do
   current <- getEnvironment
-  let inherited = filter (\(key, _) -> inheritedKey key) current
+  let inherited = filter (\(key, _) -> inheritedKey key) current ++ filterGitConfigEnvironment current
   pure $
     inherited
       ++ [ ("HOME", home)
-         , ("GIT_ALLOW_PROTOCOL", if repositoryAllowFileUrls policy then "https:file" else "https")
+         , ("GIT_ALLOW_PROTOCOL", if repositoryAllowFileUrls policy then "https:http:file" else "https:http")
          , ("GIT_CONFIG_NOSYSTEM", "1")
          , ("GIT_CONFIG_GLOBAL", "/dev/null")
          , ("GIT_TERMINAL_PROMPT", "0")
