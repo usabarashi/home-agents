@@ -74,6 +74,27 @@ spec = describe "external GitHub credential gateway consumer" $ do
     body `shouldBe` "{\"repository_url\":\"https://github.com/ExampleOrg/Project\"}"
     body `shouldNotContain` "ghs_"
 
+  it "trusts the gateway publication decision without a local repository allowlist" $ withGatewayFixture $ \fixture -> do
+    let publicationBody =
+          replaceFirst
+            "\"actions\":[\"read\"]}"
+            "\"actions\":[\"read\",\"create_draft_pr\"],\"publication\":{\"app_id\":7,\"installation_id\":9,\"policy_mode\":\"gateway-enforced-create-only\"}}"
+            resolutionBody
+    writeResponse fixture 200 publicationBody
+    resolution <- gatewayResolveRepositoryWithPublication (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project")
+    case resolution of
+      Left err -> expectationFailure (T.unpack err)
+      Right value -> do
+        resolvedRepositoryCapability value `shouldBe` RepositoryEditable
+        resolvedRepositoryInstallationId value `shouldBe` Just 9
+    writeResponse fixture 200 resolutionBody
+    readOnly <- gatewayResolveRepositoryWithPublication (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project")
+    case readOnly of
+      Left err -> expectationFailure (T.unpack err)
+      Right value -> do
+        resolvedRepositoryCapability value `shouldBe` RepositoryReadOnly
+        resolvedRepositoryInstallationId value `shouldBe` Nothing
+
   it "rejects gateway contract violations and does not expose extra response fields" $ withGatewayFixture $ \fixture -> do
     writeResponse fixture 200 resolutionBody
     resolution <- resolveFixture fixture "https://github.com/OtherOrg/Project"

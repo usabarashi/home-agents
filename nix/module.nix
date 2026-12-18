@@ -243,11 +243,6 @@ in
         default = "";
         description = "Runtime broker-only mTLS client private key path for gateway-publication mode.";
       };
-      gatewayPublicationRepositoryIds = lib.mkOption {
-        type = lib.types.listOf lib.types.ints.positive;
-        default = [ ];
-        description = "Immutable repository IDs eligible for gateway publication in gateway-publication mode.";
-      };
       apiBaseUrl = lib.mkOption {
         type = lib.types.str;
         default = "https://api.github.com";
@@ -431,7 +426,6 @@ in
             && cfg.githubBroker.gatewayCaFile == ""
             && cfg.githubBroker.gatewayClientCertificateFile == ""
             && cfg.githubBroker.gatewayClientKeyFile == ""
-            && cfg.githubBroker.gatewayPublicationRepositoryIds == [ ]
           );
         message = "services.home-agents.githubBroker public-read-only mode must not set gateway publication settings.";
       }
@@ -478,9 +472,8 @@ in
             && cfg.githubBroker.gatewayCaFile != ""
             && cfg.githubBroker.gatewayClientCertificateFile != ""
             && cfg.githubBroker.gatewayClientKeyFile != ""
-            && cfg.githubBroker.gatewayPublicationRepositoryIds != [ ]
           );
-        message = "services.home-agents.githubBroker gateway-publication mode requires gateway settings and publication repository IDs.";
+        message = "services.home-agents.githubBroker gateway-publication mode requires gateway settings.";
       }
       {
         assertion =
@@ -725,7 +718,6 @@ in
         HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubBroker.gatewayClientKeyFile;
         HOME_AGENTS_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
         HOME_AGENTS_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
-        HOME_AGENTS_GITHUB_GATEWAY_PUBLICATION_REPOSITORY_IDS = builtins.toJSON cfg.githubBroker.gatewayPublicationRepositoryIds;
       };
     };
 

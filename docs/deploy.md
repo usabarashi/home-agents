@@ -110,7 +110,7 @@ GitHub access is optional. `githubBroker.enable` is `false` by default; prompt-o
 
 `services.home-agents.githubBroker` creates a dedicated broker user/group, state directory, request socket under `/run/home-agents-github-broker`, and (in `gateway-publication` mode) an operator socket. `operatorUser` defaults to `root`; the API user is added to the broker group for socket access.
 
-- `mode = "gateway-publication"` (default): delegates GitHub reads and typed write/merge/update operations to the external credential gateway configured with `gatewayUrl`, runtime mTLS CA/client certificate/client key files, and a non-empty `gatewayPublicationRepositoryIds` list. No GitHub App private key or token minting lives in home-agents; the gateway is the final policy enforcement point. Other repositories remain read-only.
+- `mode = "gateway-publication"` (default): delegates GitHub reads and typed write/merge/update operations to the external credential gateway configured with `gatewayUrl` and runtime mTLS CA/client certificate/client key files. No GitHub App private key or token minting lives in home-agents, and home-agents keeps no repository allowlist of its own: the gateway's repository resolution decides whether a repository is writable, and its action policy decides each operation. Repositories without gateway write support remain read-only.
 - `mode = "public-read-only"`: requires no gateway settings or operator socket. Resolves and checks out public repositories anonymously as read-only bindings; private, missing, renamed, or visibility-changed repositories fail closed. Publication is always disabled; local-runner tasks still execute repository code with host authentication, so use only trusted repositories.
 
 ```nix
@@ -122,7 +122,6 @@ services.home-agents.githubBroker = {
   gatewayCaFile = "/run/github-credential-gateway-certs/ca.crt";
   gatewayClientCertificateFile = "/run/github-credential-gateway-certs/client.crt";
   gatewayClientKeyFile = "/run/github-credential-gateway-certs/client.key";
-  gatewayPublicationRepositoryIds = [ 766979350 ];
 };
 ```
 
