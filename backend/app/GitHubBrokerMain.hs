@@ -136,6 +136,7 @@ main = do
             , brokerRequireProtectedDirectory = True
             , brokerMaxConnections = 16
             , brokerRequestTimeoutMicros = 30 * 1000000
+            , brokerUpdatePreparationTimeoutMicros = 300 * 1000000
             , brokerMaxMessageBytes = 65536
             , brokerMode = brokerModeValue
             , brokerActions =
