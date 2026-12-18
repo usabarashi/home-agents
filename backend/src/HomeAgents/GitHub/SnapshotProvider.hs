@@ -97,5 +97,3 @@ prepareSnapshotProvider store stateRoot checkoutRoot snapshotStoreRoot approvalT
                                       , prepareExpiresAt = addUTCTime (fromIntegral approvalTtlSeconds) now
                                       }
                                 )
-
--- Note: the store-backed lookup is injected by the caller in the next slice.

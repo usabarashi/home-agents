@@ -102,7 +102,6 @@ gatewayPrepareCommit store gatewayConfig stateRoot record binding
                                           (commitTreeSha commit)
                                       pure (either (Left . brokerStoreErrorText) (const (Right ())) recorded)
 
--- Avoid importing a module just for parseRepositoryUrl in a guard expression.
 parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of
   Left _ -> Left "invalid_repository_url"

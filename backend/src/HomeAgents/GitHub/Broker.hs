@@ -1342,8 +1342,6 @@ capabilityText capability = case capability of
   RepositoryEditable -> "editable"
   RepositoryReadOnly -> "read_only"
 
--- Server implementation ------------------------------------------------------
-
 data ListenerSpec = ListenerSpec
   { listenerPath :: FilePath
   , listenerAllowedUid :: CUInt
