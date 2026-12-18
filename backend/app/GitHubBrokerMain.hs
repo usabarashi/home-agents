@@ -264,20 +264,8 @@ main = do
                           resolved <- resolveForMode url
                           case resolved of
                             Left err -> pure (Left err)
-                            Right resolution -> do
-                              let identityMatches =
-                                    resolvedRepositoryId resolution == bindingRepositoryId binding
-                                      && resolvedRepositoryOwnerId resolution == bindingOwnerId binding
-                                      && resolvedRepositoryOwnerLogin resolution == bindingOwnerLogin binding
-                                      && resolvedRepositoryName resolution == bindingRepositoryName binding
-                                      && resolvedRepositoryDefaultBranch resolution == bindingDefaultBranch binding
-                                  capabilityMatches =
-                                    case bindingPullRequest binding of
-                                      Just _ -> bindingCapability binding == RepositoryReadOnly
-                                      Nothing ->
-                                        resolvedRepositoryInstallationId resolution == bindingInstallationId binding
-                                          && resolvedRepositoryCapability resolution == bindingCapability binding
-                              if identityMatches && capabilityMatches
+                            Right resolution ->
+                              if bindingMatchesResolution binding resolution
                                 then pure (Right ())
                                 else pure (Left "repository_identity_changed")
                   , brokerListNewWorkspaceFiles = \tid -> do
