@@ -94,6 +94,14 @@ spec = describe "external GitHub credential gateway consumer" $ do
       Right value -> do
         resolvedRepositoryCapability value `shouldBe` RepositoryReadOnly
         resolvedRepositoryInstallationId value `shouldBe` Nothing
+    let contradictoryBody =
+          replaceFirst
+            "\"actions\":[\"read\"]}"
+            "\"actions\":[\"read\"],\"publication\":{\"app_id\":7,\"installation_id\":9,\"policy_mode\":\"gateway-enforced-create-only\"}}"
+            resolutionBody
+    writeResponse fixture 200 contradictoryBody
+    gatewayResolveRepositoryWithPublication (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project")
+      `shouldReturn` Left "github_invalid_response"
 
   it "rejects gateway contract violations and does not expose extra response fields" $ withGatewayFixture $ \fixture -> do
     writeResponse fixture 200 resolutionBody
