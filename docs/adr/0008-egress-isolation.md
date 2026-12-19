@@ -64,6 +64,5 @@ The application's MCP/HTTP processes do not need to know which product implement
 
 ## References
 
-- `docs/implementation-plan.md`, M4
 - ADR-0004 (GitHub token and resource defaults)
 - ADR-0006 (container launch method and `privateNetwork`)

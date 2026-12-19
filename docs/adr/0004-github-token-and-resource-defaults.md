@@ -157,7 +157,6 @@ These assume roughly 8 vCPU and 16 GiB. **They are placeholders, not decisions.*
 
 - Implementation brief sections 3.2, 5.2, 5.4, 8.2, and 9
 - ADR-0002 (`resources` fields), ADR-0003 (build)
-- `docs/implementation-plan.md`, M2, M4, and M5
 
 ## Addendum: unsupported resource overrides
 

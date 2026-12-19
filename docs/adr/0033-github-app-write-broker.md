@@ -601,4 +601,3 @@ acceptance.
 - ADR-0027, Security-first scope decisions
 - ADR-0029, Web workspace editing
 - ADR-0031, Web chat logs and model override
-- `docs/implementation-plan.md`

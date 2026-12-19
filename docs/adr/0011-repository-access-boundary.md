@@ -111,7 +111,6 @@ The two fields are mutually exclusive. The MCP tools expose the same distinction
 - `docs/adr/0002-http-mcp-contract.md`
 - `docs/adr/0004-github-token-and-resource-defaults.md`
 - `docs/adr/0008-egress-isolation.md`
-- `docs/implementation-plan.md`
 
 ## Acceptance scope (ADR-0027)
 

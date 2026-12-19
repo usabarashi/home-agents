@@ -133,7 +133,6 @@ Responses use `op` and only the fields for that operation:
 
 ## References
 
-- `docs/implementation-plan.md`
 - `docs/adr/0004-github-token-and-resource-defaults.md`
 - `docs/adr/0005-pi-invocation.md`
 

@@ -4,7 +4,7 @@
 - Date: 2026-12-06
 - Scope: Expose the MCP adapter to other machines on the trusted LAN
 
-This procedure reaches the M3 "remote MCP" milestone before infrastructure ingress exists. It deliberately leaves the HTTP API on loopback and exposes only the MCP adapter. The setup is not an authentication boundary: anyone who can reach the MCP port can submit tasks. Do not forward this port from the internet.
+This procedure validates remote MCP access before infrastructure ingress exists. It deliberately leaves the HTTP API on loopback and exposes only the MCP adapter. The setup is not an authentication boundary: anyone who can reach the MCP port can submit tasks. Do not forward this port from the internet.
 
 ## Prerequisites
 

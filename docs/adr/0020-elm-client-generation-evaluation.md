@@ -2,7 +2,7 @@
 
 - Status: **Rejected** (not adopted; evaluation recorded in ADR-0027)
 - Date: 2026-12-11
-- Source: Implementation plan M6, work item 1
+- Source: M6, work item 1
 - Deciders: User (on acceptance)
 
 > This ADR records an evaluation of generated Elm clients. It does not adopt
@@ -10,7 +10,7 @@
 
 ## Context
 
-The implementation plan asks for Elm types and decoders generated from the
+The M6 work item asks for Elm types and decoders generated from the
 Servant API so that `web/src/Api.elm` does not duplicate the backend contract.
 The current web client is hand-written and validates its decoders against wire
 fixtures in `web/tests/ApiTest.elm`.
@@ -109,7 +109,6 @@ these becomes available:
 
 ## References
 
-- `docs/implementation-plan.md`, M6 work item 1
 - `web/src/Api.elm`
 - `web/tests/ApiTest.elm`
 - `backend/src/HomeAgents/API.hs`

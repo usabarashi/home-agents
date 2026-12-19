@@ -2,7 +2,7 @@
 
 - Status: **Accepted** (development-only; production write authorization remains open)
 - Date: 2026-12-10
-- Source: Implementation plan M6 (phase f)
+- Source: M6 (phase f)
 - Deciders: User (on acceptance)
 
 > This ADR proposes a development-only task-creation form. It does not select a
@@ -129,7 +129,6 @@ The development-only task creation form may expose
 
 ## References
 
-- `docs/implementation-plan.md`, M6
 - ADR-0002, HTTP and MCP contract
 - ADR-0014, Web UI first slice
 - ADR-0018, Web task resume

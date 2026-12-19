@@ -2,7 +2,7 @@
 
 - Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-07
-- Source: Implementation plan M5 (phase e), ADR-0001, ADR-0002
+- Source: M5 (phase e), ADR-0001, ADR-0002
 - Deciders: User (on acceptance)
 
 > This is a proposal. The store product, off-host log delivery, and remaining fields are unconfirmed. Restart option A is confirmed by ADR-0013. Implementation may trail this proposal, but it does not make it a decision.
@@ -118,7 +118,6 @@ Reconciliation is the confirmed restart policy. It prevents a restored `running`
 
 ## References
 
-- `docs/implementation-plan.md`, M5
 - ADR-0001, ADR-0002, ADR-0008, ADR-0012, ADR-0013
 
 ## Acceptance scope (ADR-0027)

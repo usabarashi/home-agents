@@ -61,4 +61,3 @@ Use option A: mark attempts that were live at startup as `interrupted`, never re
 
 - `docs/adr/0001-task-state-machine.md`
 - `docs/adr/0009-metadata-and-log-storage.md`
-- `docs/implementation-plan.md`, M5

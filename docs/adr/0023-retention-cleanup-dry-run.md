@@ -2,7 +2,7 @@
 
 - Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-13
-- Source: Implementation plan M5 (phase e); ADR-0022
+- Source: M5 (phase e); ADR-0022
 - Deciders: User (on acceptance)
 
 > This ADR records a security-first first step for reclaiming retained
@@ -156,7 +156,6 @@ design.
 
 ## References
 
-- `docs/implementation-plan.md`
 - ADR-0022, nspawn resume lifecycle and retention
 - ADR-0013, startup restart policy
 

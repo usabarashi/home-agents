@@ -38,15 +38,3 @@ flowchart LR
 - Manual reconciliation for retained resume attempts: [`docs/reconciliation.md`](./docs/reconciliation.md)
 
 The local runner is intended for trusted repositories only. It uses host authentication and does not provide filesystem isolation.
-
-## Status
-
-Implemented: the HTTP API, MCP adapter, local and nspawn runners, session persistence, explicit resume, terminal-task follow-up instructions, repository workspace editing, and a development-only web UI.
-
-GitHub access is optional and default-off:
-
-- Tasks receive their workspace through a normal HTTPS Git clone and run ordinary `git` commands plus `create-pr` through a credential gateway. Agents hold no GitHub credentials; the gateway injects GitHub App installation tokens and enforces selected repositories, branch pushes, and pull-request creation.
-- Task creation accepts `repository` as a canonical GitHub URL and optional `publication.mode` (`create_draft_pr` or `create_pr`) to append PR creation instructions to the task prompt. The legacy broker publication flow is disabled in this deployment.
-- ADR-0033 and ADR-0034 remain Proposed. Configured runtime behavior does not make them Accepted.
-
-Not complete: public ingress, task filesystem/process isolation outside the loopback-only network policy, automatic retention deletion, manual record clearing, and production web hosting. Failed-record recovery is an explicit single-task command. See the [implementation plan](./docs/implementation-plan.md) and [decision records](./docs/adr/).
