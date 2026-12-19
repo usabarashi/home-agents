@@ -63,6 +63,8 @@ jobs:
           persist-credentials: false
       - run: git clean -ffdx
       - run: nix develop .#default --command bash -c 'cd mcp-adapter && npm ci && npm test'
+      - name: Build MCP adapter Nix package
+        run: nix build .#mcp-adapter
 
   test:
     needs: [changes, mcp]
@@ -74,6 +76,11 @@ jobs:
         with:
           persist-credentials: false
       - run: git clean -ffdx
+      - name: Lint workflows and Nix files
+        run: |
+          nix develop .#default --command actionlint
+          mapfile -d '' -t nix_files < <(git ls-files -z -- '*.nix')
+          nix develop .#default --command nixfmt --check "${nix_files[@]}"
       - run: rm -rf "$RUNNER_TEMP/home-agents-cabal"
       - uses: actions/cache/restore@v6.1.0
         id: cabal-cache
@@ -84,12 +91,11 @@ jobs:
           key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
-            cabal-${{ runner.name }}-${{ runner.os }}-
       - run: |
           export CABAL_DIR="$RUNNER_TEMP/home-agents-cabal"
           mkdir -p "$CABAL_DIR"
           printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$CABAL_DIR/config"
-          nix develop .#default --command bash -c 'cabal update && cabal build all && cabal test all && bash scripts/check-helper-env.sh && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-repository-startup-tla.sh && bash scripts/check-repository-startup-mutations.sh && bash scripts/check-tla-mutations.sh && cd web && ./build.sh && elm-test && node --test dev-server.test.mjs'
+          nix develop .#default --command bash -c 'cabal update && cabal build all && cabal test all && bash scripts/check-helper-env.sh && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-container-helper-tla.sh && bash scripts/check-launch-recovery-tla.sh && bash scripts/check-launch-recovery-trace.sh && bash scripts/check-repository-startup-tla.sh && bash scripts/check-repository-startup-mutations.sh && bash scripts/check-tla-mutations.sh && cd web && ./build.sh && elm-test && node --test dev-server.test.mjs'
           nix flake check
           nix develop .#default --command bash scripts/check-e2e.sh
       - uses: actions/cache/save@v6.1.0

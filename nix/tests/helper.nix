@@ -1,13 +1,17 @@
-{ pkgs, package, rootfs }:
+{
+  pkgs,
+  package,
+  rootfs,
+}:
 let
   helperRootfs = pkgs.runCommand "home-agents-helper-rootfs" { } ''
-    cp -r ${rootfs} $out
-    chmod -R u+w $out
-    cat > $out/bin/pi <<EOF
-#!${pkgs.bash}/bin/bash
-while :; do /bin/sleep 1; done
-EOF
-    chmod +x $out/bin/pi
+        cp -r ${rootfs} $out
+        chmod -R u+w $out
+        cat > $out/bin/pi <<EOF
+    #!${pkgs.bash}/bin/bash
+    while :; do /bin/sleep 1; done
+    EOF
+        chmod +x $out/bin/pi
   '';
   helperClient = pkgs.writeText "home-agents-helper-client.py" ''
     import json

@@ -15,11 +15,9 @@
 
       haskellPackage =
         pkgs:
-        (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callPackage ./backend { })
-          (drv: {
-            doCheck = false;
-          })
-        ).overrideAttrs
+        (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callPackage ./backend { }) (drv: {
+          doCheck = false;
+        })).overrideAttrs
           (old: {
             nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
               pkgs.zlib.dev
@@ -110,6 +108,7 @@
             git
             jq
             nodejs_22
+            nixfmt
             prefetch-npm-deps
             sqlite
             tlaplus
@@ -162,44 +161,60 @@
                   };
                 };
               };
-              assertions = extra: (nixpkgs.lib.nixosSystem {
-                system = pkgs.stdenv.hostPlatform.system;
-                modules = [
-                  ./nix/module.nix
-                  base
-                  extra
-                ];
-              }).config.assertions;
-              workspaceFailure = extra:
-                builtins.any
-                  (entry:
-                    nixpkgs.lib.hasPrefix
-                      "services.home-agents.containerHelper.workspaceRoot must not be equal to or under a user-writable directory."
-                      entry.message)
-                  (builtins.filter (entry: !entry.assertion) (assertions extra));
-              mcpFailure = extra:
-                builtins.any
-                  (entry:
-                    nixpkgs.lib.hasPrefix
-                      "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts."
-                      entry.message)
-                  (builtins.filter (entry: !entry.assertion) (assertions extra));
+              assertions =
+                extra:
+                (nixpkgs.lib.nixosSystem {
+                  system = pkgs.stdenv.hostPlatform.system;
+                  modules = [
+                    ./nix/module.nix
+                    base
+                    extra
+                  ];
+                }).config.assertions;
+              workspaceFailure =
+                extra:
+                builtins.any (
+                  entry:
+                  nixpkgs.lib.hasPrefix "services.home-agents.containerHelper.workspaceRoot must not be equal to or under a user-writable directory." entry.message
+                ) (builtins.filter (entry: !entry.assertion) (assertions extra));
+              mcpFailure =
+                extra:
+                builtins.any (
+                  entry:
+                  nixpkgs.lib.hasPrefix "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts." entry.message
+                ) (builtins.filter (entry: !entry.assertion) (assertions extra));
               rejectsWorkspace = extra: workspaceFailure extra;
-              rejectsMcp = hosts: mcpFailure {
-                services.home-agents.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
-              };
+              rejectsMcp =
+                hosts:
+                mcpFailure {
+                  services.home-agents.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
+                };
               safe = !(workspaceFailure { }) && !(mcpFailure { });
             in
             if
               safe
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-workspace"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-logs"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/child"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv//home-agents-home/./child"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/../other"; }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-workspace";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-logs";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/child";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv//home-agents-home/./child";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/../other";
+              }
               && rejectsWorkspace { services.home-agents.home = nixpkgs.lib.mkForce "/"; }
-              && !(workspaceFailure { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home-other"; })
+              && !(workspaceFailure {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home-other";
+              })
               && rejectsMcp [ ]
               && rejectsMcp [ "" ]
               && rejectsMcp [ "   " ]
@@ -213,27 +228,31 @@
         }
         // {
           tla =
-          pkgs.runCommand "home-agents-tla"
-            {
-              nativeBuildInputs = [
-                pkgs.nodejs_22
-                pkgs.tlaplus
-              ];
-            }
-            ''
-              cp -r ${self} source
-              cd source
-              export HOME=$TMPDIR
-              bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
-              bash scripts/check-container-helper-tla.sh
-              bash scripts/check-launch-recovery-tla.sh
-              bash scripts/check-launch-recovery-trace.sh
-              bash scripts/check-repository-startup-tla.sh
-              bash scripts/check-repository-startup-mutations.sh
-              bash scripts/check-tla-mutations.sh
-              touch $out
-            '';
-      });
+            pkgs.runCommand "home-agents-tla"
+              {
+                nativeBuildInputs = [
+                  (haskellPackage pkgs)
+                  pkgs.nodejs_22
+                  pkgs.tlaplus
+                ];
+                TRACE_REPLAY = "${haskellPackage pkgs}/bin/trace-replay";
+              }
+              ''
+                cp -r ${self} source
+                cd source
+                export HOME=$TMPDIR
+                bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+                bash scripts/check-tla-traces.sh
+                bash scripts/check-container-helper-tla.sh
+                bash scripts/check-launch-recovery-tla.sh
+                bash scripts/check-launch-recovery-trace.sh
+                bash scripts/check-repository-startup-tla.sh
+                bash scripts/check-repository-startup-mutations.sh
+                bash scripts/check-tla-mutations.sh
+                touch $out
+              '';
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };

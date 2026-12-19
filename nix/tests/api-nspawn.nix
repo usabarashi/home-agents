@@ -1,14 +1,19 @@
-{ pkgs, package, rootfs, exitCode ? 0 }:
+{
+  pkgs,
+  package,
+  rootfs,
+  exitCode ? 0,
+}:
 let
   testRootfs = pkgs.runCommand "home-agents-api-rootfs" { } ''
-    cp -r ${rootfs} $out
-    chmod -R u+w $out
-    cat > $out/bin/pi <<EOP
-#!${pkgs.bash}/bin/bash
-/bin/sleep 1
-exit ${toString exitCode}
-EOP
-    chmod +x $out/bin/pi
+        cp -r ${rootfs} $out
+        chmod -R u+w $out
+        cat > $out/bin/pi <<EOP
+    #!${pkgs.bash}/bin/bash
+    /bin/sleep 1
+    exit ${toString exitCode}
+    EOP
+        chmod +x $out/bin/pi
   '';
 in
 pkgs.testers.nixosTest {
@@ -22,7 +27,10 @@ pkgs.testers.nixosTest {
       piPath = "/bin/pi";
       model = "test/model";
       home = "/var/lib/home-agents-test-home";
-      containerHelper = { enable = true; rootfs = testRootfs; };
+      containerHelper = {
+        enable = true;
+        rootfs = testRootfs;
+      };
     };
   };
   testScript = ''

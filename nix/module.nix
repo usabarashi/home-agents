@@ -18,12 +18,17 @@ let
     || cfg.mcp.address == "::1"
     || cfg.mcp.address == "[::1]";
   validRepositoryId = id: id != "." && id != ".." && builtins.match "[A-Za-z0-9._-]+" id != null;
-  validRepositoryUrl = url:
+  validRepositoryUrl =
+    url:
     let
       matched = builtins.match "https://([^:/?#[:space:]]+)(:[0-9]+)?([/?#][^[:space:]]*)?" url;
       authority = if matched == null then null else builtins.head matched;
       portGroup = if matched == null then null else builtins.elemAt matched 1;
-      port = if portGroup == null then 443 else builtins.fromJSON (builtins.substring 1 (builtins.stringLength portGroup - 1) portGroup);
+      port =
+        if portGroup == null then
+          443
+        else
+          builtins.fromJSON (builtins.substring 1 (builtins.stringLength portGroup - 1) portGroup);
     in
     lib.hasPrefix "https://" url
     && authority != null
@@ -275,10 +280,9 @@ in
         message = "services.home-agents.containerHelper.rootfs is required when the helper is enabled.";
       }
       {
-        assertion =
-          builtins.all
-            (id: validRepositoryId id && validRepositoryUrl cfg.writeRepositories.${id})
-            (lib.attrNames cfg.writeRepositories);
+        assertion = builtins.all (
+          id: validRepositoryId id && validRepositoryUrl cfg.writeRepositories.${id}
+        ) (lib.attrNames cfg.writeRepositories);
         message = "services.home-agents.writeRepositories keys must match [A-Za-z0-9._-]+ (not . or ..) and values must be HTTPS URLs without userinfo.";
       }
       {
@@ -290,10 +294,11 @@ in
           !cfg.containerHelper.enable
           || (
             let
-              parts = value:
-                builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
+              parts =
+                value: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
               normalize = value: "/" + lib.concatStringsSep "/" (parts value);
-              isNormal = value: lib.hasPrefix "/" (toString value) && !(builtins.any (part: part == "..") (parts value));
+              isNormal =
+                value: lib.hasPrefix "/" (toString value) && !(builtins.any (part: part == "..") (parts value));
               path = normalize cfg.containerHelper.workspaceRoot;
               userPaths = map normalize (
                 [
@@ -313,12 +318,9 @@ in
               ]
               ++ lib.optional (databaseDirectory != null) databaseDirectory
             )
-            && builtins.all
-              (userPath:
-                path != userPath
-                && userPath != "/"
-                && !lib.hasPrefix "${userPath}/" path)
-              userPaths
+            && builtins.all (
+              userPath: path != userPath && userPath != "/" && !lib.hasPrefix "${userPath}/" path
+            ) userPaths
           );
         message = "services.home-agents.containerHelper.workspaceRoot must not be equal to or under a user-writable directory.";
       }
@@ -434,7 +436,10 @@ in
     systemd.services.home-agents = {
       description = "home-agents task API";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ] ++ lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket";
+      after = [
+        "network.target"
+      ]
+      ++ lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket";
       requires = lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket";
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/home-agents-server";
@@ -446,13 +451,12 @@ in
         ProtectHome = true;
         ProtectSystem = "strict";
         RestrictSUIDSGID = true;
-        ReadWritePaths =
-          [
-            cfg.workspaceRoot
-            cfg.logRoot
-            cfg.home
-          ]
-          ++ lib.optional (databaseDirectory != null) databaseDirectory;
+        ReadWritePaths = [
+          cfg.workspaceRoot
+          cfg.logRoot
+          cfg.home
+        ]
+        ++ lib.optional (databaseDirectory != null) databaseDirectory;
       };
       path = [
         pkgs.coreutils
