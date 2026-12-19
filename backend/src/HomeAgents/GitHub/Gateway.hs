@@ -40,8 +40,6 @@ import Data.Char (isAsciiLower, isAsciiUpper, isControl, isDigit, isSpace)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
-import qualified Data.Set as Set
-import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -140,8 +138,8 @@ gatewayResolveRepository config requested =
       response <- runGatewayCurl config endpoint payload
       pure (response >>= decodeGatewayResolution requested >>= pure . fst)
 
-gatewayResolveRepositoryWithPublication :: GitHubGatewayConfig -> Set Integer -> RepositoryUrl -> IO (Either Text RepositoryResolution)
-gatewayResolveRepositoryWithPublication config allowedPublicationRepositories requested =
+gatewayResolveRepositoryWithPublication :: GitHubGatewayConfig -> RepositoryUrl -> IO (Either Text RepositoryResolution)
+gatewayResolveRepositoryWithPublication config requested =
   case validateGitHubGatewayConfig config of
     Left _ -> pure (Left "github_unavailable")
     Right () -> do
@@ -152,18 +150,13 @@ gatewayResolveRepositoryWithPublication config allowedPublicationRepositories re
         pair <- response
         (baseResolution, publicationMetadata) <- decodeGatewayResolution requested pair
         case publicationMetadata of
-          Just metadata
-            | Set.member (resolvedRepositoryId baseResolution) allowedPublicationRepositories ->
-                Right
-                  baseResolution
-                    { resolvedRepositoryCapability = RepositoryEditable
-                    , resolvedRepositoryInstallationId = Just (publicationInstallation metadata)
-                    }
-            | otherwise -> Right baseResolution
-          Nothing
-            | Set.member (resolvedRepositoryId baseResolution) allowedPublicationRepositories ->
-                Left "repository_not_editable"
-            | otherwise -> Right baseResolution
+          Just metadata ->
+            Right
+              baseResolution
+                { resolvedRepositoryCapability = RepositoryEditable
+                , resolvedRepositoryInstallationId = Just (publicationInstallation metadata)
+                }
+          Nothing -> Right baseResolution
 
 data GatewayPublicationMetadata = GatewayPublicationMetadata
   { publicationAppId :: Integer

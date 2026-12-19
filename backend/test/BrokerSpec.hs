@@ -56,6 +56,50 @@ spec = describe "GitHub broker sockets" $ do
       missingFailure <- sendRequestOrFail config (BrokerGetPublication "publication-missing-1")
       failureCode missingFailure `shouldBe` Just "publication_not_found"
 
+  it "preserves read-only bindings when the gateway resolution becomes editable" $ do
+    let baseBinding =
+          RepositoryBinding
+            { bindingTaskId = taskOne
+            , bindingRepositoryUrl = "https://github.com/example/private"
+            , bindingRepositoryId = 9001
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "private"
+            , bindingInstallationId = Nothing
+            , bindingCapability = RepositoryReadOnly
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Nothing
+            , bindingCreatedAt = t0
+            , bindingUpdatedAt = t0
+            }
+        editableResolution =
+          RepositoryResolution
+            { resolvedRepositoryId = 9001
+            , resolvedRepositoryOwnerId = 100
+            , resolvedRepositoryOwnerLogin = "example"
+            , resolvedRepositoryName = "private"
+            , resolvedRepositoryInstallationId = Just 70
+            , resolvedRepositoryCapability = RepositoryEditable
+            , resolvedRepositoryDefaultBranch = "main"
+            }
+        readOnlyResolution =
+          editableResolution
+            { resolvedRepositoryInstallationId = Nothing
+            , resolvedRepositoryCapability = RepositoryReadOnly
+            }
+        editableBinding =
+          baseBinding
+            { bindingInstallationId = Just 70
+            , bindingCapability = RepositoryEditable
+            }
+    bindingMatchesResolution baseBinding editableResolution `shouldBe` True
+    bindingMatchesResolution baseBinding readOnlyResolution `shouldBe` True
+    bindingMatchesResolution baseBinding editableResolution {resolvedRepositoryInstallationId = Nothing} `shouldBe` False
+    bindingMatchesResolution editableBinding editableResolution `shouldBe` True
+    bindingMatchesResolution editableBinding editableResolution {resolvedRepositoryInstallationId = Just 71} `shouldBe` False
+    bindingMatchesResolution editableBinding readOnlyResolution `shouldBe` False
+    bindingMatchesResolution baseBinding editableResolution {resolvedRepositoryId = 9002} `shouldBe` False
+
   it "resolves a pull request as a read-only binding and rejects publication" $ do
     let pullRequest =
           TaskPullRequestBinding

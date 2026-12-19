@@ -49,8 +49,8 @@ Implemented: the HTTP API, MCP adapter, local and nspawn runners, session persis
 
 GitHub access is optional and default-off:
 
-- `services.home-agents.githubBroker` supports `public-read-only` (anonymous public checkout) and `gateway-publication` (reads and typed writes through an external credential gateway). `gateway-publication` supports read-only PR Tasks/CI, operator-approved publication/merge/existing-PR updates, and explicit Task `publication.mode = "create_draft_pr"` draft publication. Manual flows require operator approval; the explicit `create_draft_pr` Task flow auto-approves only its own persisted publication. Merge is never automatic.
-- `services.home-agents.githubGateway` is a mutually exclusive read-only gateway consumer for repository resolution and clone; publication endpoints are unavailable in that mode.
+- Tasks receive their workspace through a normal HTTPS Git clone and run ordinary `git` commands plus `create-pr` through a credential gateway. Agents hold no GitHub credentials; the gateway injects GitHub App installation tokens and enforces selected repositories, branch pushes, and pull-request creation.
+- Task creation accepts `repository` as a canonical GitHub URL and optional `publication.mode` (`create_draft_pr` or `create_pr`) to append PR creation instructions to the task prompt. The legacy broker publication flow is disabled in this deployment.
 - ADR-0033 and ADR-0034 remain Proposed. Configured runtime behavior does not make them Accepted.
 
-Not complete: public ingress, container egress control, automatic retention deletion, manual record clearing, and production web hosting. Failed-record recovery is an explicit single-task command. See the [implementation plan](./docs/implementation-plan.md) and [decision records](./docs/adr/).
+Not complete: public ingress, task filesystem/process isolation outside the loopback-only network policy, automatic retention deletion, manual record clearing, and production web hosting. Failed-record recovery is an explicit single-task command. See the [implementation plan](./docs/implementation-plan.md) and [decision records](./docs/adr/).

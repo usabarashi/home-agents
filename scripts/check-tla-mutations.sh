@@ -3,7 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/home-agents-tla-mutations.XXXXXXXX")"
+tmpdir="${TMPDIR:-/tmp}"
+tmpdir="${tmpdir%/}"
+tmp="$(mktemp -d "$tmpdir/home-agents-tla-mutations.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/queued" "$tmp/terminal"
 
