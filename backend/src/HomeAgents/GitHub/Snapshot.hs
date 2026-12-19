@@ -145,8 +145,6 @@ collectDirectory directoryFd parentComponents remainingFiles remainingBytes = do
     Left err -> pure (Left err)
     Right names -> go names Map.empty 0 0
   where
-    -- remainingFiles bounds scanned entries (files and directories);
-    -- remainingBytes bounds regular file content in this subtree.
     go [] files size entryCount
       | size > maxSnapshotTotalBytes || size > remainingBytes = pure (Left SnapshotTotalTooLarge)
       | entryCount > maxSnapshotFiles || entryCount > remainingFiles = pure (Left SnapshotTooManyFiles)
