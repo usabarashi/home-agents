@@ -1379,7 +1379,7 @@ runTests = hspec $ do
             argsFile = directory </> "args"
             script = directory </> "systemd-nspawn"
             settingsPath = "/nix/store/home-agents-pi-settings.json"
-            wrapper = "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && shift && exec \"$@\""
+            wrapper = "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
         createDirectoryIfMissing True workspace
         writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
@@ -1408,8 +1408,6 @@ runTests = hspec $ do
           , "home-agents-pi"
           , settingsPath
           , "/sw/bin/fake-pi"
-          , "--agent-dir"
-          , "/tmp/pi-agent"
           , "--mode"
           , "json"
           , "--session-dir"

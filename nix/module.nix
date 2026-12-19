@@ -366,6 +366,12 @@ in
         message = "services.home-agents.piPath must be absolute when the container helper is enabled.";
       }
       {
+        assertion =
+          !(cfg.runner == "nspawn" && cfg.containerHelper.enable && cfg.piSettings != null)
+          || cfg.containerHelper.store == "/nix/store";
+        message = "services.home-agents.containerHelper.store must be /nix/store when piSettings is used with the nspawn runner.";
+      }
+      {
         assertion = !cfg.containerHelper.enable || normalizePath cfg.containerHelper.workspaceRoot != "/";
         message = "services.home-agents.containerHelper.workspaceRoot must not be /.";
       }

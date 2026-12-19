@@ -161,16 +161,17 @@
                   };
                 };
               };
-              assertions =
+              evalSystem =
                 extra:
-                (nixpkgs.lib.nixosSystem {
+                nixpkgs.lib.nixosSystem {
                   system = pkgs.stdenv.hostPlatform.system;
                   modules = [
                     ./nix/module.nix
                     base
                     extra
                   ];
-                }).config.assertions;
+                };
+              assertions = extra: (evalSystem extra).config.assertions;
               workspaceFailure =
                 extra:
                 builtins.any (
@@ -195,6 +196,24 @@
                   builtins.filter (entry: !entry.assertion) (assertions extra)
                 );
               safe = !(workspaceFailure { }) && !(mcpFailure { });
+              defaultSystem = evalSystem { };
+              localSettingsSystem = evalSystem { services.home-agents.piSettings = { }; };
+              nspawnSettingsSystem = evalSystem {
+                services.home-agents.runner = "nspawn";
+                services.home-agents.piSettings = { };
+              };
+              piSettingsDefaultsOk =
+                !(defaultSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre)
+                && !(
+                  defaultSystem.config.systemd.services.home-agents-container-helper.environment
+                    ? HOME_AGENTS_HELPER_PI_SETTINGS
+                );
+              piSettingsLocalOk =
+                localSettingsSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre;
+              piSettingsNspawnOk =
+                !(nspawnSettingsSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre)
+                && nspawnSettingsSystem.config.systemd.services.home-agents-container-helper.environment
+                  ? HOME_AGENTS_HELPER_PI_SETTINGS;
             in
             if
               safe
@@ -265,6 +284,17 @@
               && assertionFailure "services.home-agents.mcp.port must be distinct" {
                 services.home-agents.mcp.port = nixpkgs.lib.mkForce 8080;
               }
+              &&
+                assertionFailure
+                  "services.home-agents.containerHelper.store must be /nix/store when piSettings is used with the nspawn runner."
+                  {
+                    services.home-agents.runner = "nspawn";
+                    services.home-agents.piSettings = { };
+                    services.home-agents.containerHelper.store = "/other-store";
+                  }
+              && piSettingsDefaultsOk
+              && piSettingsLocalOk
+              && piSettingsNspawnOk
             then
               pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else

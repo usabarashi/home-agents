@@ -550,17 +550,13 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                env <- minimalEnvironment
                pure (found, env))
               `onException` cleanupSpawnFailure
-          let piSettingsArgs =
-                case nspawnPiSettings config of
-                  Nothing -> []
-                  Just _ -> ["--agent-dir", "/tmp/pi-agent"]
-              piCommand =
+          let piCommand =
                 case nspawnPiSettings config of
                   Nothing -> [nspawnPiPath config]
                   Just settingsPath ->
                     [ "/bin/sh"
                     , "-c"
-                    , "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && shift && exec \"$@\""
+                    , "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
                     , "home-agents-pi"
                     , settingsPath
                     , nspawnPiPath config
@@ -590,7 +586,6 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 , "--clear-groups"
                 ]
                 <> piCommand
-                <> piSettingsArgs
                 <> [ "--mode"
                    , "json"
                    , "--session-dir"

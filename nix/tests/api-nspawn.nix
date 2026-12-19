@@ -10,14 +10,8 @@ let
         chmod -R u+w $out
         cat > $out/bin/pi <<'EOP'
     #!${pkgs.bash}/bin/bash
-    agent_dir=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --agent-dir) agent_dir="$2"; shift 2 ;;
-        *) shift ;;
-      esac
-    done
-    [ -n "$agent_dir" ] || exit 8
+    agent_dir="''${PI_CODING_AGENT_DIR:-}"
+    [ "$agent_dir" = "/tmp/pi-agent" ] || exit 8
     [ -f "$agent_dir/settings.json" ] || exit 9
     /bin/grep -F '"defaultTools":["+codemode"]' "$agent_dir/settings.json" > /dev/null || exit 10
     /bin/sleep 1
