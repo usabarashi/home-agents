@@ -2,7 +2,7 @@
 
 A self-hosted inner loop for coding agents. Personal AI agents send work over MCP; the nspawn runner executes Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
 
-## Architecture (planned)
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -13,23 +13,19 @@ flowchart LR
 
   subgraph Env["per-task environment (nspawn)"]
     Pi["Pi Coding Agent"]
-    Egress["infrastructure-owned egress control"]
-    Pi --- Egress
   end
 
-  Agent -->|"MCP over authenticated ingress"| MCP
+  Agent -->|"MCP"| MCP
   MCP --> API
-  Web -->|"private/LAN HTTP"| API
+  Web -->|"HTTP"| API
   API --> Env
-  API -.->|"optional GitHub access"| Broker["GitHub broker / gateway consumer"]
-  Broker --> GitHub["GitHub / credential gateway"]
 ```
 
 - There is one canonical HTTP API. MCP and the web UI are clients; task operations are not implemented twice.
 - Starting a task returns immediately. Completion is observed by polling `get_status`.
 - Containers are disposable. Conversations, logs, and artifacts are persisted outside.
-- Planned: an infrastructure-managed egress proxy will inject credentials per destination. Container egress control is not yet implemented.
-- GitHub access through the broker/gateway is optional and default-off; publication, merge, and update writes are gateway-policy-gated (ADR-0033/0034).
+- Model credentials stay outside the agent in a credential-injecting loopback proxy; tasks receive only a placeholder key and a local proxy base URL. Container egress control is not yet implemented.
+- GitHub credentials likewise stay outside the agent in the GitHub credential gateway. GitHub access is optional and default-off; branch pushes and pull-request writes are gateway-policy-gated (ADR-0033/0034).
 
 ## Getting started
 
