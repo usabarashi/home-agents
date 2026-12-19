@@ -20,7 +20,7 @@ A Nix flake provides the toolchain. Toolchain selection is a proposal in [`ADR-0
 nix develop
 ```
 
-This provides `cabal-install`, `ghc`, `nodejs_22`, `sqlite`, `tlaplus`, `git`, `jq`, `curl`, `actionlint`, `cabal2nix`, `prefetch-npm-deps`, `elmPackages.elm`, `elmPackages.elm-test`, and related tools. The Haskell core is in `backend/`.
+This provides `cabal-install`, `ghc`, `nodejs_22`, `sqlite`, `tlaplus`, `git`, `jq`, `curl`, `actionlint`, `nixfmt`, `cabal2nix`, `prefetch-npm-deps`, `elmPackages.elm`, `elmPackages.elm-test`, and related tools. The Haskell core is in `backend/`.
 
 ```sh
 nix develop
@@ -39,7 +39,7 @@ gh actions-lock
 
 Do not edit the lockfile by hand. All workflows, including `.github/workflows/linux-validate.yml`, are covered by the lockfile; `gh actions-lock --verify-local` checks coverage offline.
 
-All workflows set top-level `permissions: contents: read`, and every checkout sets `persist-credentials: false`. The `test` job keeps its Cabal cache under a runner temp path that it clears before restoring. It restores the cache on pull requests but only saves it on non-pull-request runs on `main`. Enable the repository's `Require lockfile` workflow execution policy to reject workflows that are not onboarded to the lockfile.
+All workflows set top-level `permissions: contents: read`, and every checkout sets `persist-credentials: false`. `cabal.project` pins the Hackage `index-state`, so dependency resolution does not drift when CI runs `cabal update`. The `test` job keeps its Cabal cache under a runner temp path that it clears before restoring. It restores the cache on pull requests but only saves it on non-pull-request runs on `main`, and its restore fallback only reuses caches with the same `flake.lock` hash (and therefore the same Nixpkgs/GHC toolchain). The `mcp` job runs the TypeScript tests and `nix build .#mcp-adapter`, so `npmDepsHash` drift fails pull-request CI. The `test` job also runs `actionlint` and `nixfmt --check`. Enable the repository's `Require lockfile` workflow execution policy to reject workflows that are not onboarded to the lockfile.
 
 ## Local runner
 
@@ -86,7 +86,7 @@ scripts/check-repository-startup-mutations.sh
 nix flake check
 ```
 
-The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` runs the Haskell test suite and TLA+ checks on all supported systems; the module-evaluation check is defined only on Linux, so contributors on macOS must use a Linux host/CI to run it. `.github/workflows/ci.yml` runs the MCP tests, `cabal build/test`, helper-environment and TLA+ trace/startup/mutation checks, web tests, `nix flake check`, and the fake-Pi end-to-end script; its separate `nixos-test` job builds the NixOS/container VM test packages.
+The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` and CI run the same TLA+ checks: the small TaskStateMachine model, trace replay, ContainerHelper, LaunchRecovery (including the launch decision trace), RepositoryStartup and its mutations, and the TaskStateMachine mutations. `nix flake check` also runs the Haskell test suite on all supported systems; the module-evaluation check is defined only on Linux, so contributors on macOS must use a Linux host/CI to run it. `.github/workflows/ci.yml` runs the MCP tests and `nix build .#mcp-adapter`, `cabal build/test`, lint/format checks, helper-environment and the same TLA+ checks, web tests, `nix flake check`, and the fake-Pi end-to-end script; its separate `nixos-test` job builds the NixOS/container VM test packages.
 
 ## Open decisions
 

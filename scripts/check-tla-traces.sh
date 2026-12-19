@@ -16,4 +16,8 @@ tlc \
   specs/TaskStateMachine.tla
 
 node scripts/tla-dot-traces.js "$tmp/graph.dot" > "$tmp/traces.jsonl"
-cabal run -v0 trace-replay -- "$tmp/traces.jsonl"
+if [ -n "${TRACE_REPLAY:-}" ]; then
+  "$TRACE_REPLAY" "$tmp/traces.jsonl"
+else
+  cabal run -v0 trace-replay -- "$tmp/traces.jsonl"
+fi
