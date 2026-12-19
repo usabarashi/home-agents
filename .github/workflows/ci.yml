@@ -63,6 +63,17 @@ jobs:
           persist-credentials: false
       - run: git clean -ffdx
       - run: nix develop .#default --command bash -c 'cd mcp-adapter && npm ci && npm test'
+
+  mcp-package:
+    needs: changes
+    if: needs.changes.outputs.run == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
+      - run: git clean -ffdx
       - name: Build MCP adapter Nix package
         run: nix build .#mcp-adapter
 
