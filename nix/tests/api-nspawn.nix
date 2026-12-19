@@ -8,8 +8,12 @@ let
   testRootfs = pkgs.runCommand "home-agents-api-rootfs" { } ''
         cp -r ${rootfs} $out
         chmod -R u+w $out
-        cat > $out/bin/pi <<EOP
+        cat > $out/bin/pi <<'EOP'
     #!${pkgs.bash}/bin/bash
+    agent_dir="''${PI_CODING_AGENT_DIR:-}"
+    [ "$agent_dir" = "/tmp/pi-agent" ] || exit 8
+    [ -f "$agent_dir/settings.json" ] || exit 9
+    /bin/grep -F '"defaultTools":["+codemode"]' "$agent_dir/settings.json" > /dev/null || exit 10
     /bin/sleep 1
     exit ${toString exitCode}
     EOP
@@ -26,6 +30,10 @@ pkgs.testers.nixosTest {
       runner = "nspawn";
       piPath = "/bin/pi";
       model = "test/model";
+      piSettings = {
+        defaultTools = [ "+codemode" ];
+        defaultProjectTrust = "never";
+      };
       home = "/var/lib/home-agents-test-home";
       containerHelper = {
         enable = true;

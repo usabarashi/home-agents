@@ -1225,7 +1225,6 @@ updatePreparationWorker config = loop
       | T.length code > 128 = T.take 128 code
       | otherwise = code
 
--- Bound update preparation by both its dedicated timeout and the broker request timeout.
 updatePreparationTimeoutMicros :: BrokerConfig -> IO Int
 updatePreparationTimeoutMicros config = do
   configured <-

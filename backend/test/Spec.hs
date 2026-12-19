@@ -1252,6 +1252,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1307,6 +1308,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1329,7 +1331,7 @@ runTests = hspec $ do
           , "--as-pid2"
           , "--private-network"
           , "--tmpfs"
-          , "/tmp"
+          , "/tmp:mode=1777"
           , "--bind-ro"
           , "/nix/store:/nix/store"
           , "--bind"
@@ -1370,6 +1372,55 @@ runTests = hspec $ do
         waitForFile (otherDirectory </> ".ready")
         helperDestroy actions "task-3" `shouldReturn` Right ()
         helperWait actions "task-3" `shouldReturn` Left "not_found"
+
+    it "passes Pi settings through a writable agent directory" $
+      withSystemTempDirectory "home-agents-nspawn-settings" $ \directory -> do
+        let workspace = directory </> "workspace"
+            argsFile = directory </> "args"
+            script = directory </> "systemd-nspawn"
+            settingsPath = "/nix/store/home-agents-pi-settings.json"
+            wrapper = "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
+        createDirectoryIfMissing True workspace
+        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnStore = "/nix/store"
+          , nspawnPiSettings = Just settingsPath
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        waitForFile (workspace </> "task-2" </> ".ready")
+        waitForFile argsFile
+        args <- lines <$> readFile argsFile
+        args `shouldSatisfy` isInfixOf
+          [ "/bin/setpriv"
+          , "--reuid=1000"
+          , "--regid=1000"
+          , "--clear-groups"
+          , "/bin/sh"
+          , "-c"
+          , wrapper
+          , "home-agents-pi"
+          , settingsPath
+          , "/sw/bin/fake-pi"
+          , "--mode"
+          , "json"
+          , "--session-dir"
+          , "/sessions"
+          , "--session-id"
+          , "task-2"
+          , "--model"
+          , "test/model"
+          , "--"
+          , "test-prompt"
+          ]
+        helperStop actions "task-2" `shouldReturn` Right ()
+        helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "nspawn waiter cleanup" $ do
     it "terminates the waiter after a successful state update" $ do
@@ -1432,6 +1483,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1473,6 +1525,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1510,6 +1563,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1548,6 +1602,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1574,6 +1629,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1603,6 +1659,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1635,6 +1692,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1684,6 +1742,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
@@ -1725,6 +1784,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1764,6 +1824,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1787,6 +1848,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1806,6 +1868,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1856,6 +1919,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -1874,6 +1938,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1906,6 +1971,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1947,6 +2013,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
               }
@@ -1976,6 +2043,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2003,6 +2071,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2019,6 +2088,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2043,6 +2113,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2067,6 +2138,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
                   { hookAfterStop = Just sabotage
@@ -2125,6 +2197,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks { hookAfterSpawn = Just recordSpawn }
               }
@@ -2175,6 +2248,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
@@ -2200,6 +2274,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
@@ -2224,6 +2299,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
@@ -2253,6 +2329,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/sw/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
@@ -2287,6 +2364,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2321,6 +2399,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookBeforeSpawn = Just hook
@@ -2357,6 +2436,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just hook
@@ -2391,6 +2471,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2441,6 +2522,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just hook
@@ -2575,6 +2657,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2603,6 +2686,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2632,6 +2716,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2660,6 +2745,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2680,6 +2766,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
@@ -2709,6 +2796,7 @@ runTests = hspec $ do
               , nspawnWorkspaceRoot = workspace
               , nspawnPiPath = "/bin/fake-pi"
               , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
               , nspawnStore = "/nix/store"
               , nspawnHooks = defaultNspawnHooks
                   { hookSystemd = True
@@ -2744,6 +2832,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
           }
@@ -2765,6 +2854,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }
@@ -2786,6 +2876,7 @@ runTests = hspec $ do
                 , nspawnWorkspaceRoot = workspace
                 , nspawnPiPath = "/bin/fake-pi"
                 , nspawnModel = "test/model"
+                , nspawnPiSettings = Nothing
                 , nspawnStore = "/nix/store"
                 , nspawnHooks = defaultNspawnHooks
                   { hookSetOwner = hook
@@ -2842,6 +2933,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just $ \handle -> do
@@ -2939,6 +3031,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just $ \handle -> do
@@ -3008,6 +3101,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookTerminate = Just $ \handle -> do
@@ -3046,6 +3140,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookRemoveWorkspace = Just $ \path -> do
@@ -3085,6 +3180,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just $ \_ -> do
@@ -3213,6 +3309,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookBeforeSpawn = Just $ do
@@ -3252,6 +3349,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
             { hookSystemd = True
@@ -3282,6 +3380,7 @@ runTests = hspec $ do
           , nspawnWorkspaceRoot = workspace
           , nspawnPiPath = "/bin/fake-pi"
           , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
           , nspawnStore = "/nix/store"
           , nspawnHooks = defaultNspawnHooks
           }

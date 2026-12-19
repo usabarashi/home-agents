@@ -20,7 +20,7 @@ base=(
 
 cd "$tmp"
 
-for name in SOCKET WORKSPACE_ROOT ROOTFS PI STORE; do
+for name in SOCKET WORKSPACE_ROOT ROOTFS PI STORE PI_SETTINGS; do
   status=0
   timeout -k 1s 5s env "${base[@]}" "HOME_AGENTS_HELPER_${name}=./relative" "$helper" 2>"$tmp/err" || status=$?
   if [ "$status" -ne 1 ]; then

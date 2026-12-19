@@ -21,6 +21,11 @@ pkgs.testers.nixosTest {
       inherit package;
       piPath = "${fakePi}";
       model = "test/model";
+      piSettings = {
+        defaultTools = [ "+codemode" ];
+        defaultProjectTrust = "never";
+        compaction.reserveTokens = 8192;
+      };
       home = "/var/lib/home-agents-test-home";
       mcp = {
         enable = true;
@@ -56,6 +61,13 @@ pkgs.testers.nixosTest {
     )
     machine.succeed("test \"$(stat -c %U /var/lib/home-agents-test-home)\" = home-agents")
     machine.succeed("systemctl show home-agents.service -p Environment | grep -F HOME=/var/lib/home-agents-test-home")
+    machine.succeed("test -f /var/lib/home-agents-test-home/.pi/agent/settings.json")
+    machine.succeed("test \"$(stat -c %U /var/lib/home-agents-test-home/.pi/agent/settings.json)\" = home-agents")
+    machine.succeed("test \"$(stat -c %a /var/lib/home-agents-test-home/.pi/agent/settings.json)\" = 600")
+    machine.succeed(
+        "${pkgs.jq}/bin/jq -e '.defaultTools == [\"+codemode\"] and .defaultProjectTrust == \"never\" and .compaction.reserveTokens == 8192' "
+        "/var/lib/home-agents-test-home/.pi/agent/settings.json"
+    )
 
     response = machine.succeed(
         "${pkgs.curl}/bin/curl -fsS -X POST http://127.0.0.1:8080/v1/tasks "

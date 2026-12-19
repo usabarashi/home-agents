@@ -49,6 +49,10 @@ The flake exposes `nixosModules.default`. Replace the placeholder hostnames and 
             port = 18080;
             runner = "nspawn";
             piPath = "/run/current-system/sw/bin/pi";
+            piSettings = {
+              defaultTools = [ "+codemode" ];
+              defaultProjectTrust = "never";
+            };
             workspaceRoot = "/var/lib/home-agents/workspace";
             logRoot = "/var/lib/home-agents/logs";
             containerHelper = {
@@ -71,7 +75,7 @@ The flake exposes `nixosModules.default`. Replace the placeholder hostnames and 
 }
 ```
 
-The module requires `services.home-agents.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
+The module requires `services.home-agents.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. `piSettings` accepts a JSON-compatible attribute set that is written as Pi's `settings.json` (for local tasks, under the service user's `.pi/agent`; for nspawn tasks, copied into a writable per-container agent directory selected with `PI_CODING_AGENT_DIR`). An existing JSON file can be loaded with `piSettings = builtins.fromJSON (builtins.readFile ./pi-settings.json);`. The serialized settings live in the Nix store, so they must not contain credentials; provision Pi authentication separately. Setting `piSettings = null` leaves any previously written local `settings.json` in place. With the nspawn runner, `piSettings` requires `containerHelper.store = "/nix/store"` so the task container can read the generated settings file. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
 
 ## 3. Public personal-agent example
 
@@ -91,7 +95,7 @@ The API service user needs an absolute `piPath`, a writable `HOME`, non-interact
 
 ### Nspawn runner
 
-The container rootfs needs Pi and its runtime dependencies. Do not pass Pi credentials or upstream API keys into the container. A real model task requires the infrastructure egress path to authenticate model requests without placing credentials in the container; until then use a fake Pi for transport/lifecycle tests. Record any temporary network path and do not treat reachability alone as authentication.
+The container rootfs needs Pi and its runtime dependencies. When `piSettings` is set, it also needs `/bin/sh` plus `mkdir`, `cp`, and `chmod` on the container's minimal `PATH` so the task wrapper can populate the writable agent directory. Do not pass Pi credentials or upstream API keys into the container. A real model task requires the infrastructure egress path to authenticate model requests without placing credentials in the container; until then use a fake Pi for transport/lifecycle tests. Record any temporary network path and do not treat reachability alone as authentication.
 
 ## 5. Verification
 

@@ -61,6 +61,7 @@ data NspawnConfig = NspawnConfig
   , nspawnPiPath :: FilePath
   , nspawnModel :: String
   , nspawnStore :: FilePath
+  , nspawnPiSettings :: Maybe FilePath
   , nspawnHooks :: NspawnHooks
   }
 
@@ -549,7 +550,18 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                env <- minimalEnvironment
                pure (found, env))
               `onException` cleanupSpawnFailure
-          let args =
+          let piCommand =
+                case nspawnPiSettings config of
+                  Nothing -> [nspawnPiPath config]
+                  Just settingsPath ->
+                    [ "/bin/sh"
+                    , "-c"
+                    , "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
+                    , "home-agents-pi"
+                    , settingsPath
+                    , nspawnPiPath config
+                    ]
+              args =
                 [ "--quiet"
                 , "--settings=no"
                 , "--directory"
@@ -558,7 +570,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 , "--as-pid2"
                 , "--private-network"
                 , "--tmpfs"
-                , "/tmp"
+                , "/tmp:mode=1777"
                 , "--bind-ro"
                 , nspawnStore config <> ":/nix/store"
                 , "--bind"
@@ -572,18 +584,19 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 , "--reuid=1000"
                 , "--regid=1000"
                 , "--clear-groups"
-                , nspawnPiPath config
-                , "--mode"
-                , "json"
-                , "--session-dir"
-                , "/sessions"
-                , "--session-id"
-                , T.unpack (taskIdText tid)
-                , "--model"
-                , nspawnModel config
-                , "--"
-                , T.unpack prompt
                 ]
+                <> piCommand
+                <> [ "--mode"
+                   , "json"
+                   , "--session-dir"
+                   , "/sessions"
+                   , "--session-id"
+                   , T.unpack (taskIdText tid)
+                   , "--model"
+                   , nspawnModel config
+                   , "--"
+                   , T.unpack prompt
+                   ]
               unitNameMaybe = State.launchUnitName (taskIdText tid) generation
               command = nspawnExecutable config : args
               stopPost = case recorder of
