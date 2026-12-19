@@ -10,12 +10,16 @@ on:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
     timeout-minutes: 5
     outputs:
@@ -24,6 +28,7 @@ jobs:
       - uses: actions/checkout@v5.1.0
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -54,6 +59,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
       - run: git clean -ffdx
       - run: nix develop .#default --command bash -c 'cd mcp-adapter && npm ci && npm test'
 
@@ -64,23 +71,34 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
       - run: git clean -ffdx
-      - uses: actions/cache@v6.1.0
+      - run: rm -rf "$RUNNER_TEMP/home-agents-cabal"
+      - uses: actions/cache/restore@v6.1.0
+        id: cabal-cache
         with:
           path: |
-            ~/.cache/home-agents-cabal/packages
-            ~/.cache/home-agents-cabal/store
+            ${{ runner.temp }}/home-agents-cabal/packages
+            ${{ runner.temp }}/home-agents-cabal/store
           key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
             cabal-${{ runner.name }}-${{ runner.os }}-
       - run: |
-          export CABAL_DIR="$HOME/.cache/home-agents-cabal"
+          export CABAL_DIR="$RUNNER_TEMP/home-agents-cabal"
           mkdir -p "$CABAL_DIR"
           printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$CABAL_DIR/config"
           nix develop .#default --command bash -c 'cabal update && cabal build all && cabal test all && bash scripts/check-helper-env.sh && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-repository-startup-tla.sh && bash scripts/check-repository-startup-mutations.sh && bash scripts/check-tla-mutations.sh && cd web && ./build.sh && elm-test && node --test dev-server.test.mjs'
           nix flake check
           nix develop .#default --command bash scripts/check-e2e.sh
+      - uses: actions/cache/save@v6.1.0
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.cabal-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/home-agents-cabal/packages
+            ${{ runner.temp }}/home-agents-cabal/store
+          key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
 
   nixos-test:
     needs: [changes, test]
@@ -92,8 +110,8 @@ jobs:
        contains(github.event.pull_request.labels.*.name, 'linux-test'))
     runs-on: [self-hosted, YN1505AF21679, x86_64-linux]
     timeout-minutes: 60
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
       - run: nix build --max-jobs 1 .#packages.x86_64-linux.container-rootfs .#packages.x86_64-linux.container-system .#packages.x86_64-linux.container-test .#packages.x86_64-linux.container-bind-isolation-test .#packages.x86_64-linux.api-nspawn-test .#packages.x86_64-linux.api-nspawn-failure-test .#packages.x86_64-linux.api-nspawn-resume-test .#packages.x86_64-linux.helper-test .#packages.x86_64-linux.nixos-test .#checks.x86_64-linux.module-eval --print-build-logs

@@ -37,7 +37,9 @@ gh extension install github/gh-actions-lock
 gh actions-lock
 ```
 
-Do not edit the lockfile by hand.
+Do not edit the lockfile by hand. All workflows, including `.github/workflows/linux-validate.yml`, are covered by the lockfile; `gh actions-lock --verify-local` checks coverage offline.
+
+All workflows set top-level `permissions: contents: read`, and every checkout sets `persist-credentials: false`. The `test` job keeps its Cabal cache in a job-local runner temp directory that it clears before restoring, and only non-pull-request runs on `main` save that cache to the GitHub cache, so pull-request code cannot populate the cache reused by `main`. Enable the repository's `Require lockfile` workflow execution policy to reject workflows that are not onboarded to the lockfile.
 
 ## Local runner
 
