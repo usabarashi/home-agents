@@ -54,6 +54,7 @@ module Api exposing
     , resumeTask
     , resumeUrl
     , saveWorkspaceFile
+    , sessionUrl
     , workspaceFilesUrl
     , workspaceFileSaveUrl
     , workspaceFileUrl
@@ -230,9 +231,14 @@ type Error
 fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
 fetchSession taskId toMsg =
     Http.get
-        { url = "/api/v1/sessions/" ++ taskId
+        { url = sessionUrl taskId
         , expect = Http.expectStringResponse toMsg handleResponse
         }
+
+
+sessionUrl : String -> String
+sessionUrl taskId =
+    Url.Builder.absolute [ "api", "v1", "sessions", taskId ] []
 
 
 fetchSessions : Maybe String -> (Result Error SessionsPage -> msg) -> Cmd msg

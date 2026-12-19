@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { apiConnectionHostname, createInspectorServer, readConfig } from "./dev-server.mjs";
 
@@ -108,6 +111,11 @@ before(async () => {
     if (request.url === "/v1/sessions/task-redirect") {
       response.writeHead(302, { location: `http://127.0.0.1:${redirectTarget.address().port}/target` });
       response.end();
+      return;
+    }
+    if (request.url === "/v1/sessions/task-html") {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end("<html><body>unexpected html</body></html>");
       return;
     }
     response.writeHead(200, { "content-type": "application/json" });
@@ -300,6 +308,75 @@ test("rejects malformed static targets and remains available", async () => {
 
   const response = await fetch(`${inspectorBase}/`);
   assert.equal(response.status, 200);
+});
+
+test("adds anti-framing and nosniff headers to every response", async () => {
+  for (const path of [
+    "/",
+    "/styles.css",
+    "/api/v1/sessions/task-ok",
+    "/api/v1/tasks/task-ok/cancel",
+    "/api/unknown",
+    "/dev-server.mjs",
+    "/dist/missing.js",
+  ]) {
+    const response = await fetch(`${inspectorBase}${path}`);
+    assert.equal(response.headers.get("x-frame-options"), "DENY", path);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff", path);
+    assert.equal(response.headers.get("content-security-policy"), "frame-ancestors 'none'", path);
+  }
+});
+
+test("forces proxied API responses to JSON instead of trusting upstream content types", async () => {
+  const response = await fetch(`${inspectorBase}/api/v1/sessions/task-html`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.equal(response.headers.get("x-frame-options"), "DENY");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await response.text(), "<html><body>unexpected html</body></html>");
+});
+
+test("restricts static serving to the shell, stylesheet, and dist files", async () => {
+  for (const path of [
+    "/dev-server.mjs",
+    "/src/Main.elm",
+    "/tests/ApiTest.elm",
+    "/elm.json",
+    "/package.json",
+    "/README.md",
+    "/dist/../dev-server.mjs",
+  ]) {
+    const response = await fetch(`${inspectorBase}${path}`);
+    assert.equal(response.status, 404, path);
+  }
+  assert.equal((await fetch(`${inspectorBase}/index.html`)).status, 200);
+  assert.equal((await fetch(`${inspectorBase}/styles.css`)).status, 200);
+});
+
+test("does not serve static symlinks that escape the web root", async () => {
+  const root = mkdtempSync(join(tmpdir(), "home-agents-web-root-"));
+  const outside = mkdtempSync(join(tmpdir(), "home-agents-web-outside-"));
+  writeFileSync(join(root, "index.html"), "<div id=\"app\"></div>");
+  writeFileSync(join(root, "styles.css"), "body {}");
+  writeFileSync(join(root, "dev-server.mjs"), "secret");
+  mkdirSync(join(root, "dist"));
+  writeFileSync(join(root, "dist", "main.js"), "console.log('ok');");
+  writeFileSync(join(outside, "secret.js"), "secret");
+  symlinkSync(join(outside, "secret.js"), join(root, "dist", "escape.js"));
+  const isolated = createInspectorServer({ apiBase: upstreamBase, root });
+  await new Promise((resolve) => isolated.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${isolated.address().port}`;
+  try {
+    assert.equal((await fetch(`${base}/`)).status, 200);
+    assert.equal((await fetch(`${base}/styles.css`)).status, 200);
+    assert.equal((await fetch(`${base}/dist/main.js`)).status, 200);
+    assert.equal((await fetch(`${base}/dist/escape.js`)).status, 404);
+    assert.equal((await fetch(`${base}/dev-server.mjs`)).status, 404);
+  } finally {
+    await new Promise((resolve) => isolated.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
 });
 
 test("serves the SPA shell for a task URL", async () => {
