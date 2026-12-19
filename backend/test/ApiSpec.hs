@@ -280,6 +280,41 @@ spec = describe "HTTP API" $ do
     exists <- doesDirectoryExist (envWorkspaceRoot env </> T.unpack (taskIdText tid) </> ".git")
     exists `shouldBe` True
 
+  it "instructs publication tasks to write a descriptive pull request title and structured body" $ do
+    forM_ [("create_pr", False), ("create_draft_pr", True)] $ \(mode, expectDraft) ->
+      withRepositoryApi $ \env -> do
+        response <-
+          startTask env
+            ( object
+                [ "prompt" .= ("update docs" :: Text)
+                , "repository" .= ("demo" :: Text)
+                , "publication" .= object ["mode" .= (mode :: Text)]
+                ]
+            )
+        simpleStatus response `shouldBe` accepted202
+        StartTaskResponse tid <- decodeBody response
+        waitForTerminal env tid `shouldReturn` "succeeded"
+        stored <- readTVarIO (envStore env)
+        case getTask tid stored of
+          Left err -> expectationFailure (show err)
+          Right task -> do
+            let prompt = taskPrompt (taskSpec task)
+                command =
+                  "`create-pr --repo OWNER/REPO --head BRANCH --base BASE --title TITLE --body BODY"
+                    <> (if expectDraft then " --draft" else "")
+                    <> "`"
+            prompt `shouldSatisfy` T.isPrefixOf "update docs"
+            prompt `shouldSatisfy` T.isInfixOf command
+            prompt `shouldSatisfy` T.isInfixOf "Do not use a generic boilerplate title such as `home-agents: task <task-id>`"
+            prompt `shouldSatisfy` T.isInfixOf "## Why"
+            prompt `shouldSatisfy` T.isInfixOf "## What"
+            prompt `shouldSatisfy` T.isInfixOf "## References"
+            prompt `shouldSatisfy` T.isInfixOf "Closes #<N>"
+            prompt `shouldSatisfy` T.isInfixOf "N/A"
+            prompt `shouldSatisfy` T.isInfixOf "verification and tests"
+            prompt `shouldSatisfy` T.isInfixOf "--body \"$(cat /tmp/pr-body.md)\""
+            T.isInfixOf " --body BODY --draft`" prompt `shouldBe` expectDraft
+
   it "fails closed and removes the checkout when clone times out" $ withSlowRepositoryApi 100000 $ \env _ -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("slow" :: Text)])
     simpleStatus response `shouldBe` status500
