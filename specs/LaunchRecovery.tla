@@ -102,6 +102,8 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* A workspace may disappear only when the accepted Creating launch has
+\* confirmed unit absence.  This is the core recovery safety condition.
 RemovedOnlyWithEvidence ==
   \A t \in Tasks :
     (workspace[t] = FALSE /\ phase[t] # "none") =>

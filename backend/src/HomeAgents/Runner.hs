@@ -579,6 +579,7 @@ runStarted runner spawn prestarted tid aid cwd spec cancelVar = do
                       writeIORef waitThreadRef (Just waiter)
                       pure waiter
                     readyTime <- getCurrentTime
+                    -- AgentReady is emitted at process start; Pi readiness is not verified.
                     ready <- applyEvent runner readyTime tid aid AgentReady
                     case ready of
                       Left _ -> do

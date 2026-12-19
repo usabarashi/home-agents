@@ -152,7 +152,7 @@ pi-optchat allows only one Pi to open a profile at a time. If it is adopted, par
 - `CancellingImpliesCancelRequested` and `CancelledImpliesCancelRequested`: cancellation states require a request.
 - `Live`: a `cancelling` attempt eventually reaches a terminal state under weak fairness of teardown.
 
-The default configuration uses two tasks and three attempts; the small configuration uses one task and two attempts. Run `scripts/check-tla.sh` or `scripts/check-tla.sh specs/TaskStateMachine.small.cfg`. `nix flake check` and CI run the Haskell test suite and the same TLA+ suite: the small model, trace replay, and mutation checks.
+The default configuration uses two tasks and three attempts; the small configuration uses one task and two attempts. Run `scripts/check-tla.sh` or `scripts/check-tla.sh specs/TaskStateMachine.small.cfg`. `nix flake check` and CI run the same TLA+ suite: the small model, trace replay, and mutation checks. `nix flake check` builds the Haskell package without running its tests (`doCheck = false`); CI runs `cabal test all`.
 
 `scripts/check-tla-traces.sh` dumps the small state graph, converts each labeled action edge into a JSONL trace, and replays those traces through the Haskell store and `applyTaskEvent`. This checks sampled TLC transitions against the implementation; it is not a full refinement proof. Trace replay also verifies that a resume leaves the previous attempt's state unchanged.
 

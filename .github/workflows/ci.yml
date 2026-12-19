@@ -79,8 +79,8 @@ jobs:
       - name: Lint workflows and Nix files
         run: |
           nix develop .#default --command actionlint
-          mapfile -t nix_files < <(find nix -type f -name '*.nix' | sort)
-          nix develop .#default --command nixfmt --check flake.nix "${nix_files[@]}"
+          mapfile -t nix_files < <(git ls-files '*.nix' | sort)
+          nix develop .#default --command nixfmt --check "${nix_files[@]}"
       - run: rm -rf "$RUNNER_TEMP/home-agents-cabal"
       - uses: actions/cache/restore@v6.1.0
         id: cabal-cache
