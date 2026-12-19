@@ -189,6 +189,11 @@
                 mcpFailure {
                   services.home-agents.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
                 };
+              assertionFailure =
+                message: extra:
+                builtins.any (entry: nixpkgs.lib.hasPrefix message entry.message) (
+                  builtins.filter (entry: !entry.assertion) (assertions extra)
+                );
               safe = !(workspaceFailure { }) && !(mcpFailure { });
             in
             if
@@ -221,6 +226,45 @@
               && rejectsMcp [ " , " ]
               && rejectsMcp [ "a,b" ]
               && !(rejectsMcp [ "home-agents.test" ])
+              && assertionFailure "services.home-agents.user must not be root." {
+                services.home-agents.user = "root";
+              }
+              && assertionFailure "services.home-agents.group must not be root." {
+                services.home-agents.group = "root";
+              }
+              && assertionFailure "services.home-agents.containerHelper.workspaceRoot must not be /." {
+                services.home-agents.containerHelper.workspaceRoot = "/";
+              }
+              &&
+                assertionFailure
+                  "services.home-agents.allowedHosts entries must be non-empty and must not contain commas."
+                  {
+                    services.home-agents.allowedHosts = [ "a,b" ];
+                  }
+              &&
+                assertionFailure
+                  "services.home-agents.allowedHosts entries must be non-empty and must not contain commas."
+                  {
+                    services.home-agents.allowedHosts = [ " " ];
+                  }
+              && assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "http://mcp.example:8080";
+              }
+              && assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "http://127.0.0.1.evil:8080";
+              }
+              && assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "https://mcp.example/path";
+              }
+              && !(assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "https://mcp.example";
+              })
+              && !(assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
+                services.home-agents.mcp.apiUrl = "http://localhost:8080";
+              })
+              && assertionFailure "services.home-agents.mcp.port must be distinct" {
+                services.home-agents.mcp.port = nixpkgs.lib.mkForce 8080;
+              }
             then
               pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else
