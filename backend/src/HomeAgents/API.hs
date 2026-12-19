@@ -996,10 +996,22 @@ startPrepared env request client now tid aid = mask $ \restore -> do
             case (startPublicationMode request, apiGitHubAccess (envApiConfig env)) of
               (Just mode, GitHubAccessDisabled) ->
                 let draftFlag = if mode == "create_draft_pr" then " --draft" else "" :: Text
+                    guidance =
+                      T.intercalate
+                        "\n"
+                        [ "Write a pull request title and body that explain the change:"
+                        , "- `--title`: a concise, descriptive English title summarizing the change (an imperative or verb phrase is fine). Do not use a generic boilerplate title such as `home-agents: task <task-id>`."
+                        , "- `--body`: Markdown with the same structure as this repository's existing pull requests (for example #104-#107):"
+                        , "  - `## Why`: the problem or background this change addresses."
+                        , "  - `## What`: bullet points for the main changes, including the verification and tests you ran and their results."
+                        , "  - `## References`: `Closes #<N>` if there is a corresponding issue, otherwise `N/A` (you may also include the task ID for traceability)."
+                        , "- Pass the multi-line body safely through the shell, for example by writing it to a temporary file and using `--body \"$(cat /tmp/pr-body.md)\"`."
+                        ]
                  in startPrompt request
                       <> "\n\nAfter finishing the task, commit your changes, push a new branch, and create a pull request with `create-pr --repo OWNER/REPO --head BRANCH --base BASE --title TITLE --body BODY"
                       <> draftFlag
-                      <> "`. Leave no untracked build artifacts such as node_modules or caches."
+                      <> "`. Leave no untracked build artifacts such as node_modules or caches.\n\n"
+                      <> guidance
               (Just _, _) ->
                 startPrompt request
                   <> "\n\nAfter this task finishes successfully, the workspace changes will be automatically published as a draft pull request. Leave no untracked build artifacts such as node_modules or caches."
