@@ -270,33 +270,3 @@ executable home-agents-server
     , warp
   default-language: GHC2021
   ghc-options: -Wall -threaded
-
-executable home-agents-github-broker
-  hs-source-dirs: app
-  main-is: GitHubBrokerMain.hs
-  build-depends:
-      base
-    , aeson
-    , bytestring
-    , containers
-    , directory
-    , filepath
-    , home-agents-api
-    , text
-    , time
-    , unix
-  default-language: GHC2021
-  ghc-options: -Wall -threaded
-
-executable home-agents-github-operator
-  hs-source-dirs: app
-  main-is: GitHubOperatorMain.hs
-  build-depends:
-      base
-    , aeson
-    , bytestring
-    , home-agents-api
-    , text
-    , unix
-  default-language: GHC2021
-  ghc-options: -Wall -threaded

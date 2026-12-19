@@ -1,44 +1,48 @@
-{ pkgs, package, rootfs }:
+{
+  pkgs,
+  package,
+  rootfs,
+}:
 let
   testRootfs = pkgs.runCommand "home-agents-api-resume-rootfs" { } ''
-    cp -r ${rootfs} $out
-    chmod -R u+w $out
-    rm -f $out/bin/pi
-    cat > $out/bin/pi <<'EOP'
-#!${pkgs.bash}/bin/bash
-exec 2> /workspace/pi-stderr
-set -eux
-session_dir=""
-session_id=""
-prompt=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --session-dir) session_dir="$2"; shift 2 ;;
-    --session-id) session_id="$2"; shift 2 ;;
-    --) shift; prompt="$*"; break ;;
-    *) shift ;;
-  esac
-done
-[ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
-session_file="$session_dir/session.jsonl"
-if [[ "$prompt" == *"Continue the previous task"* ]]; then
-  [ -f "$session_file" ] || exit 6
-  content=$(<"$session_file")
-  [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]] || exit 3
-  : > .resume-marker-seen
-  : > .resume-ready
-  while [ ! -f .resume-release ]; do /bin/sleep 0.1; done
-else
-  [ ! -e "$session_file" ] || exit 7
-  printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
-  printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
-  : > .first-ready
-  while [ ! -f .first-release ]; do /bin/sleep 0.1; done
-fi
-/bin/sleep 1
-exit 0
-EOP
-    chmod +x $out/bin/pi
+        cp -r ${rootfs} $out
+        chmod -R u+w $out
+        rm -f $out/bin/pi
+        cat > $out/bin/pi <<'EOP'
+    #!${pkgs.bash}/bin/bash
+    exec 2> /workspace/pi-stderr
+    set -eux
+    session_dir=""
+    session_id=""
+    prompt=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --session-dir) session_dir="$2"; shift 2 ;;
+        --session-id) session_id="$2"; shift 2 ;;
+        --) shift; prompt="$*"; break ;;
+        *) shift ;;
+      esac
+    done
+    [ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
+    session_file="$session_dir/session.jsonl"
+    if [[ "$prompt" == *"Continue the previous task"* ]]; then
+      [ -f "$session_file" ] || exit 6
+      content=$(<"$session_file")
+      [[ "$content" == *conversation-marker* && "$content" == *"\"id\":\"$session_id\""* ]] || exit 3
+      : > .resume-marker-seen
+      : > .resume-ready
+      while [ ! -f .resume-release ]; do /bin/sleep 0.1; done
+    else
+      [ ! -e "$session_file" ] || exit 7
+      printf '{"type":"session","version":3,"id":"%s","cwd":"/workspace"}\n' "$session_id" > "$session_file"
+      printf '{"type":"message","content":"conversation-marker"}\n' >> "$session_file"
+      : > .first-ready
+      while [ ! -f .first-release ]; do /bin/sleep 0.1; done
+    fi
+    /bin/sleep 1
+    exit 0
+    EOP
+        chmod +x $out/bin/pi
   '';
 in
 pkgs.testers.nixosTest {
@@ -52,7 +56,10 @@ pkgs.testers.nixosTest {
       piPath = "/bin/pi";
       model = "test/model";
       home = "/var/lib/home-agents-test-home";
-      containerHelper = { enable = true; rootfs = testRootfs; };
+      containerHelper = {
+        enable = true;
+        rootfs = testRootfs;
+      };
     };
   };
   testScript = ''

@@ -38,29 +38,6 @@ main = hspec spec
 
 spec :: Spec
 spec = describe "server startup reconciliation" $ do
-  it "rejects partial GitHub gateway configuration without legacy fallback" $
-    withSystemTempDirectory "home-agents-startup-gateway-config" $ \directory -> do
-      createDirectoryIfMissing True (directory </> "workspace")
-      baseEnv <- getEnvironment
-      let overrides =
-            [ ("HOME_AGENTS_WORKSPACE", directory </> "workspace")
-            , ("HOME_AGENTS_PORT", "18091")
-            , ("HOME_AGENTS_HOST", "127.0.0.1")
-            , ("HOME_AGENTS_GITHUB_GATEWAY_CA_FILE", "/tmp/ca.pem")
-            ]
-          environment = Just (filter (\(key, _) -> not ("HOME_AGENTS_" `isPrefixOf` key)) baseEnv <> overrides)
-          process =
-            (proc "home-agents-server" [])
-              { env = environment
-              , cwd = Just directory
-              , std_in = NoStream
-              , std_out = NoStream
-              , std_err = NoStream
-              }
-      (exitCode, _, errorOutput) <- readCreateProcessWithExitCode process ""
-      exitCode `shouldBe` ExitFailure 1
-      errorOutput `shouldContain` "HOME_AGENTS_GITHUB_GATEWAY_URL"
-
   it "fails an unclaimed pending resume before serving HTTP" $
     withStartupServer (Right Nothing) $ \directory started entered release -> do
       withServerProcess directory $ \(port, handle, errorPath) -> do

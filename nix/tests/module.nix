@@ -1,4 +1,8 @@
-{ pkgs, package, mcpPackage }:
+{
+  pkgs,
+  package,
+  mcpPackage,
+}:
 let
   fakePi = pkgs.writeShellScript "fake-pi" (
     import ../fake-pi.nix {

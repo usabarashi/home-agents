@@ -11,6 +11,7 @@ module HomeAgents.Repository
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, mask, onException, try)
 import Control.Monad (void)
+import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -26,6 +27,7 @@ import System.Posix.Types (CPid)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (NoStream), createProcess, getPid, proc, terminateProcess, waitForProcess)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Timeout (timeout)
+import HomeAgents.Config (filterGitConfigEnvironment)
 import HomeAgents.Types (TaskId, taskIdText)
 
 data RepositoryPolicy = RepositoryPolicy
@@ -58,10 +60,12 @@ prepareRepository policy root tid (Just repositoryId)
   | not (repositoryCloneEnabled policy) = pure (Left RepositoryProvisioningUnavailable)
   | otherwise =
       case Map.lookup repositoryId (repositoryWriteMap policy) of
-        Nothing -> pure (Left RepositoryNotAllowed)
         Just url
           | not (validCloneUrl policy url) -> pure (Left RepositoryNotAllowed)
           | otherwise -> cloneInto policy root tid url
+        Nothing
+          | "https://" `T.isPrefixOf` repositoryId && validCloneUrl policy repositoryId -> cloneInto policy root tid repositoryId
+          | otherwise -> pure (Left RepositoryNotAllowed)
 
 cloneInto :: RepositoryPolicy -> FilePath -> TaskId -> Text -> IO (Either RepositoryError FilePath)
 cloneInto policy root tid url = mask $ \restore -> do
@@ -164,11 +168,11 @@ cleanup target = do
 cloneEnvironment :: RepositoryPolicy -> FilePath -> IO [(String, String)]
 cloneEnvironment policy home = do
   current <- getEnvironment
-  let inherited = filter (\(key, _) -> key `elem` allowedInherited) current
+  let inherited = filter (\(key, _) -> inheritedKey key) current ++ filterGitConfigEnvironment current
   pure $
     inherited
       ++ [ ("HOME", home)
-         , ("GIT_ALLOW_PROTOCOL", if repositoryAllowFileUrls policy then "https:file" else "https")
+         , ("GIT_ALLOW_PROTOCOL", if repositoryAllowFileUrls policy then "https:http:file" else "https:http")
          , ("GIT_CONFIG_NOSYSTEM", "1")
          , ("GIT_CONFIG_GLOBAL", "/dev/null")
          , ("GIT_TERMINAL_PROMPT", "0")
@@ -176,6 +180,7 @@ cloneEnvironment policy home = do
          , ("SSH_ASKPASS", "/bin/false")
          ]
   where
+    inheritedKey key = key `elem` allowedInherited
     allowedInherited =
       [ "PATH"
       , "TMPDIR"

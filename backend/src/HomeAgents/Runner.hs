@@ -57,6 +57,7 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import HomeAgents.Config (filterGitConfigEnvironment)
 import HomeAgents.Container.Resume (ClaimPhase)
 import HomeAgents.Persistence
 import HomeAgents.StateMachine (TaskEvent (..))
@@ -215,10 +216,23 @@ allowedEnvironmentKeys =
   , "SSL_CERT_FILE"
   , "SSL_CERT_DIR"
   , "NIX_SSL_CERT_FILE"
+  , "GITHUB_PROXY_URL"
+  , "HTTP_PROXY"
+  , "HTTPS_PROXY"
+  , "http_proxy"
+  , "https_proxy"
+  , "NO_PROXY"
+  , "no_proxy"
+  , "NODE_USE_ENV_PROXY"
+  , "GIT_CONFIG_NOSYSTEM"
+  , "GIT_CONFIG_GLOBAL"
+  , "GIT_TERMINAL_PROMPT"
   ]
 
 safeEnvironment :: IO [(String, String)]
-safeEnvironment = filter safe <$> getEnvironment
+safeEnvironment = do
+  environment <- getEnvironment
+  pure (filter safe environment ++ filterGitConfigEnvironment environment)
   where
     safe (key, value) =
       key `elem` allowedEnvironmentKeys

@@ -20,7 +20,7 @@ A Nix flake provides the toolchain. Toolchain selection is a proposal in [`ADR-0
 nix develop
 ```
 
-This provides `cabal-install`, `ghc`, `nodejs_22`, `sqlite`, `tlaplus`, `git`, `jq`, `curl`, `actionlint`, `cabal2nix`, `prefetch-npm-deps`, `elmPackages.elm`, `elmPackages.elm-test`, and related tools. The Haskell core is in `backend/`.
+This provides `cabal-install`, `ghc`, `nodejs_22`, `sqlite`, `tlaplus`, `git`, `jq`, `curl`, `actionlint`, `nixfmt`, `cabal2nix`, `prefetch-npm-deps`, `elmPackages.elm`, `elmPackages.elm-test`, and related tools. The Haskell core is in `backend/`.
 
 ```sh
 nix develop
@@ -37,11 +37,13 @@ gh extension install github/gh-actions-lock
 gh actions-lock
 ```
 
-Do not edit the lockfile by hand.
+Do not edit the lockfile by hand. All workflows, including `.github/workflows/linux-validate.yml`, are covered by the lockfile; `gh actions-lock --verify-local` checks coverage offline.
+
+All workflows set top-level `permissions: contents: read`, and every checkout sets `persist-credentials: false`. `cabal.project` pins the Hackage `index-state`, so dependency resolution does not drift when CI runs `cabal update`; raise it deliberately when updating dependencies. The `test` job keeps its Cabal cache under a runner temp path that it clears before restoring. It restores the cache on pull requests but only saves it on non-pull-request runs on `main`, and its restore fallback only reuses caches with the same `flake.lock` hash (and therefore the same Nixpkgs/GHC toolchain). The `mcp` job runs the TypeScript tests and `nix build .#mcp-adapter`, so `npmDepsHash` drift fails pull-request CI. The `test` job also runs `actionlint` and `nixfmt --check`. Enable the repository's `Require lockfile` workflow execution policy to reject workflows that are not onboarded to the lockfile.
 
 ## Local runner
 
-`HomeAgents.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. The local runner uses host Pi authentication and is limited to trusted local repositories. A repository allowlist selects a checkout in legacy mode; with a GitHub broker or gateway consumer, canonical GitHub URLs are resolved/checked out through that path. Neither local-runner path is a filesystem sandbox. JSONL logs and per-task Pi session data are written under the configured log root (default `var/home-agents`); the invocation proposal is in [`ADR-0005`](./adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
+`HomeAgents.Runner` starts one process per task, streams JSONL stdout and stderr into the store, records exit codes, enforces the timeout and concurrency limit, and kills the process group on cancel. The local runner uses host Pi authentication and is limited to trusted local repositories. A repository allowlist selects a checkout in legacy mode; with the configured GitHub credential gateway, canonical GitHub URLs are resolved/checked out through that path. Neither local-runner path is a filesystem sandbox. JSONL logs and per-task Pi session data are written under the configured log root (default `var/home-agents`); the invocation proposal is in [`ADR-0005`](./adr/0005-pi-invocation.md). Success detection currently uses exit code 0; the final-message check remains unverified.
 
 ## Cleanup dry run
 
@@ -49,7 +51,7 @@ Retained artifacts can be inspected with the operator-only command documented in
 
 ## NixOS module and VM tests
 
-`nix/module.nix` provides the NixOS service definition. It exposes `enable`, `package`, `address`, `port`, `home`, `workspaceRoot`, `logRoot`, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `piPath`, `model`, `maxConcurrency` (with legacy `max_concurrency` alias), `cpu`, `memory`, `timeout`, `runner`, `writeRepositories`, `allowedHosts`, `extraPackages`, `agentGhOpRef`, `containerHelper`, `mcp`, `githubBroker`, and `githubGateway` options. The nspawn runner is available when `services.home-agents.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. `githubBroker` is default-off; see [deploy.md](./deploy.md) for its public-read-only and gateway-publication modes, and for the mutually exclusive read-only `githubGateway` consumer. The backend remains opt-in. The service runs as the dedicated `home-agents` user with `HOME` defaulting to `/var/lib/home-agents`; place Pi authentication there, or set `services.home-agents.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.home-agents.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
+`nix/module.nix` provides the NixOS service definition. It exposes `enable`, `package`, `address`, `port`, `home`, `workspaceRoot`, `logRoot`, `databasePath` (default `${home}/state.db`; set it to null for in-memory metadata), `piPath`, `model`, `maxConcurrency` (with legacy `max_concurrency` alias), `cpu`, `memory`, `timeout`, `runner`, `writeRepositories`, `allowedHosts`, `extraPackages`, `agentGhOpRef`, `containerHelper`, and `mcp` options. The nspawn runner is available when `services.home-agents.containerHelper.enable = true`; it starts each task through the root helper and its systemd socket. The backend remains opt-in. The service runs as the dedicated `home-agents` user with `HOME` defaulting to `/var/lib/home-agents`; place Pi authentication there, or set `services.home-agents.home`. The default `piPath = "pi"` requires either an absolute path or a package containing `pi` in `services.home-agents.extraPackages`. Host-user `~/.pi` is not visible because `ProtectHome` is enabled. A `HOME` setting does not carry an interactive 1Password CLI session; provision non-interactive `op` authentication separately for the service user.
 
 The managed container system closure is built from the flake with the fake Pi used by the VM test:
 
@@ -84,7 +86,7 @@ scripts/check-repository-startup-mutations.sh
 nix flake check
 ```
 
-The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` runs the Haskell test suite and TLA+ checks on all supported systems; the module-evaluation check is defined only on Linux, so contributors on macOS must use a Linux host/CI to run it. `.github/workflows/ci.yml` runs the MCP tests, `cabal build/test`, helper-environment and TLA+ trace/startup/mutation checks, web tests, `nix flake check`, and the fake-Pi end-to-end script; its separate `nixos-test` job builds the NixOS/container VM test packages.
+The default configuration uses two tasks and three attempts. The small configuration uses one task and two attempts for quick iteration. The trace replay script dumps the small state graph, converts labeled action edges into JSONL, and replays them through the Haskell store and transition API; unsupported action edges are an error. The mutation script injects a direct queued-to-interrupted transition and a terminal rewrite, and verifies that TLC rejects both. `nix flake check` and CI run the same TLA+ checks: the small TaskStateMachine model, trace replay, ContainerHelper, LaunchRecovery (including the launch decision trace), RepositoryStartup and its mutations, and the TaskStateMachine mutations. `nix flake check` builds the Haskell package with `doCheck = false` on all supported systems, while CI runs the Haskell test suite with `cabal test all`; the module-evaluation check is defined only on Linux, so contributors on macOS must use a Linux host/CI to run it. `.github/workflows/ci.yml` runs the MCP tests and `nix build .#mcp-adapter`, `cabal build/test`, lint/format checks, helper-environment and the same TLA+ checks, web tests, `nix flake check`, and the fake-Pi end-to-end script; its separate `nixos-test` job builds the NixOS/container VM test packages.
 
 ## Open decisions
 

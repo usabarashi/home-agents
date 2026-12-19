@@ -15,11 +15,9 @@
 
       haskellPackage =
         pkgs:
-        (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callPackage ./backend { })
-          (drv: {
-            doCheck = false;
-          })
-        ).overrideAttrs
+        (pkgs.haskell.lib.overrideCabal (pkgs.haskellPackages.callPackage ./backend { }) (drv: {
+          doCheck = false;
+        })).overrideAttrs
           (old: {
             nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
               pkgs.zlib.dev
@@ -110,6 +108,7 @@
             git
             jq
             nodejs_22
+            nixfmt
             prefetch-npm-deps
             sqlite
             tlaplus
@@ -162,68 +161,65 @@
                   };
                 };
               };
-              assertions = extra: (nixpkgs.lib.nixosSystem {
-                system = pkgs.stdenv.hostPlatform.system;
-                modules = [
-                  ./nix/module.nix
-                  base
-                  extra
-                ];
-              }).config.assertions;
-              workspaceFailure = extra:
-                builtins.any
-                  (entry:
-                    nixpkgs.lib.hasPrefix
-                      "services.home-agents.containerHelper.workspaceRoot must not be equal to or under a user-writable directory."
-                      entry.message)
-                  (builtins.filter (entry: !entry.assertion) (assertions extra));
-              mcpFailure = extra:
-                builtins.any
-                  (entry:
-                    nixpkgs.lib.hasPrefix
-                      "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts."
-                      entry.message)
-                  (builtins.filter (entry: !entry.assertion) (assertions extra));
+              assertions =
+                extra:
+                (nixpkgs.lib.nixosSystem {
+                  system = pkgs.stdenv.hostPlatform.system;
+                  modules = [
+                    ./nix/module.nix
+                    base
+                    extra
+                  ];
+                }).config.assertions;
+              workspaceFailure =
+                extra:
+                builtins.any (
+                  entry:
+                  nixpkgs.lib.hasPrefix "services.home-agents.containerHelper.workspaceRoot must not be equal to or under a user-writable directory." entry.message
+                ) (builtins.filter (entry: !entry.assertion) (assertions extra));
+              mcpFailure =
+                extra:
+                builtins.any (
+                  entry:
+                  nixpkgs.lib.hasPrefix "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts." entry.message
+                ) (builtins.filter (entry: !entry.assertion) (assertions extra));
               rejectsWorkspace = extra: workspaceFailure extra;
-              rejectsMcp = hosts: mcpFailure {
-                services.home-agents.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
-              };
-              assertionFailure = message: extra:
-                builtins.any
-                  (entry:
-                    nixpkgs.lib.hasPrefix message entry.message)
-                  (builtins.filter (entry: !entry.assertion) (assertions extra));
-              brokerBase = broker: {
-                services.home-agents.githubBroker = {
-                  enable = true;
-                  mode = "public-read-only";
-                } // broker;
-              };
-              gatewayBase = {
-                services.home-agents.githubGateway = {
-                  enable = true;
-                  url = "https://gateway.example";
-                  caFile = "/run/gateway/ca.crt";
-                  clientCertificateFile = "/run/gateway/client.crt";
-                  clientKeyFile = "/run/gateway/client.key";
+              rejectsMcp =
+                hosts:
+                mcpFailure {
+                  services.home-agents.mcp.allowedHosts = nixpkgs.lib.mkForce hosts;
                 };
-              };
-              gatewayWith = url: {
-                services.home-agents.githubGateway =
-                  gatewayBase.services.home-agents.githubGateway // { inherit url; };
-              };
+              assertionFailure =
+                message: extra:
+                builtins.any (entry: nixpkgs.lib.hasPrefix message entry.message) (
+                  builtins.filter (entry: !entry.assertion) (assertions extra)
+                );
               safe = !(workspaceFailure { }) && !(mcpFailure { });
             in
             if
               safe
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-workspace"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-logs"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/child"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv//home-agents-home/./child"; }
-              && rejectsWorkspace { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/../other"; }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-workspace";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-logs";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/child";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv//home-agents-home/./child";
+              }
+              && rejectsWorkspace {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home/../other";
+              }
               && rejectsWorkspace { services.home-agents.home = nixpkgs.lib.mkForce "/"; }
-              && !(workspaceFailure { services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home-other"; })
+              && !(workspaceFailure {
+                services.home-agents.containerHelper.workspaceRoot = "/srv/home-agents-home-other";
+              })
               && rejectsMcp [ ]
               && rejectsMcp [ "" ]
               && rejectsMcp [ "   " ]
@@ -239,12 +235,18 @@
               && assertionFailure "services.home-agents.containerHelper.workspaceRoot must not be /." {
                 services.home-agents.containerHelper.workspaceRoot = "/";
               }
-              && assertionFailure "services.home-agents.allowedHosts entries must be non-empty and must not contain commas." {
-                services.home-agents.allowedHosts = [ "a,b" ];
-              }
-              && assertionFailure "services.home-agents.allowedHosts entries must be non-empty and must not contain commas." {
-                services.home-agents.allowedHosts = [ " " ];
-              }
+              &&
+                assertionFailure
+                  "services.home-agents.allowedHosts entries must be non-empty and must not contain commas."
+                  {
+                    services.home-agents.allowedHosts = [ "a,b" ];
+                  }
+              &&
+                assertionFailure
+                  "services.home-agents.allowedHosts entries must be non-empty and must not contain commas."
+                  {
+                    services.home-agents.allowedHosts = [ " " ];
+                  }
               && assertionFailure "services.home-agents.mcp.apiUrl must be an HTTPS origin" {
                 services.home-agents.mcp.apiUrl = "http://mcp.example:8080";
               }
@@ -263,55 +265,6 @@
               && assertionFailure "services.home-agents.mcp.port must be distinct" {
                 services.home-agents.mcp.port = nixpkgs.lib.mkForce 8080;
               }
-              && !(assertionFailure "services.home-agents.githubBroker.user must not be root." (brokerBase { }))
-              && assertionFailure "services.home-agents.githubBroker.user must not be root." (brokerBase {
-                user = "root";
-              })
-              && assertionFailure "services.home-agents.githubBroker.group must not be root." (brokerBase {
-                group = "root";
-              })
-              && assertionFailure "services.home-agents.githubBroker.group must be distinct from services.home-agents.group." (brokerBase {
-                group = "home-agents";
-              })
-              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
-                databasePath = "/srv/home-agents-home/broker.db";
-              })
-              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
-                databasePath = "/srv/home-agents-workspace/broker.db";
-              })
-              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
-                databasePath = "/srv/home-agents-logs/broker.db";
-              })
-              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
-                databasePath = "/nix/store/example/broker.db";
-              })
-              && assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
-                databasePath = "/broker.db";
-              })
-              && !(assertionFailure "services.home-agents.githubBroker.databasePath must be an absolute file path" (brokerBase {
-                databasePath = "/var/lib/custom-broker/broker.db";
-              }))
-              && assertionFailure "services.home-agents.githubBroker.socketDirectory must not overlap" (brokerBase {
-                socketDirectory = "/run/home-agents";
-              })
-              && assertionFailure "services.home-agents.githubBroker.socketDirectory must not overlap" (brokerBase {
-                socketDirectory = "/run/home-agents/nested";
-              })
-              && assertionFailure "services.home-agents.githubBroker.databasePath and socketDirectory must be absolute" (brokerBase {
-                socketDirectory = "/run/../etc";
-              })
-              && !(assertionFailure "services.home-agents.githubBroker.socketDirectory must not overlap" (brokerBase {
-                socketDirectory = "/run/home-agents-github-broker";
-              }))
-              && assertionFailure "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin" (brokerBase {
-                apiBaseUrl = "https://api.github.com/v1";
-              })
-              && assertionFailure "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin" (brokerBase {
-                apiBaseUrl = "https://api.github.com\n";
-              })
-              && assertionFailure "services.home-agents.githubGateway.url must be an HTTPS origin" (gatewayWith "https://gateway.example/v1")
-              && assertionFailure "services.home-agents.githubGateway.url must be an HTTPS origin" (gatewayWith "https://gateway.example\n")
-              && !(assertionFailure "services.home-agents.githubGateway.url must be an HTTPS origin" gatewayBase)
             then
               pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else
@@ -319,27 +272,31 @@
         }
         // {
           tla =
-          pkgs.runCommand "home-agents-tla"
-            {
-              nativeBuildInputs = [
-                pkgs.nodejs_22
-                pkgs.tlaplus
-              ];
-            }
-            ''
-              cp -r ${self} source
-              cd source
-              export HOME=$TMPDIR
-              bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
-              bash scripts/check-container-helper-tla.sh
-              bash scripts/check-launch-recovery-tla.sh
-              bash scripts/check-launch-recovery-trace.sh
-              bash scripts/check-repository-startup-tla.sh
-              bash scripts/check-repository-startup-mutations.sh
-              bash scripts/check-tla-mutations.sh
-              touch $out
-            '';
-      });
+            pkgs.runCommand "home-agents-tla"
+              {
+                nativeBuildInputs = [
+                  (haskellPackage pkgs)
+                  pkgs.nodejs_22
+                  pkgs.tlaplus
+                ];
+                TRACE_REPLAY = "${haskellPackage pkgs}/bin/trace-replay";
+              }
+              ''
+                cp -r ${self} source
+                cd source
+                export HOME=$TMPDIR
+                bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+                bash scripts/check-tla-traces.sh
+                bash scripts/check-container-helper-tla.sh
+                bash scripts/check-launch-recovery-tla.sh
+                bash scripts/check-launch-recovery-trace.sh
+                bash scripts/check-repository-startup-tla.sh
+                bash scripts/check-repository-startup-mutations.sh
+                bash scripts/check-tla-mutations.sh
+                touch $out
+              '';
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };

@@ -26,7 +26,7 @@ jobs:
           COMMIT: ${{ inputs.commit }}
         run: '[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]'
       - name: Check out reviewed commit
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        uses: actions/checkout@v5.1.0
         with:
           ref: ${{ inputs.commit }}
           persist-credentials: false
