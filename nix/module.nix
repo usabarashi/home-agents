@@ -216,89 +216,6 @@ in
       };
     };
 
-    githubBroker = {
-      enable = lib.mkEnableOption "the GitHub repository broker";
-      mode = lib.mkOption {
-        type = lib.types.enum [ "public-read-only" "gateway-publication" ];
-        default = "gateway-publication";
-        description = "Broker capability mode. public-read-only resolves public repositories anonymously; gateway-publication delegates reads and typed publication operations to the external credential gateway.";
-      };
-      gatewayUrl = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "HTTPS base URL of the credential gateway used in gateway-publication mode.";
-      };
-      gatewayCaFile = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Runtime CA certificate path for gateway-publication mode.";
-      };
-      gatewayClientCertificateFile = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Runtime broker-only mTLS client certificate path for gateway-publication mode.";
-      };
-      gatewayClientKeyFile = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Runtime broker-only mTLS client private key path for gateway-publication mode.";
-      };
-      apiBaseUrl = lib.mkOption {
-        type = lib.types.str;
-        default = "https://api.github.com";
-        description = "HTTPS GitHub API base URL.";
-      };
-      databasePath = lib.mkOption {
-        type = lib.types.str;
-        default = "/var/lib/home-agents-github-broker/broker.db";
-        description = "Broker-owned SQLite database for bindings, publications, and approvals.";
-      };
-      socketDirectory = lib.mkOption {
-        type = lib.types.str;
-        default = "/run/home-agents-github-broker";
-        description = "Directory containing the request and operator sockets. The broker UID owns it and the broker group can access it.";
-      };
-      user = lib.mkOption {
-        type = lib.types.str;
-        default = "home-agents-github-broker";
-        description = "Dedicated system user for the GitHub broker.";
-      };
-      group = lib.mkOption {
-        type = lib.types.str;
-        default = "home-agents-github-broker";
-        description = "Dedicated group for the GitHub broker and API socket access.";
-      };
-      operatorUser = lib.mkOption {
-        type = lib.types.str;
-        default = "root";
-        description = "System user allowed to connect to the operator socket and run home-agents-github-operator.";
-      };
-    };
-
-    githubGateway = {
-      enable = lib.mkEnableOption "the external GitHub credential gateway consumer mode";
-      url = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Configurable HTTPS base URL of the external GitHub credential gateway. The gateway implementation is not owned by this repository.";
-      };
-      caFile = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Absolute path to the CA certificate used to verify the gateway TLS server.";
-      };
-      clientCertificateFile = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Absolute path to the workload-identity client certificate presented to the gateway.";
-      };
-      clientKeyFile = lib.mkOption {
-        type = lib.types.str;
-        default = "";
-        description = "Absolute path to the workload-identity client private key presented to the gateway.";
-      };
-    };
-
     containerHelper = {
       enable = lib.mkEnableOption "the root container helper";
       socketPath = lib.mkOption {
@@ -417,130 +334,6 @@ in
         message = "services.home-agents.containerHelper.socketPath must name one file directly under /run/home-agents.";
       }
 
-      {
-        assertion =
-          !cfg.githubBroker.enable
-          || cfg.githubBroker.mode != "public-read-only"
-          || (
-            cfg.githubBroker.gatewayUrl == ""
-            && cfg.githubBroker.gatewayCaFile == ""
-            && cfg.githubBroker.gatewayClientCertificateFile == ""
-            && cfg.githubBroker.gatewayClientKeyFile == ""
-          );
-        message = "services.home-agents.githubBroker public-read-only mode must not set gateway publication settings.";
-      }
-
-
-
-      {
-        assertion =
-          !cfg.githubBroker.enable
-          || (
-            lib.hasPrefix "https://" cfg.githubBroker.apiBaseUrl
-            && !(lib.hasInfix "@" cfg.githubBroker.apiBaseUrl)
-            && !(lib.hasInfix "?" cfg.githubBroker.apiBaseUrl)
-            && !(lib.hasInfix "#" cfg.githubBroker.apiBaseUrl)
-            && !(lib.hasInfix " " cfg.githubBroker.apiBaseUrl)
-          );
-        message = "services.home-agents.githubBroker.apiBaseUrl must be an HTTPS origin without userinfo, query, fragment, or spaces.";
-      }
-      {
-        assertion =
-          !cfg.githubBroker.enable
-          || (
-            cfg.githubBroker.user != cfg.user
-            && (cfg.githubBroker.mode == "public-read-only" || (cfg.githubBroker.operatorUser != cfg.user && cfg.githubBroker.user != cfg.githubBroker.operatorUser))
-          );
-        message = "services.home-agents.githubBroker user, operatorUser (when operator socket is enabled), and API user must be distinct.";
-      }
-      {
-        assertion =
-          !cfg.githubBroker.enable
-          || (
-            lib.hasPrefix "/" cfg.githubBroker.databasePath
-            && lib.hasPrefix "/" cfg.githubBroker.socketDirectory
-            && lib.hasPrefix "/run/" cfg.githubBroker.socketDirectory
-          );
-        message = "services.home-agents.githubBroker.databasePath and socketDirectory must be absolute and socketDirectory must be under /run.";
-      }
-      {
-        assertion =
-          !cfg.githubBroker.enable
-          || cfg.githubBroker.mode != "gateway-publication"
-          || (
-            cfg.githubBroker.gatewayUrl != ""
-            && cfg.githubBroker.gatewayCaFile != ""
-            && cfg.githubBroker.gatewayClientCertificateFile != ""
-            && cfg.githubBroker.gatewayClientKeyFile != ""
-          );
-        message = "services.home-agents.githubBroker gateway-publication mode requires gateway settings.";
-      }
-      {
-        assertion =
-          !cfg.githubBroker.enable
-          || cfg.githubBroker.mode != "gateway-publication"
-          || (
-            lib.hasPrefix "https://" cfg.githubBroker.gatewayUrl
-            && !(lib.hasSuffix "/" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "@" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "?" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "#" cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix " " cfg.githubBroker.gatewayUrl)
-            && !(lib.hasInfix "\t" cfg.githubBroker.gatewayUrl)
-          );
-        message = "services.home-agents.githubBroker.gatewayUrl must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
-      }
-      {
-        assertion =
-          !cfg.githubBroker.enable
-          || cfg.githubBroker.mode != "gateway-publication"
-          || (
-            let
-              validRuntimeFile = value:
-                value != ""
-                && lib.hasPrefix "/" value
-                && !(lib.hasPrefix "/nix/store/" value);
-            in
-            validRuntimeFile cfg.githubBroker.gatewayCaFile
-            && validRuntimeFile cfg.githubBroker.gatewayClientCertificateFile
-            && validRuntimeFile cfg.githubBroker.gatewayClientKeyFile
-          );
-        message = "services.home-agents.githubBroker gateway certificate paths must be absolute runtime paths outside the Nix store.";
-      }
-      {
-        assertion = !(cfg.githubBroker.enable && cfg.githubGateway.enable);
-        message = "services.home-agents.githubBroker and githubGateway are mutually exclusive; the gateway mode must not run the local broker.";
-      }
-      {
-        assertion =
-          !cfg.githubGateway.enable
-          || (
-            lib.hasPrefix "https://" cfg.githubGateway.url
-            && !(lib.hasSuffix "/" cfg.githubGateway.url)
-            && !(lib.hasInfix "@" cfg.githubGateway.url)
-            && !(lib.hasInfix "?" cfg.githubGateway.url)
-            && !(lib.hasInfix "#" cfg.githubGateway.url)
-            && !(lib.hasInfix " " cfg.githubGateway.url)
-            && !(lib.hasInfix "\t" cfg.githubGateway.url)
-          );
-        message = "services.home-agents.githubGateway.url must be an HTTPS origin without userinfo, query, fragment, trailing slash, or spaces.";
-      }
-      {
-        assertion =
-          !cfg.githubGateway.enable
-          || (
-            let
-              validRuntimeFile = value:
-                value != ""
-                && lib.hasPrefix "/" value
-                && !(lib.hasPrefix "/nix/store/" value);
-            in
-            validRuntimeFile cfg.githubGateway.caFile
-            && validRuntimeFile cfg.githubGateway.clientCertificateFile
-            && validRuntimeFile cfg.githubGateway.clientKeyFile
-          );
-        message = "services.home-agents.githubGateway certificate paths must be absolute runtime paths outside the Nix store.";
-      }
     ];
 
     warnings =
@@ -553,30 +346,15 @@ in
       group = cfg.group;
       home = cfg.home;
       createHome = false;
-      extraGroups = lib.optional cfg.githubBroker.enable cfg.githubBroker.group;
-    };
-    users.groups.${cfg.githubBroker.group} = lib.mkIf cfg.githubBroker.enable { };
-    users.users.${cfg.githubBroker.user} = lib.mkIf cfg.githubBroker.enable {
-      isSystemUser = true;
-      group = cfg.githubBroker.group;
-      home = "/var/lib/home-agents-github-broker";
-      createHome = false;
     };
 
     systemd.tmpfiles.rules = [
-      (if cfg.githubBroker.enable then "d ${cfg.home} 0710 ${cfg.user} ${cfg.githubBroker.group} -" else "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -")
-      (if cfg.githubBroker.enable then "d ${cfg.workspaceRoot} 2770 ${cfg.user} ${cfg.githubBroker.group} -" else "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -")
+      "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
+      "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ]
     ++ lib.optional cfg.containerHelper.enable "d /run/home-agents 0750 root ${cfg.group} -"
-    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -"
-    ++ lib.optionals cfg.githubBroker.enable [
-      "z ${cfg.home} 0710 ${cfg.user} ${cfg.githubBroker.group} -"
-      "z ${cfg.workspaceRoot} 2770 ${cfg.user} ${cfg.githubBroker.group} -"
-    ]
-    ++ lib.optional cfg.githubBroker.enable "d /var/lib/home-agents-github-broker 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
-    ++ lib.optional cfg.githubBroker.enable "d /var/lib/home-agents-github-broker/state 0700 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -"
-    ++ lib.optional cfg.githubBroker.enable "d ${cfg.githubBroker.socketDirectory} 0750 ${cfg.githubBroker.user} ${cfg.githubBroker.group} -";
+    ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -";
 
     systemd.sockets.home-agents-container-helper = lib.mkIf cfg.containerHelper.enable {
       description = "home-agents container helper socket";
@@ -653,80 +431,11 @@ in
       };
     };
 
-    systemd.services.home-agents-github-broker = lib.mkIf cfg.githubBroker.enable {
-      description = "home-agents GitHub repository broker";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" "systemd-tmpfiles-setup.service" ];
-      serviceConfig = {
-        ExecStart = pkgs.writeShellScript "home-agents-github-broker" ''
-          set -euo pipefail
-          request_uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.user})"
-          case "$request_uid" in
-            ""|*[!0-9]*) echo "cannot resolve home-agents API user" >&2; exit 1 ;;
-          esac
-          export HOME_AGENTS_GITHUB_REQUEST_UID="$request_uid"
-          ${lib.optionalString (cfg.githubBroker.mode != "public-read-only") ''
-            operator_uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg cfg.githubBroker.operatorUser})"
-            case "$operator_uid" in
-              ""|*[!0-9]*) echo "cannot resolve GitHub broker operator user" >&2; exit 1 ;;
-            esac
-            export HOME_AGENTS_GITHUB_OPERATOR_UID="$operator_uid"
-          ''}
-          exec ${cfg.package}/bin/home-agents-github-broker
-        '';
-        User = cfg.githubBroker.user;
-        Group = cfg.githubBroker.group;
-        Restart = "on-failure";
-        NoNewPrivileges = true;
-        PrivateTmp = true;
-        ProtectHome = true;
-        ProtectSystem = "strict";
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectControlGroups = true;
-        RestrictSUIDSGID = true;
-        RestrictRealtime = true;
-        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
-        LimitCORE = 0;
-        UMask = "0007";
-        ReadWritePaths = [
-          cfg.githubBroker.socketDirectory
-          (builtins.dirOf cfg.githubBroker.databasePath)
-          cfg.workspaceRoot
-        ];
-      };
-      path = [
-        pkgs.coreutils
-        pkgs.bash
-        pkgs.curl
-        pkgs.git
-      ];
-      environment = {
-        HOME_AGENTS_GITHUB_BROKER_MODE = cfg.githubBroker.mode;
-        HOME_AGENTS_GITHUB_BROKER_DB = cfg.githubBroker.databasePath;
-        HOME_AGENTS_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
-        HOME_AGENTS_GITHUB_API_BASE_URL = cfg.githubBroker.apiBaseUrl;
-        HOME_AGENTS_GITHUB_CHECKOUT_ROOT = cfg.workspaceRoot;
-        HOME_AGENTS_GITHUB_STATE_ROOT = "/var/lib/home-agents-github-broker/state";
-        HOME_AGENTS_GITHUB_CURL = "${pkgs.curl}/bin/curl";
-      } // lib.optionalAttrs (cfg.githubBroker.mode != "public-read-only") {
-        HOME_AGENTS_GITHUB_OPERATOR_SOCKET = "${cfg.githubBroker.socketDirectory}/operator.sock";
-      } // lib.optionalAttrs (cfg.githubBroker.mode == "gateway-publication") {
-        HOME_AGENTS_GITHUB_GATEWAY_URL = cfg.githubBroker.gatewayUrl;
-        HOME_AGENTS_GITHUB_GATEWAY_CA_FILE = cfg.githubBroker.gatewayCaFile;
-        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubBroker.gatewayClientCertificateFile;
-        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubBroker.gatewayClientKeyFile;
-        HOME_AGENTS_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
-        HOME_AGENTS_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
-      };
-    };
-
     systemd.services.home-agents = {
       description = "home-agents task API";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ] ++ lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket" ++ lib.optional cfg.githubBroker.enable "home-agents-github-broker.service";
+      after = [ "network.target" ] ++ lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket";
       requires = lib.optional cfg.containerHelper.enable "home-agents-container-helper.socket";
-      wants = lib.optional cfg.githubBroker.enable "home-agents-github-broker.service";
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/home-agents-server";
         User = cfg.user;
@@ -751,7 +460,6 @@ in
         pkgs.git
         pkgs.openssh
       ]
-      ++ lib.optionals cfg.githubGateway.enable [ pkgs.curl ]
       ++ cfg.extraPackages;
       environment = {
         HOME_AGENTS_HOST = cfg.address;
@@ -775,18 +483,6 @@ in
       }
       // lib.optionalAttrs (cfg.agentGhOpRef != null) {
         AGENT_GH_OP_REF = cfg.agentGhOpRef;
-      }
-      // lib.optionalAttrs cfg.githubBroker.enable {
-        HOME_AGENTS_GITHUB_REQUEST_SOCKET = "${cfg.githubBroker.socketDirectory}/request.sock";
-        HOME_AGENTS_GITHUB_LEASE_SECONDS = "60";
-      }
-      // lib.optionalAttrs cfg.githubGateway.enable {
-        HOME_AGENTS_GITHUB_GATEWAY_URL = cfg.githubGateway.url;
-        HOME_AGENTS_GITHUB_GATEWAY_CA_FILE = cfg.githubGateway.caFile;
-        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_CERT_FILE = cfg.githubGateway.clientCertificateFile;
-        HOME_AGENTS_GITHUB_GATEWAY_CLIENT_KEY_FILE = cfg.githubGateway.clientKeyFile;
-        HOME_AGENTS_GITHUB_GATEWAY_CURL = "${pkgs.curl}/bin/curl";
-        HOME_AGENTS_GITHUB_GATEWAY_GIT = "${pkgs.git}/bin/git";
       };
     };
   };

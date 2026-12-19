@@ -6,6 +6,7 @@ module HomeAgents.Config
   , parsePort
   , parsePositiveIntBounded
   , parseWriteRepositories
+  , filterGitConfigEnvironment
   ) where
 
 import Data.Aeson (eitherDecodeStrict')
@@ -64,3 +65,25 @@ parseWriteRepositories (Just raw) =
       (c >= 'a' && c <= 'z')
         || (c >= 'A' && c <= 'Z')
         || (c >= '0' && c <= '9')
+
+filterGitConfigEnvironment :: [(String, String)] -> [(String, String)]
+filterGitConfigEnvironment environment =
+  case lookup "GIT_CONFIG_COUNT" environment >>= parseCount of
+    Just count
+      | count >= 0 && count <= 3 && allValid count ->
+          ("GIT_CONFIG_COUNT", show count)
+            : concatMap entry [0 .. count - 1]
+    _ -> []
+  where
+    parseCount raw = readMaybe raw :: Maybe Integer
+    allValid count = all (\index -> isValid index) [0 .. count - 1]
+    isValid index =
+      case (lookup (keyName index) environment, lookup (valueName index) environment) of
+        (Just _, Just _) -> True
+        _ -> False
+    entry index =
+      [ (keyName index, maybe "" id (lookup (keyName index) environment))
+      , (valueName index, maybe "" id (lookup (valueName index) environment))
+      ]
+    keyName index = "GIT_CONFIG_KEY_" <> show index
+    valueName index = "GIT_CONFIG_VALUE_" <> show index
