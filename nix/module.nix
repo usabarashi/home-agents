@@ -7,6 +7,33 @@
 let
   cfg = config.services.home-agents;
   databaseDirectory = if cfg.databasePath == null then null else builtins.dirOf cfg.databasePath;
+  pathParts =
+    value: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
+  normalizePath = value: "/" + lib.concatStringsSep "/" (pathParts value);
+  hasUnsafeUrlChar =
+    value:
+    builtins.any (char: lib.hasInfix char value) [
+      " "
+      "\t"
+      "\n"
+      "\r"
+      "\\"
+    ];
+  validHttpsOrigin =
+    value:
+    builtins.match "https://[^/?#@[:space:][:cntrl:]]+" value != null && !(hasUnsafeUrlChar value);
+  loopbackUrlAuthority = "(${
+    lib.concatStringsSep "|" (
+      map lib.escapeRegex [
+        "127.0.0.1"
+        "localhost"
+        "::1"
+        "[::1]"
+      ]
+    )
+  })(:[0-9]+)?";
+  validMcpApiUrl =
+    value: validHttpsOrigin value || builtins.match "http://${loopbackUrlAuthority}" value != null;
   loopbackHost =
     cfg.address == "127.0.0.1"
     || cfg.address == "localhost"
@@ -43,6 +70,13 @@ let
     && !(lib.hasInfix "\r" url);
 in
 {
+  imports = [
+    (lib.mkRenamedOptionModule
+      [ "services" "home-agents" "max_concurrency" ]
+      [ "services" "home-agents" "maxConcurrency" ]
+    )
+  ];
+
   options.services.home-agents = {
     enable = lib.mkEnableOption "home-agents task API";
 
@@ -82,15 +116,15 @@ in
     };
 
     workspaceRoot = lib.mkOption {
-      type = lib.types.path;
+      type = lib.types.externalPath;
       default = "/var/lib/home-agents/workspace";
-      description = "Working directory containing the repositories tasks may modify.";
+      description = "Working directory containing the repositories tasks may modify. Must be an absolute host path outside the Nix store.";
     };
 
     logRoot = lib.mkOption {
-      type = lib.types.path;
+      type = lib.types.externalPath;
       default = "/var/lib/home-agents/logs";
-      description = "Root for per-task JSONL logs and local-runner Pi session data.";
+      description = "Root for per-task JSONL logs and local-runner Pi session data. Must be an absolute host path outside the Nix store.";
     };
 
     databasePath = lib.mkOption {
@@ -111,7 +145,7 @@ in
       description = "Absolute Pi executable path, or a command available on the service PATH.";
     };
 
-    max_concurrency = lib.mkOption {
+    maxConcurrency = lib.mkOption {
       type = lib.types.ints.between 1 64;
       default = 2;
       description = "Maximum number of concurrently running tasks.";
@@ -229,14 +263,14 @@ in
         description = "Unix socket used by the API to reach the root container helper.";
       };
       rootfs = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr (lib.types.either lib.types.pathInStore lib.types.externalPath);
         default = null;
-        description = "Prepared nspawn root filesystem. Required when the helper is enabled.";
+        description = "Prepared nspawn root filesystem. Required when the helper is enabled. Must be an absolute path; pass a string path for a runtime filesystem outside the Nix store, or a store path/derivation for an immutable image.";
       };
       workspaceRoot = lib.mkOption {
-        type = lib.types.path;
+        type = lib.types.externalPath;
         default = "/var/lib/home-agents-helper";
-        description = "Root-owned parent for task workspaces created by the helper. The API user must not be able to replace it.";
+        description = "Root-owned parent for task workspaces created by the helper. The API user must not be able to replace it. Must be an absolute host path outside the Nix store.";
       };
       store = lib.mkOption {
         type = lib.types.str;
@@ -254,6 +288,14 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = cfg.user != "root";
+        message = "services.home-agents.user must not be root.";
+      }
+      {
+        assertion = cfg.group != "root";
+        message = "services.home-agents.group must not be root.";
+      }
+      {
         assertion = cfg.runner == "local" || cfg.containerHelper.enable;
         message = "The nspawn runner requires services.home-agents.containerHelper.enable.";
       }
@@ -262,8 +304,20 @@ in
         message = "A non-loopback API address requires services.home-agents.allowedHosts.";
       }
       {
+        assertion = builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.allowedHosts;
+        message = "services.home-agents.allowedHosts entries must be non-empty and must not contain commas.";
+      }
+      {
         assertion = !cfg.mcp.enable || cfg.mcp.package != null;
         message = "services.home-agents.mcp.package is required when the MCP adapter is enabled.";
+      }
+      {
+        assertion = !cfg.mcp.enable || validMcpApiUrl cfg.mcp.apiUrl;
+        message = "services.home-agents.mcp.apiUrl must be an HTTPS origin, or an HTTP origin on a loopback host, without a path, userinfo, query, fragment, or whitespace.";
+      }
+      {
+        assertion = !(cfg.mcp.enable && cfg.mcp.port == cfg.port);
+        message = "services.home-agents.mcp.port must be distinct from services.home-agents.port when MCP is enabled.";
       }
       {
         assertion =
@@ -274,6 +328,12 @@ in
             && builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts
           );
         message = "A non-loopback services.home-agents.mcp.address requires services.home-agents.mcp.allowedHosts.";
+      }
+      {
+        assertion =
+          !cfg.mcp.enable
+          || builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts;
+        message = "services.home-agents.mcp.allowedHosts entries must be non-empty and must not contain commas.";
       }
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
@@ -288,6 +348,10 @@ in
       {
         assertion = !cfg.containerHelper.enable || lib.hasPrefix "/" cfg.piPath;
         message = "services.home-agents.piPath must be absolute when the container helper is enabled.";
+      }
+      {
+        assertion = !cfg.containerHelper.enable || normalizePath cfg.containerHelper.workspaceRoot != "/";
+        message = "services.home-agents.containerHelper.workspaceRoot must not be /.";
       }
       {
         assertion =
@@ -342,13 +406,19 @@ in
       lib.optional (cfg.runner == "local" && (cfg.cpu != 2 || cfg.memory != 4096))
         "services.home-agents.cpu and .memory are ignored by the local runner; they apply to the nspawn backend.";
 
-    users.groups.${cfg.group} = { };
-    users.users.${cfg.user} = {
-      isSystemUser = true;
-      group = cfg.group;
-      home = cfg.home;
-      createHome = false;
-    };
+    users.groups = lib.mkMerge [
+      (lib.mkIf (cfg.group != "root") { ${cfg.group} = { }; })
+    ];
+    users.users = lib.mkMerge [
+      (lib.mkIf (cfg.user != "root") {
+        ${cfg.user} = {
+          isSystemUser = true;
+          group = cfg.group;
+          home = cfg.home;
+          createHome = false;
+        };
+      })
+    ];
 
     systemd.tmpfiles.rules = [
       "d ${cfg.home} 0700 ${cfg.user} ${cfg.group} -"
@@ -473,7 +543,7 @@ in
         HOME_AGENTS_LOG_ROOT = cfg.logRoot;
         HOME_AGENTS_PI_PATH = cfg.piPath;
         HOME_AGENTS_MODEL = cfg.model;
-        HOME_AGENTS_MAX_CONCURRENCY = toString cfg.max_concurrency;
+        HOME_AGENTS_MAX_CONCURRENCY = toString cfg.maxConcurrency;
         HOME_AGENTS_TIMEOUT_SECONDS = toString cfg.timeout;
         HOME_AGENTS_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
         HOME_AGENTS_WRITE_REPOSITORIES = builtins.toJSON cfg.writeRepositories;

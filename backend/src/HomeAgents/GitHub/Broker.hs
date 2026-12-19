@@ -24,7 +24,7 @@ import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDela
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
-import Control.Exception (AsyncException, IOException, SomeAsyncException, SomeException, bracket, catch, finally, fromException, mask_, onException, throwIO, try)
+import Control.Exception (AsyncException, IOException, SomeAsyncException, SomeException, bracket, catch, evaluate, finally, fromException, mask_, onException, throwIO, try)
 import Control.Monad (unless, void, when)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (Parser)
@@ -101,6 +101,7 @@ data BrokerConfig = BrokerConfig
   , brokerRequireProtectedDirectory :: Bool
   , brokerMaxConnections :: Int
   , brokerRequestTimeoutMicros :: Int
+  , brokerUpdatePreparationTimeoutMicros :: Int
   , brokerMaxMessageBytes :: Int
   , brokerActions :: BrokerActions
   , brokerMode :: BrokerMode
@@ -1176,16 +1177,21 @@ updatePreparationWorker config = loop
 
     prepareOne record = do
       bindingResult <- getBinding (brokerStore config) (pruTaskId record)
+      timeoutMicros <- updatePreparationTimeoutMicros config
       outcome <-
         try
-          ( case bindingResult of
-              Left err -> pure (Left (brokerStoreErrorText err))
-              Right Nothing -> pure (Left "binding_missing")
-              Right (Just binding)
-                | bindingMatchesUpdate record binding ->
-                    brokerPreparePullRequestUpdate (brokerActions config) (pruTaskId record) record binding
-                | otherwise -> pure (Left "pull_request_changed")
-          ) :: IO (Either SomeException (Either Text (Text, Text, Text)))
+          ( timeout timeoutMicros
+              ( case bindingResult of
+                  Left err -> pure (Left (brokerStoreErrorText err))
+                  Right Nothing -> pure (Left "binding_missing")
+                  Right (Just binding)
+                    | bindingMatchesUpdate record binding ->
+                        brokerPreparePullRequestUpdate (brokerActions config) (pruTaskId record) record binding
+                    | otherwise -> pure (Left "pull_request_changed")
+              )
+              :: IO (Maybe (Either Text (Text, Text, Text)))
+          )
+          :: IO (Either SomeException (Maybe (Either Text (Text, Text, Text))))
       case outcome of
         Left exception ->
           if isJust (fromException exception :: Maybe SomeAsyncException)
@@ -1194,10 +1200,13 @@ updatePreparationWorker config = loop
             else do
               _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) "preparation_failed"
               pure ()
-        Right (Left code) -> do
+        Right Nothing -> do
+          _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) "preparation_timeout"
+          pure ()
+        Right (Just (Left code)) -> do
           _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) (boundedErrorCode code)
           pure ()
-        Right (Right (snapshotDigestValue, treeShaValue, deltaDigestValue)) -> do
+        Right (Just (Right (snapshotDigestValue, treeShaValue, deltaDigestValue))) -> do
           completed <-
             completePullRequestUpdatePreparation
               (brokerStore config)
@@ -1215,6 +1224,14 @@ updatePreparationWorker config = loop
       | T.null code = "preparation_failed"
       | T.length code > 128 = T.take 128 code
       | otherwise = code
+
+-- Bound update preparation by both its dedicated timeout and the broker request timeout.
+updatePreparationTimeoutMicros :: BrokerConfig -> IO Int
+updatePreparationTimeoutMicros config = do
+  configured <-
+    (evaluate (brokerUpdatePreparationTimeoutMicros config))
+      `catch` (\(_ :: SomeException) -> pure (brokerRequestTimeoutMicros config))
+  pure (max 1 (min configured (brokerRequestTimeoutMicros config)))
 
 bindingMatchesUpdate :: PullRequestUpdateRecord -> RepositoryBinding -> Bool
 bindingMatchesUpdate record binding =

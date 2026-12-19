@@ -345,6 +345,48 @@ spec = describe "GitHub broker sockets" $ do
         _ <- waitForUpdateState config "update-task-1-2" "preparation_failed"
         pure ()
 
+  it "times out a stuck update preparation worker and records preparation failure" $ do
+    neverDone <- newEmptyMVar
+    let headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = baseSha
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = headSha
+            }
+        binding =
+          RepositoryBinding
+            { bindingTaskId = taskOne
+            , bindingRepositoryUrl = "https://github.com/example/private"
+            , bindingRepositoryId = 9001
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "private"
+            , bindingInstallationId = Nothing
+            , bindingCapability = RepositoryReadOnly
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Just pullRequest
+            , bindingCreatedAt = t0
+            , bindingUpdatedAt = t0
+            }
+        actions =
+          defaultActions
+            { brokerPreparePullRequestUpdate = \_ _ _ -> takeMVar neverDone
+            }
+    withBrokerMode GatewayPublicationMode actions $ \baseConfig -> do
+      let config = baseConfig {brokerUpdatePreparationTimeoutMicros = 200000}
+      upsertBinding (brokerStore config) binding `shouldReturn` Right ()
+      withRunningBroker config $ \_ -> do
+        requested <- mergeFromSuccess =<< sendRequest config (BrokerRequestPullRequestUpdate taskOne attemptOne)
+        let operationId = maybe "" id (fieldText requested "operation_id")
+        failed <- waitForUpdateState config operationId "preparation_failed"
+        fieldText failed "error_code" `shouldBe` Just "preparation_timeout"
+
   it "requests automatic publication with discovered new files and auto-approves it without operator uid" $ withBrokerMode GatewayPublicationMode defaultActions $ \baseConfig -> do
     seedEditable baseConfig taskOne
     let config =
@@ -765,6 +807,7 @@ withBrokerMode mode actions action =
             , brokerRequireProtectedDirectory = False
             , brokerMaxConnections = 8
             , brokerRequestTimeoutMicros = 5000000
+            , brokerUpdatePreparationTimeoutMicros = 5000000
             , brokerMaxMessageBytes = 65536
             , brokerActions = actions
             , brokerMode = mode

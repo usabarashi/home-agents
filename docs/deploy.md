@@ -114,7 +114,7 @@ GitHub access is optional. The current deployment gives tasks a workspace throug
 - GitHub App installation selection is the repository source of truth. The gateway discovers the selected repositories at startup and verifies App ID, installation ID, account, selected-repository mode, and suspension state. Restart the gateway after changing selected repositories.
 - Allowed operations are `git-upload-pack`, `git-receive-pack` to non-default `refs/heads/*` branches, and `POST /github-api/repos/{owner}/{repo}/pulls`. Default-branch pushes, deletions, tag pushes, and merge operations are denied. Force-push protection relies on GitHub Rulesets.
 - `create-pr --repo OWNER/REPO --head BRANCH --base main --title TITLE --body BODY [--draft]` creates a pull request through the gateway. The caller chooses draft or non-draft.
-- `publication.mode = "create_draft_pr"` or `"create_pr"` only appends instruction to commit, push, and call `create-pr` to the task prompt; it does not run a broker publication workflow.
+- `publication.mode = "create_draft_pr"` or `"create_pr"` only appends instruction to commit, push, and call `create-pr` to the task prompt; it does not run a broker publication workflow. The appended instruction asks for a descriptive English PR title (not `home-agents: task <id>`) and a Markdown body with `## Why`, `## What` (changes and verification), and `## References` (`Closes #N` or `N/A`).
 - GitHub App credentials and installation tokens stay in the gateway process. Tokens are scoped per operation and cached only by the gateway.
 
 ### Trust boundary and limitations
