@@ -17,6 +17,7 @@ module HomeAgents.GitHub.Broker
   , sendOperatorRequest
   , handleBrokerRequest
   , handleOperatorRequest
+  , bindingMatchesResolution
   ) where
 
 import Control.Concurrent (ThreadId, forkFinally, forkIO, killThread, threadDelay)
@@ -889,6 +890,28 @@ bindingFromResolutionWithPullRequest tid parsed resolution pullRequest =
         , resolvedRepositoryInstallationId = Nothing
         }
 
+bindingMatchesResolution :: RepositoryBinding -> RepositoryResolution -> Bool
+bindingMatchesResolution binding resolution =
+  resolvedRepositoryId resolution == bindingRepositoryId binding
+    && resolvedRepositoryOwnerId resolution == bindingOwnerId binding
+    && resolvedRepositoryOwnerLogin resolution == bindingOwnerLogin binding
+    && resolvedRepositoryName resolution == bindingRepositoryName binding
+    && resolvedRepositoryDefaultBranch resolution == bindingDefaultBranch binding
+    && capabilityMatches
+  where
+    capabilityMatches =
+      case bindingPullRequest binding of
+        Just _ -> bindingCapability binding == RepositoryReadOnly
+        Nothing ->
+          case bindingCapability binding of
+            RepositoryEditable ->
+              resolvedRepositoryCapability resolution == RepositoryEditable
+                && resolvedRepositoryInstallationId resolution == bindingInstallationId binding
+            RepositoryReadOnly ->
+              case resolvedRepositoryCapability resolution of
+                RepositoryReadOnly -> isNothing (resolvedRepositoryInstallationId resolution)
+                RepositoryEditable -> isJust (resolvedRepositoryInstallationId resolution)
+
 bindingFromResolution ::
   TaskId ->
   RepositoryUrl ->
@@ -1341,8 +1364,6 @@ capabilityText :: RepositoryCapability -> Text
 capabilityText capability = case capability of
   RepositoryEditable -> "editable"
   RepositoryReadOnly -> "read_only"
-
--- Server implementation ------------------------------------------------------
 
 data ListenerSpec = ListenerSpec
   { listenerPath :: FilePath

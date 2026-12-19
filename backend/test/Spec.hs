@@ -267,6 +267,19 @@ runTests = hspec $ do
       parseWriteRepositories (Just "{\"demo\":\"https://github.com:65536/repo\"}") `shouldSatisfy` isLeft
       parseWriteRepositories (Just "{\"demo\":\"https://github.com:999999999999999999999999/repo\"}") `shouldSatisfy` isLeft
 
+    it "accepts only coherent indexed Git config environments" $ do
+      let env2 = [("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "a.b"), ("GIT_CONFIG_VALUE_0", "x"), ("GIT_CONFIG_KEY_1", "c.d"), ("GIT_CONFIG_VALUE_1", "y")]
+          env3 = env2 ++ [("GIT_CONFIG_KEY_2", "e.f"), ("GIT_CONFIG_VALUE_2", "z")]
+          env4 = env3 ++ [("GIT_CONFIG_KEY_3", "g.h"), ("GIT_CONFIG_VALUE_3", "w")]
+      filterGitConfigEnvironment env2 `shouldBe` env2
+      filterGitConfigEnvironment [("GIT_CONFIG_COUNT", "3"), ("GIT_CONFIG_KEY_0", "a.b")] `shouldBe` []
+      filterGitConfigEnvironment [("GIT_CONFIG_COUNT", "3")] `shouldBe` []
+      filterGitConfigEnvironment (("GIT_CONFIG_COUNT", "3") : tail env3) `shouldBe` (("GIT_CONFIG_COUNT", "3") : tail env3)
+      filterGitConfigEnvironment (("GIT_CONFIG_COUNT", "4") : tail env4) `shouldBe` []
+      filterGitConfigEnvironment (("GIT_CONFIG_COUNT", "0") : tail env2) `shouldBe` [("GIT_CONFIG_COUNT", "0")]
+      filterGitConfigEnvironment (("GIT_CONFIG_COUNT", "999999999999999999999999999999") : tail env2) `shouldBe` []
+      filterGitConfigEnvironment [("GIT_CONFIG_COUNT", "-1")] `shouldBe` []
+
     it "accepts missing or non-empty models and rejects empty ones" $ do
       parseModel "default" Nothing `shouldBe` Right "default"
       parseModel "default" (Just "test/model") `shouldBe` Right "test/model"

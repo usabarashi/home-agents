@@ -3,7 +3,6 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
   ApiError,
-  isValidOperationId,
   isValidTaskId,
   normalizeErrorCode,
   safeErrorMessage,
@@ -25,11 +24,6 @@ const sessionIdSchema = z
   .min(1)
   .max(128)
   .refine(isValidTaskId, "invalid session_id");
-const operationIdSchema = z
-  .string()
-  .min(1)
-  .max(256)
-  .refine(isValidOperationId, "invalid operation_id");
 
 const resourcesSchema = z.object({
   cpu: z.number().int().positive().max(maxResourceValue).optional(),
@@ -42,7 +36,7 @@ const startTaskSchema = z.object({
   repository: z.string().max(maxRepositoryChars).optional(),
   research_repository: z.string().max(maxRepositoryChars).optional(),
   pull_request: z.number().int().positive().max(1000000000).optional(),
-  publication: z.object({ mode: z.literal("create_draft_pr") }).optional(),
+  publication: z.object({ mode: z.enum(["create_draft_pr", "create_pr"]) }).optional(),
   model: z.string().max(maxModelChars).optional(),
   resources: resourcesSchema.optional(),
 });
@@ -61,19 +55,6 @@ const getSessionSchema = z.object({
 });
 
 const resumeTaskSchema = z.object({
-  task_id: taskIdSchema,
-});
-
-const requestPublicationSchema = z.object({
-  task_id: taskIdSchema,
-});
-
-const getPublicationStatusSchema = z.object({
-  task_id: taskIdSchema,
-  operation_id: operationIdSchema,
-});
-
-const taskIdObjectSchema = z.object({
   task_id: taskIdSchema,
 });
 
@@ -170,58 +151,7 @@ function projectPublication(value: unknown): unknown {
   ]);
 }
 
-function projectMerge(value: unknown): unknown {
-  return pick(value, [
-    "operation_id",
-    "task_id",
-    "attempt_id",
-    "revision",
-    "repository_id",
-    "pull_request_number",
-    "pull_request_id",
-    "head_repository_id",
-    "head_sha",
-    "base_ref",
-    "base_sha",
-    "merge_method",
-    "policy_digest",
-    "payload_digest",
-    "state",
-    "merge_commit_sha",
-    "operator_uid",
-    "requested_at",
-    "approved_at",
-    "rejected_at",
-    "consumed_at",
-    "expires_at",
-    "error_code",
-  ]);
-}
 
-function projectUpdate(value: unknown): unknown {
-  return pick(value, [
-    "operation_id",
-    "task_id",
-    "attempt_id",
-    "revision",
-    "repository_id",
-    "installation_id",
-    "pull_request_number",
-    "expected_head_sha",
-    "snapshot_digest",
-    "tree_sha",
-    "payload_digest",
-    "state",
-    "new_commit_sha",
-    "operator_uid",
-    "requested_at",
-    "approved_at",
-    "rejected_at",
-    "consumed_at",
-    "expires_at",
-    "error_code",
-  ]);
-}
 
 function projectTaskStatus(value: unknown): unknown {
   if (!isObject(value)) return value;
@@ -319,35 +249,8 @@ function projectSessionsPage(value: unknown): unknown {
   return result;
 }
 
-function projectCheckRun(value: unknown): unknown {
-  return pick(value, ["id", "name", "status", "conclusion", "head_sha", "app_id", "app_slug"]);
-}
 
-function projectCommitStatus(value: unknown): unknown {
-  return pick(value, ["context", "state", "head_sha", "creator_id", "creator_login"]);
-}
 
-function projectPullRequestCi(value: unknown): unknown {
-  if (!isObject(value)) return value;
-  const result = pick(value, [
-    "task_id",
-    "repository_id",
-    "pull_request_number",
-    "head_sha",
-    "complete",
-    "state",
-    "reason",
-    "check_runs",
-    "statuses",
-  ]) as JsonObject;
-  if (Object.prototype.hasOwnProperty.call(result, "check_runs")) {
-    result.check_runs = mapProjection(result.check_runs, projectCheckRun);
-  }
-  if (Object.prototype.hasOwnProperty.call(result, "statuses")) {
-    result.statuses = mapProjection(result.statuses, projectCommitStatus);
-  }
-  return result;
-}
 
 function success(value: unknown): CallToolResult {
   return {
@@ -414,127 +317,6 @@ export function createMcpServer(api: ApiClient): McpServer {
     async ({ task_id }) => {
       try {
         return success(pick(await api.resumeTask(task_id), ["task_id", "attempt_id", "state"]));
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "request_publication",
-    {
-      title: "Request publication",
-      description: "Request operator approval to publish a succeeded task to GitHub. Captures an immutable snapshot and returns a pending publication operation; this does not approve or write to GitHub.",
-      inputSchema: requestPublicationSchema,
-    },
-    async ({ task_id }) => {
-      try {
-        return success(projectPublication(await api.requestPublication(task_id)));
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "get_publication_status",
-    {
-      title: "Get publication status",
-      description: "Return the current state and metadata of a requested publication operation.",
-      inputSchema: getPublicationStatusSchema,
-    },
-    async ({ task_id, operation_id }) => {
-      try {
-        return success(projectPublication(await api.getPublicationStatus(task_id, operation_id)));
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "get_pull_request_ci",
-    {
-      title: "Get pull request CI",
-      description: "Return gateway-observed checks and commit statuses for the exact head commit of a task bound to a pull request.",
-      inputSchema: taskIdObjectSchema,
-    },
-    async ({ task_id }) => {
-      try {
-        return success(projectPullRequestCi(await api.getPullRequestCi(task_id)));
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "request_pull_request_merge",
-    {
-      title: "Request pull request merge",
-      description: "Request operator approval to merge the pull request bound to a succeeded task. Verifies gateway policy and stores a pending merge operation; this does not merge.",
-      inputSchema: z.object({
-        task_id: taskIdSchema,
-        merge_method: z.enum(["merge", "squash", "rebase"]).optional(),
-      }),
-    },
-    async ({ task_id, merge_method }) => {
-      try {
-        return success(projectMerge(await api.requestPullRequestMerge(task_id, merge_method)));
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "get_pull_request_merge_status",
-    {
-      title: "Get pull request merge status",
-      description: "Return the current state and metadata of a pull request merge operation.",
-      inputSchema: z.object({
-        task_id: taskIdSchema,
-        operation_id: operationIdSchema,
-      }),
-    },
-    async ({ task_id, operation_id }) => {
-      try {
-        return success(projectMerge(await api.getPullRequestMergeStatus(task_id, operation_id)));
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "request_pull_request_update",
-    {
-      title: "Request pull request update",
-      description: "Request operator approval to push the fixed task workspace snapshot to the existing pull request head branch. Prepares and verifies an immutable update operation; this does not push.",
-      inputSchema: taskIdObjectSchema,
-    },
-    async ({ task_id }) => {
-      try {
-        return success(projectUpdate(await api.requestPullRequestUpdate(task_id)));
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "get_pull_request_update_status",
-    {
-      title: "Get pull request update status",
-      description: "Return the state and metadata of a pull request head update operation.",
-      inputSchema: z.object({
-        task_id: taskIdSchema,
-        operation_id: operationIdSchema,
-      }),
-    },
-    async ({ task_id, operation_id }) => {
-      try {
-        return success(projectUpdate(await api.getPullRequestUpdateStatus(task_id, operation_id)));
       } catch (error) {
         return failure(error);
       }

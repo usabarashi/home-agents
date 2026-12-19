@@ -3,7 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/home-agents-tla-traces.XXXXXXXX")"
+tmpdir="${TMPDIR:-/tmp}"
+tmpdir="${tmpdir%/}"
+tmp="$(mktemp -d "$tmpdir/home-agents-tla-traces.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp"
 
@@ -16,4 +18,8 @@ tlc \
   specs/TaskStateMachine.tla
 
 node scripts/tla-dot-traces.js "$tmp/graph.dot" > "$tmp/traces.jsonl"
-cabal run -v0 trace-replay -- "$tmp/traces.jsonl"
+if [ -n "${TRACE_REPLAY:-}" ]; then
+  "$TRACE_REPLAY" "$tmp/traces.jsonl"
+else
+  cabal run -v0 trace-replay -- "$tmp/traces.jsonl"
+fi
