@@ -187,7 +187,6 @@ The model is design-level. It does not prove that the Haskell store or runner co
 ## References
 
 - Implementation brief sections 5.1, 5.5, 8.1.1, and 9
-- `docs/implementation-plan.md`, M1 and M5
 - ADR-0002 (API contract), ADR-0004 (concurrency and resources)
 
 ## Acceptance scope (ADR-0027)

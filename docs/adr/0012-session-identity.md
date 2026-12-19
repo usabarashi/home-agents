@@ -54,4 +54,3 @@ A session is exactly one task across all of its attempts.
 - `docs/adr/0001-task-state-machine.md`
 - `docs/adr/0002-http-mcp-contract.md`
 - `docs/adr/0009-metadata-and-log-storage.md`
-- `docs/implementation-plan.md`, M5

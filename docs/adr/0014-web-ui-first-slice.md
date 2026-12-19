@@ -2,7 +2,7 @@
 
 - Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-09
-- Source: Implementation plan M6 (phase f)
+- Source: M6 (phase f)
 - Deciders: User (on acceptance)
 
 > This ADR records a development-only first slice. It does not select a production hosting path, authentication mechanism, or the final web UI architecture.
@@ -19,7 +19,7 @@ A full task list and creation flow would also require deciding how the web clien
 
 - The HTTP API remains canonical; the web UI must not implement task operations a second way.
 - Do not expose the raw HTTP API through ingress.
-- A working additional-instruction control requires a confirmed API. Until then, it must be disabled or hidden with an explicit reason (implementation plan M6).
+- A working additional-instruction control requires a confirmed API. Until then, it must be disabled or hidden with an explicit reason (M6).
 - Log streaming uses SSE only as a proposal; another mechanism is allowed with an ADR reason.
 - The application must not treat a self-declared client label as authentication.
 
@@ -61,7 +61,6 @@ Build the first slice as a read-only task inspector for one task ID.
 
 ## References
 
-- `docs/implementation-plan.md`, M6
 - ADR-0002, HTTP and MCP contract
 - ADR-0012, session identity and read boundary
 

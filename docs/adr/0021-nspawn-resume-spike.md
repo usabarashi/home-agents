@@ -2,7 +2,7 @@
 
 - Status: **Superseded** by ADR-0022
 - Date: 2026-12-11
-- Source: Implementation plan M5 (phase e)
+- Source: M5 (phase e)
 - Deciders: User (on acceptance)
 
 > This ADR records a spike. It does not change the nspawn runner, the
@@ -142,7 +142,6 @@ decisions:
 
 ## References
 
-- `docs/implementation-plan.md`, M5
 - ADR-0013, startup restart policy
 - ADR-0018, web task resume
 - Pi session and CLI documentation

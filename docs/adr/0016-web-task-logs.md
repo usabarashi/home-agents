@@ -2,7 +2,7 @@
 
 - Status: **Accepted** (scope: ADR-0027)
 - Date: 2026-12-10
-- Source: Implementation plan M6 (phase f)
+- Source: M6 (phase f)
 - Deciders: User (on acceptance)
 
 > This ADR records a development-only read-only log view. It does not select a production hosting path, log retention policy, redaction policy, or streaming mechanism.
@@ -59,7 +59,6 @@ Add an on-demand read-only log view to the existing detail screen.
 
 ## References
 
-- `docs/implementation-plan.md`, M6
 - ADR-0002, HTTP and MCP contract
 - ADR-0009, metadata and log storage
 - ADR-0014, Web UI first slice
