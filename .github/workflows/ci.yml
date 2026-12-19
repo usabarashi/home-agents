@@ -98,7 +98,7 @@ jobs:
           path: |
             ${{ runner.temp }}/home-agents-cabal/packages
             ${{ runner.temp }}/home-agents-cabal/store
-          key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
+          key: ${{ steps.cabal-cache.outputs.cache-primary-key }}
 
   nixos-test:
     needs: [changes, test]
