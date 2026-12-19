@@ -80,6 +80,17 @@ spec = describe "GitHub publication snapshot" $ do
       createDirectoryIfMissing True (root </> "nested" </> ".git")
       collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsupportedEntry "nested/.git")
 
+  it "rejects paths deeper than the component limit" $ withSystemTempDirectory "home-agents-snapshot-depth" $ \root -> do
+    let components = replicate (maxSnapshotPathComponents + 1) ("d" :: Text)
+        deepPath = foldl (</>) root (map T.unpack components)
+    createDirectoryIfMissing True deepPath
+    collectSnapshot root Map.empty Set.empty
+      `shouldReturn` Left (SnapshotUnsafePath (T.intercalate "/" components))
+
+  it "counts empty directories toward the traversal limit" $ withSystemTempDirectory "home-agents-snapshot-dirs" $ \root -> do
+    mapM_ (\index -> createDirectoryIfMissing True (root </> ("dir-" <> show index))) [1 .. maxSnapshotFiles + 1]
+    collectSnapshot root Map.empty Set.empty `shouldReturn` Left SnapshotTooManyFiles
+
   it "materializes an immutable digest-addressed snapshot" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> "workspace" </> "src")
     writeFile (root </> "workspace" </> "src" </> "Main.hs") "main"
