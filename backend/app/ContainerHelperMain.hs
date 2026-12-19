@@ -40,6 +40,7 @@ runHelper = do
   rootfs <- readPathEnv "HOME_AGENTS_HELPER_ROOTFS"
   piPath <- readPathEnv "HOME_AGENTS_HELPER_PI"
   model <- readModelEnv "HOME_AGENTS_HELPER_MODEL"
+  piSettings <- readOptionalPathEnv "HOME_AGENTS_HELPER_PI_SETTINGS"
   store <- readPathEnv "HOME_AGENTS_HELPER_STORE"
   timeoutSeconds <- readTimeoutEnv "HOME_AGENTS_HELPER_TIMEOUT_SECONDS"
   listeningFd <- readOptionalIdEnv "HOME_AGENTS_HELPER_LISTEN_FD"
@@ -53,6 +54,7 @@ runHelper = do
         , nspawnPiPath = piPath
         , nspawnModel = model
         , nspawnStore = store
+        , nspawnPiSettings = piSettings
         , nspawnHooks = defaultNspawnHooks { hookSystemd = True }
         }
   serveContainerHelper
@@ -106,6 +108,13 @@ readOptionalIdEnv name = do
   case raw of
     Nothing -> pure Nothing
     Just value -> either (\message -> die (name <> ": " <> message)) (pure . Just . fromIntegral) (parseId value)
+
+readOptionalPathEnv :: String -> IO (Maybe FilePath)
+readOptionalPathEnv name = do
+  raw <- lookupEnv name
+  case raw of
+    Nothing -> pure Nothing
+    Just value -> either (\message -> die (name <> ": " <> message)) (pure . Just) (parsePath value)
 
 readTimeoutEnv :: String -> IO Int
 readTimeoutEnv name = do

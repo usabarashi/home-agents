@@ -7,6 +7,12 @@
 let
   cfg = config.services.home-agents;
   databaseDirectory = if cfg.databasePath == null then null else builtins.dirOf cfg.databasePath;
+  piSettingsFile = pkgs.writeText "home-agents-pi-settings.json" (builtins.toJSON cfg.piSettings);
+  installPiSettings = pkgs.writeShellScript "home-agents-install-pi-settings" ''
+    set -eu
+    ${pkgs.coreutils}/bin/install -d -m 0700 ${lib.escapeShellArg "${cfg.home}/.pi"} ${lib.escapeShellArg "${cfg.home}/.pi/agent"}
+    ${pkgs.coreutils}/bin/install -m 0600 ${lib.escapeShellArg (toString piSettingsFile)} ${lib.escapeShellArg "${cfg.home}/.pi/agent/settings.json"}
+  '';
   pathParts =
     value: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
   normalizePath = value: "/" + lib.concatStringsSep "/" (pathParts value);
@@ -143,6 +149,16 @@ in
       type = lib.types.str;
       default = "pi";
       description = "Absolute Pi executable path, or a command available on the service PATH.";
+    };
+
+    piSettings = lib.mkOption {
+      type = lib.types.nullOr (lib.types.attrsOf lib.types.json);
+      default = null;
+      example = {
+        defaultTools = [ "+codemode" ];
+        defaultProjectTrust = "never";
+      };
+      description = "Pi Coding Agent settings.json contents as a JSON-compatible attribute set. When set, the module writes it to <home>/.pi/agent/settings.json for the local runner and passes it to nspawn tasks through a per-container writable agent directory. The serialized JSON is stored in the Nix store, so do not include credentials; provision Pi authentication separately.";
     };
 
     maxConcurrency = lib.mkOption {
@@ -472,6 +488,9 @@ in
         HOME_AGENTS_HELPER_MODEL = cfg.model;
         HOME_AGENTS_HELPER_STORE = cfg.containerHelper.store;
         HOME_AGENTS_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
+      }
+      // lib.optionalAttrs (cfg.piSettings != null) {
+        HOME_AGENTS_HELPER_PI_SETTINGS = toString piSettingsFile;
       };
     };
 
@@ -527,6 +546,9 @@ in
           cfg.home
         ]
         ++ lib.optional (databaseDirectory != null) databaseDirectory;
+      }
+      // lib.optionalAttrs (cfg.piSettings != null && cfg.runner == "local") {
+        ExecStartPre = "${installPiSettings}";
       };
       path = [
         pkgs.coreutils
