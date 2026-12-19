@@ -570,7 +570,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 , "--as-pid2"
                 , "--private-network"
                 , "--tmpfs"
-                , "/tmp"
+                , "/tmp:mode=1777"
                 , "--bind-ro"
                 , nspawnStore config <> ":/nix/store"
                 , "--bind"

@@ -1331,7 +1331,7 @@ runTests = hspec $ do
           , "--as-pid2"
           , "--private-network"
           , "--tmpfs"
-          , "/tmp"
+          , "/tmp:mode=1777"
           , "--bind-ro"
           , "/nix/store:/nix/store"
           , "--bind"
