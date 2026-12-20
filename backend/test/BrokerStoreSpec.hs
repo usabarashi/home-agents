@@ -766,6 +766,36 @@ spec = describe "GitHub App broker store" $ do
     bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestBaseRef = "release"})} `shouldBe` False
     bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestBaseSha = T.replicate 40 "9"})} `shouldBe` False
 
+  it "uses deferred read transactions for reads while a writer holds the database" $ withSystemTempDirectory "home-agents-broker-read" $ \directory -> do
+    let path = directory </> "broker.db"
+    store <- rightOrFail (openBrokerStore path)
+    writer <- SQLite.open path
+    SQLite.execute_ writer "BEGIN IMMEDIATE"
+    listAllPublications store `shouldReturn` Right []
+    getBinding store taskOne `shouldReturn` Right Nothing
+    SQLite.execute_ writer "ROLLBACK"
+    SQLite.close writer
+    closeBrokerStore store
+
+  it "bounds worker transitions to approved publications without overwriting terminal states" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    _ <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t2)
+    _ <- approveWithCommit store t1 (publicationOperationId record) 501
+    expired <- rightOrFail (expireApprovedPublication store t3 (publicationOperationId record))
+    publicationState expired `shouldBe` PublicationExpired
+    publicationErrorCode expired `shouldBe` Just "approval_expired"
+    again <- rightOrFail (markApprovedPublicationFailed store t3 (publicationOperationId record) "late")
+    publicationState again `shouldBe` PublicationExpired
+
+    seedBinding store (editableBinding taskTwo attemptOne t0)
+    second <- rightOrFail (requestPublication store t0 taskTwo attemptOne)
+    _ <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId second) "cc" "dd" "base" Nothing Nothing Nothing t3)
+    _ <- approveWithCommit store t2 (publicationOperationId second) 501
+    failed <- rightOrFail (markApprovedPublicationFailed store t2 (publicationOperationId second) "policy_failed")
+    publicationState failed `shouldBe` PublicationFailed
+    publicationErrorCode failed `shouldBe` Just "policy_failed"
+
   it "fails closed on legacy approved publication approvals during schema migration" $ withSystemTempDirectory "home-agents-broker" $ \directory -> do
     let path = directory </> "broker.db"
     store <- rightOrFail (openBrokerStore path)

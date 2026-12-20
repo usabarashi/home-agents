@@ -828,6 +828,49 @@ spec = describe "GitHub broker sockets" $ do
     reboundFailure <- handleBrokerRequest config (BrokerRequestAutomaticPublication taskTwo attemptOne)
     failureCode reboundFailure `shouldBe` Just "task_publication_unavailable"
 
+  it "records a failed publication result instead of retrying forever" $ do
+    calls <- newIORef (0 :: Int)
+    let actions =
+          defaultActions
+            { brokerExecutePublication = \_ -> modifyIORef' calls (+ 1) >> pure (Left "policy_failed")
+            }
+    withBroker actions $ \config -> withRunningBroker config $ \_ -> do
+      seedEditable config taskOne
+      _ <- resolveTask config taskOne
+      publication <- publicationFromSuccess =<< sendRequest config (BrokerRequestPublication taskOne attemptOne)
+      let operationId = maybe "" id (fieldText publication "operation_id")
+      _ <- attachSnapshot config operationId "aa" t3
+      ready <- inspect config operationId
+      let digest = maybe "" id (fieldText ready "approval_digest")
+      approved <- publicationFromSuccess =<< sendOperator config (OperatorApprovePublication operationId digest)
+      fieldText approved "state" `shouldBe` Just "approved"
+      waitForPublicationState config operationId "failed"
+      failed <- inspect config operationId
+      fieldText failed "error_code" `shouldBe` Just "policy_failed"
+      threadDelay 300000
+      readIORef calls `shouldReturn` 1
+
+  it "expires an approved publication whose deadline passed before execution" $ do
+    calls <- newIORef (0 :: Int)
+    let actions =
+          defaultActions
+            { brokerExecutePublication = \_ -> modifyIORef' calls (+ 1) >> pure (Right ())
+            }
+    withBroker actions $ \baseConfig -> do
+      seedEditable baseConfig taskOne
+      record <- storeRightOrFail (requestPublication (brokerStore baseConfig) t0 taskOne attemptOne)
+      let operationId = publicationOperationId record
+      _ <- attachSnapshot baseConfig operationId "aa" t2
+      ready <- storeRightOrFail (getPublication (brokerStore baseConfig) operationId)
+      _ <- storeRightOrFail (approvePublication (brokerStore baseConfig) t1 operationId 501 (publicationApprovalDigest ready))
+      let expiredConfig = baseConfig {brokerActions = (brokerActions baseConfig) {brokerNow = pure t3}}
+      withRunningBroker expiredConfig $ \_ -> do
+        waitForPublicationState expiredConfig operationId "expired"
+        expired <- inspect expiredConfig operationId
+        fieldText expired "error_code" `shouldBe` Just "approval_expired"
+        threadDelay 300000
+        readIORef calls `shouldReturn` 0
+
   it "rejects an approval after expiry" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do
       seedEditable config taskOne
@@ -1007,6 +1050,13 @@ sendOperator config request = sendWithTimeout (sendOperatorRequest (brokerOperat
 
 sendOperatorOrFail :: BrokerConfig -> BrokerOperatorRequest -> IO BrokerResponse
 sendOperatorOrFail config request = sendWithTimeout (sendOperatorRequest (brokerOperatorSocketPath config) request)
+
+storeRightOrFail :: Show e => IO (Either e a) -> IO a
+storeRightOrFail action = do
+  result <- action
+  case result of
+    Left err -> expectationFailure (show err) >> fail "unreachable"
+    Right value -> pure value
 
 sendWithTimeout :: IO (Either String BrokerResponse) -> IO BrokerResponse
 sendWithTimeout action = do

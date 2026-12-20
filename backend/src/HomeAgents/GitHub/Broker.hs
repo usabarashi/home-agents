@@ -1083,40 +1083,74 @@ failPreparation config record code = do
       (preparationFailureCode code)
   pure ()
 
+workerBaseDelayMicros :: Int
+workerBaseDelayMicros = 100000
+
+workerMaxDelayMicros :: Int
+workerMaxDelayMicros = 1000000
+
+nextWorkerDelay :: Int -> Int
+nextWorkerDelay delay = min workerMaxDelayMicros (max workerBaseDelayMicros (delay * 2))
+
 publicationWorker :: BrokerConfig -> IO ()
-publicationWorker config = loop
+publicationWorker config = loop workerBaseDelayMicros
   where
-    loop = do
+    loop delay = do
       result <- listAllPublications (brokerStore config)
-      case result of
-        Left _ -> pure ()
-        Right records -> mapM_ executeOne [record | record <- records, publicationState record == PublicationApproved]
-      threadDelay 100000
-      loop
+      nextDelay <- case result of
+        Left _ -> pure (nextWorkerDelay delay)
+        Right records -> do
+          let pending = [record | record <- records, publicationState record == PublicationApproved]
+          outcomes <- mapM executeOne pending
+          pure $ if null pending then nextWorkerDelay delay else if and outcomes then workerBaseDelayMicros else nextWorkerDelay delay
+      threadDelay nextDelay
+      loop nextDelay
 
     executeOne record = do
-      outcome <-
-        try (brokerExecutePublication (brokerActions config) record) :: IO (Either SomeException (Either Text ()))
-      case outcome of
-        Left exception ->
-          case fromException exception :: Maybe SomeAsyncException of
-            Just _ -> throwIO exception
-            Nothing -> do
-              now <- brokerNow (brokerActions config)
-              _ <- markPublicationFailed (brokerStore config) now (publicationOperationId record) "execution_failed"
-              pure ()
-        Right _ -> pure ()
+      now <- brokerNow (brokerActions config)
+      case publicationExpiresAt record of
+        Just expiresAt | now >= expiresAt -> do
+          expired <- expireApprovedPublication (brokerStore config) now (publicationOperationId record)
+          pure (either (const False) (const True) expired)
+        _ -> do
+          outcome <-
+            try (brokerExecutePublication (brokerActions config) record) :: IO (Either SomeException (Either Text ()))
+          case outcome of
+            Left exception ->
+              case fromException exception :: Maybe SomeAsyncException of
+                Just _ -> throwIO exception
+                Nothing -> do
+                  failed <- markPublicationFailed (brokerStore config) now (publicationOperationId record) "execution_failed"
+                  pure (either (const False) (const True) failed)
+            Right (Right ()) -> pure True
+            Right (Left code) -> do
+              resolved <-
+                if code == "approval_expired"
+                  then expireApprovedPublication (brokerStore config) now (publicationOperationId record)
+                  else markApprovedPublicationFailed (brokerStore config) now (publicationOperationId record) (publicationFailureReason code)
+              pure (either (const False) (const True) resolved)
+
+publicationFailureReason :: Text -> Text
+publicationFailureReason code
+  | T.null code = "execution_failed"
+  | T.length code > 128 = "execution_failed"
+  | T.any (\c -> c < ' ' || c == '\DEL') code = "execution_failed"
+  | otherwise = code
 
 mergeWorker :: BrokerConfig -> IO ()
-mergeWorker config = loop
+mergeWorker config = loop workerBaseDelayMicros
   where
-    loop = do
+    loop delay = do
       result <- listAllMergeOperations (brokerStore config)
-      case result of
-        Left _ -> pure ()
-        Right records -> mapM_ executeOne [record | record <- records, mergeState record == MergeApproved]
-      threadDelay 100000
-      loop
+      let pending = case result of
+            Right records -> [record | record <- records, mergeState record == MergeApproved]
+            Left _ -> []
+      mapM_ executeOne pending
+      let nextDelay = case result of
+            Right _ | not (null pending) -> workerBaseDelayMicros
+            _ -> nextWorkerDelay delay
+      threadDelay nextDelay
+      loop nextDelay
 
     executeOne record = do
       now <- brokerNow (brokerActions config)
@@ -1152,15 +1186,19 @@ mergeWorker config = loop
               pure ()
 
 updateWorker :: BrokerConfig -> IO ()
-updateWorker config = loop
+updateWorker config = loop workerBaseDelayMicros
   where
-    loop = do
+    loop delay = do
       result <- listAllPullRequestUpdates (brokerStore config)
-      case result of
-        Left _ -> pure ()
-        Right records -> mapM_ executeOne [record | record <- records, pruState record == UpdateApproved]
-      threadDelay 100000
-      loop
+      let pending = case result of
+            Right records -> [record | record <- records, pruState record == UpdateApproved]
+            Left _ -> []
+      mapM_ executeOne pending
+      let nextDelay = case result of
+            Right _ | not (null pending) -> workerBaseDelayMicros
+            _ -> nextWorkerDelay delay
+      threadDelay nextDelay
+      loop nextDelay
 
     executeOne record = do
       now <- brokerNow (brokerActions config)
@@ -1208,15 +1246,19 @@ updateWorker config = loop
               pure ()
 
 updatePreparationWorker :: BrokerConfig -> IO ()
-updatePreparationWorker config = loop
+updatePreparationWorker config = loop workerBaseDelayMicros
   where
-    loop = do
+    loop delay = do
       result <- listAllPullRequestUpdates (brokerStore config)
-      case result of
-        Left _ -> pure ()
-        Right records -> mapM_ prepareOne [record | record <- records, pruState record == UpdatePreparing]
-      threadDelay 100000
-      loop
+      let pending = case result of
+            Right records -> [record | record <- records, pruState record == UpdatePreparing]
+            Left _ -> []
+      mapM_ prepareOne pending
+      let nextDelay = case result of
+            Right _ | not (null pending) -> workerBaseDelayMicros
+            _ -> nextWorkerDelay delay
+      threadDelay nextDelay
+      loop nextDelay
 
     prepareOne record = do
       bindingResult <- getBinding (brokerStore config) (pruTaskId record)
@@ -1279,15 +1321,19 @@ updatePreparationTimeoutMicros config = do
   pure (max 1 (min configured (brokerRequestTimeoutMicros config)))
 
 preparationWorker :: BrokerConfig -> IO ()
-preparationWorker config = loop
+preparationWorker config = loop workerBaseDelayMicros
   where
-    loop = do
+    loop delay = do
       result <- listAllPublications (brokerStore config)
-      case result of
-        Left _ -> pure ()
-        Right records -> mapM_ prepareOne [record | record <- records, publicationState record == PublicationCommitPending]
-      threadDelay 100000
-      loop
+      let pending = case result of
+            Right records -> [record | record <- records, publicationState record == PublicationCommitPending]
+            Left _ -> []
+      mapM_ prepareOne pending
+      let nextDelay = case result of
+            Right _ | not (null pending) -> workerBaseDelayMicros
+            _ -> nextWorkerDelay delay
+      threadDelay nextDelay
+      loop nextDelay
 
     prepareOne record = do
       outcome <-

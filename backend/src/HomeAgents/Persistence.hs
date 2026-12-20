@@ -7,7 +7,9 @@ module HomeAgents.Persistence
   , persistenceErrorText
   , openPersistence
   , closePersistence
+  , acquirePersistenceLock
   , loadPersistedStore
+  , maxJournalEntryBytes
   , persistTask
   , withMetadata
   , withMetadataPendingInsert
@@ -28,19 +30,21 @@ import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, fromException, mask, onException, throwIO, try)
-import Control.Monad (foldM, forM, forM_, unless, void, when)
+import Control.Monad (foldM, forM, unless, void, when)
 import qualified Data.Aeson as Aeson
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.:?), (.=))
-import Data.List (isPrefixOf, maximumBy)
+import qualified Data.ByteString as BS
+import Data.List (isPrefixOf)
 import qualified Data.ByteString.Lazy as BL
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Ord (comparing)
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (UTCTime, defaultTimeLocale, formatTime, getCurrentTime, parseTimeM)
+import Foreign.C (CInt (..), CString, withCString)
+import Foreign.C.Error (throwErrnoIfMinus1_)
 import HomeAgents.Container.Resume (ClaimPhase (..))
 import HomeAgents.StateMachine (TaskEvent (Fail, HostRestart))
 import HomeAgents.Store
@@ -48,11 +52,22 @@ import HomeAgents.Types
 import qualified Database.SQLite.Simple as SQLite
 import Database.SQLite.Simple.FromRow (FromRow (..), field)
 import Database.SQLite.Simple.ToField (ToField (..))
-import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory, removeFile, renameFile)
-import System.FilePath (takeBaseName, takeDirectory, takeExtension, (</>))
-import System.Posix.IO (OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist, listDirectory)
+import System.FilePath (takeBaseName, takeDirectory, takeExtension, takeFileName, (</>))
+import System.IO (Handle, SeekMode (AbsoluteSeek), hClose)
+import System.Posix.Files (FileStatus, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount, setFdMode, setFileMode)
+import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (..), OpenMode (ReadOnly, ReadWrite, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt, setLock)
+import qualified System.Posix.IO.ByteString as PIO
 import System.Posix.Process (getProcessID)
+import System.Posix.Types (Fd (..))
 import System.Posix.Unistd (fileSynchronise)
+
+foreign import ccall unsafe "renameat" c_renameat :: CInt -> CString -> CInt -> CString -> IO CInt
+
+foreign import ccall unsafe "unlinkat" c_unlinkat :: CInt -> CString -> CInt -> IO CInt
+
+maxJournalEntryBytes :: Int
+maxJournalEntryBytes = 1024 * 1024
 
 data Persistence = Persistence
   { persistenceConnection :: SQLite.Connection
@@ -60,9 +75,11 @@ data Persistence = Persistence
   , persistenceBroken :: TVar Bool
   , persistenceBeforePublish :: IORef Bool
   , persistenceAfterCommitFailure :: IORef Bool
+  , persistenceDatabasePath :: FilePath
   , persistenceJournalDirectory :: FilePath
   , persistenceIntentCounter :: IORef Integer
   , persistenceJournalSyncFailure :: IORef Bool
+  , persistenceInstanceLock :: IORef (Maybe Fd)
   }
 
 data PersistenceError
@@ -81,10 +98,16 @@ openPersistence :: FilePath -> IO (Either PersistenceError Persistence)
 openPersistence path = do
   result <- try $ do
     createDirectoryIfMissing True (takeDirectory path)
-    let journalDirectory = path <> ".journal"
+    canonicalDirectory <- canonicalizePath (takeDirectory path)
+    let candidatePath = canonicalDirectory </> takeFileName path
+    fileExists <- doesFileExist candidatePath
+    canonicalPath <- if fileExists then canonicalizePath candidatePath else pure candidatePath
+    let journalDirectory = canonicalPath <> ".journal"
     createDirectoryIfMissing True journalDirectory
+    setFileMode journalDirectory 0o700
     syncDirectory (takeDirectory journalDirectory)
-    connection <- SQLite.open path
+    connection <- SQLite.open canonicalPath
+    setFileMode canonicalPath 0o600
     SQLite.execute_ connection "PRAGMA foreign_keys = ON"
     ensureSchema connection
     lock <- newMVar ()
@@ -93,13 +116,63 @@ openPersistence path = do
     afterCommitFailure <- newIORef False
     intentCounter <- newIORef 0
     journalSyncFailure <- newIORef False
-    pure (Persistence connection lock broken beforePublish afterCommitFailure journalDirectory intentCounter journalSyncFailure)
+    instanceLock <- newIORef Nothing
+    pure (Persistence connection lock broken beforePublish afterCommitFailure canonicalPath journalDirectory intentCounter journalSyncFailure instanceLock)
   pure $ case result of
     Left exception -> Left (PersistenceOpenError (show (exception :: SomeException)))
     Right value -> Right value
 
 closePersistence :: Persistence -> IO ()
-closePersistence = SQLite.close . persistenceConnection
+closePersistence persistence = do
+  held <- atomicModifyIORef' (persistenceInstanceLock persistence) (\value -> (Nothing, value))
+  case held of
+    Nothing -> pure ()
+    Just fd -> void (try (closeFd fd) :: IO (Either IOException ()))
+  SQLite.close (persistenceConnection persistence)
+
+acquirePersistenceLock :: Persistence -> IO (Either PersistenceError ())
+acquirePersistenceLock persistence = do
+  held <- readIORef (persistenceInstanceLock persistence)
+  case held of
+    Just _ -> pure (Right ())
+    Nothing -> do
+      let lockPath = persistenceDatabasePath persistence <> ".lock"
+      result <- try $ do
+        fd <- openFd lockPath ReadWrite defaultFileFlags {creat = Just 0o600, nofollow = True, cloexec = True}
+        status <- getFdStatus fd
+        if not (isRegularFile status) || linkCount status /= 1
+          then closeFd fd >> ioError (userError "database lock path is unsafe")
+          else do
+            setLock fd (WriteLock, AbsoluteSeek, 0, 0)
+              `onException` closeFd fd
+            setFdMode fd 0o600
+            writeIORef (persistenceInstanceLock persistence) (Just fd)
+            pure ()
+      case result of
+        Left (exception :: IOException) -> pure (Left (PersistenceOpenError ("cannot lock database: " <> show exception)))
+        Right () -> pure (Right ())
+
+openJournalDirectory :: Persistence -> IO Fd
+openJournalDirectory persistence = do
+  fd <- openFd (persistenceJournalDirectory persistence) ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}
+  status <- getFdStatus fd
+  if isDirectory status
+    then pure fd
+    else closeFd fd >> ioError (userError "journal path is not a directory")
+
+unlinkAt :: Fd -> FilePath -> IO ()
+unlinkAt directory name =
+  withCString name $ \path ->
+    throwErrnoIfMinus1_ "unlinkat" (c_unlinkat (fdNumber directory) path 0)
+
+renameAt :: Fd -> FilePath -> FilePath -> IO ()
+renameAt directory oldName newName =
+  withCString oldName $ \oldPath ->
+    withCString newName $ \newPath ->
+      throwErrnoIfMinus1_ "renameat" (c_renameat (fdNumber directory) oldPath (fdNumber directory) newPath)
+
+fdNumber :: Fd -> CInt
+fdNumber (Fd fd) = fd
 
 ensureSchema :: SQLite.Connection -> IO ()
 ensureSchema connection =
@@ -454,22 +527,45 @@ writeJournalIntent :: Persistence -> JournalExpectation -> JournalIntent -> IO (
 writeJournalIntent persistence expectation intent = do
   intentId <- newIntentId persistence
   let path = journalPath persistence intent
-      temp = path <> ".tmp"
+      finalName = "task-" <> T.unpack (taskIdText (journalTaskId intent)) <> ".intent"
+      tempName = "." <> finalName <> ".tmp-" <> T.unpack intentId
+      bytes = BL.toStrict (Aeson.encode (JournalEntry intentId expectation intent))
   renamed <- newIORef False
   result <- trySync $ do
-    BL.writeFile temp (Aeson.encode (JournalEntry intentId expectation intent))
-    bracket (openFd temp ReadOnly defaultFileFlags) closeFd fileSynchronise
-    renameFile temp path
-    writeIORef renamed True
-    syncJournalDirectory persistence
-    pure (intentId, path)
+    directory <- openJournalDirectory persistence
+    bracket (pure directory) closeFd $ \dirFd -> do
+      tempFd <- openFdAt (Just dirFd) tempName WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, cloexec = True, trunc = True}
+      let removeTemp = void (try (unlinkAt dirFd tempName) :: IO (Either IOException ()))
+          closeTemp = void (try (closeFd tempFd) :: IO (Either IOException ()))
+      written <- try (setFdMode tempFd 0o600 >> writeJournalBytes tempFd bytes >> fileSynchronise tempFd) `onException` (closeTemp >> removeTemp) :: IO (Either IOException ())
+      case written of
+        Left exception -> throwIO exception
+        Right () -> do
+          closed <- try (closeFd tempFd) `onException` removeTemp :: IO (Either IOException ())
+          either throwIO (const (pure ())) closed
+      renamedResult <- try (renameAt dirFd tempName finalName) `onException` removeTemp :: IO (Either IOException ())
+      either throwIO (const (pure ())) renamedResult
+      writeIORef renamed True
+      syncJournalDirectory persistence
+      pure (intentId, path)
   case result of
     Right value -> pure (Right value)
     Left exception -> do
       wasRenamed <- readIORef renamed
-      unless wasRenamed $ void (try (removeFile temp) :: IO (Either IOException ()))
-      syncDirectoryBestEffort (persistenceJournalDirectory persistence)
+      unless wasRenamed (syncDirectoryBestEffort (persistenceJournalDirectory persistence))
       pure (Left (PersistenceQueryError ("cannot write journal: " <> show exception)))
+
+writeJournalBytes :: Fd -> BS.ByteString -> IO ()
+writeJournalBytes fd bytes = go bytes
+  where
+    go remaining
+      | BS.null remaining = pure ()
+      | otherwise = do
+          written <- PIO.fdWrite fd remaining
+          if written <= 0
+            then ioError (userError "journal write made no progress")
+            else go (BS.drop (fromIntegral written) remaining)
+
 
 newIntentId :: Persistence -> IO Text
 newIntentId persistence = do
@@ -492,52 +588,89 @@ syncDirectoryBestEffort path =
   void (try (syncDirectory path) :: IO (Either IOException ()))
 
 removeJournalIntent :: Persistence -> Text -> FilePath -> IO ()
-removeJournalIntent _ intentId path = do
-  exists <- doesFileExist path
-  when exists $ do
-    decoded <- try (Aeson.eitherDecodeFileStrict' path) :: IO (Either IOException (Either String JournalEntry))
-    case decoded of
-      Right (Right entry) | journalIntentId entry == intentId -> do
-        void (try (removeFile path) :: IO (Either IOException ()))
-        syncDirectoryBestEffort (takeDirectory path)
-      _ -> pure ()
+removeJournalIntent persistence intentId path = do
+  let name = takeFileName path
+  void (try (withJournalDirectory persistence $ \directory -> do
+    bytes <- readJournalBytes directory name
+    case bytes of
+      Right content -> case Aeson.eitherDecodeStrict' content of
+        Right entry | journalIntentId entry == intentId -> do
+          unlinkAt directory name
+          syncDirectoryBestEffort (persistenceJournalDirectory persistence)
+        _ -> pure ()
+      Left _ -> pure ()) :: IO (Either IOException ()))
 
 removeJournalIfKind :: Persistence -> TaskId -> JournalKind -> IO ()
-removeJournalIfKind persistence tid kind = do
-  let path = journalTaskPath persistence tid
-  exists <- doesFileExist path
-  when exists $ do
-    decoded <- try (Aeson.eitherDecodeFileStrict' path) :: IO (Either IOException (Either String JournalEntry))
-    case decoded of
-      Right (Right entry)
-        | journalIntentKind (journalIntent entry) == kind -> do
-            void (try (removeFile path) :: IO (Either IOException ()))
-            syncDirectoryBestEffort (persistenceJournalDirectory persistence)
-      _ -> pure ()
+removeJournalIfKind persistence tid kind =
+  void (try (withJournalDirectory persistence $ \directory -> do
+    let name = takeFileName (journalTaskPath persistence tid)
+    bytes <- readJournalBytes directory name
+    case bytes of
+      Right content -> case Aeson.eitherDecodeStrict' content of
+        Right entry | journalIntentKind (journalIntent entry) == kind -> do
+          unlinkAt directory name
+          syncDirectoryBestEffort (persistenceJournalDirectory persistence)
+        _ -> pure ()
+      Left _ -> pure ()) :: IO (Either IOException ()))
 
 removeJournalForTask :: Persistence -> TaskId -> IO ()
-removeJournalForTask persistence tid = do
-  let path = journalTaskPath persistence tid
-      temp = path <> ".tmp"
-  void (try (removeFile path) :: IO (Either IOException ()))
-  void (try (removeFile temp) :: IO (Either IOException ()))
-  syncDirectoryBestEffort (persistenceJournalDirectory persistence)
+removeJournalForTask persistence tid =
+  void (try (withJournalDirectory persistence $ \directory -> do
+    let name = takeFileName (journalTaskPath persistence tid)
+        legacyTemp = name <> ".tmp"
+    void (try (unlinkAt directory name) :: IO (Either IOException ()))
+    void (try (unlinkAt directory legacyTemp) :: IO (Either IOException ()))
+    syncDirectoryBestEffort (persistenceJournalDirectory persistence)) :: IO (Either IOException ()))
+
+withJournalDirectory :: Persistence -> (Fd -> IO a) -> IO a
+withJournalDirectory persistence action = do
+  directory <- openJournalDirectory persistence
+  bracket (pure directory) closeFd action
+
+readJournalBytes :: Fd -> FilePath -> IO (Either PersistenceError BS.ByteString)
+readJournalBytes directory file = do
+  opened <- try (openFdAt (Just directory) file ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+  case opened of
+    Left exception -> pure (Left (PersistenceDecodeError ("journal entry unreadable: " <> file <> ": " <> show exception)))
+    Right fd -> do
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left exception -> closeFd fd >> pure (Left (PersistenceDecodeError ("journal entry unreadable: " <> file <> ": " <> show exception)))
+        Right status
+          | not (isRegularFile status) || linkCount status /= 1 ->
+              closeFd fd >> pure (Left (PersistenceDecodeError ("journal entry unsafe: " <> file)))
+          | fileSize status > fromIntegral maxJournalEntryBytes ->
+              closeFd fd >> pure (Left (PersistenceDecodeError ("journal entry too large: " <> file)))
+          | otherwise -> do
+              handleResult <- try (fdToHandle fd) :: IO (Either IOException Handle)
+              case handleResult of
+                Left exception -> closeFd fd >> pure (Left (PersistenceDecodeError ("journal entry unreadable: " <> file <> ": " <> show exception)))
+                Right handle -> do
+                  bytesResult <- try (bracket (pure handle) hClose (\h -> BS.hGet h (maxJournalEntryBytes + 1))) :: IO (Either IOException BS.ByteString)
+                  pure $ case bytesResult of
+                    Left exception -> Left (PersistenceDecodeError ("journal entry unreadable: " <> file <> ": " <> show exception))
+                    Right bytes
+                      | BS.length bytes > maxJournalEntryBytes -> Left (PersistenceDecodeError ("journal entry too large: " <> file))
+                      | otherwise -> Right bytes
 
 readJournalEntries :: Persistence -> IO (Either PersistenceError [JournalEntry])
 readJournalEntries persistence = do
-  result <- trySync $ do
-    files <- listDirectory (persistenceJournalDirectory persistence)
-    parsed <- forM files $ \file ->
-      case journalTaskIdFromPath file of
-        Nothing -> pure (Right [])
-        Just fileTaskId -> do
-          decoded <- Aeson.eitherDecodeFileStrict' (persistenceJournalDirectory persistence </> file)
-          pure $ case decoded of
-            Left message -> Left (PersistenceDecodeError ("invalid journal entry " <> file <> ": " <> message))
-            Right entry
-              | journalTaskId (journalIntent entry) == fileTaskId -> Right [entry]
-              | otherwise -> Left (PersistenceDecodeError ("journal task id mismatch: " <> file))
-    pure (concat <$> sequence parsed)
+  result <- trySync $
+    withJournalDirectory persistence $ \directory -> do
+      files <- listDirectory (persistenceJournalDirectory persistence)
+      parsed <- forM files $ \file ->
+        case journalTaskIdFromPath file of
+          Nothing -> pure (Right [])
+          Just fileTaskId -> do
+            bytes <- readJournalBytes directory file
+            pure $ case bytes of
+              Left err -> Left err
+              Right content -> case Aeson.eitherDecodeStrict' content of
+                Left message -> Left (PersistenceDecodeError ("invalid journal entry " <> file <> ": " <> message))
+                Right entry
+                  | journalTaskId (journalIntent entry) == fileTaskId -> Right [entry]
+                  | otherwise -> Left (PersistenceDecodeError ("journal task id mismatch: " <> file))
+      pure (concat <$> sequence parsed)
   pure $ case result of
     Left exception -> Left (PersistenceQueryError ("cannot read journal: " <> show exception))
     Right entries -> entries
@@ -744,14 +877,6 @@ withMetadata persistence storeVar transition =
 
 withMetadataPendingInsert :: Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId)) -> IO (Either StoreError ())
 withMetadataPendingInsert = withMetadataJournal MetadataPendingInsert
-
-withMetadataResult :: Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId, a)) -> IO (Either StoreError a)
-withMetadataResult persistence storeVar transition = do
-  result <- withMetadataMaybe persistence storeVar (\store -> fmap Just (transition store))
-  pure $ case result of
-    Left err -> Left err
-    Right (Just value) -> Right value
-    Right Nothing -> Left (StorePersistenceError "metadata transition unexpectedly skipped")
 
 withMetadataMaybe :: Persistence -> TVar Store -> (Store -> Either StoreError (Maybe (Store, TaskId, a))) -> IO (Either StoreError (Maybe a))
 withMetadataMaybe = withMetadataJournalMaybe MetadataRecovery

@@ -22,13 +22,14 @@ module HomeAgents.GitHub.Snapshot
   , loadMaterializedSnapshot
   ) where
 
-import Control.Exception (IOException, bracket, mask, try, catch)
-import Control.Monad (forM, unless, when)
-import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
+import Control.Exception (IOException, bracket, mask, try)
+import Control.Monad (forM, void)
+import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (parseEither)
 import Data.Bits ((.&.))
 import Data.Char (isControl)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
 import Data.Text (Text)
@@ -39,24 +40,28 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Foreign.C.Error (Errno (..), eLOOP, eNOENT, eNOTDIR, throwErrnoIfMinus1_)
-import Foreign.C.String (CString)
-import Foreign.C.Types (CChar, CInt (..), CSize (..))
+import Foreign.C (CInt (..), CString, withCString)
+import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.Types (CChar, CSize (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
-import GHC.IO.Exception (ioe_errno)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
-import System.Directory (createDirectory, createDirectoryIfMissing, doesFileExist, doesPathExist, removePathForcibly, renameDirectory)
-import System.FilePath (isAbsolute, splitDirectories, (</>))
-import System.IO (IOMode (ReadMode), withBinaryFile)
-import System.IO.Error (isEOFError)
-import System.Posix.Files (FileStatus, fileMode, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount, setFileMode)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, dup, openFd, openFdAt)
+import qualified HomeAgents.SafeDelete as SafeDelete
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>))
+import System.IO.Error (isDoesNotExistError, isEOFError)
+import System.Posix.Files (FileStatus, fileMode, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount, setFdMode, setFileMode)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, dup, openFd, openFdAt)
 import qualified System.Posix.IO.ByteString as PIO
 import System.Posix.Process (getProcessID)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import System.Posix.Types (Fd)
+import System.Posix.Types (CMode (..), Fd (..))
+import System.Posix.Unistd (fileSynchronise)
+
+foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
+
+foreign import ccall unsafe "renameat" c_renameat :: CInt -> CString -> CInt -> CString -> IO CInt
 
 foreign import ccall unsafe "home_agents_list_dir"
   c_list_dir :: CInt -> Ptr CSize -> CSize -> Ptr CInt -> IO (Ptr CChar)
@@ -64,10 +69,11 @@ foreign import ccall unsafe "home_agents_list_dir"
 foreign import ccall unsafe "home_agents_free"
   c_list_dir_free :: Ptr CChar -> IO ()
 
-maxSnapshotFileBytes, maxSnapshotFiles, maxSnapshotTotalBytes, maxSnapshotPathBytes, maxSnapshotPathComponents :: Int
+maxSnapshotFileBytes, maxSnapshotFiles, maxSnapshotTotalBytes, maxSnapshotManifestBytes, maxSnapshotPathBytes, maxSnapshotPathComponents :: Int
 maxSnapshotFileBytes = 1024 * 1024
 maxSnapshotFiles = 5000
 maxSnapshotTotalBytes = 16 * 1024 * 1024
+maxSnapshotManifestBytes = 4 * 1024 * 1024
 maxSnapshotPathBytes = 4096
 maxSnapshotPathComponents = 64
 
@@ -119,10 +125,6 @@ snapshotErrorText err = case err of
   SnapshotMissingIncludedFile path -> "included file is missing: " <> path
   SnapshotUnreadable path -> "cannot read workspace file: " <> path
   SnapshotStorageFailed message -> "cannot store snapshot: " <> message
-
-data Collected = Collected
-  { collectedFiles :: Map Text (Bool, Text, BS.ByteString)
-  }
 
 collectSnapshot :: FilePath -> Map Text BaseFile -> Set Text -> IO (Either SnapshotError Snapshot)
 collectSnapshot workspaceRoot baseFiles inclusionManifest =
@@ -277,7 +279,7 @@ collectBaseFiles workspaceRoot =
           )
 
 materializeSnapshot :: FilePath -> Snapshot -> IO (Either SnapshotError FilePath)
-materializeSnapshot snapshotRoot snapshot = do
+materializeSnapshot snapshotRoot snapshot = mask $ \restore -> do
   createResult <- try (createDirectoryIfMissing True snapshotRoot) :: IO (Either IOException ())
   case createResult of
     Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
@@ -286,147 +288,266 @@ materializeSnapshot snapshotRoot snapshot = do
       case permissions of
         Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
         Right () -> do
-          pid <- getProcessID
-          now <- getPOSIXTime
-          let digest = snapshotDigestValue snapshot
-              target = snapshotRoot </> T.unpack digest
-              temp = snapshotRoot </> (".tmp-" <> T.unpack digest <> "-" <> show pid <> "-" <> show (floor (now * 1000000) :: Integer))
-          exists <- doesPathExist target
-          if exists
-            then do
-              loaded <- loadMaterializedSnapshot snapshotRoot digest
-              pure $ case loaded of
-                Right _ -> Right target
-                Left _ -> Left (SnapshotStorageFailed "existing snapshot manifest invalid")
-            else do
-              created <- try (createDirectory temp) :: IO (Either IOException ())
-              case created of
-                Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
-                Right () -> do
-                  written <- (writeSnapshot temp snapshot >>= pure) `catch` (\(err :: IOException) -> pure (Left (SnapshotStorageFailed (T.pack (show err)))))
-                  case written of
-                    Left err -> do
-                      _ <- try (removePathForcibly temp) :: IO (Either IOException ())
-                      pure (Left err)
-                    Right () -> do
-                      renamed <- try (renameDirectory temp target) :: IO (Either IOException ())
-                      case renamed of
-                        Right () -> pure (Right target)
-                        Left err -> do
-                          targetNow <- doesPathExist target
-                          _ <- try (removePathForcibly temp) :: IO (Either IOException ())
-                          if targetNow
-                            then do
-                              loaded <- loadMaterializedSnapshot snapshotRoot digest
-                              pure $ case loaded of
-                                Right _ -> Right target
-                                Left _ -> Left (SnapshotStorageFailed "existing snapshot manifest invalid")
-                            else pure (Left (SnapshotStorageFailed (T.pack (show err))))
+          rootResult <- try (openFd snapshotRoot ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+          case rootResult of
+            Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+            Right rootDirectory -> bracket (pure rootDirectory) closeFd $ \rootFd -> restore $ do
+              let digest = snapshotDigestValue snapshot
+                  digestName = T.unpack digest
+                  target = snapshotRoot </> digestName
+              existing <- try (openFdAt (Just rootFd) digestName ReadOnly directoryFlags) :: IO (Either IOException Fd)
+              case existing of
+                Right targetFd -> closeFd targetFd >> verifyExisting snapshotRoot digest target
+                Left err
+                  | isDoesNotExistError err -> createSnapshotDirectory snapshotRoot rootFd digestName target snapshot
+                  | otherwise -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
 
-writeSnapshot :: FilePath -> Snapshot -> IO (Either SnapshotError ())
-writeSnapshot directory snapshot = do
-  let filesDirectory = directory </> "files"
-      manifestPath = directory </> "manifest.json"
-  createDirectoryIfMissing True filesDirectory
-  _ <- try (setFileMode filesDirectory 0o700) :: IO (Either IOException ())
-  mapM_ (writeSnapshotFile filesDirectory) (snapshotFiles snapshot)
-  let manifest =
-        object
-          [ "snapshot_digest" .= snapshotDigestValue snapshot
-          , "files"
-              .= [ object
-                     [ "path" .= snapshotPath file
-                     , "digest" .= snapshotDigest file
-                     , "executable" .= snapshotExecutable file
-                     , "size" .= BS.length (snapshotContent file)
-                     ]
-                 | file <- snapshotFiles snapshot
-                 ]
-          , "deletions" .= snapshotDeletions snapshot
-          ]
-  BL.writeFile manifestPath (encode manifest)
-  _ <- try (setFileMode manifestPath 0o400) :: IO (Either IOException ())
-  pure (Right ())
+verifyExisting :: FilePath -> Text -> FilePath -> IO (Either SnapshotError FilePath)
+verifyExisting snapshotRoot digest target = do
+  loaded <- loadMaterializedSnapshot snapshotRoot digest
+  pure $ case loaded of
+    Right _ -> Right target
+    Left _ -> Left (SnapshotStorageFailed "existing snapshot manifest invalid")
+
+createSnapshotDirectory :: FilePath -> Fd -> FilePath -> FilePath -> Snapshot -> IO (Either SnapshotError FilePath)
+createSnapshotDirectory snapshotRoot rootFd digestName target snapshot = do
+  pid <- getProcessID
+  now <- getPOSIXTime
+  let tempName = ".tmp-" <> digestName <> "-" <> show pid <> "-" <> show (floor (now * 1000000) :: Integer)
+      cleanupTemp = void (try (SafeDelete.deleteTreeAt rootFd (BS8.pack tempName)) :: IO (Either IOException (Either String ())))
+  created <- try (mkdirAt rootFd tempName 0o700) :: IO (Either IOException ())
+  case created of
+    Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+    Right () -> do
+      tempOpened <- try (openFdAt (Just rootFd) tempName ReadOnly directoryFlags) :: IO (Either IOException Fd)
+      case tempOpened of
+        Left err -> cleanupTemp >> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+        Right tempFd -> do
+          writeResult <-
+            (try (bracket (pure tempFd) closeFd (\directory -> writeSnapshotAt directory snapshot)) :: IO (Either IOException (Either SnapshotError ())))
+          case writeResult of
+            Left err -> cleanupTemp >> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+            Right (Left err) -> cleanupTemp >> pure (Left err)
+            Right (Right ()) -> do
+              renamed <- try (renameAt rootFd tempName digestName) :: IO (Either IOException ())
+              case renamed of
+                Right () -> do
+                  synced <- try (fileSynchronise rootFd) :: IO (Either IOException ())
+                  pure $ case synced of
+                    Right () -> Right target
+                    Left err -> Left (SnapshotStorageFailed (T.pack (show err)))
+                Left err -> do
+                  cleanupTemp
+                  targetNow <- try (openFdAt (Just rootFd) digestName ReadOnly directoryFlags) :: IO (Either IOException Fd)
+                  case targetNow of
+                    Right targetFd -> closeFd targetFd >> verifyExisting snapshotRoot (T.pack digestName) target
+                    Left _ -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+
+writeSnapshotAt :: Fd -> Snapshot -> IO (Either SnapshotError ())
+writeSnapshotAt directory snapshot = do
+  mkdirAt directory "files" 0o700
+  filesOpened <- try (openFdAt (Just directory) "files" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+  case filesOpened of
+    Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+    Right filesFd -> do
+      result <- bracket (pure filesFd) closeFd $ \root -> do
+        written <- try (mapM_ (writeSnapshotFile root) (snapshotFiles snapshot) >> fileSynchronise root) :: IO (Either IOException ())
+        pure $ either (Left . SnapshotStorageFailed . T.pack . show) Right written
+      case result of
+        Left err -> pure (Left err)
+        Right () -> do
+          let manifest =
+                object
+                  [ "snapshot_digest" .= snapshotDigestValue snapshot
+                  , "files"
+                      .= [ object
+                             [ "path" .= snapshotPath file
+                             , "digest" .= snapshotDigest file
+                             , "executable" .= snapshotExecutable file
+                             , "size" .= BS.length (snapshotContent file)
+                             ]
+                         | file <- snapshotFiles snapshot
+                         ]
+                  , "deletions" .= snapshotDeletions snapshot
+                  ]
+          manifestResult <- try (writeExclusiveFile directory "manifest.json" (BL.toStrict (encode manifest)) 0o400) :: IO (Either IOException ())
+          case manifestResult of
+            Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+            Right () -> do
+              synced <- try (fileSynchronise directory) :: IO (Either IOException ())
+              pure $ either (Left . SnapshotStorageFailed . T.pack . show) (const (Right ())) synced
   where
     writeSnapshotFile root file = do
       let parts = T.splitOn "/" (snapshotPath file)
       case mapM_ validateComponent parts of
         Left err -> ioError (userError (T.unpack (snapshotErrorText err)))
-        Right () -> do
-          let components = parts
-              parentParts = init components
-              name = last components
-              parentPath = root </> joinParts (map T.unpack parentParts)
-              targetPath = parentPath </> T.unpack name
-          createDirectoryIfMissing True parentPath
-          BS.writeFile targetPath (snapshotContent file)
-          setFileMode targetPath (if snapshotExecutable file then 0o500 else 0o400)
-    joinParts [] = ""
-    joinParts parts = foldr1 (</>) parts
+        Right () ->
+          case reverse parts of
+            [] -> ioError (userError "empty snapshot path")
+            name : reversedParents ->
+              withPathDirectories root (reverse reversedParents) $ \parentFd ->
+                writeExclusiveFile parentFd (T.unpack name) (snapshotContent file) (if snapshotExecutable file then 0o500 else 0o400)
+
+withPathDirectories :: Fd -> [Text] -> (Fd -> IO ()) -> IO ()
+withPathDirectories baseFd components action = go components
+  where
+    go [] = action baseFd
+    go (component : rest) =
+      bracket (openOrCreateDirectory baseFd (T.unpack component)) closeFd $ \child -> do
+        let walk current [] = action current
+            walk current (next : remaining) =
+              bracket (openOrCreateDirectory current (T.unpack next)) closeFd $ \nested ->
+                walk nested remaining
+        walk child rest
+
+openOrCreateDirectory :: Fd -> FilePath -> IO Fd
+openOrCreateDirectory parent name = do
+  opened <- try (openFdAt (Just parent) name ReadOnly directoryFlags) :: IO (Either IOException Fd)
+  case opened of
+    Right fd -> pure fd
+    Left err
+      | isDoesNotExistError err -> do
+          _ <- try (mkdirAt parent name 0o700) :: IO (Either IOException ())
+          result <- try (openFdAt (Just parent) name ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          either ioError pure result
+      | otherwise -> ioError err
+
+writeExclusiveFile :: Fd -> FilePath -> BS.ByteString -> CMode -> IO ()
+writeExclusiveFile parent name bytes mode = do
+  fd <- openFdAt (Just parent) name WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, cloexec = True, trunc = True}
+  bracket (pure fd) closeFd $ \fileFd -> do
+    writeAllFd fileFd bytes
+    fileSynchronise fileFd
+    setFdMode fileFd mode
+
+writeAllFd :: Fd -> BS.ByteString -> IO ()
+writeAllFd fd bytes = go bytes
+  where
+    go remaining
+      | BS.null remaining = pure ()
+      | otherwise = do
+          written <- PIO.fdWrite fd remaining
+          if written <= 0
+            then ioError (userError "snapshot write made no progress")
+            else go (BS.drop (fromIntegral written) remaining)
+
+mkdirAt :: Fd -> FilePath -> CMode -> IO ()
+mkdirAt directory name mode =
+  withCString name $ \path ->
+    throwErrnoIfMinus1_ "mkdirat" (c_mkdirat (fdNumber directory) path mode)
+
+renameAt :: Fd -> FilePath -> FilePath -> IO ()
+renameAt directory oldName newName =
+  withCString oldName $ \oldPath ->
+    withCString newName $ \newPath ->
+      throwErrnoIfMinus1_ "renameat" (c_renameat (fdNumber directory) oldPath (fdNumber directory) newPath)
+
+fdNumber :: Fd -> CInt
+fdNumber (Fd fd) = fd
+
+directoryFlags :: OpenFileFlags
+directoryFlags = defaultFileFlags {directory = True, nofollow = True, cloexec = True}
 
 loadMaterializedSnapshot :: FilePath -> Text -> IO (Either SnapshotError Snapshot)
 loadMaterializedSnapshot snapshotRoot digest
-  | not (T.isPrefixOf "snapshot-root" (T.pack (show snapshotRoot))) && T.any (\c -> c == '/' || c == '.' || c == '\NUL') digest = pure (Left (SnapshotUnsafePath digest))
   | T.length digest /= 64 || not (T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) digest) = pure (Left (SnapshotUnsafePath digest))
   | otherwise = do
-      let base = snapshotRoot </> T.unpack digest
-          manifestPath = base </> "manifest.json"
-      exists <- doesFileExist manifestPath
-      if not exists
-        then pure (Left (SnapshotStorageFailed "snapshot manifest missing"))
-        else do
-          raw <- try (BS.readFile manifestPath) :: IO (Either IOException BS.ByteString)
-          case raw of
-            Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
-            Right bytes -> case eitherDecodeStrict' bytes of
-              Left _ -> pure (Left (SnapshotStorageFailed "snapshot manifest invalid"))
-              Right (Object objectValue) -> do
-                case (objectValue KM.!? "snapshot_digest", objectValue KM.!? "files", objectValue KM.!? "deletions") of
-                  (Just (String manifestDigest), Just (Array fileValues), Just (Array deletionValues)) -> do
-                    if manifestDigest /= digest
-                      then pure (Left (SnapshotStorageFailed "snapshot digest mismatch"))
-                      else do
-                        let deletionTexts = [value | String value <- foldr (:) [] deletionValues]
-                        decoded <- forM (foldr (:) [] fileValues) (decodeMaterializedFile base)
-                        pure $ case sequence decoded of
-                          Left err -> Left err
-                          Right files ->
-                            let recomputed =
-                                  snapshotManifestDigest
-                                    [ (snapshotPath file, snapshotExecutable file, snapshotDigest file)
-                                    | file <- files
-                                    ]
-                                    deletionTexts
-                             in if recomputed /= digest
-                                  then Left (SnapshotStorageFailed "snapshot digest mismatch")
-                                  else Right (Snapshot files deletionTexts [] digest)
-                  _ -> pure (Left (SnapshotStorageFailed "snapshot manifest fields missing"))
-              Right _ -> pure (Left (SnapshotStorageFailed "snapshot manifest invalid"))
-  where
-    decodeMaterializedFile base value =
-      case parseEitherValue value of
+      rootResult <- try (openFd snapshotRoot ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+      case rootResult of
+        Left _ -> pure (Left (SnapshotStorageFailed "snapshot manifest missing"))
+        Right rootFd -> bracket (pure rootFd) closeFd $ \rootDirectory -> do
+          targetResult <- try (openFdAt (Just rootDirectory) (T.unpack digest) ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          case targetResult of
+            Left _ -> pure (Left (SnapshotStorageFailed "snapshot manifest missing"))
+            Right targetFd -> bracket (pure targetFd) closeFd $ \targetDirectory -> do
+              raw <- readSnapshotFile targetDirectory "manifest.json" maxSnapshotManifestBytes
+              case raw of
+                Left err -> pure (Left (SnapshotStorageFailed (T.pack (show err))))
+                Right bytes -> case eitherDecodeStrict' bytes of
+                  Left _ -> pure (Left (SnapshotStorageFailed "snapshot manifest invalid"))
+                  Right (Object objectValue) ->
+                    case (objectValue KM.!? "snapshot_digest", objectValue KM.!? "files", objectValue KM.!? "deletions") of
+                      (Just (String manifestDigest), Just (Array fileValues), Just (Array deletionValues)) ->
+                        if manifestDigest /= digest
+                          then pure (Left (SnapshotStorageFailed "snapshot digest mismatch"))
+                          else do
+                            let deletionTexts = [value | String value <- foldr (:) [] deletionValues]
+                            decoded <- forM (foldr (:) [] fileValues) (decodeMaterializedFile targetDirectory)
+                            pure $ case sequence decoded of
+                              Left err -> Left err
+                              Right files ->
+                                let recomputed =
+                                      snapshotManifestDigest
+                                        [ (snapshotPath file, snapshotExecutable file, snapshotDigest file)
+                                        | file <- files
+                                        ]
+                                        deletionTexts
+                                 in if recomputed /= digest
+                                      then Left (SnapshotStorageFailed "snapshot digest mismatch")
+                                      else Right (Snapshot files deletionTexts [] digest)
+                      _ -> pure (Left (SnapshotStorageFailed "snapshot manifest fields missing"))
+                  Right _ -> pure (Left (SnapshotStorageFailed "snapshot manifest invalid"))
+
+decodeMaterializedFile :: Fd -> Value -> IO (Either SnapshotError SnapshotFile)
+decodeMaterializedFile targetDirectory value =
+  case parseEitherValue value of
+    Left err -> pure (Left err)
+    Right (pathText, fileDigest, executable, expectedSize) ->
+      case mapM_ validateComponent (T.splitOn "/" pathText) of
         Left err -> pure (Left err)
-        Right (pathText, fileDigest, executable, expectedSize) ->
-          case mapM_ validateComponent (T.splitOn "/" pathText) of
-            Left err -> pure (Left err)
-            Right () -> do
-              let filePath = base </> "files" </> T.unpack pathText
-              bytesResult <- try (BS.readFile filePath) :: IO (Either IOException BS.ByteString)
+        Right () -> do
+          filesOpened <- try (openFdAt (Just targetDirectory) "files" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          case filesOpened of
+            Left _ -> pure (Left (SnapshotStorageFailed "snapshot files missing"))
+            Right filesFd -> bracket (pure filesFd) closeFd $ \filesDirectory -> do
+              bytesResult <- readSnapshotPath filesDirectory (T.splitOn "/" pathText) maxSnapshotFileBytes
               pure $ case bytesResult of
-                Left err -> Left (SnapshotUnreadable (T.pack (show err)))
+                Left err -> Left err
                 Right bytes
                   | BS.length bytes /= expectedSize -> Left (SnapshotStorageFailed "snapshot file size mismatch")
                   | T.pack (sha256Hex bytes) /= fileDigest -> Left (SnapshotStorageFailed "snapshot file digest mismatch")
                   | otherwise -> Right (SnapshotFile pathText executable fileDigest bytes)
-    parseEitherValue value =
+  where
+    parseEitherValue raw =
       case parseEither (withObject "snapshot_file" $ \objectValue -> do
         pathText <- objectValue .: "path"
         fileDigest <- objectValue .: "digest"
         executable <- objectValue .: "executable"
         expectedSize <- objectValue .: "size"
-        pure (pathText, fileDigest, executable, expectedSize)) value of
+        pure (pathText, fileDigest, executable, expectedSize)) raw of
         Left _ -> Left (SnapshotStorageFailed "snapshot file entry invalid")
         Right parsed -> Right parsed
+
+readSnapshotPath :: Fd -> [Text] -> Int -> IO (Either SnapshotError BS.ByteString)
+readSnapshotPath baseFd components limit =
+  case components of
+    [] -> pure (Left (SnapshotUnreadable ""))
+    [name] -> readSnapshotFile baseFd (T.unpack name) limit
+    name : rest -> do
+      opened <- try (openFdAt (Just baseFd) (T.unpack name) ReadOnly directoryFlags) :: IO (Either IOException Fd)
+      case opened of
+        Left _ -> pure (Left (SnapshotUnreadable (T.intercalate "/" components)))
+        Right child -> bracket (pure child) closeFd $ \childFd -> readSnapshotPath childFd rest limit
+
+readSnapshotFile :: Fd -> FilePath -> Int -> IO (Either SnapshotError BS.ByteString)
+readSnapshotFile parent name limit = do
+  opened <- try (openFdAt (Just parent) name ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure (Left (SnapshotUnreadable (T.pack name)))
+    Right fd -> bracket (pure fd) closeFd $ \fileFd -> do
+      statusResult <- try (getFdStatus fileFd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> pure (Left (SnapshotUnreadable (T.pack name)))
+        Right status
+          | not (isRegularFile status) || linkCount status /= 1 -> pure (Left (SnapshotUnreadable (T.pack name)))
+          | fileSize status > fromIntegral limit -> pure (Left (SnapshotStorageFailed "snapshot file too large"))
+          | otherwise -> do
+              bytesResult <- readBoundedFd fileFd (limit + 1)
+              pure $ case bytesResult of
+                Left _ -> Left (SnapshotUnreadable (T.pack name))
+                Right bytes
+                  | BS.length bytes > limit -> Left (SnapshotStorageFailed "snapshot file too large")
+                  | otherwise -> Right bytes
 
 validateComponent :: Text -> Either SnapshotError ()
 validateComponent component

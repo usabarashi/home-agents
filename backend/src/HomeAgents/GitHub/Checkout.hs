@@ -7,26 +7,28 @@ module HomeAgents.GitHub.Checkout
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, bracket, mask, onException, try)
-import Control.Monad (void)
+import Control.Exception (IOException, bracket, onException, try)
 import GHC.Clock (getMonotonicTime)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
-import System.Posix.Types (CPid)
+import System.Posix.Types (CPid, Fd)
 import System.Process (getPid, terminateProcess, waitForProcess)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import Data.Char (isControl, isSpace)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import HomeAgents.SafeDelete (deleteTreeAt)
 import HomeAgents.Types (TaskId, taskIdText)
-import System.Directory (createDirectory, createDirectoryIfMissing, removePathForcibly)
+import System.Directory (createDirectory, createDirectoryIfMissing)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hClose)
-import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), createProcess, proc, terminateProcess, waitForProcess)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Process (CreateProcess (..), ProcessHandle, StdStream (..), createProcess, proc)
 import System.Timeout (timeout)
 
 cloneRepositoryCheckout :: FilePath -> FilePath -> TaskId -> Text -> Maybe Text -> IO (Either Text ())
@@ -46,7 +48,8 @@ cloneRepositoryCheckout gitExecutable checkoutRoot tid repositoryUrl token =
             | otherwise -> pure (Left "github_checkout_failed")
           Right () -> do
             environment <- checkoutEnvironment checkoutRoot token
-            let cleanup = void (try (removePathForcibly target) :: IO (Either IOException ()))
+            let taskName = T.unpack (taskIdText tid)
+                cleanup = deleteCheckoutTree checkoutRoot taskName
             result <-
               ( try
                   ( bracket
@@ -70,6 +73,15 @@ cloneRepositoryCheckout gitExecutable checkoutRoot tid repositoryUrl token =
             case result of
               Right ExitSuccess -> pure (Right ())
               _ -> cleanup >> pure (Left "github_checkout_failed")
+
+deleteCheckoutTree :: FilePath -> FilePath -> IO ()
+deleteCheckoutTree root name = do
+  rootResult <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+  case rootResult of
+    Left _ -> pure ()
+    Right rootFd -> bracket (pure rootFd) closeFd $ \directoryFd -> do
+      _ <- try (deleteTreeAt directoryFd (BS8.pack name)) :: IO (Either IOException (Either String ()))
+      pure ()
 
 checkoutHeadSha :: FilePath -> FilePath -> TaskId -> IO (Either Text Text)
 checkoutHeadSha gitExecutable checkoutRoot tid = do

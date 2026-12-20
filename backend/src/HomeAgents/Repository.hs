@@ -9,21 +9,24 @@ module HomeAgents.Repository
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, mask, onException, try)
+import Control.Exception (IOException, bracket, mask, onException, try)
 import Control.Monad (void)
-import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
-import System.Directory (createDirectory, removeDirectoryRecursive)
+import qualified Data.ByteString.Char8 as BS8
+import HomeAgents.SafeDelete (deleteTreeAt)
+import System.Directory (createDirectory)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeFileName)
 import System.IO (Handle)
 import System.IO.Error (isDoesNotExistError)
 import GHC.Clock (getMonotonicTime)
-import System.Posix.Types (CPid)
+import System.Posix.Files (FileStatus, deviceID, fileID, getFdStatus, isDirectory)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
+import System.Posix.Types (CPid, DeviceID, Fd, FileID)
 import System.Process (CreateProcess (..), ProcessHandle, StdStream (NoStream), createProcess, getPid, proc, terminateProcess, waitForProcess)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Timeout (timeout)
@@ -74,7 +77,8 @@ cloneInto policy root tid url = mask $ \restore -> do
   case created of
     Left _ -> pure (Left RepositoryCloneFailed)
     Right () -> do
-      environment <- cloneEnvironment policy target `onException` void (try (removeDirectoryRecursive target) :: IO (Either IOException ()))
+      identity <- captureIdentity target
+      environment <- cloneEnvironment policy target `onException` void (cleanup root target identity)
       spawned <-
         try
           ( createProcess
@@ -87,19 +91,19 @@ cloneInto policy root tid url = mask $ \restore -> do
                 }
           ) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
       case spawned of
-        Left _ -> cleanup target
+        Left _ -> cleanup root target identity
         Right (_, _, _, processHandle) -> do
           groupIdResult <- try (getPid processHandle) :: IO (Either IOException (Maybe CPid))
           case groupIdResult of
             Left _ -> do
               _ <- try (terminateProcess processHandle) :: IO (Either IOException ())
               _ <- timeout 5000000 (waitForProcess processHandle)
-              cleanup target
+              cleanup root target identity
             Right groupId -> do
               let stop = stopClone groupId processHandle
                   stopAndCleanup = do
                     gone <- stop
-                    if gone then void (cleanup target) else pure ()
+                    if gone then void (cleanup root target identity) else pure ()
                   action = do
                     result <- restore (timeout (repositoryCloneTimeoutMicros policy) (waitForProcess processHandle))
                     case result of
@@ -108,7 +112,7 @@ cloneInto policy root tid url = mask $ \restore -> do
                         if gone then pure (Right target) else pure (Left RepositoryCloneFailed)
                       _ -> do
                         gone <- stop
-                        if gone then cleanup target else pure (Left RepositoryCloneFailed)
+                        if gone then cleanup root target identity else pure (Left RepositoryCloneFailed)
               action `onException` stopAndCleanup
 
 groupGoneOrStop :: Maybe CPid -> ProcessHandle -> IO Bool
@@ -160,10 +164,39 @@ validCloneUrl policy value
   where
     invalidChar c = c == '@' || c < ' ' || c == '\DEL' || c == ' '
 
-cleanup :: FilePath -> IO (Either RepositoryError FilePath)
-cleanup target = do
-  _ <- try (removeDirectoryRecursive target) :: IO (Either IOException ())
+cleanup :: FilePath -> FilePath -> Maybe (DeviceID, FileID) -> IO (Either RepositoryError FilePath)
+cleanup root target identity = do
+  let name = takeFileName target
+  rootResult <- try (openFd root ReadOnly directoryFlags) :: IO (Either IOException Fd)
+  case rootResult of
+    Left _ -> pure ()
+    Right rootFd -> bracket (pure rootFd) closeFd $ \directoryFd -> do
+      current <- try (openFdAt (Just directoryFd) name ReadOnly directoryFlags) :: IO (Either IOException Fd)
+      case current of
+        Left _ -> pure ()
+        Right currentFd -> bracket (pure currentFd) closeFd $ \currentDirectory -> do
+          statusResult <- try (getFdStatus currentDirectory) :: IO (Either IOException FileStatus)
+          case statusResult of
+            Right status
+              | isDirectory status
+              , Just (deviceID status, fileID status) == identity ->
+                  void (try (deleteTreeAt directoryFd (BS8.pack name)) :: IO (Either IOException (Either String ())))
+            _ -> pure ()
   pure (Left RepositoryCloneFailed)
+
+captureIdentity :: FilePath -> IO (Maybe (DeviceID, FileID))
+captureIdentity target = do
+  opened <- try (openFd target ReadOnly directoryFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure Nothing
+    Right targetFd -> bracket (pure targetFd) closeFd $ \directoryFd -> do
+      statusResult <- try (getFdStatus directoryFd) :: IO (Either IOException FileStatus)
+      pure $ case statusResult of
+        Right status | isDirectory status -> Just (deviceID status, fileID status)
+        _ -> Nothing
+
+directoryFlags :: OpenFileFlags
+directoryFlags = defaultFileFlags {directory = True, nofollow = True, cloexec = True}
 
 cloneEnvironment :: RepositoryPolicy -> FilePath -> IO [(String, String)]
 cloneEnvironment policy home = do

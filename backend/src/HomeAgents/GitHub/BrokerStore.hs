@@ -35,6 +35,8 @@ module HomeAgents.GitHub.BrokerStore
   , markPublicationPushedPendingApproval
   , markPublicationConflict
   , markPublicationFailed
+  , markApprovedPublicationFailed
+  , expireApprovedPublication
   , markPublicationPreparationFailed
   , recordPublicationPullRequest
   , completePublicationCommit
@@ -439,8 +441,16 @@ withTransaction connection action =
 
 withStore :: forall a. BrokerStore -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)
 withStore store action =
+  withLockedStore withTransaction store action
+
+withReadStore :: forall a. BrokerStore -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)
+withReadStore store action =
+  withLockedStore withReadTransaction store action
+
+withLockedStore :: forall a. (SQLite.Connection -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)) -> BrokerStore -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)
+withLockedStore transaction store action =
   withMVar (brokerStoreLock store) $ \_ -> do
-    result <- try (withTransaction (brokerStoreConnection store) action) :: IO (Either SomeException (Either BrokerStoreError a))
+    result <- try (transaction (brokerStoreConnection store) action) :: IO (Either SomeException (Either BrokerStoreError a))
     case result of
       Left exception
         | isAsyncException exception -> throwIO exception
@@ -452,6 +462,24 @@ withStore store action =
         (Just _, _) -> True
         (_, Just _) -> True
         _ -> False
+
+withReadTransaction :: SQLite.Connection -> IO a -> IO a
+withReadTransaction connection action =
+  mask $ \restore -> do
+    SQLite.execute_ connection "BEGIN DEFERRED"
+    result <- restore action `onException` voidRollback connection
+    committed <- try (SQLite.execute_ connection "COMMIT") :: IO (Either SomeException ())
+    case committed of
+      Right () -> pure result
+      Left exception -> do
+        voidRollback connection
+        case fromException exception of
+          Just async -> throwIO (async :: SomeAsyncException)
+          Nothing -> throwIO exception
+  where
+    voidRollback conn = do
+      _ <- try (SQLite.execute_ conn "ROLLBACK") :: IO (Either SomeException ())
+      pure ()
 
 data RepositoryBinding = RepositoryBinding
   { bindingTaskId :: TaskId
@@ -726,7 +754,7 @@ taskHasActiveOperations connection tid = do
 
 getBinding :: BrokerStore -> TaskId -> IO (Either BrokerStoreError (Maybe RepositoryBinding))
 getBinding store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectBinding (SQLite.Only (taskIdText tid))
     case rows of
       [] -> pure (Right Nothing)
@@ -927,7 +955,7 @@ requestPublicationUnlocked _store connection now tid aid branchFor automatic = d
 
 getPublication :: BrokerStore -> Text -> IO (Either BrokerStoreError PublicationRecord)
 getPublication store operationId =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectPublicationById (SQLite.Only operationId)
     case rows of
       [] -> pure (Left (BrokerPublicationNotFound operationId))
@@ -936,7 +964,7 @@ getPublication store operationId =
 
 listAllPublications :: BrokerStore -> IO (Either BrokerStoreError [PublicationRecord])
 listAllPublications store =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query_ (brokerStoreConnection store) selectAllPublications
     pure (traverse decodePublicationRow rows)
 
@@ -950,7 +978,7 @@ selectAllPublications =
 
 getPublicationByTask :: BrokerStore -> TaskId -> IO (Either BrokerStoreError (Maybe PublicationRecord))
 getPublicationByTask store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectPublicationsByTask (SQLite.Only (taskIdText tid))
     decoded <- pure (traverse decodePublicationRow rows)
     case decoded of
@@ -960,7 +988,7 @@ getPublicationByTask store tid =
 
 listPublicationsForTask :: BrokerStore -> TaskId -> IO (Either BrokerStoreError [PublicationRecord])
 listPublicationsForTask store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectPublicationsByTask (SQLite.Only (taskIdText tid))
     pure (traverse decodePublicationRow rows)
 
@@ -1034,7 +1062,7 @@ setPublicationIntent store now tid mode =
 
 getPublicationIntent :: BrokerStore -> TaskId -> IO (Either BrokerStoreError (Maybe PublicationIntent))
 getPublicationIntent store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) "SELECT task_id, mode, repository_id, installation_id, expires_at, updated_at FROM publication_intents WHERE task_id = ?" (SQLite.Only (taskIdText tid))
     case rows of
       [] -> pure (Right Nothing)
@@ -1281,6 +1309,32 @@ markPublicationFailed store _now operationId reason =
         writePublication connection updated
         pure (Right updated)
 
+markApprovedPublicationFailed :: BrokerStore -> UTCTime -> Text -> Text -> IO (Either BrokerStoreError PublicationRecord)
+markApprovedPublicationFailed store _now operationId reason =
+  withLockedPublication store operationId $ \connection record ->
+    if publicationState record /= PublicationApproved
+      then pure (Right record)
+      else do
+        let updated = record {publicationState = PublicationFailed, publicationErrorCode = Just reason}
+        writePublication connection updated
+        pure (Right updated)
+
+expireApprovedPublication :: BrokerStore -> UTCTime -> Text -> IO (Either BrokerStoreError PublicationRecord)
+expireApprovedPublication store now operationId =
+  withLockedPublication store operationId $ \connection record ->
+    if publicationState record /= PublicationApproved
+      then pure (Right record)
+      else case publicationExpiresAt record of
+        Just expiresAt | now >= expiresAt -> do
+          let updated = record {publicationState = PublicationExpired, publicationErrorCode = Just "approval_expired"}
+          writePublication connection updated
+          pure (Right updated)
+        Nothing -> do
+          let updated = record {publicationState = PublicationExpired, publicationErrorCode = Just "approval_expired"}
+          writePublication connection updated
+          pure (Right updated)
+        _ -> pure (Right record)
+
 recordPublicationPullRequest :: BrokerStore -> UTCTime -> Text -> Integer -> Integer -> IO (Either BrokerStoreError PublicationRecord)
 recordPublicationPullRequest store _now operationId prIdentifier prNumber
   | prIdentifier <= 0 || prNumber <= 0 = pure (Left (BrokerInvalidApproval "PR identity must be positive"))
@@ -1438,7 +1492,7 @@ requestMergeOperation store now candidate =
 
 getMergeOperation :: BrokerStore -> Text -> IO (Either BrokerStoreError (Maybe MergeOperationRecord))
 getMergeOperation store operationId =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectMergeOperationById (SQLite.Only operationId)
     pure $ case rows of
       [] -> Right Nothing
@@ -1447,7 +1501,7 @@ getMergeOperation store operationId =
 
 getLatestMergeForTask :: BrokerStore -> TaskId -> IO (Either BrokerStoreError (Maybe MergeOperationRecord))
 getLatestMergeForTask store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectLatestMergeByTask (SQLite.Only (taskIdText tid))
     pure $ case rows of
       [] -> Right Nothing
@@ -1456,13 +1510,13 @@ getLatestMergeForTask store tid =
 
 listMergesForTask :: BrokerStore -> TaskId -> IO (Either BrokerStoreError [MergeOperationRecord])
 listMergesForTask store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectMergesByTask (SQLite.Only (taskIdText tid))
     pure (traverse decodeMergeOperationRow rows)
 
 listAllMergeOperations :: BrokerStore -> IO (Either BrokerStoreError [MergeOperationRecord])
 listAllMergeOperations store =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query_ (brokerStoreConnection store) selectAllMergeOperations
     pure (traverse decodeMergeOperationRow rows)
 
@@ -1893,7 +1947,7 @@ insertPullRequestUpdate store now candidate =
 
 getPullRequestUpdate :: BrokerStore -> Text -> IO (Either BrokerStoreError (Maybe PullRequestUpdateRecord))
 getPullRequestUpdate store operationId =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectUpdateById (SQLite.Only operationId)
     pure $ case rows of
       [] -> Right Nothing
@@ -1902,7 +1956,7 @@ getPullRequestUpdate store operationId =
 
 getLatestPullRequestUpdate :: BrokerStore -> TaskId -> IO (Either BrokerStoreError (Maybe PullRequestUpdateRecord))
 getLatestPullRequestUpdate store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectLatestUpdateByTask (SQLite.Only (taskIdText tid))
     pure $ case rows of
       [] -> Right Nothing
@@ -1911,13 +1965,13 @@ getLatestPullRequestUpdate store tid =
 
 listPullRequestUpdatesForTask :: BrokerStore -> TaskId -> IO (Either BrokerStoreError [PullRequestUpdateRecord])
 listPullRequestUpdatesForTask store tid =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query (brokerStoreConnection store) selectUpdatesByTask (SQLite.Only (taskIdText tid))
     pure (traverse decodeUpdateRow rows)
 
 listAllPullRequestUpdates :: BrokerStore -> IO (Either BrokerStoreError [PullRequestUpdateRecord])
 listAllPullRequestUpdates store =
-  withStore store $ do
+  withReadStore store $ do
     rows <- SQLite.query_ (brokerStoreConnection store) selectAllUpdates
     pure (traverse decodeUpdateRow rows)
 

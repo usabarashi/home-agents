@@ -6,6 +6,8 @@ import Control.Concurrent.STM (newTVarIO, readTVarIO)
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_)
 import qualified Database.SQLite.Simple as SQLite
+import Data.Bits ((.&.))
+import qualified Data.ByteString as BS
 import Data.Either (isLeft, isRight)
 import Data.List (sort)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -17,10 +19,11 @@ import HomeAgents.Persistence
 import HomeAgents.StateMachine (TaskEvent (..))
 import HomeAgents.Store
 import HomeAgents.Types
-import System.Directory (doesFileExist, removeDirectory)
+import System.Directory (createDirectory, createDirectoryLink, doesFileExist, removeDirectory, removeFile)
 import System.FilePath ((</>))
 import System.IO.Error (ioeGetErrorString)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.Files (fileMode, getFileStatus)
 import Test.Hspec
 
 spec :: Spec
@@ -461,6 +464,51 @@ spec = describe "metadata persistence" $ do
     stored <- readTVarIO store
     getTask (taskId queuedTask) stored `shouldBe` Right queuedTask
     setAfterCommitFailure persistence False
+
+  it "canonicalizes the journal directory beside a symlinked database and sets private modes" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
+    let realDirectory = directory </> "real"
+        realPath = realDirectory </> "state.db"
+        linkPath = directory </> "link.db"
+    createDirectory realDirectory
+    initial <- openOrFail realPath
+    closePersistence initial
+    createDirectoryLink realPath linkPath
+    persistence <- openOrFail linkPath
+    store <- newTVarIO emptyStore
+    withMetadataPendingInsert persistence store (\current -> (, taskId queuedTask) <$> insertTask queuedTask current)
+      `shouldReturn` Right ()
+    doesFileExist (journalPathFor realPath) `shouldReturn` True
+    doesFileExist (linkPath <> ".journal" </> "task-task-persist.intent") `shouldReturn` False
+    journalMode <- fileMode <$> getFileStatus (journalPathFor realPath)
+    (journalMode .&. 0o777) `shouldBe` 0o600
+    databaseMode <- fileMode <$> getFileStatus realPath
+    (databaseMode .&. 0o777) `shouldBe` 0o600
+    directoryMode <- fileMode <$> getFileStatus (realPath <> ".journal")
+    (directoryMode .&. 0o777) `shouldBe` 0o700
+    closePersistence persistence
+
+  it "acquires the exclusive metadata lock idempotently with a private lock file" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
+    let path = directory </> "state.db"
+    first <- openOrFail path
+    acquirePersistenceLock first `shouldReturn` Right ()
+    acquirePersistenceLock first `shouldReturn` Right ()
+    lockMode <- fileMode <$> getFileStatus (path <> ".lock")
+    (lockMode .&. 0o777) `shouldBe` 0o600
+    closePersistence first
+    second <- openOrFail path
+    acquirePersistenceLock second `shouldReturn` Right ()
+    closePersistence second
+
+  it "rejects oversized or symlinked journal entries" $ withDatabasePath $ \persistence databasePath -> do
+    let journalDirectory = databasePath <> ".journal"
+        entryPath = journalDirectory </> "task-task-persist.intent"
+    BS.writeFile entryPath (BS.replicate (maxJournalEntryBytes + 1) 32)
+    recoverJournal persistence >>= (`shouldSatisfy` isLeft)
+    removeFile entryPath
+    let target = databasePath <> ".target"
+    writeFile target "{}"
+    createDirectoryLink target entryPath
+    recoverJournal persistence >>= (`shouldSatisfy` isLeft)
 
   it "reconciles a committed write when publication is interrupted" $ withDatabase $ \persistence -> do
     store <- newTVarIO emptyStore

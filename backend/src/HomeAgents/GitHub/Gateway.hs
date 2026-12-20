@@ -24,7 +24,6 @@ module HomeAgents.GitHub.Gateway
   ) where
 
 import Control.Exception (IOException, bracket, mask, onException, try)
-import Control.Monad (void)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Aeson
   ( Value (..)
@@ -36,7 +35,6 @@ import Data.Aeson
   , (.=)
   )
 import qualified Data.Aeson as Aeson
-import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Data.Bits ((.&.))
 import Data.Char (isAsciiLower, isAsciiUpper, isControl, isDigit, isSpace)
@@ -47,6 +45,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.GitHub.Checkout (terminateProcessGroup)
+import HomeAgents.SafeDelete (deleteTreeAt)
 import HomeAgents.GitHub
   ( RepositoryCapability (..)
   , RepositoryResolution (..)
@@ -54,16 +53,17 @@ import HomeAgents.GitHub
   , repositoryUrlKey
   )
 import HomeAgents.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestCheckRun (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskId, TaskPullRequestBinding (..), taskIdText)
-import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute, removePathForcibly)
+import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>), takeDirectory)
+import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.IO (hClose, hPutStrLn, stderr)
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, getFileStatus, isDirectory, isRegularFile)
-import System.Posix.Types (UserID)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd, UserID)
 import System.Posix.User (getEffectiveUserID)
-import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, terminateProcess, waitForProcess)
+import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
@@ -1032,7 +1032,7 @@ withAtomicCheckoutDirectory checkoutRoot target action = mask $ \restore -> do
           | isAlreadyExistsError err -> pure (Left "workspace_exists")
           | otherwise -> pure (Left "github_checkout_failed")
         Right () -> do
-          let cleanup = void (try (removePathForcibly target) :: IO (Either IOException ()))
+          let cleanup = deleteCheckoutTarget checkoutRoot (takeFileName target)
           environment <- gatewayGitEnvironment target
           result <- restore (action environment) `onException` cleanup
           case result of
@@ -1040,6 +1040,15 @@ withAtomicCheckoutDirectory checkoutRoot target action = mask $ \restore -> do
             Left code -> do
               cleanup
               pure (Left code)
+
+deleteCheckoutTarget :: FilePath -> FilePath -> IO ()
+deleteCheckoutTarget root name = do
+  rootResult <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+  case rootResult of
+    Left _ -> pure ()
+    Right rootFd -> bracket (pure rootFd) closeFd $ \directoryFd -> do
+      _ <- try (deleteTreeAt directoryFd (BS8.pack name)) :: IO (Either IOException (Either String ()))
+      pure ()
 
 gatewayGitBaseArgs :: GitHubGatewayConfig -> [String]
 gatewayGitBaseArgs config =

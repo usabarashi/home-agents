@@ -13,7 +13,7 @@ import HomeAgents.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIn
 import HomeAgents.Repository (RepositoryPolicy (..))
 import HomeAgents.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSession, localStop, newRunnerWithPersistence, piArgumentsWithSession)
 import HomeAgents.Container.Runner (nspawnClaimResume, nspawnFenceResume, nspawnResumeStatus, nspawnSpawn, nspawnStartResume, nspawnStop)
-import HomeAgents.Persistence (PendingResumeDisposition (..), Persistence, loadPersistedStore, openPersistence, persistenceErrorText, reconcilePendingResumesWith, reconcileStartup, recoverJournal)
+import HomeAgents.Persistence (PendingResumeDisposition (..), Persistence, acquirePersistenceLock, closePersistence, loadPersistedStore, openPersistence, persistenceErrorText, reconcilePendingResumesWith, reconcileStartup, recoverJournal)
 import HomeAgents.Store (Store, emptyStore, getTasks, loadTaskLogsInto, newLogWriter, resumeLaunchStep, storeErrorText)
 import HomeAgents.Types (TaskState (Queued), attemptId, attemptIdText, attemptState, attemptStep, currentAttempt, stateToText, taskId, taskIdText)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setHost, setPort)
@@ -108,7 +108,11 @@ main = do
 openDatabase :: FilePath -> IO Persistence
 openDatabase path = do
   result <- openPersistence path
-  either (ioError . userError . T.unpack . persistenceErrorText) pure result
+  persistence <- either (ioError . userError . T.unpack . persistenceErrorText) pure result
+  locked <- acquirePersistenceLock persistence
+  case locked of
+    Left err -> closePersistence persistence >> ioError (userError (T.unpack (persistenceErrorText err)))
+    Right () -> pure persistence
 
 loadStoredLogs :: FilePath -> TVar Store -> IO ()
 loadStoredLogs logRoot store = do

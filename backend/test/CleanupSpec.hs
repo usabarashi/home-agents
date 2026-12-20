@@ -38,7 +38,7 @@ import System.Info (os)
 import System.IO.Error (isDoesNotExistError)
 import System.IO (SeekMode (AbsoluteSeek))
 import System.Exit (ExitCode (..))
-import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
+import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode, setFileSize)
 import System.Posix.IO (LockRequest (Unlock, WriteLock), OpenFileFlags (cloexec, nofollow), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
@@ -1137,6 +1137,40 @@ runSpec = hspec $ do
         code `shouldBe` ExitSuccess
         out `shouldContain` "audit events=0 shown=0"
         doesDirectoryExist (root </> "state" </> "audit") `shouldReturn` False
+
+    it "refuses to append beyond the audit size cap and to corrupt logs" $
+      withStoppedTask $ \root _ -> do
+        let auditDir = root </> "state" </> "audit"
+            auditFile = Audit.auditLogPath root
+            event = Audit.AuditEvent "event-1" testNow "delete" Audit.AuditStarted "task-1" 1 "operator" (Just 1) Nothing
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        BS.writeFile auditFile "x"
+        setFileMode auditFile 0o600
+        setFileSize auditFile (fromIntegral (64 * 1024 * 1024 + 1))
+        Audit.appendAuditEvent root event `shouldReturn` Left "state_too_large"
+        writeFile auditFile "not json\n"
+        setFileMode auditFile 0o600
+        Audit.appendAuditEvent root event `shouldReturn` Left "audit_corrupt"
+
+    it "rejects audit and retention roots through an ancestor symlink" $
+      withSystemTempDirectory "home-agents-ancestor-symlink" $ \base -> do
+        let realRoot = base </> "real"
+            linkRoot = base </> "link"
+            auditDir = realRoot </> "state" </> "audit"
+            event = Audit.AuditEvent "event-1" testNow "delete" Audit.AuditStarted "task-1" 1 "operator" (Just 1) Nothing
+        createDirectoryIfMissing True auditDir
+        setFileMode auditDir 0o700
+        createDirectoryLink realRoot linkRoot
+        task <- taskId "task-1"
+        Audit.appendAuditEvent linkRoot event `shouldReturn` Left "state_unreadable"
+        Audit.readAuditEvents linkRoot `shouldReturn` Left "state_unreadable"
+        Audit.pruneAuditEvents linkRoot testNow True `shouldReturn` Left "state_unreadable"
+        doesFileExist (Audit.auditLogPath realRoot) `shouldReturn` False
+        Retention.readRetentionRecord linkRoot task `shouldReturn` Left "state_unreadable"
+        let record = mkRetentionRecord (taskIdText task) 1 testNow Retention.RetentionDeleting testNow Nothing "test" Nothing Nothing
+        Retention.writeRetentionRecord linkRoot task record `shouldReturn` Left "state_unreadable"
+        doesDirectoryExist (realRoot </> "state" </> "retention") `shouldReturn` False
 
     it "rejects an unterminated audit event" $
       withStoppedTask $ \root _ -> do

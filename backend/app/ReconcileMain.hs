@@ -7,7 +7,7 @@ import Control.Exception (bracket)
 import Control.Monad (unless)
 import Data.Text (Text)
 import qualified Data.Text as T
-import HomeAgents.Persistence (closePersistence, loadPersistedStore, openPersistence, persistenceErrorText)
+import HomeAgents.Persistence (acquirePersistenceLock, closePersistence, loadPersistedStore, openPersistence, persistenceErrorText, recoverJournal)
 import HomeAgents.Reconcile (applyReconcile, reconcilePreflight)
 import HomeAgents.Store (storeErrorText)
 import HomeAgents.Types (AttemptId, TaskId, attemptIdText, mkAttemptId, mkTaskId, taskIdText)
@@ -91,6 +91,17 @@ runReconcile options = do
   case opened of
     Left err -> failWith (T.unpack (persistenceErrorText err))
     Right persistence -> bracket (pure persistence) closePersistence $ \handle -> do
+      locked <- acquirePersistenceLock handle
+      case locked of
+        Left err -> failWith (T.unpack (persistenceErrorText err))
+        Right () -> do
+          recovered <- recoverJournal handle
+          case recovered of
+            Left err -> failWith (T.unpack (persistenceErrorText err))
+            Right () ->
+              loadAndRun handle
+  where
+    loadAndRun handle = do
       loaded <- loadPersistedStore handle
       case loaded of
         Left err -> failWith (T.unpack (persistenceErrorText err))
