@@ -147,12 +147,19 @@ validateKeyParentDirectory path = do
 
 requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -> IO (Either Text a)
 requireValidGatewayConfig config failure action = do
+  validation <- validateGatewayConfigFor failure config
+  case validation of
+    Left _ -> pure (Left failure)
+    Right () -> action
+
+validateGatewayConfigFor :: Text -> GitHubGatewayConfig -> IO (Either Text ())
+validateGatewayConfigFor failure config = do
   validation <- validateGitHubGatewayConfig config
   case validation of
     Left reason -> do
       hPutStrLn stderr ("gateway configuration invalid (" <> T.unpack failure <> "): " <> T.unpack (sanitizeGatewayFailureReason reason))
       pure (Left failure)
-    Right () -> action
+    Right () -> pure (Right ())
 
 sanitizeGatewayFailureReason :: Text -> Text
 sanitizeGatewayFailureReason = T.take 512 . T.map replaceControl
@@ -349,11 +356,16 @@ gatewayGitEnvironment homeDirectory = do
 
 gatewayPostJson :: GitHubGatewayConfig -> Int -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
 gatewayPostJson config timeoutSeconds path payload = do
-  configResult <- validateGitHubGatewayConfig config
-  case (configResult, validateGatewayJsonPath path) of
-    (Left _, _) -> pure (Left "github_unavailable")
-    (_, Left _) -> pure (Left "invalid_request")
-    (Right (), Right ()) ->
+  configResult <- validateGatewayConfigFor "github_unavailable" config
+  case configResult of
+    Left failure -> pure (Left failure)
+    Right () -> gatewayPostJsonValidated config timeoutSeconds path payload
+
+gatewayPostJsonValidated :: GitHubGatewayConfig -> Int -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
+gatewayPostJsonValidated config timeoutSeconds path payload =
+  case validateGatewayJsonPath path of
+    Left _ -> pure (Left "invalid_request")
+    Right () ->
       runGatewayCurlWithTimeout config timeoutSeconds (gatewayBaseUrl config <> path) payload
 
 gatewayInspectPullRequest :: GitHubGatewayConfig -> RepositoryUrl -> Integer -> Integer -> IO (Either Text TaskPullRequestBinding)
@@ -566,7 +578,7 @@ gatewayExecutePullRequestMerge config operationId policyDigest target
                           ]
                       )
                   )
-          response <- gatewayPostJson config 60 "/v1/pull-request-merges/execute" payload
+          response <- gatewayPostJsonValidated config 60 "/v1/pull-request-merges/execute" payload
           pure $ case response of
             Left _ -> Right MergeExecutionOutcomeUnknown
             Right (200, body) ->
@@ -680,7 +692,7 @@ gatewayReconcilePullRequestMerge config operationId repositoryId pullRequestNumb
                           ]
                       )
                   )
-          response <- gatewayPostJson config 30 "/v1/pull-request-merges/reconcile" payload
+          response <- gatewayPostJsonValidated config 30 "/v1/pull-request-merges/reconcile" payload
           pure $ case response of
             Left _ -> Left "github_unavailable"
             Right (200, body) ->
@@ -722,7 +734,7 @@ gatewayVerifyPullRequestUpdate config target additions deletions
   | otherwise =
       requireValidGatewayConfig config "github_unavailable" $ do
           let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
-          response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/verify" payload
+          response <- gatewayPostJsonValidated config 30 "/v1/pull-requests/update-head/verify" payload
           pure $ case response of
             Left _ -> Left "github_unavailable"
             Right (200, body) ->
@@ -749,7 +761,7 @@ gatewayExecutePullRequestUpdate config target additions deletions
   | otherwise =
       requireValidGatewayConfig config "github_unavailable" $ do
           let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
-          response <- gatewayPostJson config 60 "/v1/pull-requests/update-head/execute" payload
+          response <- gatewayPostJsonValidated config 60 "/v1/pull-requests/update-head/execute" payload
           pure $ case response of
             Left _ -> Right PullRequestUpdateOutcomeUnknown
             Right (200, body) ->
@@ -792,7 +804,7 @@ gatewayReconcilePullRequestUpdate config operationId repositoryId pullRequestNum
                           ]
                       )
                   )
-          response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/reconcile" payload
+          response <- gatewayPostJsonValidated config 30 "/v1/pull-requests/update-head/reconcile" payload
           pure $ case response of
             Left _ -> Left "github_unavailable"
             Right (200, body) ->
