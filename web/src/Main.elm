@@ -228,6 +228,7 @@ type Msg
     | LoadNewerLogs
     | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
     | GotConversationScroll ScrollRequest (Result Browser.Dom.Error ScrollMeasurement)
+    | ConversationLayoutChanged
     | CancelTask
     | ConfirmCancel
     | DismissCancel
@@ -1081,6 +1082,13 @@ update msg model =
 
                 else
                     ( withMeasurement, Cmd.none )
+
+        ConversationLayoutChanged ->
+            if model.logsTaskId == Nothing then
+                ( model, Cmd.none )
+
+            else
+                requestConversationScroll ScrollLayoutChange False model
 
         CancelTask ->
             case model.status of
@@ -2702,6 +2710,7 @@ sessionsLoading status =
 type ScrollMode
     = ScrollForce
     | ScrollFollow
+    | ScrollLayoutChange
 
 
 type ScrollTarget
@@ -2776,7 +2785,17 @@ shouldFollowScroll : ScrollMode -> Maybe ScrollTarget -> ScrollTarget -> Float -
 shouldFollowScroll mode previousTarget target previousSceneHeight info =
     mode == ScrollForce
         || previousTarget /= Just target
-        || nearBottomBefore previousSceneHeight info
+        || nearBottomBefore (baselineFor mode previousSceneHeight info) info
+
+
+baselineFor : ScrollMode -> Float -> Browser.Dom.Viewport -> Float
+baselineFor mode previousSceneHeight info =
+    case mode of
+        ScrollLayoutChange ->
+            min previousSceneHeight info.scene.height
+
+        _ ->
+            previousSceneHeight
 
 
 nearBottomBefore : Float -> Browser.Dom.Viewport -> Bool
@@ -5160,7 +5179,10 @@ viewChatEntry maybeZone item =
                         text ""
 
                     Just result ->
-                        details [ class "chat-tool-result" ]
+                        details
+                            [ class "chat-tool-result"
+                            , on "toggle" (Decode.succeed ConversationLayoutChanged)
+                            ]
                             [ summary [] [ text (if tool.toolIsError then "Error output" else "Output") ]
                             , div [ class "chat-tool-output" ] [ text result ]
                             ]

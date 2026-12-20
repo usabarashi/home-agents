@@ -4053,6 +4053,24 @@ suite =
                             , \_ -> Expect.equal False (Main.shouldFollowScroll Main.ScrollFollow (Just Main.ElementScroll) Main.ElementScroll 1800 info)
                             ]
                             ()
+                , test "refreshes the baseline after collapsing tool output while following" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 1600 }
+                                , viewport = { x = 0, y = 900, width = 800, height = 700 }
+                                }
+                        in
+                        Expect.equal True (Main.shouldFollowScroll Main.ScrollLayoutChange (Just Main.ElementScroll) Main.ElementScroll 1800 info)
+                , test "preserves the user's scroll position after collapsing tool output when scrolled up" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 1600 }
+                                , viewport = { x = 0, y = 100, width = 800, height = 700 }
+                                }
+                        in
+                        Expect.equal False (Main.shouldFollowScroll Main.ScrollLayoutChange (Just Main.ElementScroll) Main.ElementScroll 1800 info)
                 ]
             , test "continues auto-loading logs after recording the conversation scroll height" <|
                 \_ ->
@@ -4183,6 +4201,35 @@ suite =
                         , \_ -> Expect.equal 1 stale.logsAutoRemaining
                         , \_ -> Expect.equal (Main.LogsReady) stale.logsStatus
                         , \_ -> Expect.equal 5 stale.logsRequest
+                        ]
+                        ()
+            , test "refreshes the scroll baseline on conversation layout changes without starting log loading" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsReady
+                                , logsAutoRemaining = 1
+                                , logCursor = "1"
+                                , conversationSceneHeight = 1800
+                                , conversationScrollTarget = Just Main.ElementScroll
+                                , conversationScrollRequest = 2
+                            }
+
+                        ( changed, _ ) =
+                            Main.update Main.ConversationLayoutChanged model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 3 changed.conversationScrollRequest
+                        , \_ -> Expect.equal 1 changed.logsAutoRemaining
+                        , \_ -> Expect.equal 1 changed.logsRequest
+                        , \_ -> Expect.equal (Main.LogsReady) changed.logsStatus
+                        , \_ -> Expect.equal False changed.conversationScrollContinueLogs
                         ]
                         ()
             , test "carries pending auto-loading across an interleaved forced scroll" <|
