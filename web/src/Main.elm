@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, update, view)
 
 import Api
 import Browser
@@ -150,6 +150,9 @@ type alias Model =
     , logsAutoRemaining : Int
     , forceLogScroll : Bool
     , conversationSceneHeight : Float
+    , conversationScrollTarget : Maybe ScrollTarget
+    , conversationScrollRequest : Int
+    , conversationScrollContinueLogs : Bool
     , cancelStatus : CancelStatus
     , cancelRequest : Int
     , resumeStatuses : Dict.Dict String ResumeStatus
@@ -224,7 +227,7 @@ type Msg
     | LoadLogs
     | LoadNewerLogs
     | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
-    | GotConversationScroll (Maybe String) (Result Browser.Dom.Error Float)
+    | GotConversationScroll ScrollRequest (Result Browser.Dom.Error ScrollMeasurement)
     | CancelTask
     | ConfirmCancel
     | DismissCancel
@@ -281,6 +284,9 @@ init _ =
       , logsAutoRemaining = 0
       , forceLogScroll = False
       , conversationSceneHeight = 0
+      , conversationScrollTarget = Nothing
+      , conversationScrollRequest = 0
+      , conversationScrollContinueLogs = False
       , cancelStatus = CancelIdle
       , cancelRequest = 0
       , resumeStatuses = Dict.empty
@@ -447,6 +453,9 @@ clearTaskView model =
         , logsAutoRemaining = 0
         , forceLogScroll = False
         , conversationSceneHeight = 0
+        , conversationScrollTarget = Nothing
+        , conversationScrollRequest = model.conversationScrollRequest + 1
+        , conversationScrollContinueLogs = False
         , cancelStatus = CancelIdle
         , instructionDraft = ""
         , instructionModel = ""
@@ -740,37 +749,49 @@ update msg model =
             case model.status of
                 Loading loadingId activeRequest ->
                     if activeRequest == requestId && loadingId == taskId then
-                        ( { model
-                            | status =
-                                case result of
-                                    Ok detail ->
-                                        Loaded detail
+                        let
+                            loadedModel =
+                                { model
+                                    | status =
+                                        case result of
+                                            Ok detail ->
+                                                Loaded detail
 
-                                    Err error ->
-                                        Failed error
-                            , sessions =
+                                            Err error ->
+                                                Failed error
+                                    , sessions =
+                                        case result of
+                                            Ok detail ->
+                                                syncSummary detail model.sessions
+
+                                            Err _ ->
+                                                model.sessions
+                                    , resumeStatuses =
+                                        case result of
+                                            Ok detail ->
+                                                Dict.update taskId (Maybe.map (reconcileResume detail)) model.resumeStatuses
+
+                                            Err _ ->
+                                                model.resumeStatuses
+                                    , projectFilter =
+                                        case result of
+                                            Ok detail ->
+                                                filterForRepository detail.session.repository
+
+                                            Err _ ->
+                                                model.projectFilter
+                                    , forceLogScroll = False
+                                  }
+
+                            ( nextModel, scrollCommand ) =
                                 case result of
-                                    Ok detail ->
-                                        syncSummary detail model.sessions
+                                    Ok _ ->
+                                        requestConversationScroll ScrollForce False loadedModel
 
                                     Err _ ->
-                                        model.sessions
-                            , resumeStatuses =
-                                case result of
-                                    Ok detail ->
-                                        Dict.update taskId (Maybe.map (reconcileResume detail)) model.resumeStatuses
-
-                                    Err _ ->
-                                        model.resumeStatuses
-                            , projectFilter =
-                                case result of
-                                    Ok detail ->
-                                        filterForRepository detail.session.repository
-
-                                    Err _ ->
-                                        model.projectFilter
-                            , forceLogScroll = False
-                          }
+                                        ( loadedModel, Cmd.none )
+                        in
+                        ( nextModel
                         , case result of
                             Ok _ ->
                                 Cmd.batch
@@ -779,7 +800,7 @@ update msg model =
 
                                       else
                                         Cmd.none
-                                    , scrollConversation ScrollForce model.conversationSceneHeight model.logsTaskId
+                                    , scrollCommand
                                     ]
 
                             Err _ ->
@@ -1016,46 +1037,50 @@ update msg model =
                                 else
                                     ScrollFollow
 
-                            scrollCommand =
+                            ( scrolledModel, scrollCommand ) =
                                 if List.isEmpty page.entries then
-                                    Cmd.none
+                                    ( finalModel, Cmd.none )
 
                                 else
-                                    scrollConversation scrollMode finalModel.conversationSceneHeight finalModel.logsTaskId
+                                    requestConversationScroll scrollMode (finalModel.logsAutoRemaining > 0) finalModel
                         in
-                        ( finalModel, scrollCommand )
+                        ( scrolledModel, scrollCommand )
 
                     Err error ->
                         ( { model | logsStatus = LogsFailed error, logsAutoRemaining = 0 }, Cmd.none )
 
-        GotConversationScroll token result ->
-            if token /= model.logsTaskId then
+        GotConversationScroll request result ->
+            if request.requestId /= model.conversationScrollRequest || request.taskId /= model.logsTaskId then
                 ( model, Cmd.none )
 
             else
                 let
-                    withHeight =
+                    withMeasurement =
                         case result of
-                            Ok sceneHeight ->
-                                { model | conversationSceneHeight = sceneHeight }
+                            Ok measurement ->
+                                { model
+                                    | conversationScrollTarget = Just measurement.target
+                                    , conversationSceneHeight = measurement.sceneHeight
+                                    , conversationScrollContinueLogs = False
+                                }
 
                             Err _ ->
-                                model
+                                { model | conversationScrollContinueLogs = False }
                 in
-                case ( withHeight.logsTaskId, withHeight.logsStatus ) of
-                    ( Just taskId, LogsReady ) ->
-                        if withHeight.logsAutoRemaining > 0 then
+                if request.continueLogs && withMeasurement.logsStatus == LogsReady && withMeasurement.logsAutoRemaining > 0 then
+                    case withMeasurement.logsTaskId of
+                        Just taskId ->
                             loadLogs
-                                { withHeight | logsAutoRemaining = withHeight.logsAutoRemaining - 1 }
+                                { withMeasurement | logsAutoRemaining = withMeasurement.logsAutoRemaining - 1 }
                                 taskId
-                                (Just withHeight.logCursor)
+                                (Just withMeasurement.logCursor)
                                 True
 
-                        else
-                            ( withHeight, Cmd.none )
+                        Nothing ->
+                            ( withMeasurement, Cmd.none )
 
-                    _ ->
-                        ( withHeight, Cmd.none )
+                else
+                    ( withMeasurement, Cmd.none )
 
         CancelTask ->
             case model.status of
@@ -1808,14 +1833,15 @@ update msg model =
 
                                             else
                                                 afterReset
-                                    in
-                                    ( updatedModel
-                                    , if becameTerminal then
-                                        scrollConversation ScrollForce updatedModel.conversationSceneHeight updatedModel.logsTaskId
 
-                                      else
-                                        Cmd.none
-                                    )
+                                        ( nextModel, scrollCommand ) =
+                                            if becameTerminal then
+                                                requestConversationScroll ScrollForce False updatedModel
+
+                                            else
+                                                ( updatedModel, Cmd.none )
+                                    in
+                                    ( nextModel, scrollCommand )
 
                                 Err error ->
                                     ( { model
@@ -1907,6 +1933,9 @@ loadSession model taskId =
         , logsAutoRemaining = 19
         , forceLogScroll = False
         , conversationSceneHeight = 0
+        , conversationScrollTarget = Nothing
+        , conversationScrollRequest = model.conversationScrollRequest + 1
+        , conversationScrollContinueLogs = False
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
         , instructionDraft = ""
@@ -2675,34 +2704,79 @@ type ScrollMode
     | ScrollFollow
 
 
-scrollConversation : ScrollMode -> Float -> Maybe String -> Cmd Msg
-scrollConversation mode previousSceneHeight token =
+type ScrollTarget
+    = ElementScroll
+    | WindowScroll
+
+
+type alias ScrollRequest =
+    { requestId : Int
+    , taskId : Maybe String
+    , continueLogs : Bool
+    }
+
+
+type alias ScrollMeasurement =
+    { target : ScrollTarget
+    , sceneHeight : Float
+    }
+
+
+requestConversationScroll : ScrollMode -> Bool -> Model -> ( Model, Cmd Msg )
+requestConversationScroll mode continueLogs model =
+    let
+        pendingContinue =
+            model.conversationScrollContinueLogs || continueLogs
+
+        request =
+            { requestId = model.conversationScrollRequest + 1
+            , taskId = model.logsTaskId
+            , continueLogs = pendingContinue
+            }
+    in
+    ( { model
+        | conversationScrollRequest = request.requestId
+        , conversationScrollContinueLogs = pendingContinue
+      }
+    , scrollConversation mode request model.conversationScrollTarget model.conversationSceneHeight
+    )
+
+
+scrollConversation : ScrollMode -> ScrollRequest -> Maybe ScrollTarget -> Float -> Cmd Msg
+scrollConversation mode request previousTarget previousSceneHeight =
     Browser.Dom.getViewportOf "conversation-scroll"
         |> Task.andThen
             (\info ->
                 if info.scene.height > info.viewport.height + 1 then
-                    (if mode == ScrollForce || nearBottomBefore previousSceneHeight info then
+                    (if shouldFollowScroll mode previousTarget ElementScroll previousSceneHeight info then
                         Browser.Dom.setViewportOf "conversation-scroll" 0 info.scene.height
 
                      else
                         Task.succeed ()
                     )
-                        |> Task.map (\_ -> info.scene.height)
+                        |> Task.map (\_ -> { target = ElementScroll, sceneHeight = info.scene.height })
 
                 else
                     Browser.Dom.getViewport
                         |> Task.andThen
                             (\windowInfo ->
-                                (if mode == ScrollForce || nearBottomBefore previousSceneHeight windowInfo then
+                                (if shouldFollowScroll mode previousTarget WindowScroll previousSceneHeight windowInfo then
                                     Browser.Dom.setViewport 0 windowInfo.scene.height
 
                                  else
                                     Task.succeed ()
                                 )
-                                    |> Task.map (\_ -> windowInfo.scene.height)
+                                    |> Task.map (\_ -> { target = WindowScroll, sceneHeight = windowInfo.scene.height })
                             )
             )
-        |> Task.attempt (GotConversationScroll token)
+        |> Task.attempt (GotConversationScroll request)
+
+
+shouldFollowScroll : ScrollMode -> Maybe ScrollTarget -> ScrollTarget -> Float -> Browser.Dom.Viewport -> Bool
+shouldFollowScroll mode previousTarget target previousSceneHeight info =
+    mode == ScrollForce
+        || previousTarget /= Just target
+        || nearBottomBefore previousSceneHeight info
 
 
 nearBottomBefore : Float -> Browser.Dom.Viewport -> Bool
