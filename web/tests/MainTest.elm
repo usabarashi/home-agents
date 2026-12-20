@@ -10,6 +10,7 @@ import Test exposing (Test, describe, test)
 import Test.Html.Event as Event
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
+import Time
 import Url
 
 
@@ -288,6 +289,7 @@ modelWith detail =
     , refreshRequest = 0
     , refreshing = False
     , refreshError = Nothing
+    , timeZone = Just Time.utc
     , navKey = Nothing
     , currentPath = "/"
     }
@@ -4680,6 +4682,103 @@ suite =
 
                         _ ->
                             Expect.fail "selecting a summary did not start a load"
+            ]
+        , describe "timestamp formatting"
+            [ test "formats explicit timezones with date rollover" <|
+                \_ ->
+                    let
+                        jst =
+                            Time.customZone 540 []
+
+                        est =
+                            Time.customZone -300 []
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal "2026-01-01 20:30:45" (Main.formatTimestamp Time.utc "2026-01-01T20:30:45Z")
+                        , \_ -> Expect.equal "2026-01-02 05:30:45" (Main.formatTimestamp jst "2026-01-01T20:30:45Z")
+                        , \_ -> Expect.equal "2025-12-31 21:30:45" (Main.formatTimestamp est "2026-01-01T02:30:45Z")
+                        , \_ -> Expect.equal "2026-01-02 05:30" (Main.formatCompactTimestamp jst "2026-01-01T20:30:45Z")
+                        ]
+                        ()
+            , test "accepts fractional seconds and valid leap days" <|
+                \_ ->
+                    Expect.all
+                        [ \_ ->
+                            Expect.equal "2026-01-02 05:30:45"
+                                (Main.formatTimestamp (Time.customZone 540 []) "2026-01-01T20:30:45.123456789Z")
+                        , \_ ->
+                            Expect.equal "2024-02-29 00:00:00"
+                                (Main.formatTimestamp Time.utc "2024-02-29T00:00:00Z")
+                        ]
+                        ()
+            , test "falls back to the raw value for invalid timestamps" <|
+                \_ ->
+                    Expect.all
+                        [ \_ -> Expect.equal "not-a-timestamp" (Main.formatTimestamp Time.utc "not-a-timestamp")
+                        , \_ -> Expect.equal "2026-01-01T20:30:45" (Main.formatTimestamp Time.utc "2026-01-01T20:30:45")
+                        , \_ -> Expect.equal "2026-13-01T00:00:00Z" (Main.formatTimestamp Time.utc "2026-13-01T00:00:00Z")
+                        , \_ -> Expect.equal "2026-02-30T00:00:00Z" (Main.formatTimestamp Time.utc "2026-02-30T00:00:00Z")
+                        , \_ -> Expect.equal "2026-01-01T20:30:45.Z" (Main.formatTimestamp Time.utc "2026-01-01T20:30:45.Z")
+                        , \_ -> Expect.equal "2026-01-01-extraT20:30:45Z" (Main.formatTimestamp Time.utc "2026-01-01-extraT20:30:45Z")
+                        ]
+                        ()
+            , test "falls back before the local zone is loaded" <|
+                \_ ->
+                    Expect.all
+                        [ \_ -> Expect.equal "2026-01-01T20:30:45Z" (Main.displayTimestamp Nothing "2026-01-01T20:30:45Z")
+                        , \_ -> Expect.equal "2026-01-01 20:30" (Main.displayCompactTimestamp Nothing "2026-01-01T20:30:45Z")
+                        ]
+                        ()
+            , test "renders detail, attempt, and list timestamps in the model timezone" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        listModel =
+                            { base
+                                | timeZone = Just (Time.customZone 540 [])
+                                , sessions = [ sampleSummary ]
+                                , recentOpen = True
+                            }
+
+                        detailModel =
+                            { base
+                                | timeZone = Just (Time.customZone 540 [])
+                                , logs = [ sampleLog 1 "hello" ]
+                                , logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsReady
+                            }
+
+                        listPage =
+                            Query.fromHtml (Main.view listModel)
+
+                        detailPage =
+                            Query.fromHtml (Main.view detailModel)
+                    in
+                    Expect.all
+                        [ \_ ->
+                            listPage
+                                |> Query.find [ Selector.class "task-time" ]
+                                |> Query.has [ Selector.text "2026-01-01 09:01" ]
+                        , \_ ->
+                            listPage
+                                |> Query.find [ Selector.class "task-time" ]
+                                |> Query.has [ Selector.attribute (Attributes.title "2026-01-01T00:01:00Z") ]
+                        , \_ ->
+                            detailPage
+                                |> Query.findAll [ Selector.class "attempt-times" ]
+                                |> Query.index 0
+                                |> Query.has
+                                    [ Selector.containing [ Selector.text "2026-01-01 09:00:00" ]
+                                    , Selector.containing [ Selector.text "2026-01-01 09:00:30" ]
+                                    ]
+                        , \_ ->
+                            detailPage
+                                |> Query.find [ Selector.class "logs" ]
+                                |> Query.has [ Selector.containing [ Selector.text "2026-01-01 09:00:00" ] ]
+                        ]
+                        ()
             ]
         , describe "text rendering"
             [ test "renders a markup-like prompt literally" <|
