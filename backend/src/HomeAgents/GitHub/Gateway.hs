@@ -688,12 +688,12 @@ gatewayReconcilePullRequestMerge config operationId repositoryId pullRequestNumb
       let payload =
             BL.toStrict
               ( Aeson.encode
-                ( object
-                    [ "operation_id" .= operationId
-                    , "repository_id" .= repositoryId
-                    , "pull_request_number" .= pullRequestNumber
-                    ]
-                )
+                  ( object
+                      [ "operation_id" .= operationId
+                      , "repository_id" .= repositoryId
+                      , "pull_request_number" .= pullRequestNumber
+                      ]
+                  )
               )
       response <- gatewayPostJson config 30 "/v1/pull-request-merges/reconcile" payload
       pure $ case response of
@@ -798,12 +798,12 @@ gatewayReconcilePullRequestUpdate config operationId repositoryId pullRequestNum
       let payload =
             BL.toStrict
               ( Aeson.encode
-                ( object
-                    [ "operation_id" .= operationId
-                    , "repository_id" .= repositoryId
-                    , "pull_request_number" .= pullRequestNumber
-                    ]
-                )
+                  ( object
+                      [ "operation_id" .= operationId
+                      , "repository_id" .= repositoryId
+                      , "pull_request_number" .= pullRequestNumber
+                      ]
+                  )
               )
       response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/reconcile" payload
       pure $ case response of
