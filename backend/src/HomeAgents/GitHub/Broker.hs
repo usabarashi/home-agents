@@ -78,7 +78,7 @@ data BrokerActions = BrokerActions
   , brokerVerifyMerge :: PullRequestMergeTarget -> IO (Either Text Text)
   , brokerExecuteMerge :: MergeOperationRecord -> IO (Either Text MergeExecutionResult)
   , brokerReconcileMerge :: MergeOperationRecord -> IO (Either Text MergeReconciliationResult)
-  , brokerPreparePullRequestUpdate :: TaskId -> PullRequestUpdateRecord -> RepositoryBinding -> IO (Either Text (Text, Text, Text))
+  , brokerPreparePullRequestUpdate :: TaskId -> PullRequestUpdateRecord -> RepositoryBinding -> IO (Either Text (Text, Text, Text, Text))
   , brokerExecutePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateExecutionResult)
   , brokerReconcilePullRequestUpdate :: PullRequestUpdateRecord -> IO (Either Text PullRequestUpdateReconciliationResult)
   , brokerCheckoutRepository :: TaskId -> RepositoryBinding -> IO (Either Text ())
@@ -720,9 +720,9 @@ handleBrokerRequest config request = case request of
           then pure (failure "repository_identity_changed" "editable binding is disabled in public read-only mode")
           else do
             checked <- brokerRevalidateRepository (brokerActions config) binding
-            pure $ case checked of
-              Left code -> failure code "repository is no longer authorized"
-              Right () -> success (object ["task_id" .= taskIdText tid, "valid" .= True])
+            case checked of
+              Left code -> pure (failure code "repository is no longer authorized")
+              Right () -> revalidatePullRequestIdentity config binding
   BrokerGetPublication operationId -> do
     result <- getPublication (brokerStore config) operationId
     pure $ either storeFailure (success . publicationValue) result
@@ -732,6 +732,21 @@ handleBrokerRequest config request = case request of
       Left err -> storeFailure err
       Right Nothing -> success (object ["publication" .= (Nothing :: Maybe Value)])
       Right (Just record) -> success (object ["publication" .= publicationValue record])
+
+revalidatePullRequestIdentity :: BrokerConfig -> RepositoryBinding -> IO BrokerResponse
+revalidatePullRequestIdentity config binding = case bindingPullRequest binding of
+  Nothing -> pure (success (object ["task_id" .= taskIdText (bindingTaskId binding), "valid" .= True]))
+  Just pullRequest ->
+    case parseRepositoryUrl (bindingRepositoryUrl binding) of
+      Left _ -> pure (failure "repository_identity_changed" "repository binding URL is invalid")
+      Right parsed -> do
+        resolved <- brokerResolvePullRequest (brokerActions config) (bindingTaskId binding) parsed (taskPullRequestNumber pullRequest)
+        pure $ case resolved of
+          Left code -> failure code "pull request revalidation failed"
+          Right (resolution, currentPullRequest)
+            | bindingMatchesResolution binding resolution && currentPullRequest == pullRequest ->
+                success (object ["task_id" .= taskIdText (bindingTaskId binding), "valid" .= True])
+            | otherwise -> failure "repository_identity_changed" "pull request binding no longer matches"
 
 handleOperatorRequest :: BrokerConfig -> Integer -> BrokerOperatorRequest -> IO BrokerResponse
 handleOperatorRequest config operatorUid request
@@ -819,8 +834,8 @@ handleOperatorRequest config operatorUid request
       Right record
         | publicationState record /= PublicationSnapshotReady ->
             pure (storeFailure (BrokerInvalidState record PublicationSnapshotReady))
-        | publicationSnapshotDigest record /= Just expectedDigest ->
-            pure (failure "approval_snapshot_mismatch" "approved snapshot digest does not match")
+        | publicationApprovalDigest record /= expectedDigest ->
+            pure (failure "approval_snapshot_mismatch" "approved publication digest does not match")
         | otherwise -> do
             now <- brokerNow (brokerActions config)
             result <- approvePublication (brokerStore config) now operationId operatorUid expectedDigest
@@ -902,16 +917,19 @@ bindingMatchesResolution binding resolution =
   where
     capabilityMatches =
       case bindingPullRequest binding of
-        Just _ -> bindingCapability binding == RepositoryReadOnly
+        Just _ ->
+          bindingCapability binding == RepositoryReadOnly
+            && resolvedCapabilityConsistent
         Nothing ->
           case bindingCapability binding of
             RepositoryEditable ->
               resolvedRepositoryCapability resolution == RepositoryEditable
                 && resolvedRepositoryInstallationId resolution == bindingInstallationId binding
-            RepositoryReadOnly ->
-              case resolvedRepositoryCapability resolution of
-                RepositoryReadOnly -> isNothing (resolvedRepositoryInstallationId resolution)
-                RepositoryEditable -> isJust (resolvedRepositoryInstallationId resolution)
+            RepositoryReadOnly -> resolvedCapabilityConsistent
+    resolvedCapabilityConsistent =
+      case resolvedRepositoryCapability resolution of
+        RepositoryReadOnly -> isNothing (resolvedRepositoryInstallationId resolution)
+        RepositoryEditable -> isJust (resolvedRepositoryInstallationId resolution)
 
 bindingFromResolution ::
   TaskId ->
@@ -970,6 +988,7 @@ storeFailure :: BrokerStoreError -> BrokerResponse
 storeFailure err = case err of
   BrokerBindingMissing _ -> failure "binding_missing" (brokerStoreErrorText err)
   BrokerRepositoryNotEditable _ -> failure "repository_not_editable" (brokerStoreErrorText err)
+  BrokerBindingInProgress _ -> failure "binding_in_progress" (brokerStoreErrorText err)
   BrokerPublicationNotFound _ -> failure "publication_not_found" (brokerStoreErrorText err)
   BrokerPublicationExists _ -> failure "publication_exists" (brokerStoreErrorText err)
   BrokerInvalidState _ _ -> failure "invalid_state" (brokerStoreErrorText err)
@@ -991,9 +1010,13 @@ automaticPublicationAllowed config tid
   | otherwise = do
       bindingResult <- getBinding (brokerStore config) tid
       intentResult <- getPublicationIntent (brokerStore config) tid
+      now <- brokerNow (brokerActions config)
       pure $ case (bindingResult, intentResult) of
-        (Right (Just binding), Right (Just mode))
-          | mode == "create_draft_pr"
+        (Right (Just binding), Right (Just intent))
+          | intentMode intent == "create_draft_pr"
+              && now < intentExpiresAt intent
+              && bindingRepositoryId binding == intentRepositoryId intent
+              && bindingInstallationId binding == Just (intentInstallationId intent)
               && bindingCapability binding == RepositoryEditable
               && isNothing (bindingPullRequest binding) -> Right ()
         _ -> Left "task_publication_unavailable"
@@ -1137,6 +1160,18 @@ updateWorker config = loop
       case begun of
         Left _ -> pure ()
         Right active -> do
+          bindingResult <- getBinding (brokerStore config) (pruTaskId active)
+          let failBinding code = do
+                now' <- brokerNow (brokerActions config)
+                _ <- markPullRequestUpdateFailed (brokerStore config) now' (pruOperationId active) code
+                pure ()
+          case bindingResult of
+            Left _ -> failBinding "binding_unavailable"
+            Right Nothing -> failBinding "pull_request_changed"
+            Right (Just binding)
+              | not (bindingMatchesUpdate active binding) -> failBinding "pull_request_changed"
+              | otherwise -> executeActive active
+    executeActive active = do
           outcome <-
             try (brokerExecutePullRequestUpdate (brokerActions config) active) :: IO (Either SomeException (Either Text PullRequestUpdateExecutionResult))
           case outcome of
@@ -1189,9 +1224,9 @@ updatePreparationWorker config = loop
                         brokerPreparePullRequestUpdate (brokerActions config) (pruTaskId record) record binding
                     | otherwise -> pure (Left "pull_request_changed")
               )
-              :: IO (Maybe (Either Text (Text, Text, Text)))
+              :: IO (Maybe (Either Text (Text, Text, Text, Text)))
           )
-          :: IO (Either SomeException (Maybe (Either Text (Text, Text, Text))))
+          :: IO (Either SomeException (Maybe (Either Text (Text, Text, Text, Text))))
       case outcome of
         Left exception ->
           if isJust (fromException exception :: Maybe SomeAsyncException)
@@ -1206,7 +1241,7 @@ updatePreparationWorker config = loop
         Right (Just (Left code)) -> do
           _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) (boundedErrorCode code)
           pure ()
-        Right (Just (Right (snapshotDigestValue, treeShaValue, deltaDigestValue))) -> do
+        Right (Just (Right (snapshotDigestValue, treeShaValue, deltaDigestValue, policyDigestValue))) -> do
           completed <-
             completePullRequestUpdatePreparation
               (brokerStore config)
@@ -1214,6 +1249,7 @@ updatePreparationWorker config = loop
               snapshotDigestValue
               treeShaValue
               deltaDigestValue
+              policyDigestValue
           case completed of
             Left _ -> do
               _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) "preparation_failed"
@@ -1231,21 +1267,6 @@ updatePreparationTimeoutMicros config = do
     (evaluate (brokerUpdatePreparationTimeoutMicros config))
       `catch` (\(_ :: SomeException) -> pure (brokerRequestTimeoutMicros config))
   pure (max 1 (min configured (brokerRequestTimeoutMicros config)))
-
-bindingMatchesUpdate :: PullRequestUpdateRecord -> RepositoryBinding -> Bool
-bindingMatchesUpdate record binding =
-  bindingRepositoryId binding == pruRepositoryId record
-    && bindingCapability binding == RepositoryReadOnly
-    && case bindingPullRequest binding of
-      Just pullRequest ->
-        taskPullRequestNumber pullRequest == pruPullRequestNumber record
-          && taskPullRequestId pullRequest == pruPullRequestId record
-          && taskPullRequestHeadRepositoryId pullRequest == pruHeadRepositoryId record
-          && taskPullRequestHeadRef pullRequest == pruHeadRef record
-          && taskPullRequestHeadSha pullRequest == pruExpectedHeadSha record
-          && taskPullRequestBaseRef pullRequest == pruBaseRef record
-          && taskPullRequestBaseSha pullRequest == pruBaseSha record
-      Nothing -> False
 
 preparationWorker :: BrokerConfig -> IO ()
 preparationWorker config = loop
@@ -1302,6 +1323,7 @@ publicationValue record =
     , "expected_old_sha" .= publicationExpectedOldSha record
     , "snapshot_digest" .= publicationSnapshotDigest record
     , "payload_digest" .= publicationPayloadDigest record
+    , "approval_digest" .= publicationApprovalDigest record
     , "revision" .= publicationRevision record
     , "preparation_generation" .= publicationPreparationGeneration record
     , "inclusion_manifest" .= publicationInclusionManifest record
@@ -1358,10 +1380,17 @@ updateValue record =
     , "repository_id" .= pruRepositoryId record
     , "installation_id" .= pruInstallationId record
     , "pull_request_number" .= pruPullRequestNumber record
+    , "pull_request_id" .= pruPullRequestId record
+    , "head_repository_id" .= pruHeadRepositoryId record
+    , "head_ref" .= pruHeadRef record
     , "expected_head_sha" .= pruExpectedHeadSha record
+    , "base_ref" .= pruBaseRef record
+    , "base_sha" .= pruBaseSha record
     , "snapshot_digest" .= pruSnapshotDigest record
     , "tree_sha" .= pruTreeSha record
+    , "delta_digest" .= pruDeltaDigest record
     , "payload_digest" .= pruPayloadDigest record
+    , "policy_digest" .= pruPolicyDigest record
     , "state" .= updateStateToText (pruState record)
     , "new_commit_sha" .= pruNewCommitSha record
     , "operator_uid" .= pruOperatorUid record

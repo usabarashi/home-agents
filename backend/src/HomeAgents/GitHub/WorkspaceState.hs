@@ -8,21 +8,23 @@ module HomeAgents.GitHub.WorkspaceState
   ) where
 
 import Control.Exception (IOException, try)
-import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
 import qualified Data.ByteString.Lazy as BL
 import Data.Map.Strict (Map)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import HomeAgents.GitHub.Snapshot (BaseFile (..))
-import HomeAgents.Types (TaskId, mkTaskId, taskIdText)
+import HomeAgents.Types (TaskId, TaskPullRequestBinding, mkTaskId, taskIdText)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
 import System.FilePath ((</>))
 import System.Posix.Files (setFileMode)
 
 data BaseManifest = BaseManifest
   { manifestTaskId :: TaskId
+  , manifestRepositoryId :: Integer
   , manifestBaseSha :: Text
+  , manifestPullRequest :: Maybe TaskPullRequestBinding
   , manifestCapturedAt :: UTCTime
   , manifestFiles :: Map Text BaseFile
   }
@@ -39,7 +41,9 @@ instance ToJSON BaseManifest where
   toJSON manifest =
     object
       [ "task_id" .= taskIdText (manifestTaskId manifest)
+      , "repository_id" .= manifestRepositoryId manifest
       , "base_sha" .= manifestBaseSha manifest
+      , "pull_request" .= manifestPullRequest manifest
       , "captured_at" .= manifestCapturedAt manifest
       , "files" .= manifestFiles manifest
       ]
@@ -50,8 +54,10 @@ instance FromJSON BaseManifest where
     taskIdValue <- case mkTaskId rawTaskId of
       Left err -> fail (show err)
       Right parsed -> pure parsed
-    BaseManifest taskIdValue
+    repositoryId <- objectValue .: "repository_id"
+    BaseManifest taskIdValue repositoryId
       <$> objectValue .: "base_sha"
+      <*> objectValue .:? "pull_request"
       <*> objectValue .: "captured_at"
       <*> objectValue .: "files"
 

@@ -26,6 +26,7 @@ import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.API
+import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..))
 import HomeAgents.GitHub.Gateway (GitHubGatewayConfig (..))
 import HomeAgents.Container.Resume (ClaimPhase (..))
 import HomeAgents.Persistence (loadPersistedStore, openPersistence)
@@ -168,6 +169,75 @@ spec = describe "HTTP API" $ do
     any (isInfixOf (" checkout --quiet --detach " <> T.unpack headSha)) calls `shouldBe` True
     editResponse <- putPath env ("/v1/tasks/" <> taskIdText tid <> "/file") (object ["path" .= ("README" :: Text), "content" .= ("changed" :: Text), "expected_content" .= ("ok\n" :: Text)])
     simpleStatus editResponse `shouldBe` conflict409
+
+  it "revalidates pull request bindings and checks resolved capability and pull request state" $ withGatewayApi $ \env -> do
+    now <- getCurrentTime
+    let gatewayDirectory = gatewayDirectoryFor env
+        tid = either (error . show) id (mkTaskId "task-revalidate-pr")
+        aid = either (error . show) id (mkAttemptId "attempt-revalidate")
+        headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :: Text
+        baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" :: Text
+        pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = baseSha
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = headSha
+            }
+        binding =
+          TaskRepositoryBinding
+            { taskBindingRepositoryUrl = "https://github.com/ExampleOrg/Project"
+            , taskBindingRepositoryId = 9001
+            , taskBindingOwnerId = 100
+            , taskBindingOwnerLogin = "ExampleOrg"
+            , taskBindingRepositoryName = "Project"
+            , taskBindingInstallationId = Nothing
+            , taskBindingCapability = TaskRepositoryReadOnly
+            , taskBindingDefaultBranch = "main"
+            , taskBindingPullRequest = Just pullRequest
+            , taskBindingPublicationMode = Nothing
+            }
+        taskSpecValue = TaskSpec "pr" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing
+        task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now taskSpecValue) {taskRepositoryBinding = Just binding}
+        pullBody currentHead stateValue mergedValue =
+          "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"" <> stateValue <> "\",\"merged\":" <> mergedValue <> ",\"draft\":false,"
+            <> "\"base_ref\":\"main\",\"base_sha\":\"" <> T.unpack baseSha <> "\",\"head_repository_id\":9001,"
+            <> "\"head_ref\":\"renovate/scala-deps\",\"head_sha\":\"" <> T.unpack currentHead <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
+    writeFile (gatewayDirectory </> "pull-response.status") "200"
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha "open" "false")
+    revalidateTaskRepository env task `shouldReturn` Right ()
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody (T.replicate 40 "9") "open" "false")
+    changedHead <- revalidateTaskRepository env task
+    case changedHead of
+      Left _ -> pure ()
+      Right () -> expectationFailure "changed pull request head was accepted"
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha "closed" "false")
+    closed <- revalidateTaskRepository env task
+    case closed of
+      Left _ -> pure ()
+      Right () -> expectationFailure "closed pull request was accepted"
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha "open" "true")
+    merged <- revalidateTaskRepository env task
+    case merged of
+      Left _ -> pure ()
+      Right () -> expectationFailure "merged pull request was accepted"
+    let resolution capability installation =
+          RepositoryResolution
+            { resolvedRepositoryId = 9001
+            , resolvedRepositoryOwnerId = 100
+            , resolvedRepositoryOwnerLogin = "ExampleOrg"
+            , resolvedRepositoryName = "Project"
+            , resolvedRepositoryInstallationId = installation
+            , resolvedRepositoryCapability = capability
+            , resolvedRepositoryDefaultBranch = "main"
+            }
+    gatewayResolutionMatchesBinding binding (resolution RepositoryReadOnly Nothing) `shouldBe` True
+    gatewayResolutionMatchesBinding binding (resolution RepositoryEditable (Just 70)) `shouldBe` True
+    gatewayResolutionMatchesBinding binding (resolution RepositoryReadOnly (Just 70)) `shouldBe` False
+    gatewayResolutionMatchesBinding binding (resolution RepositoryEditable Nothing) `shouldBe` False
 
   it "validates pull_request task input and fails closed on pull request mismatch" $ withGatewayApi $ \env -> do
     let gatewayDirectory = gatewayDirectoryFor env

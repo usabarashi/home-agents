@@ -430,6 +430,348 @@ spec = describe "GitHub App broker store" $ do
     publicationSnapshotDigest approved `shouldBe` Just "aa"
     publicationPayloadDigest approved `shouldBe` Just "bb"
 
+
+  it "blocks rebinding while a publication operation is active" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    setPublicationIntent store t0 taskOne "create_draft_pr" `shouldReturn` Right ()
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    let rebound = (editableBinding taskOne attemptOne t1) {bindingRepositoryId = 9002, bindingRepositoryName = "other"}
+    upsertBinding store rebound `shouldReturn` Left (BrokerBindingInProgress taskOne)
+    rejected <- rightOrFail (rejectPublication store t1 (publicationOperationId record) 501)
+    publicationState rejected `shouldBe` PublicationRejected
+
+  it "allows rebinding after a terminal publication and invalidates repository-bound intents" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    setPublicationIntent store t0 taskOne "create_draft_pr" `shouldReturn` Right ()
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    _ <- rightOrFail (rejectPublication store t1 (publicationOperationId record) 501)
+    let rebound = (editableBinding taskOne attemptOne t1) {bindingRepositoryId = 9002, bindingRepositoryName = "other"}
+    upsertBinding store rebound `shouldReturn` Right ()
+    getPublicationIntent store taskOne `shouldReturn` Right Nothing
+
+  it "blocks rebinding during active merge and update operations" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    let mergeBase =
+          MergeOperationRecord
+            { mergeOperationId = ""
+            , mergeTaskId = taskOne
+            , mergeAttemptId = attemptOne
+            , mergeRevision = 0
+            , mergeRepositoryId = 9001
+            , mergePullRequestNumber = 7
+            , mergePullRequestId = 700
+            , mergeHeadRepositoryId = 9001
+            , mergeHeadSha = T.replicate 40 "b"
+            , mergeBaseRef = "main"
+            , mergeBaseSha = T.replicate 40 "a"
+            , mergeMethod = "squash"
+            , mergePolicyDigest = T.replicate 64 "a"
+            , mergePayloadDigest = ""
+            , mergeState = MergeAwaitingApproval
+            , mergeCommitSha = Nothing
+            , mergeOperatorUid = Nothing
+            , mergeRequestedAt = t0
+            , mergeApprovedAt = Nothing
+            , mergeRejectedAt = Nothing
+            , mergeConsumedAt = Nothing
+            , mergeExpiresAt = Nothing
+            , mergeErrorCode = Nothing
+            }
+    _ <- rightOrFail (requestMergeOperation store t0 mergeBase)
+    let reboundOne = (editableBinding taskOne attemptOne t1) {bindingRepositoryId = 9002, bindingRepositoryName = "other"}
+    upsertBinding store reboundOne `shouldReturn` Left (BrokerBindingInProgress taskOne)
+    seedBinding store (editableBinding taskTwo attemptOne t0)
+    let updateBase =
+          PullRequestUpdateRecord
+            { pruOperationId = "update-task-2-1"
+            , pruTaskId = taskTwo
+            , pruAttemptId = attemptOne
+            , pruRevision = 1
+            , pruRepositoryId = 9001
+            , pruInstallationId = 70
+            , pruPullRequestNumber = 7
+            , pruPullRequestId = 700
+            , pruHeadRepositoryId = 9001
+            , pruHeadRef = "feature"
+            , pruExpectedHeadSha = T.replicate 40 "b"
+            , pruBaseRef = "main"
+            , pruBaseSha = T.replicate 40 "a"
+            , pruSnapshotDigest = "snap-1"
+            , pruTreeSha = T.replicate 40 "c"
+            , pruDeltaDigest = T.replicate 64 "d"
+            , pruCommitMessage = "update"
+            , pruPayloadDigest = ""
+            , pruPolicyDigest = T.replicate 64 "e"
+            , pruState = UpdateAwaitingApproval
+            , pruNewCommitSha = Nothing
+            , pruOperatorUid = Nothing
+            , pruRequestedAt = t0
+            , pruApprovedAt = Nothing
+            , pruRejectedAt = Nothing
+            , pruConsumedAt = Nothing
+            , pruExpiresAt = Nothing
+            , pruErrorCode = Nothing
+            }
+        updateWithDigest = updateBase {pruPayloadDigest = pullRequestUpdateDigest updateBase}
+    _ <- rightOrFail (insertPullRequestUpdate store t0 updateWithDigest)
+    let reboundTwo = (editableBinding taskTwo attemptOne t1) {bindingRepositoryId = 9002, bindingRepositoryName = "other"}
+    upsertBinding store reboundTwo `shouldReturn` Left (BrokerBindingInProgress taskTwo)
+
+  it "binds publication intents to repository identity and expiry" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    setPublicationIntent store t0 taskOne "create_draft_pr" `shouldReturn` Right ()
+    loaded <- rightOrFail (getPublicationIntent store taskOne)
+    case loaded of
+      Nothing -> expectationFailure "publication intent missing"
+      Just intent -> do
+        intentMode intent `shouldBe` "create_draft_pr"
+        intentRepositoryId intent `shouldBe` 9001
+        intentInstallationId intent `shouldBe` 70
+        intentExpiresAt intent `shouldBe` addUTCTime (7 * 24 * 3600) t0
+    let rebound = (editableBinding taskOne attemptOne t1) {bindingRepositoryId = 9002, bindingRepositoryName = "other"}
+    upsertBinding store rebound `shouldReturn` Right ()
+    getPublicationIntent store taskOne `shouldReturn` Right Nothing
+
+  it "allows a fresh automatic publication after a retryable preparation failure" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    (first, createdFirst) <- rightOrFail (requestAutomaticPublicationWithStatusBranch store t0 taskOne attemptOne (\_ _ -> "branch"))
+    createdFirst `shouldBe` True
+    _ <- rightOrFail (markPublicationPreparationFailed store t1 (publicationOperationId first) (publicationPreparationGeneration first) "snapshot_failed")
+    (second, createdSecond) <- rightOrFail (requestAutomaticPublicationWithStatusBranch store t1 taskOne attemptOne (\_ _ -> "branch"))
+    createdSecond `shouldBe` True
+    publicationOperationId second `shouldBe` "publication-task-1-2"
+    (again, createdAgain) <- rightOrFail (requestAutomaticPublicationWithStatusBranch store t2 taskOne attemptOne (\_ _ -> "branch"))
+    createdAgain `shouldBe` False
+    publicationOperationId again `shouldBe` publicationOperationId second
+
+  it "expires awaiting merge and update approvals and allows rejecting approved operations" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    let mergeBase =
+          MergeOperationRecord
+            { mergeOperationId = ""
+            , mergeTaskId = taskOne
+            , mergeAttemptId = attemptOne
+            , mergeRevision = 0
+            , mergeRepositoryId = 9001
+            , mergePullRequestNumber = 7
+            , mergePullRequestId = 700
+            , mergeHeadRepositoryId = 9001
+            , mergeHeadSha = T.replicate 40 "b"
+            , mergeBaseRef = "main"
+            , mergeBaseSha = T.replicate 40 "a"
+            , mergeMethod = "squash"
+            , mergePolicyDigest = T.replicate 64 "a"
+            , mergePayloadDigest = ""
+            , mergeState = MergeAwaitingApproval
+            , mergeCommitSha = Nothing
+            , mergeOperatorUid = Nothing
+            , mergeRequestedAt = t0
+            , mergeApprovedAt = Nothing
+            , mergeRejectedAt = Nothing
+            , mergeConsumedAt = Nothing
+            , mergeExpiresAt = Nothing
+            , mergeErrorCode = Nothing
+            }
+    (mergeRecord, _) <- rightOrFail (requestMergeOperation store t0 mergeBase)
+    mergeExpiresAt mergeRecord `shouldBe` Just (addUTCTime 3600 t0)
+    approveMergeOperation store (addUTCTime 3601 t0) (mergeOperationId mergeRecord) 501 (mergePayloadDigest mergeRecord)
+      `shouldReturn` Left (BrokerApprovalExpired (mergeOperationId mergeRecord))
+    expiredMerge <- rightOrFail (getMergeOperation store (mergeOperationId mergeRecord)) >>= maybe (fail "missing merge") pure
+    mergeState expiredMerge `shouldBe` MergeFailed
+    mergeErrorCode expiredMerge `shouldBe` Just "approval_expired"
+    (secondMerge, _) <- rightOrFail (requestMergeOperation store t1 mergeBase)
+    approvedMerge <- rightOrFail (approveMergeOperation store t1 (mergeOperationId secondMerge) 501 (mergePayloadDigest secondMerge))
+    rejectedMerge <- rightOrFail (rejectMergeOperation store t2 (mergeOperationId approvedMerge) 501)
+    mergeState rejectedMerge `shouldBe` MergeRejected
+
+    seedBinding store (editableBinding taskTwo attemptOne t0)
+    let updateBase =
+          PullRequestUpdateRecord
+            { pruOperationId = "update-task-2-1"
+            , pruTaskId = taskTwo
+            , pruAttemptId = attemptOne
+            , pruRevision = 1
+            , pruRepositoryId = 9001
+            , pruInstallationId = 70
+            , pruPullRequestNumber = 7
+            , pruPullRequestId = 700
+            , pruHeadRepositoryId = 9001
+            , pruHeadRef = "feature"
+            , pruExpectedHeadSha = T.replicate 40 "b"
+            , pruBaseRef = "main"
+            , pruBaseSha = T.replicate 40 "a"
+            , pruSnapshotDigest = "snap-1"
+            , pruTreeSha = T.replicate 40 "c"
+            , pruDeltaDigest = T.replicate 64 "d"
+            , pruCommitMessage = "update"
+            , pruPayloadDigest = ""
+            , pruPolicyDigest = T.replicate 64 "e"
+            , pruState = UpdateAwaitingApproval
+            , pruNewCommitSha = Nothing
+            , pruOperatorUid = Nothing
+            , pruRequestedAt = t0
+            , pruApprovedAt = Nothing
+            , pruRejectedAt = Nothing
+            , pruConsumedAt = Nothing
+            , pruExpiresAt = Nothing
+            , pruErrorCode = Nothing
+            }
+        updateRecord = updateBase {pruPayloadDigest = pullRequestUpdateDigest updateBase}
+    (inserted, _) <- rightOrFail (insertPullRequestUpdate store t0 updateRecord)
+    pruExpiresAt inserted `shouldBe` Just (addUTCTime 3600 t0)
+    approvePullRequestUpdate store (addUTCTime 3601 t0) (pruOperationId inserted) 501 (pruPayloadDigest inserted)
+      `shouldReturn` Left (BrokerApprovalExpired (pruOperationId inserted))
+    expiredUpdate <- rightOrFail (getPullRequestUpdate store (pruOperationId inserted)) >>= maybe (fail "missing update") pure
+    pruState expiredUpdate `shouldBe` UpdateFailed
+    pruErrorCode expiredUpdate `shouldBe` Just "approval_expired"
+    let secondUpdate =
+          updateRecord
+            { pruOperationId = "update-task-2-2"
+            , pruRevision = 2
+            }
+        secondUpdatePrepared = secondUpdate {pruPayloadDigest = pullRequestUpdateDigest secondUpdate}
+    (insertedSecond, _) <- rightOrFail (insertPullRequestUpdate store t1 secondUpdatePrepared)
+    approvedUpdate <- rightOrFail (approvePullRequestUpdate store t1 (pruOperationId insertedSecond) 501 (pruPayloadDigest insertedSecond))
+    rejectedUpdate <- rightOrFail (rejectPullRequestUpdate store t2 (pruOperationId approvedUpdate) 501)
+    pruState rejectedUpdate `shouldBe` UpdateRejected
+
+  it "stores policy digests during update preparation and binds them into approval digests" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    let policyDigest = T.replicate 64 "e"
+        base =
+          PullRequestUpdateRecord
+            { pruOperationId = "update-task-1-1"
+            , pruTaskId = taskOne
+            , pruAttemptId = attemptOne
+            , pruRevision = 1
+            , pruRepositoryId = 9001
+            , pruInstallationId = 70
+            , pruPullRequestNumber = 7
+            , pruPullRequestId = 700
+            , pruHeadRepositoryId = 9001
+            , pruHeadRef = "feature"
+            , pruExpectedHeadSha = T.replicate 40 "b"
+            , pruBaseRef = "main"
+            , pruBaseSha = T.replicate 40 "a"
+            , pruSnapshotDigest = ""
+            , pruTreeSha = ""
+            , pruDeltaDigest = ""
+            , pruCommitMessage = "update"
+            , pruPayloadDigest = ""
+            , pruPolicyDigest = ""
+            , pruState = UpdatePreparing
+            , pruNewCommitSha = Nothing
+            , pruOperatorUid = Nothing
+            , pruRequestedAt = t0
+            , pruApprovedAt = Nothing
+            , pruRejectedAt = Nothing
+            , pruConsumedAt = Nothing
+            , pruExpiresAt = Nothing
+            , pruErrorCode = Nothing
+            }
+    _ <- rightOrFail (insertPullRequestUpdate store t0 base)
+    prepared <- rightOrFail (completePullRequestUpdatePreparation store (pruOperationId base) "snap-1" (T.replicate 40 "c") (T.replicate 64 "d") policyDigest)
+    pruPolicyDigest prepared `shouldBe` policyDigest
+    pruPayloadDigest prepared `shouldBe` pullRequestUpdateDigest prepared
+    pullRequestUpdateDigest (prepared {pruPolicyDigest = T.replicate 64 "f"}) `shouldNotBe` pullRequestUpdateDigest prepared
+    pullRequestUpdateDigest (prepared {pruPullRequestId = 701}) `shouldNotBe` pullRequestUpdateDigest prepared
+    pullRequestUpdateDigest (prepared {pruHeadRepositoryId = 9002}) `shouldNotBe` pullRequestUpdateDigest prepared
+    pullRequestUpdateDigest (prepared {pruHeadRef = "other"}) `shouldNotBe` pullRequestUpdateDigest prepared
+    pullRequestUpdateDigest (prepared {pruBaseRef = "release"}) `shouldNotBe` pullRequestUpdateDigest prepared
+    pullRequestUpdateDigest (prepared {pruBaseSha = T.replicate 40 "9"}) `shouldNotBe` pullRequestUpdateDigest prepared
+    loaded <- rightOrFail (getPullRequestUpdate store (pruOperationId base)) >>= maybe (fail "missing prepared update") pure
+    pruPolicyDigest loaded `shouldBe` policyDigest
+
+  it "binds publication approval digests to repository, branch, and base fields" $ withBrokerStore $ \store -> do
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    ready <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base-sha" (Just "parent") (Just "merge") (Just "old") t3)
+    committed <- rightOrFail (completePublicationCommit store t1 (publicationOperationId ready) (publicationPreparationGeneration ready) (T.replicate 40 "a") (T.replicate 40 "b"))
+    let digest = publicationApprovalDigest committed
+        withRepo = committed {publicationRepositoryId = 9002}
+        withBranch = committed {publicationBranch = "other-branch"}
+        withBase = committed {publicationBaseSha = Just "other-base"}
+    publicationApprovalDigest withRepo `shouldNotBe` digest
+    publicationApprovalDigest withBranch `shouldNotBe` digest
+    publicationApprovalDigest withBase `shouldNotBe` digest
+    approvePublication store t2 (publicationOperationId committed) 501 (maybe "" id (publicationSnapshotDigest committed))
+      `shouldReturn` Left (BrokerInvalidApproval "approval digest mismatch")
+    approved <- rightOrFail (approvePublication store t2 (publicationOperationId committed) 501 digest)
+    publicationState approved `shouldBe` PublicationApproved
+
+
+  it "requires every bound PR identity field and read-only capability for update binding matches" $ do
+    let pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = T.replicate 40 "a"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "feature"
+            , taskPullRequestHeadSha = T.replicate 40 "b"
+            }
+        binding = (readOnlyBinding taskOne t0) {bindingPullRequest = Just pullRequest}
+        record =
+          PullRequestUpdateRecord
+            { pruOperationId = "update-task-1-1"
+            , pruTaskId = taskOne
+            , pruAttemptId = attemptOne
+            , pruRevision = 1
+            , pruRepositoryId = 9001
+            , pruInstallationId = 0
+            , pruPullRequestNumber = 7
+            , pruPullRequestId = 700
+            , pruHeadRepositoryId = 9001
+            , pruHeadRef = "feature"
+            , pruExpectedHeadSha = T.replicate 40 "b"
+            , pruBaseRef = "main"
+            , pruBaseSha = T.replicate 40 "a"
+            , pruSnapshotDigest = "snap"
+            , pruTreeSha = T.replicate 40 "c"
+            , pruDeltaDigest = T.replicate 64 "d"
+            , pruCommitMessage = "message"
+            , pruPayloadDigest = ""
+            , pruPolicyDigest = T.replicate 64 "e"
+            , pruState = UpdateAwaitingApproval
+            , pruNewCommitSha = Nothing
+            , pruOperatorUid = Nothing
+            , pruRequestedAt = t0
+            , pruApprovedAt = Nothing
+            , pruRejectedAt = Nothing
+            , pruConsumedAt = Nothing
+            , pruExpiresAt = Nothing
+            , pruErrorCode = Nothing
+            }
+    bindingMatchesUpdate record binding `shouldBe` True
+    bindingMatchesUpdate record binding {bindingRepositoryId = 9002} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingCapability = RepositoryEditable} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingInstallationId = Just 70} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingPullRequest = Nothing} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestId = 701})} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestHeadRepositoryId = 9002})} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestHeadRef = "other"})} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestHeadSha = T.replicate 40 "9"})} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestBaseRef = "release"})} `shouldBe` False
+    bindingMatchesUpdate record binding {bindingPullRequest = Just (pullRequest {taskPullRequestBaseSha = T.replicate 40 "9"})} `shouldBe` False
+
+  it "fails closed on legacy approved publication approvals during schema migration" $ withSystemTempDirectory "home-agents-broker" $ \directory -> do
+    let path = directory </> "broker.db"
+    store <- rightOrFail (openBrokerStore path)
+    seedBinding store (editableBinding taskOne attemptOne t0)
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    _ <- rightOrFail (recordPublicationSnapshot store t1 (publicationOperationId record) "aa" "bb" "base" Nothing Nothing Nothing t3)
+    committed <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration record) (T.replicate 40 "a") (T.replicate 40 "b"))
+    _ <- rightOrFail (approvePublication store t2 (publicationOperationId record) 501 (publicationApprovalDigest committed))
+    closeBrokerStore store
+    SQLite.withConnection path $ \connection -> do
+      SQLite.execute_ connection "UPDATE broker_meta SET value = '10' WHERE key = 'schema_version'"
+    reopened <- rightOrFail (openBrokerStore path)
+    loaded <- rightOrFail (getPublication reopened (publicationOperationId record))
+    publicationState loaded `shouldBe` PublicationFailed
+    publicationErrorCode loaded `shouldBe` Just "legacy_approval_digest"
+    closeBrokerStore reopened
+
 withBrokerStore :: (BrokerStore -> IO a) -> IO a
 withBrokerStore action =
   withSystemTempDirectory "home-agents-broker" $ \directory -> do
@@ -463,7 +805,7 @@ approveWithCommit store now operationId uid = do
           (T.replicate 40 "b")
       case committed of
         Left err -> pure (Left err)
-        Right readyCommit -> approvePublication store now operationId uid (maybe "" id (publicationSnapshotDigest readyCommit))
+        Right readyCommit -> approvePublication store now operationId uid (publicationApprovalDigest readyCommit)
 
 rightOrFail :: Show a => IO (Either a b) -> IO b
 rightOrFail action = do

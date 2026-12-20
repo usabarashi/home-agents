@@ -10,7 +10,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.GitHub.Snapshot
-import System.Directory (createDirectoryIfMissing, doesFileExist)
+import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus)
@@ -106,6 +106,20 @@ spec = describe "GitHub publication snapshot" $ do
     (manifestMode .&. 0o777) `shouldBe` 0o400
     second <- materializeSnapshot (root </> "store") snapshot >>= either (fail . T.unpack . snapshotErrorText) pure
     second `shouldBe` first
+
+  it "encodes snapshot digests injectively and rejects control characters in paths" $ do
+    let first = snapshotManifestDigest [("A\t100644\tB", False, "C")] []
+        second = snapshotManifestDigest [("A", False, "B\t100644\tC")] []
+        withNewline = snapshotManifestDigest [("A\nB", False, "C")] []
+        withDeletion = snapshotManifestDigest [("A", False, "C")] ["B"]
+    first `shouldNotBe` second
+    withNewline `shouldNotBe` withDeletion
+    withSystemTempDirectory "home-agents-snapshot-control" $ \root -> do
+      writeFile (root </> "bad\tname") "tab"
+      collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsafePath "bad\tname")
+      removeFile (root </> "bad\tname")
+      writeFile (root </> "bad\nname") "newline"
+      collectSnapshot root Map.empty Set.empty `shouldReturn` Left (SnapshotUnsafePath "bad\nname")
 
   it "collects a trusted base file map without reading .git" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     createDirectoryIfMissing True (root </> ".git")

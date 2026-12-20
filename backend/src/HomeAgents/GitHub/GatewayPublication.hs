@@ -38,14 +38,18 @@ import System.FilePath ((</>))
 import System.Posix.Files (setFileMode)
 
 gatewayPrepareCommit :: BrokerStore -> GitHubGatewayConfig -> FilePath -> PublicationRecord -> RepositoryBinding -> IO (Either Text ())
-gatewayPrepareCommit store gatewayConfig stateRoot record binding
+gatewayPrepareCommit store gatewayConfig stateRoot record _binding
   | publicationState record /= PublicationCommitPending = pure (Left "publication_not_commit_pending")
-  | bindingRepositoryId binding /= publicationRepositoryId record
-      || bindingInstallationId binding /= Just (publicationInstallationId record) =
-      pure (Left "repository_identity_mismatch")
-  | otherwise =
-      requireValidGatewayConfig gatewayConfig "git_fetch_failed" $
-        gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding
+  | otherwise = do
+      bindingResult <- getBinding store (publicationTaskId record)
+      case bindingResult of
+        Left err -> pure (Left (brokerStoreErrorText err))
+        Right Nothing -> pure (Left "binding_missing")
+        Right (Just binding)
+          | not (bindingMatchesPublication binding record) -> pure (Left "repository_identity_mismatch")
+          | otherwise ->
+              requireValidGatewayConfig gatewayConfig "git_fetch_failed" $
+                gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding
 
 gatewayPrepareCommitValidated :: BrokerStore -> GitHubGatewayConfig -> FilePath -> PublicationRecord -> RepositoryBinding -> IO (Either Text ())
 gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding = do
@@ -173,8 +177,8 @@ gatewayPublicationOps store gatewayConfig stateRoot =
     PublicationOps
       { opsStore = store
       , opsNow = getCurrentTime
-      , opsVerifyPolicy = \binding record -> do
-          bindingCheck <- verifyBindingIdentity binding record
+      , opsVerifyPolicy = \_ record -> do
+          bindingCheck <- revalidateBindingFor record
           case bindingCheck of
             Left err -> pure (Left err)
             Right () -> do
@@ -191,36 +195,42 @@ gatewayPublicationOps store gatewayConfig stateRoot =
                       ]
                   )
               pure (either Left (const (Right ())) result)
-      , opsPush = \binding record -> do
-          bindingCheck <- verifyBindingIdentity binding record
+      , opsPush = \_ record -> do
+          bindingCheck <- revalidateBindingFor record
           case bindingCheck of
             Left err -> pure (Left err)
-            Right () -> pushViaGateway binding record
-      , opsVerifyPush = \binding record -> do
-          bindingCheck <- verifyBindingIdentity binding record
+            Right () -> pushViaGateway record
+      , opsVerifyPush = \_ record -> do
+          bindingCheck <- revalidateBindingFor record
           case bindingCheck of
             Left err -> pure (Left err)
-            Right () -> verifyBranchViaGateway binding record
-      , opsCreatePullRequest = \binding record -> do
-          bindingCheck <- verifyBindingIdentity binding record
+            Right () -> verifyBranchViaGateway record
+      , opsCreatePullRequest = \_ record -> do
+          bindingCheck <- revalidateBindingFor record
           case bindingCheck of
             Left err -> pure (Left err)
-            Right () -> createPullRequestViaGateway binding record
-      , opsVerifyPullRequest = \binding record -> do
-          bindingCheck <- verifyBindingIdentity binding record
+            Right () -> createPullRequestViaGateway record
+      , opsVerifyPullRequest = \_ record -> do
+          bindingCheck <- revalidateBindingFor record
           case bindingCheck of
             Left err -> pure (Left err)
-            Right () -> verifyPullRequestViaGateway binding record
+            Right () -> verifyPullRequestViaGateway record
       , opsAudit = \event -> appendBrokerAudit (stateRoot </> "audit" </> "audit.jsonl") event
       }
   where
+    revalidateBindingFor record = do
+      loaded <- getBinding store (publicationTaskId record)
+      case loaded of
+        Left err -> pure (Left (brokerStoreErrorText err))
+        Right Nothing -> pure (Left "binding_missing")
+        Right (Just binding) -> verifyBindingIdentity binding record
+
     verifyBindingIdentity binding record
-      | bindingRepositoryId binding /= publicationRepositoryId record = pure (Left "repository_identity_mismatch")
-      | bindingInstallationId binding /= Just (publicationInstallationId record) = pure (Left "repository_identity_mismatch")
+      | not (bindingMatchesPublication binding record) = pure (Left "repository_identity_mismatch")
       | publicationState record == PublicationPreparationFailed = pure (Left "publication_preparation_failed")
       | otherwise = pure (Right ())
 
-    pushViaGateway _ record = do
+    pushViaGateway record = do
       snapshotLoaded <- loadSnapshotFor store stateRoot record
       case snapshotLoaded of
         Left err -> pure (Left err)
@@ -259,7 +269,7 @@ gatewayPublicationOps store gatewayConfig stateRoot =
                       pure (either Left (const (Right ())) result)
                     _ -> pure (Left "commit_missing")
 
-    verifyBranchViaGateway _ record =
+    verifyBranchViaGateway record =
       case (publicationBaseSha record, publicationCommitSha record) of
         (Just baseShaValue, Just commitShaValue) -> do
           result <-
@@ -282,7 +292,7 @@ gatewayPublicationOps store gatewayConfig stateRoot =
             Right _ -> Right ()
         _ -> pure (Left "commit_missing")
 
-    createPullRequestViaGateway _ record = do
+    createPullRequestViaGateway record = do
       templateResult <- case publicationTemplate (publicationTaskId record) (publicationRevision record) of
         Left err -> pure (Left (T.pack (show err)))
         Right template -> pure (Right template)
@@ -317,7 +327,7 @@ gatewayPublicationOps store gatewayConfig stateRoot =
                       | otherwise -> Left "github_invalid_response"
             _ -> pure (Left "commit_missing")
 
-    verifyPullRequestViaGateway _ record =
+    verifyPullRequestViaGateway record =
       case (publicationBaseSha record, publicationCommitSha record, publicationPullRequestId record, publicationPullRequestNumber record) of
         (Just baseShaValue, Just commitShaValue, Just prId, Just prNumber) -> do
           result <-
@@ -393,62 +403,64 @@ gatewayRecoveryOps gatewayConfig stateRoot =
   pure
     RecoveryOps
       { recoveryNow = getCurrentTime
-      , recoveryCheck = \_ record -> do
-          case (publicationBaseSha record, publicationCommitSha record) of
-            (Just baseShaValue, Just commitShaValue) -> do
-              branchResult <-
-                gatewayPostValue
-                  gatewayConfig
-                  30
-                  "/v1/publications/branch-status"
-                  ( object
-                      [ "publication_id" .= publicationOperationId record
-                      , "repository_id" .= publicationRepositoryId record
-                      , "branch" .= publicationBranch record
-                      , "base_ref" .= publicationBaseRef record
-                      , "base_sha" .= baseShaValue
-                      , "commit_sha" .= commitShaValue
-                      ]
-                  )
-              case branchResult of
-                Left "branch_missing" -> pure (Right (RecoveryPending "remote_branch_missing"))
-                Left "base_missing" -> pure (Right (RecoveryConflict "base_missing"))
-                Left "base_changed" -> pure (Right (RecoveryConflict "base_changed"))
-                Left "remote_sha_mismatch" -> pure (Right (RecoveryConflict "remote_sha_mismatch"))
-                Left "publication_conflict" -> pure (Right (RecoveryConflict "publication_conflict"))
-                Left _ -> pure (Right (RecoveryPending "github_unavailable"))
-                Right _ ->
-                  if publicationState record == PublicationPushedPendingApproval
-                    then pure (Right (RecoveryPending "pr_approval_required"))
-                    else case (publicationPullRequestId record, publicationPullRequestNumber record) of
-                      (Just prId, Just prNumber) -> do
-                        prResult <-
-                          gatewayPostValue
-                            gatewayConfig
-                            30
-                            "/v1/publications/pull-request-status"
-                            ( object
-                                [ "publication_id" .= publicationOperationId record
-                                , "repository_id" .= publicationRepositoryId record
-                                , "branch" .= publicationBranch record
-                                , "base_ref" .= publicationBaseRef record
-                                , "base_sha" .= baseShaValue
-                                , "commit_sha" .= commitShaValue
-                                , "pr_id" .= prId
-                                , "pr_number" .= prNumber
-                                ]
-                            )
-                        pure $ case prResult of
-                          Right _ -> Right RecoveryCompleted
-                          Left "pull_request_missing" -> Right (RecoveryPending "pull_request_missing")
-                          Left "pull_request_mismatch" -> Right (RecoveryConflict "pull_request_mismatch")
-                          Left "pull_request_head_mismatch" -> Right (RecoveryConflict "pull_request_head_mismatch")
-                          Left "publication_conflict" -> Right (RecoveryConflict "publication_conflict")
-                          Left _ -> Right (RecoveryPending "github_unavailable")
-                      _ -> pure (Right (RecoveryPending "pull_request_missing"))
-            _ -> pure (Right (RecoveryPending "commit_missing"))
-      , recoveryAudit = appendBrokerAudit (stateRoot </> "audit" </> "audit.jsonl")
-      }
+      , recoveryCheck = \binding record ->
+          if not (bindingMatchesPublication binding record)
+            then pure (Right (RecoveryConflict "repository_identity_mismatch"))
+            else case (publicationBaseSha record, publicationCommitSha record) of
+                (Just baseShaValue, Just commitShaValue) -> do
+                  branchResult <-
+                    gatewayPostValue
+                      gatewayConfig
+                      30
+                      "/v1/publications/branch-status"
+                      ( object
+                          [ "publication_id" .= publicationOperationId record
+                          , "repository_id" .= publicationRepositoryId record
+                          , "branch" .= publicationBranch record
+                          , "base_ref" .= publicationBaseRef record
+                          , "base_sha" .= baseShaValue
+                          , "commit_sha" .= commitShaValue
+                          ]
+                      )
+                  case branchResult of
+                    Left "branch_missing" -> pure (Right (RecoveryPending "remote_branch_missing"))
+                    Left "base_missing" -> pure (Right (RecoveryConflict "base_missing"))
+                    Left "base_changed" -> pure (Right (RecoveryConflict "base_changed"))
+                    Left "remote_sha_mismatch" -> pure (Right (RecoveryConflict "remote_sha_mismatch"))
+                    Left "publication_conflict" -> pure (Right (RecoveryConflict "publication_conflict"))
+                    Left _ -> pure (Right (RecoveryPending "github_unavailable"))
+                    Right _ ->
+                      if publicationState record == PublicationPushedPendingApproval
+                        then pure (Right (RecoveryPending "pr_approval_required"))
+                        else case (publicationPullRequestId record, publicationPullRequestNumber record) of
+                          (Just prId, Just prNumber) -> do
+                            prResult <-
+                              gatewayPostValue
+                                gatewayConfig
+                                30
+                                "/v1/publications/pull-request-status"
+                                ( object
+                                    [ "publication_id" .= publicationOperationId record
+                                    , "repository_id" .= publicationRepositoryId record
+                                    , "branch" .= publicationBranch record
+                                    , "base_ref" .= publicationBaseRef record
+                                    , "base_sha" .= baseShaValue
+                                    , "commit_sha" .= commitShaValue
+                                    , "pr_id" .= prId
+                                    , "pr_number" .= prNumber
+                                    ]
+                                )
+                            pure $ case prResult of
+                              Right _ -> Right RecoveryCompleted
+                              Left "pull_request_missing" -> Right (RecoveryPending "pull_request_missing")
+                              Left "pull_request_mismatch" -> Right (RecoveryConflict "pull_request_mismatch")
+                              Left "pull_request_head_mismatch" -> Right (RecoveryConflict "pull_request_head_mismatch")
+                              Left "publication_conflict" -> Right (RecoveryConflict "publication_conflict")
+                              Left _ -> Right (RecoveryPending "github_unavailable")
+                          _ -> pure (Right (RecoveryPending "pull_request_missing"))
+                _ -> pure (Right (RecoveryPending "commit_missing"))
+          , recoveryAudit = appendBrokerAudit (stateRoot </> "audit" </> "audit.jsonl")
+          }
 
 base64EncodeBytes :: BS.ByteString -> Text
 base64EncodeBytes bytes = T.pack (encodeBytes (map fromIntegral (BS.unpack bytes)))

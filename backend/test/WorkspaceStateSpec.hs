@@ -7,7 +7,8 @@ import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import HomeAgents.GitHub.Snapshot (BaseFile (..))
 import HomeAgents.GitHub.WorkspaceState
-import HomeAgents.Types (TaskId, mkTaskId)
+import HomeAgents.Types (TaskId, TaskPullRequestBinding (..), mkTaskId)
+import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (fileMode, getFileStatus)
@@ -17,10 +18,22 @@ import Test.Hspec
 spec :: Spec
 spec = describe "GitHub broker base manifest" $ do
   it "saves and loads a base manifest with 0600 permissions" $ withSystemTempDirectory "home-agents-base" $ \root -> do
-    let manifest =
+    let pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = "base-sha"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "feature"
+            , taskPullRequestHeadSha = "head-sha"
+            }
+        manifest =
           BaseManifest
             { manifestTaskId = taskOne
+            , manifestRepositoryId = 9001
             , manifestBaseSha = "base-sha"
+            , manifestPullRequest = Just pullRequest
             , manifestCapturedAt = t0
             , manifestFiles = Map.singleton "src/Main.hs" (BaseFile False "digest")
             }
@@ -34,12 +47,21 @@ spec = describe "GitHub broker base manifest" $ do
     let manifest =
           BaseManifest
             { manifestTaskId = taskOne
+            , manifestRepositoryId = 9001
             , manifestBaseSha = "base-sha"
+            , manifestPullRequest = Nothing
             , manifestCapturedAt = t0
             , manifestFiles = Map.empty
             }
     saveBaseManifest root manifest `shouldReturn` Right ()
     loadBaseManifest root taskTwo `shouldReturn` Left "base_manifest_missing"
+
+  it "fails closed for legacy manifests without a repository id" $ withSystemTempDirectory "home-agents-base" $ \root -> do
+    createDirectoryIfMissing True (root </> "base")
+    writeFile
+      (root </> "base" </> "task-1.json")
+      "{\"task_id\":\"task-1\",\"base_sha\":\"base-sha\",\"captured_at\":\"2026-12-15T00:00:00Z\",\"files\":{}}"
+    loadBaseManifest root taskOne `shouldReturn` Left "base_manifest_invalid"
 
 taskOne, taskTwo :: TaskId
 taskOne = either (error . show) id (mkTaskId "task-1")

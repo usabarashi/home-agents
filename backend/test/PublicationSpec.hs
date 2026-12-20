@@ -10,8 +10,15 @@ import Data.Time.Clock (UTCTime (..))
 import HomeAgents.GitHub.Audit (BrokerAuditEvent (..))
 import HomeAgents.GitHub.BrokerStore
 import HomeAgents.GitHub.Publication
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
+import qualified Database.SQLite.Simple as SQLite
 import HomeAgents.GitHub (RepositoryCapability (..))
-import HomeAgents.Types (AttemptId, TaskId, mkAttemptId, mkTaskId)
+import HomeAgents.GitHub.Snapshot (BaseFile (..))
+import HomeAgents.GitHub.SnapshotProvider (prepareSnapshotProvider)
+import HomeAgents.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
+import HomeAgents.Types (AttemptId, TaskId, TaskPullRequestBinding (..), mkAttemptId, mkTaskId)
+import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
@@ -193,6 +200,90 @@ spec = describe "publication orchestration" $ do
     publicationState loaded2 `shouldBe` PublicationConflict
     publicationErrorCode loaded2 `shouldBe` Just "pull_request_missing"
 
+
+  it "re-reads the binding before execution and fails closed on rebind" $ withSystemTempDirectory "home-agents-publication" $ \directory -> do
+    let path = directory </> "broker.db"
+    store <- openBrokerStore path >>= either (\err -> expectationFailure (show err) >> fail "unreachable") pure
+    seedEditable store taskOne
+    record <- approvedRecord store t4
+    SQLite.withConnection path $ \connection ->
+      SQLite.execute_ connection "UPDATE repository_bindings SET repository_id = 9002 WHERE task_id = 'task-1'"
+    calls <- newIORef []
+    let ops = fakeOps store calls t2 (pure (Right ())) (pure (Right ())) (pure (Right ())) (pure (Right (1234, 9))) (pure (Right ()))
+    result <- executeApprovedPublication store ops (publicationOperationId record)
+    result `shouldBe` Left "repository_identity_mismatch"
+    readIORef calls `shouldReturn` []
+    loaded <- rightOrFail (getPublication store (publicationOperationId record))
+    publicationState loaded `shouldBe` PublicationFailed
+    publicationErrorCode loaded `shouldBe` Just "repository_identity_mismatch"
+    closeBrokerStore store
+
+  it "re-reads the binding before push and PR creation phases" $ withSystemTempDirectory "home-agents-publication" $ \directory -> do
+    let path = directory </> "broker.db"
+    store <- openBrokerStore path >>= either (\err -> expectationFailure (show err) >> fail "unreachable") pure
+    seedEditable store taskOne
+    record <- approvedRecord store t4
+    calls <- newIORef []
+    let mutateBinding = SQLite.withConnection path $ \connection ->
+          SQLite.execute_ connection "UPDATE repository_bindings SET repository_id = 9002 WHERE task_id = 'task-1'"
+        ops = fakeOps store calls t2 (mutateBinding >> pure (Right ())) (pure (Right ())) (pure (Right ())) (pure (Right (1234, 9))) (pure (Right ()))
+    result <- executeApprovedPublication store ops (publicationOperationId record)
+    result `shouldBe` Left "repository_identity_mismatch"
+    readIORef calls `shouldReturn` ["policy"]
+    closeBrokerStore store
+
+    seedEditable store taskTwo
+    secondRecord <- approvedRecordFor store taskTwo t4
+    callsTwo <- newIORef []
+    let mutateAfterPush = SQLite.withConnection path $ \connection ->
+          SQLite.execute_ connection "UPDATE repository_bindings SET repository_id = 9002 WHERE task_id = 'task-2'"
+        opsTwo = fakeOps store callsTwo t2 (pure (Right ())) (pure (Right ())) (mutateAfterPush >> pure (Right ())) (pure (Right (1234, 9))) (pure (Right ()))
+    resultTwo <- executeApprovedPublication store opsTwo (publicationOperationId secondRecord)
+    resultTwo `shouldBe` Left "repository_identity_mismatch"
+    readIORef callsTwo `shouldReturn` ["policy", "push", "verify-push"]
+
+  it "refuses publication snapshots whose base manifest belongs to another repository or pull request" $ withSystemTempDirectory "home-agents-publication" $ \directory -> do
+    let path = directory </> "broker.db"
+        stateRoot = directory </> "state"
+        checkoutRoot = directory </> "checkout"
+        snapshotRoot = directory </> "snapshots"
+    store <- openBrokerStore path >>= either (\err -> expectationFailure (show err) >> fail "unreachable") pure
+    seedEditable store taskOne
+    record <- rightOrFail (requestPublication store t0 taskOne attemptOne)
+    binding <- rightOrFail (getBinding store taskOne) >>= maybe (fail "missing binding") pure
+    createDirectoryIfMissing True (checkoutRoot </> "task-1")
+    let manifest repositoryId pullRequest =
+          BaseManifest
+            { manifestTaskId = taskOne
+            , manifestRepositoryId = repositoryId
+            , manifestBaseSha = "base-sha"
+            , manifestPullRequest = pullRequest
+            , manifestCapturedAt = t0
+            , manifestFiles = Map.empty
+            }
+    rightOrFail (saveBaseManifest stateRoot (manifest 9002 Nothing))
+    prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
+      `shouldReturn` Left "base_manifest_repository_mismatch"
+    let pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = "base-sha"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "feature"
+            , taskPullRequestHeadSha = "head-sha"
+            }
+    rightOrFail (saveBaseManifest stateRoot (manifest 9001 (Just pullRequest)))
+    prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
+      `shouldReturn` Left "base_manifest_pull_request_mismatch"
+    rightOrFail (saveBaseManifest stateRoot (manifest 9001 Nothing))
+    prepared <- prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
+    case prepared of
+      Left err -> expectationFailure (T.unpack err)
+      Right _ -> pure ()
+    closeBrokerStore store
+
 preparation :: UTCTime -> SnapshotPreparation
 preparation expiry =
   SnapshotPreparation
@@ -231,9 +322,9 @@ approvedRecordFor store tid expiry = do
       Nothing
       expiry
   captured <- rightOrFail (getPublication store (publicationOperationId record))
-  _ <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration captured) (T.replicate 40 "a") (T.replicate 40 "b"))
-  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501 "aa")
-  pure record
+  committed <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration captured) (T.replicate 40 "a") (T.replicate 40 "b"))
+  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501 (publicationApprovalDigest committed))
+  pure committed
 
 clockFromRef :: IORef [UTCTime] -> IO UTCTime
 clockFromRef ref =
@@ -289,9 +380,9 @@ approvedRecord store expiry = do
         Nothing
         Nothing
         expiry
-  _ <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration ready) (T.replicate 40 "a") (T.replicate 40 "b"))
-  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501 "aa")
-  pure ready
+  committed <- rightOrFail (completePublicationCommit store t1 (publicationOperationId record) (publicationPreparationGeneration ready) (T.replicate 40 "a") (T.replicate 40 "b"))
+  _ <- rightOrFail (approvePublication store t1 (publicationOperationId record) 501 (publicationApprovalDigest committed))
+  pure committed
 
 fakeOps :: BrokerStore -> IORef [String] -> UTCTime -> IO (Either T.Text ()) -> IO (Either T.Text ()) -> IO (Either T.Text ()) -> IO (Either T.Text (Integer, Integer)) -> IO (Either T.Text ()) -> PublicationOps
 fakeOps store callsRef now policy push verifyPush createPr verifyPr =

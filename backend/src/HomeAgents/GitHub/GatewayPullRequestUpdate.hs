@@ -29,7 +29,7 @@ import HomeAgents.GitHub.Gateway
 import HomeAgents.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initCleanRepo)
 import HomeAgents.GitHub.Snapshot (BaseFile (..), Snapshot (..), SnapshotFile (..), collectSnapshot, loadMaterializedSnapshot, materializeSnapshot, snapshotErrorText)
 import HomeAgents.GitHub.WorkspaceState (BaseManifest (..), loadBaseManifest)
-import HomeAgents.Types (PullRequestUpdateExecutionResult, PullRequestUpdateReconciliationResult, PullRequestUpdateTarget (..), taskIdText)
+import HomeAgents.Types (PullRequestUpdateExecutionResult, PullRequestUpdateReconciliationResult, PullRequestUpdateTarget (..), TaskPullRequestBinding (..), taskIdText)
 import System.Directory (createDirectoryIfMissing, removePathForcibly)
 import System.FilePath ((</>))
 import System.Posix.Files (setFileMode)
@@ -40,12 +40,14 @@ preparePullRequestUpdate ::
   FilePath ->
   RepositoryBinding ->
   PullRequestUpdateRecord ->
-  IO (Either Text (Text, Text, Text))
+  IO (Either Text (Text, Text, Text, Text))
 preparePullRequestUpdate config stateRoot checkoutRoot binding record = do
   manifestResult <- loadBaseManifest stateRoot (pruTaskId record)
   case manifestResult of
     Left err -> pure (Left err)
     Right manifest
+      | not (bindingMatchesUpdate record binding) -> pure (Left "pull_request_changed")
+      | Left err <- validateManifest manifest record -> pure (Left err)
       | manifestBaseSha manifest /= pruExpectedHeadSha record -> pure (Left "base_manifest_mismatch")
       | otherwise -> do
           snapshotResult <- collectSnapshot (checkoutRoot </> T.unpack (taskIdText (pruTaskId record))) (manifestFiles manifest) Set.empty
@@ -73,33 +75,61 @@ preparePullRequestUpdate config stateRoot checkoutRoot binding record = do
                               deletions
                           pure $ case verified of
                             Left err -> Left err
-                            Right _ -> Right (snapshotDigestValue snapshot, treeSha, deltaDigest)
+                            Right policyDigest -> Right (snapshotDigestValue snapshot, treeSha, deltaDigest, policyDigest)
 
 executePullRequestUpdate ::
+  BrokerStore ->
   GitHubGatewayConfig ->
   FilePath ->
   FilePath ->
   PullRequestUpdateRecord ->
   IO (Either Text PullRequestUpdateExecutionResult)
-executePullRequestUpdate config stateRoot _checkoutRoot record = do
-  manifestResult <- loadBaseManifest stateRoot (pruTaskId record)
-  snapshotResult <- loadMaterializedSnapshot (stateRoot </> "snapshots") (pruSnapshotDigest record)
-  case (manifestResult, snapshotResult) of
-    (Left err, _) -> pure (Left err)
-    (_, Left _) -> pure (Left "snapshot_load_failed")
-    (Right manifest, Right snapshot)
-      | manifestBaseSha manifest /= pruExpectedHeadSha record -> pure (Left "base_manifest_mismatch")
-      | otherwise -> case buildDelta snapshot manifest of
-          Left err -> pure (Left err)
-          Right (additions, deletions)
-            | pullRequestUpdateDeltaDigest additions deletions /= pruDeltaDigest record ->
-                pure (Left "update_delta_changed")
-            | otherwise ->
-                gatewayExecutePullRequestUpdate
-                  config
-                  (recordTarget record (pruTreeSha record))
-                  additions
-                  deletions
+executePullRequestUpdate store config stateRoot _checkoutRoot record = do
+  bindingResult <- getBinding store (pruTaskId record)
+  case bindingResult of
+    Left err -> pure (Left (brokerStoreErrorText err))
+    Right Nothing -> pure (Left "pull_request_changed")
+    Right (Just binding)
+      | not (bindingMatchesUpdate record binding) -> pure (Left "pull_request_changed")
+      | otherwise -> do
+          manifestResult <- loadBaseManifest stateRoot (pruTaskId record)
+          snapshotResult <- loadMaterializedSnapshot (stateRoot </> "snapshots") (pruSnapshotDigest record)
+          case (manifestResult, snapshotResult) of
+            (Left err, _) -> pure (Left err)
+            (_, Left _) -> pure (Left "snapshot_load_failed")
+            (Right manifest, Right snapshot)
+              | Left err <- validateManifest manifest record -> pure (Left err)
+              | manifestBaseSha manifest /= pruExpectedHeadSha record -> pure (Left "base_manifest_mismatch")
+              | otherwise -> case buildDelta snapshot manifest of
+                  Left err -> pure (Left err)
+                  Right (additions, deletions)
+                    | pullRequestUpdateDeltaDigest additions deletions /= pruDeltaDigest record ->
+                        pure (Left "update_delta_changed")
+                    | otherwise ->
+                        gatewayExecutePullRequestUpdate
+                          config
+                          (recordTarget record (pruTreeSha record))
+                          (pruPolicyDigest record)
+                          additions
+                          deletions
+
+validateManifest :: BaseManifest -> PullRequestUpdateRecord -> Either Text ()
+validateManifest manifest record
+  | manifestRepositoryId manifest /= pruRepositoryId record = Left "base_manifest_repository_mismatch"
+  | manifestPullRequest manifest /= Just (recordPullRequestBinding record) = Left "base_manifest_pull_request_mismatch"
+  | otherwise = Right ()
+
+recordPullRequestBinding :: PullRequestUpdateRecord -> TaskPullRequestBinding
+recordPullRequestBinding record =
+  TaskPullRequestBinding
+    { taskPullRequestNumber = pruPullRequestNumber record
+    , taskPullRequestId = pruPullRequestId record
+    , taskPullRequestBaseRef = pruBaseRef record
+    , taskPullRequestBaseSha = pruBaseSha record
+    , taskPullRequestHeadRepositoryId = pruHeadRepositoryId record
+    , taskPullRequestHeadRef = pruHeadRef record
+    , taskPullRequestHeadSha = pruExpectedHeadSha record
+    }
 
 reconcilePullRequestUpdateViaGateway ::
   GitHubGatewayConfig ->
