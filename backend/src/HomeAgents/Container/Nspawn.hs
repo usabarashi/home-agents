@@ -62,6 +62,7 @@ data NspawnConfig = NspawnConfig
   , nspawnModel :: String
   , nspawnStore :: FilePath
   , nspawnPiSettings :: Maybe FilePath
+  , nspawnAgentsMd :: Maybe FilePath
   , nspawnHooks :: NspawnHooks
   }
 
@@ -551,14 +552,28 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                pure (found, env))
               `onException` cleanupSpawnFailure
           let piCommand =
-                case nspawnPiSettings config of
-                  Nothing -> [nspawnPiPath config]
-                  Just settingsPath ->
+                case (nspawnPiSettings config, nspawnAgentsMd config) of
+                  (Nothing, Nothing) -> [nspawnPiPath config]
+                  (Just settingsPath, Nothing) ->
                     [ "/bin/sh"
                     , "-c"
                     , "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
                     , "home-agents-pi"
                     , settingsPath
+                    , nspawnPiPath config
+                    ]
+                  (Nothing, Just agentsMdPath) ->
+                    [ nspawnPiPath config
+                    , "--append-system-prompt"
+                    , agentsMdPath
+                    ]
+                  (Just settingsPath, Just agentsMdPath) ->
+                    [ "/bin/sh"
+                    , "-c"
+                    , "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && cp \"$2\" /tmp/pi-agent/AGENTS.md && chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift 2 && exec \"$@\""
+                    , "home-agents-pi"
+                    , settingsPath
+                    , agentsMdPath
                     , nspawnPiPath config
                     ]
               args =

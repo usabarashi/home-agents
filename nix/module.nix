@@ -7,12 +7,25 @@
 let
   cfg = config.services.home-agents;
   databaseDirectory = if cfg.databasePath == null then null else builtins.dirOf cfg.databasePath;
-  piSettingsFile = pkgs.writeText "home-agents-pi-settings.json" (builtins.toJSON cfg.piSettings);
-  installPiSettings = pkgs.writeShellScript "home-agents-install-pi-settings" ''
-    set -eu
-    ${pkgs.coreutils}/bin/install -d -m 0700 ${lib.escapeShellArg "${cfg.home}/.pi"} ${lib.escapeShellArg "${cfg.home}/.pi/agent"}
-    ${pkgs.coreutils}/bin/install -m 0600 ${lib.escapeShellArg (toString piSettingsFile)} ${lib.escapeShellArg "${cfg.home}/.pi/agent/settings.json"}
-  '';
+  piSettingsFile =
+    if cfg.piSettings == null then
+      null
+    else
+      pkgs.writeText "home-agents-pi-settings.json" (builtins.toJSON cfg.piSettings);
+  agentsMdFile =
+    if cfg.agentsMd == null then null else pkgs.writeText "home-agents-AGENTS.md" cfg.agentsMd;
+  installAgentFiles = pkgs.writeShellScript "home-agents-install-agent-files" (
+    ''
+      set -eu
+      ${pkgs.coreutils}/bin/install -d -m 0700 ${lib.escapeShellArg "${cfg.home}/.pi"} ${lib.escapeShellArg "${cfg.home}/.pi/agent"}
+    ''
+    + lib.optionalString (cfg.piSettings != null) ''
+      ${pkgs.coreutils}/bin/install -m 0600 ${lib.escapeShellArg (toString piSettingsFile)} ${lib.escapeShellArg "${cfg.home}/.pi/agent/settings.json"}
+    ''
+    + lib.optionalString (cfg.agentsMd != null) ''
+      ${pkgs.coreutils}/bin/install -m 0600 ${lib.escapeShellArg (toString agentsMdFile)} ${lib.escapeShellArg "${cfg.home}/.pi/agent/AGENTS.md"}
+    ''
+  );
   pathParts =
     value: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" (toString value));
   normalizePath = value: "/" + lib.concatStringsSep "/" (pathParts value);
@@ -159,6 +172,15 @@ in
         defaultProjectTrust = "never";
       };
       description = "Pi Coding Agent settings.json contents as a JSON-compatible attribute set. When set, the module writes it to <home>/.pi/agent/settings.json for the local runner and passes it to nspawn tasks through a per-container writable agent directory. The serialized JSON is stored in the Nix store, so do not include credentials; provision Pi authentication separately.";
+    };
+
+    agentsMd = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = ''
+        Run the verification commands before proposing changes.
+      '';
+      description = "Pi global AGENTS.md instructions. When set, the module writes the content to <home>/.pi/agent/AGENTS.md for the local runner. For nspawn tasks it appends the content to Pi's system prompt without replacing the container's default agent directory; when piSettings is also set, both files are copied into the per-container writable agent directory selected with PI_CODING_AGENT_DIR. The content is stored in the Nix store, so do not include credentials. Setting it to null leaves any previously written local AGENTS.md in place.";
     };
 
     maxConcurrency = lib.mkOption {
@@ -367,9 +389,13 @@ in
       }
       {
         assertion =
-          !(cfg.runner == "nspawn" && cfg.containerHelper.enable && cfg.piSettings != null)
+          !(
+            cfg.runner == "nspawn"
+            && cfg.containerHelper.enable
+            && (cfg.piSettings != null || cfg.agentsMd != null)
+          )
           || cfg.containerHelper.store == "/nix/store";
-        message = "services.home-agents.containerHelper.store must be /nix/store when piSettings is used with the nspawn runner.";
+        message = "services.home-agents.containerHelper.store must be /nix/store when piSettings or agentsMd is used with the nspawn runner.";
       }
       {
         assertion = !cfg.containerHelper.enable || normalizePath cfg.containerHelper.workspaceRoot != "/";
@@ -497,6 +523,9 @@ in
       }
       // lib.optionalAttrs (cfg.piSettings != null) {
         HOME_AGENTS_HELPER_PI_SETTINGS = toString piSettingsFile;
+      }
+      // lib.optionalAttrs (cfg.agentsMd != null) {
+        HOME_AGENTS_HELPER_AGENTS_MD = toString agentsMdFile;
       };
     };
 
@@ -553,8 +582,8 @@ in
         ]
         ++ lib.optional (databaseDirectory != null) databaseDirectory;
       }
-      // lib.optionalAttrs (cfg.piSettings != null && cfg.runner == "local") {
-        ExecStartPre = "${installPiSettings}";
+      // lib.optionalAttrs ((cfg.piSettings != null || cfg.agentsMd != null) && cfg.runner == "local") {
+        ExecStartPre = "${installAgentFiles}";
       };
       path = [
         pkgs.coreutils

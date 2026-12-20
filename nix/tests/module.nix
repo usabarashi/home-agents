@@ -26,6 +26,9 @@ pkgs.testers.nixosTest {
         defaultProjectTrust = "never";
         compaction.reserveTokens = 8192;
       };
+      agentsMd = ''
+        Run the verification commands.
+      '';
       home = "/var/lib/home-agents-test-home";
       mcp = {
         enable = true;
@@ -68,6 +71,10 @@ pkgs.testers.nixosTest {
         "${pkgs.jq}/bin/jq -e '.defaultTools == [\"+codemode\"] and .defaultProjectTrust == \"never\" and .compaction.reserveTokens == 8192' "
         "/var/lib/home-agents-test-home/.pi/agent/settings.json"
     )
+    machine.succeed("test -f /var/lib/home-agents-test-home/.pi/agent/AGENTS.md")
+    machine.succeed("test \"$(stat -c %U /var/lib/home-agents-test-home/.pi/agent/AGENTS.md)\" = home-agents")
+    machine.succeed("test \"$(stat -c %a /var/lib/home-agents-test-home/.pi/agent/AGENTS.md)\" = 600")
+    machine.succeed("grep -F 'Run the verification commands.' /var/lib/home-agents-test-home/.pi/agent/AGENTS.md")
 
     response = machine.succeed(
         "${pkgs.curl}/bin/curl -fsS -X POST http://127.0.0.1:8080/v1/tasks "

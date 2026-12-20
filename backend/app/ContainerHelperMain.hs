@@ -41,6 +41,7 @@ runHelper = do
   piPath <- readPathEnv "HOME_AGENTS_HELPER_PI"
   model <- readModelEnv "HOME_AGENTS_HELPER_MODEL"
   piSettings <- readOptionalPathEnv "HOME_AGENTS_HELPER_PI_SETTINGS"
+  agentsMd <- readOptionalPathEnv "HOME_AGENTS_HELPER_AGENTS_MD"
   store <- readPathEnv "HOME_AGENTS_HELPER_STORE"
   timeoutSeconds <- readTimeoutEnv "HOME_AGENTS_HELPER_TIMEOUT_SECONDS"
   listeningFd <- readOptionalIdEnv "HOME_AGENTS_HELPER_LISTEN_FD"
@@ -55,6 +56,7 @@ runHelper = do
         , nspawnModel = model
         , nspawnStore = store
         , nspawnPiSettings = piSettings
+        , nspawnAgentsMd = agentsMd
         , nspawnHooks = defaultNspawnHooks { hookSystemd = True }
         }
   serveContainerHelper
