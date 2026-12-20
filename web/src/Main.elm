@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, update, view)
+port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, update, view)
 
 import Api
 import Browser
@@ -16,6 +16,9 @@ import Platform.Sub as Sub
 import Task
 import Time
 import Url
+
+
+port conversationScrolled : (Int -> msg) -> Sub msg
 
 
 type Status
@@ -151,6 +154,8 @@ type alias Model =
     , forceLogScroll : Bool
     , conversationSceneHeight : Float
     , conversationScrollTarget : Maybe ScrollTarget
+    , conversationFollowing : Bool
+    , conversationScrollObservation : Int
     , conversationScrollRequest : Int
     , conversationScrollContinueLogs : Bool
     , cancelStatus : CancelStatus
@@ -228,6 +233,8 @@ type Msg
     | LoadNewerLogs
     | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
     | GotConversationScroll ScrollRequest (Result Browser.Dom.Error ScrollMeasurement)
+    | GotConversationScrollObserved Int (Result Browser.Dom.Error ScrollMeasurement)
+    | ConversationScrolled
     | ConversationLayoutChanged
     | CancelTask
     | ConfirmCancel
@@ -286,6 +293,8 @@ init _ =
       , forceLogScroll = False
       , conversationSceneHeight = 0
       , conversationScrollTarget = Nothing
+      , conversationFollowing = True
+      , conversationScrollObservation = 0
       , conversationScrollRequest = 0
       , conversationScrollContinueLogs = False
       , cancelStatus = CancelIdle
@@ -455,6 +464,8 @@ clearTaskView model =
         , forceLogScroll = False
         , conversationSceneHeight = 0
         , conversationScrollTarget = Nothing
+        , conversationFollowing = True
+        , conversationScrollObservation = model.conversationScrollObservation + 1
         , conversationScrollRequest = model.conversationScrollRequest + 1
         , conversationScrollContinueLogs = False
         , cancelStatus = CancelIdle
@@ -1062,6 +1073,7 @@ update msg model =
                                 { model
                                     | conversationScrollTarget = Just measurement.target
                                     , conversationSceneHeight = measurement.sceneHeight
+                                    , conversationFollowing = measurement.following
                                     , conversationScrollContinueLogs = False
                                 }
 
@@ -1082,6 +1094,37 @@ update msg model =
 
                 else
                     ( withMeasurement, Cmd.none )
+
+        GotConversationScrollObserved observationId result ->
+            if observationId /= model.conversationScrollObservation || model.logsTaskId == Nothing then
+                ( model, Cmd.none )
+
+            else
+                case result of
+                    Ok measurement ->
+                        ( { model
+                            | conversationScrollTarget = Just measurement.target
+                            , conversationSceneHeight = measurement.sceneHeight
+                            , conversationFollowing = measurement.following
+                          }
+                        , Cmd.none
+                        )
+
+                    Err _ ->
+                        ( model, Cmd.none )
+
+        ConversationScrolled ->
+            if model.logsTaskId == Nothing then
+                ( model, Cmd.none )
+
+            else
+                let
+                    observationId =
+                        model.conversationScrollObservation + 1
+                in
+                ( { model | conversationScrollObservation = observationId }
+                , observeConversationScroll observationId
+                )
 
         ConversationLayoutChanged ->
             if model.logsTaskId == Nothing then
@@ -1942,6 +1985,8 @@ loadSession model taskId =
         , forceLogScroll = False
         , conversationSceneHeight = 0
         , conversationScrollTarget = Nothing
+        , conversationFollowing = True
+        , conversationScrollObservation = model.conversationScrollObservation + 1
         , conversationScrollRequest = model.conversationScrollRequest + 1
         , conversationScrollContinueLogs = False
         , cancelStatus = CancelIdle
@@ -2728,6 +2773,7 @@ type alias ScrollRequest =
 type alias ScrollMeasurement =
     { target : ScrollTarget
     , sceneHeight : Float
+    , following : Bool
     }
 
 
@@ -2747,45 +2793,87 @@ requestConversationScroll mode continueLogs model =
         | conversationScrollRequest = request.requestId
         , conversationScrollContinueLogs = pendingContinue
       }
-    , scrollConversation mode request model.conversationScrollTarget model.conversationSceneHeight
+    , scrollConversation mode request model.conversationScrollTarget model.conversationFollowing model.conversationSceneHeight
     )
 
 
-scrollConversation : ScrollMode -> ScrollRequest -> Maybe ScrollTarget -> Float -> Cmd Msg
-scrollConversation mode request previousTarget previousSceneHeight =
+scrollConversation : ScrollMode -> ScrollRequest -> Maybe ScrollTarget -> Bool -> Float -> Cmd Msg
+scrollConversation mode request previousTarget previousFollowing previousSceneHeight =
     Browser.Dom.getViewportOf "conversation-scroll"
         |> Task.andThen
             (\info ->
                 if info.scene.height > info.viewport.height + 1 then
-                    (if shouldFollowScroll mode previousTarget ElementScroll previousSceneHeight info then
+                    let
+                        follow =
+                            shouldFollowScroll mode previousTarget previousFollowing ElementScroll previousSceneHeight info
+                    in
+                    (if follow then
                         Browser.Dom.setViewportOf "conversation-scroll" 0 info.scene.height
 
                      else
                         Task.succeed ()
                     )
-                        |> Task.map (\_ -> { target = ElementScroll, sceneHeight = info.scene.height })
+                        |> Task.map (\_ -> { target = ElementScroll, sceneHeight = info.scene.height, following = follow })
 
                 else
                     Browser.Dom.getViewport
                         |> Task.andThen
                             (\windowInfo ->
-                                (if shouldFollowScroll mode previousTarget WindowScroll previousSceneHeight windowInfo then
+                                let
+                                    follow =
+                                        shouldFollowScroll mode previousTarget previousFollowing WindowScroll previousSceneHeight windowInfo
+                                in
+                                (if follow then
                                     Browser.Dom.setViewport 0 windowInfo.scene.height
 
                                  else
                                     Task.succeed ()
                                 )
-                                    |> Task.map (\_ -> { target = WindowScroll, sceneHeight = windowInfo.scene.height })
+                                    |> Task.map (\_ -> { target = WindowScroll, sceneHeight = windowInfo.scene.height, following = follow })
                             )
             )
         |> Task.attempt (GotConversationScroll request)
 
 
-shouldFollowScroll : ScrollMode -> Maybe ScrollTarget -> ScrollTarget -> Float -> Browser.Dom.Viewport -> Bool
-shouldFollowScroll mode previousTarget target previousSceneHeight info =
+observeConversationScroll : Int -> Cmd Msg
+observeConversationScroll observationId =
+    Browser.Dom.getViewportOf "conversation-scroll"
+        |> Task.andThen
+            (\info ->
+                if info.scene.height > info.viewport.height + 1 then
+                    Task.succeed
+                        { target = ElementScroll
+                        , sceneHeight = info.scene.height
+                        , following = nearBottomBefore info.scene.height info
+                        }
+
+                else
+                    Browser.Dom.getViewport
+                        |> Task.map
+                            (\windowInfo ->
+                                { target = WindowScroll
+                                , sceneHeight = windowInfo.scene.height
+                                , following = nearBottomBefore windowInfo.scene.height windowInfo
+                                }
+                            )
+            )
+        |> Task.attempt (GotConversationScrollObserved observationId)
+
+
+shouldFollowScroll : ScrollMode -> Maybe ScrollTarget -> Bool -> ScrollTarget -> Float -> Browser.Dom.Viewport -> Bool
+shouldFollowScroll mode previousTarget previousFollowing target previousSceneHeight info =
     mode == ScrollForce
-        || previousTarget /= Just target
-        || nearBottomBefore (baselineFor mode previousSceneHeight info) info
+        || (case previousTarget of
+                Nothing ->
+                    True
+
+                Just previous ->
+                    if previous == target then
+                        nearBottomBefore (baselineFor mode previousSceneHeight info) info
+
+                    else
+                        previousFollowing
+           )
 
 
 baselineFor : ScrollMode -> Float -> Browser.Dom.Viewport -> Float
@@ -5339,6 +5427,7 @@ subscriptions _ =
         [ Time.every 5000 (\_ -> Poll)
         , Browser.Events.onResize (\width _ -> GotViewport width)
         , Browser.Events.onKeyDown (Decode.map KeyDown (Decode.field "key" Decode.string))
+        , conversationScrolled (\_ -> ConversationScrolled)
         ]
 
 
