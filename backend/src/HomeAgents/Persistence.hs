@@ -537,7 +537,7 @@ writeJournalIntent persistence expectation intent = do
       tempFd <- openFdAt (Just dirFd) tempName WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, cloexec = True, trunc = True}
       let removeTemp = void (try (unlinkAt dirFd tempName) :: IO (Either IOException ()))
           closeTemp = void (try (closeFd tempFd) :: IO (Either IOException ()))
-      written <- try (writeJournalBytes tempFd bytes >> fileSynchronise tempFd) `onException` (closeTemp >> removeTemp) :: IO (Either IOException ())
+      written <- try (setFdMode tempFd 0o600 >> writeJournalBytes tempFd bytes >> fileSynchronise tempFd) `onException` (closeTemp >> removeTemp) :: IO (Either IOException ())
       case written of
         Left exception -> throwIO exception
         Right () -> do
