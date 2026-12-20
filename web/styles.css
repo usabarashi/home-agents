@@ -1846,7 +1846,7 @@ details summary::marker {
   }
 
   .conversation-body .conversation-scroll {
-    padding-bottom: 7rem;
+    padding-bottom: calc(var(--composer-height, 7rem) + 1rem);
   }
 
 }
