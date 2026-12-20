@@ -220,25 +220,12 @@ modelForPoll =
 
 
 
-projectSummary : String -> String -> String -> Api.SessionSummary
-projectSummary taskId repository state =
-    { taskId = taskId
-    , createdAt = "2026-01-01T00:00:00Z"
-    , updatedAt = "2026-01-01T00:01:00Z"
-    , state = state
-    , promptExcerpt = taskId
-    , repository = if repository == "" then Nothing else Just repository
-    , client = { label = "web" }
-    }
-
-
 modelWith : Api.SessionDetail -> Main.Model
 modelWith detail =
     { input = detail.session.taskId
     , status = Main.Loaded detail
     , nextRequest = 0
     , sessions = []
-    , projectFilter = Main.AllProjects
     , nextCursor = Nothing
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
@@ -1487,34 +1474,6 @@ suite =
                             Query.fromHtml (Main.view (modelWith resumed))
                     in
                     page |> Query.has [ Selector.text "Resume" ]
-            , test "selects the latest task in a project" <|
-                \_ ->
-                    let
-                        demo =
-                            projectSummary "task-demo" "demo" "succeeded"
-
-                        general =
-                            projectSummary "task-general" "" "succeeded"
-
-                        base =
-                            modelWith sampleDetail
-
-                        ( selected, _ ) =
-                            Main.update
-                                (Main.SelectProject (Main.RepositoryProject "demo"))
-                                { base | sessions = [ demo, general ] }
-                    in
-                    Expect.all
-                        [ \_ -> Expect.equal (Main.RepositoryProject "demo") selected.projectFilter
-                        , \_ ->
-                            case selected.status of
-                                Main.Loading taskId _ ->
-                                    Expect.equal "task-demo" taskId
-
-                                _ ->
-                                    Expect.fail "the project did not select its latest task"
-                        ]
-                        ()
             , test "disables the composer while a file is dirty" <|
                 \_ ->
                     let
@@ -1963,6 +1922,52 @@ suite =
                         , \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.hasNot [ Selector.class "active" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.class "session-list" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
+                        ]
+                        ()
+            , test "Recent tasks lists tasks from different repositories together" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        demoSummary =
+                            pollSummary "task-demo" "2026-01-01T00:00:00Z" "succeeded"
+
+                        otherSummary =
+                            pollSummary "task-other" "2026-01-01T00:00:00Z" "succeeded"
+
+                        demo =
+                            { demoSummary | repository = Just "demo" }
+
+                        other =
+                            { otherSummary | repository = Just "other" }
+
+                        general =
+                            pollSummary "task-general" "2026-01-01T00:00:00Z" "succeeded"
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | sessions = [ demo, other, general ]
+                                        , recentOpen = True
+                                    }
+                                )
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.find [ Selector.class "session-list" ]
+                                |> Query.findAll [ Selector.class "session-link" ]
+                                |> Query.count (Expect.equal 3)
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "sidebar-preview" ]
+                                |> Query.hasNot [ Selector.text "Projects" ]
+                        , \_ ->
+                            page
+                                |> Query.findAll [ Selector.class "project-item" ]
+                                |> Query.count (Expect.equal 0)
                         ]
                         ()
             , test "sidebar owns the toggle and there is no top header" <|

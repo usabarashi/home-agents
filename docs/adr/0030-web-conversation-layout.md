@@ -5,6 +5,11 @@
 - Source: Cursor Agent UI reference and user request
 - Deciders: User
 
+> **Update:** The UI Project concept described below (sidebar project grouping,
+> project selection, project header/title, and repository filtering) has been
+> removed. Repository remains task metadata; this ADR remains historical for the
+> other layout decisions.
+
 > This ADR changes the presentation of the development web client. It does not
 > add a conversation store, live steering, or a new project model to the API.
 
