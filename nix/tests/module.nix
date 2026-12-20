@@ -27,8 +27,6 @@ pkgs.testers.nixosTest {
         compaction.reserveTokens = 8192;
       };
       agentsMd = ''
-        # Test agent instructions
-
         Run the verification commands.
       '';
       home = "/var/lib/home-agents-test-home";
