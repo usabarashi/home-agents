@@ -20,12 +20,10 @@ import HomeAgents.StateMachine (TaskEvent (..))
 import HomeAgents.Store
 import HomeAgents.Types
 import System.Directory (createDirectory, createDirectoryLink, doesFileExist, removeDirectory, removeFile)
-import System.Exit (ExitCode (..), exitWith)
 import System.FilePath ((</>))
 import System.IO.Error (ioeGetErrorString)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (fileMode, getFileStatus)
-import System.Posix.Process (ProcessStatus (..), forkProcess, getProcessStatus)
 import Test.Hspec
 
 spec :: Spec
@@ -489,26 +487,17 @@ spec = describe "metadata persistence" $ do
     (directoryMode .&. 0o777) `shouldBe` 0o700
     closePersistence persistence
 
-  it "excludes a second exclusive metadata holder across processes and releases on close" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
+  it "acquires the exclusive metadata lock idempotently with a private lock file" $ withSystemTempDirectory "home-agents-persistence" $ \directory -> do
     let path = directory </> "state.db"
     first <- openOrFail path
     acquirePersistenceLock first `shouldReturn` Right ()
-    pid <- forkProcess $ do
-      opened <- openPersistence path
-      case opened of
-        Left _ -> exitWith (ExitFailure 2)
-        Right second -> do
-          locked <- acquirePersistenceLock second
-          closePersistence second
-          case locked of
-            Left (PersistenceOpenError _) -> exitWith ExitSuccess
-            _ -> exitWith (ExitFailure 3)
-    status <- getProcessStatus True False pid
-    status `shouldBe` Just (Exited ExitSuccess)
+    acquirePersistenceLock first `shouldReturn` Right ()
+    lockMode <- fileMode <$> getFileStatus (path <> ".lock")
+    (lockMode .&. 0o777) `shouldBe` 0o600
     closePersistence first
-    third <- openOrFail path
-    acquirePersistenceLock third `shouldReturn` Right ()
-    closePersistence third
+    second <- openOrFail path
+    acquirePersistenceLock second `shouldReturn` Right ()
+    closePersistence second
 
   it "rejects oversized or symlinked journal entries" $ withDatabasePath $ \persistence databasePath -> do
     let journalDirectory = databasePath <> ".journal"

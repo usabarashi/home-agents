@@ -110,7 +110,7 @@ spec = describe "GitHub publication snapshot" $ do
   it "rejects symlinked stored snapshot files" $ withSystemTempDirectory "home-agents-snapshot-symlink-load" $ \root -> do
     createDirectoryIfMissing True (root </> "workspace")
     writeFile (root </> "workspace" </> "a.txt") "data"
-    snapshot <- collectSnapshot (root </> "workspace") Map.empty Set.empty >>= either (fail . T.unpack . snapshotErrorText) pure
+    snapshot <- collectSnapshot (root </> "workspace") Map.empty (Set.singleton "a.txt") >>= either (fail . T.unpack . snapshotErrorText) pure
     target <- materializeSnapshot (root </> "store") snapshot >>= either (fail . T.unpack . snapshotErrorText) pure
     let storedFile = target </> "files" </> "a.txt"
         outside = root </> "outside"
@@ -122,7 +122,7 @@ spec = describe "GitHub publication snapshot" $ do
   it "rejects a symlinked snapshot target directory" $ withSystemTempDirectory "home-agents-snapshot-symlink-target" $ \root -> do
     createDirectoryIfMissing True (root </> "workspace")
     writeFile (root </> "workspace" </> "a.txt") "data"
-    snapshot <- collectSnapshot (root </> "workspace") Map.empty Set.empty >>= either (fail . T.unpack . snapshotErrorText) pure
+    snapshot <- collectSnapshot (root </> "workspace") Map.empty (Set.singleton "a.txt") >>= either (fail . T.unpack . snapshotErrorText) pure
     let store = root </> "store"
         target = store </> T.unpack (snapshotDigestValue snapshot)
     createDirectoryIfMissing True store

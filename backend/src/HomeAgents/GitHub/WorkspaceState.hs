@@ -23,12 +23,11 @@ import Foreign.C (CInt (..), CString, withCString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import HomeAgents.GitHub.Snapshot (BaseFile (..))
 import HomeAgents.Types (TaskId, TaskPullRequestBinding, mkTaskId, taskIdText)
-import System.Directory (createDirectoryIfMissing, makeAbsolute)
-import System.FilePath (isAbsolute, splitDirectories, (</>))
-import System.IO (Handle, hClose)
-import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.Posix.Files (FileStatus, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount, setFdMode)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>))
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, isEOFError)
+import System.Posix.Files (FileStatus, fileSize, getFdStatus, isRegularFile, linkCount, setFdMode)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd, openFdAt)
 import qualified System.Posix.IO.ByteString as PIO
 import System.Posix.Process (getProcessID)
 import System.Posix.Types (CMode (..), Fd (..), ProcessID)
@@ -93,7 +92,7 @@ saveBaseManifest stateRoot manifest = mask $ \restore -> do
       bytes = BL.toStrict (encode manifest)
   result <- try $ do
     createDirectoryIfMissing True stateRoot
-    rootFd <- openAbsoluteDirectory stateRoot
+    rootFd <- openFd stateRoot ReadOnly directoryFlags
     bracket (pure rootFd) closeFd $ \rootDirectory -> do
       directoryFd <- openOrCreateBaseDirectory rootDirectory
       bracket (pure directoryFd) closeFd $ \baseFd -> restore $ do
@@ -143,30 +142,32 @@ openOrCreateBaseDirectory rootFd = do
 
 loadBaseManifest :: FilePath -> TaskId -> IO (Either Text BaseManifest)
 loadBaseManifest stateRoot tid = do
-  opened <- try (openAbsoluteDirectory (stateRoot </> "base")) :: IO (Either IOException Fd)
-  case opened of
+  rootOpened <- try (openFd stateRoot ReadOnly directoryFlags) :: IO (Either IOException Fd)
+  case rootOpened of
     Left err
       | isDoesNotExistError err -> pure (Left "base_manifest_missing")
       | otherwise -> pure (Left "base_manifest_unreadable")
-    Right baseFd -> bracket (pure baseFd) closeFd $ \directoryFd -> do
-      fileResult <- try (openFdAt (Just directoryFd) (baseManifestName tid) ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
-      case fileResult of
+    Right rootFd -> bracket (pure rootFd) closeFd $ \rootDirectory -> do
+      baseOpened <- try (openFdAt (Just rootDirectory) "base" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+      case baseOpened of
         Left err
           | isDoesNotExistError err -> pure (Left "base_manifest_missing")
           | otherwise -> pure (Left "base_manifest_unreadable")
-        Right fd -> bracket (pure fd) closeFd $ \fileFd -> do
-          statusResult <- try (getFdStatus fileFd) :: IO (Either IOException FileStatus)
-          case statusResult of
-            Left _ -> pure (Left "base_manifest_unreadable")
-            Right status
-              | not (isRegularFile status) || linkCount status /= 1 -> pure (Left "base_manifest_unreadable")
-              | fileSize status > fromIntegral maxBaseManifestBytes -> pure (Left "base_manifest_invalid")
-              | otherwise -> do
-                  handleResult <- try (fdToHandle fileFd) :: IO (Either IOException Handle)
-                  case handleResult of
-                    Left _ -> pure (Left "base_manifest_unreadable")
-                    Right handle -> do
-                      bytesResult <- try (bracket (pure handle) hClose (\h -> BS.hGet h (maxBaseManifestBytes + 1))) :: IO (Either IOException BS.ByteString)
+        Right baseFd -> bracket (pure baseFd) closeFd $ \directoryFd -> do
+          fileResult <- try (openFdAt (Just directoryFd) (baseManifestName tid) ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+          case fileResult of
+            Left err
+              | isDoesNotExistError err -> pure (Left "base_manifest_missing")
+              | otherwise -> pure (Left "base_manifest_unreadable")
+            Right fd -> bracket (pure fd) closeFd $ \fileFd -> do
+              statusResult <- try (getFdStatus fileFd) :: IO (Either IOException FileStatus)
+              case statusResult of
+                Left _ -> pure (Left "base_manifest_unreadable")
+                Right status
+                  | not (isRegularFile status) || linkCount status /= 1 -> pure (Left "base_manifest_unreadable")
+                  | fileSize status > fromIntegral maxBaseManifestBytes -> pure (Left "base_manifest_invalid")
+                  | otherwise -> do
+                      bytesResult <- readBoundedFd fileFd (maxBaseManifestBytes + 1)
                       pure $ case bytesResult of
                         Left _ -> Left "base_manifest_unreadable"
                         Right bytes
@@ -176,26 +177,6 @@ loadBaseManifest stateRoot tid = do
                               Right manifest
                                 | manifestTaskId manifest /= tid -> Left "base_manifest_mismatch"
                                 | otherwise -> Right manifest
-
-openAbsoluteDirectory :: FilePath -> IO Fd
-openAbsoluteDirectory rawPath = do
-  path <- if isAbsolute rawPath then pure rawPath else makeAbsolute rawPath
-  let components = filter (/= "/") (splitDirectories path)
-  rootFd <- openFd "/" ReadOnly directoryFlags
-  walk rootFd components
-  where
-    walk fd [] = checkDirectory fd
-    walk fd (part : rest) = do
-      nextResult <- try (openFdAt (Just fd) part ReadOnly directoryFlags) :: IO (Either IOException Fd)
-      void (try (closeFd fd) :: IO (Either IOException ()))
-      case nextResult of
-        Left err -> ioError err
-        Right next -> walk next rest
-    checkDirectory fd = do
-      status <- getFdStatus fd
-      if isDirectory status
-        then pure fd
-        else closeFd fd >> ioError (userError "base manifest path is not a directory")
 
 createTemp :: Fd -> FilePath -> ProcessID -> Integer -> Int -> IO (Either IOException (FilePath, Fd))
 createTemp directory targetName pid timestamp attempt = do
@@ -219,6 +200,21 @@ writeAllFd fd bytes = go bytes
           if written <= 0
             then ioError (userError "base manifest write made no progress")
             else go (BS.drop (fromIntegral written) remaining)
+
+readBoundedFd :: Fd -> Int -> IO (Either IOException BS.ByteString)
+readBoundedFd fd limit = go 0 []
+  where
+    go total chunks
+      | total >= limit = pure (Right (BS.concat (reverse chunks)))
+      | otherwise = do
+          chunkResult <- try (PIO.fdRead fd (fromIntegral (limit - total))) :: IO (Either IOException BS.ByteString)
+          case chunkResult of
+            Left err
+              | isEOFError err -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> pure (Left err)
+            Right chunk
+              | BS.null chunk -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> go (total + BS.length chunk) (chunk : chunks)
 
 renameAt :: Fd -> FilePath -> FilePath -> IO ()
 renameAt directory oldName newName =
