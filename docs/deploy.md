@@ -122,6 +122,16 @@ GitHub access is optional. The current deployment gives tasks a workspace throug
 - `publication.mode = "create_draft_pr"` or `"create_pr"` only appends instruction to commit, push, and call `create-pr` to the task prompt; it does not run a broker publication workflow. The appended instruction asks for a descriptive English PR title (not `home-agents: task <id>`) and a Markdown body with `## Why`, `## What` (changes and verification), and `## References` (`Closes #N` or `N/A`).
 - GitHub App credentials and installation tokens stay in the gateway process. Tokens are scoped per operation and cached only by the gateway.
 
+### Gateway client credential checks
+
+When the API talks to the credential gateway, it validates its local gateway configuration before each curl or git operation and fails closed if it is unsafe:
+
+- The client key must be an absolute path to a regular file owned by the API effective user (or root) with no group or other permission bits (`0600` or stricter). Its parent directory must not be group- or world-writable unless it has the sticky bit.
+- The client certificate and CA bundle must be absolute paths to regular files that are not group- or world-writable.
+- The configured `curl` and `git` executable paths must be absolute.
+
+These checks `stat` the configured paths immediately before use; `stat` follows symlinks, and the key check covers the immediate lexical parent directory rather than every ancestor or symlink target's parent. They do not open the files with `O_NOFOLLOW` or pin them by file descriptor, so a local attacker able to race path replacement could still exploit a TOCTOU window; the key, certificate, CA bundle, executable paths, and their parent directories must be controlled by the API service user or root.
+
 ### Trust boundary and limitations
 
 The deployment must restrict the service to loopback with host policy (for example systemd `IPAddressAllow=localhost` / `IPAddressDeny=any` plus per-port egress rules) and provide a credential-less loopback Web forward proxy. The module itself configures neither the network policy nor proxy processes; the host configuration supplies them, and verification must confirm that direct task outbound connections fail.

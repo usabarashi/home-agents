@@ -5,6 +5,8 @@
 module HomeAgents.GitHub.Gateway
   ( GitHubGatewayConfig (..)
   , validateGitHubGatewayConfig
+  , validateKeyFileOwner
+  , requireValidGatewayConfig
   , gatewayResolveRepository
   , gatewayResolveRepositoryWithPublication
   , gatewayInspectPullRequest
@@ -36,6 +38,7 @@ import Data.Aeson
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
+import Data.Bits ((.&.))
 import Data.Char (isAsciiLower, isAsciiUpper, isControl, isDigit, isSpace)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -54,9 +57,12 @@ import HomeAgents.Types (MergeExecutionResult (..), MergeReconciliationResult (.
 import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute, removePathForcibly)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
-import System.IO (hClose)
+import System.FilePath ((</>), takeDirectory)
+import System.IO (hClose, hPutStrLn, stderr)
 import System.IO.Error (isAlreadyExistsError)
+import System.Posix.Files (FileStatus, fileMode, fileOwner, getFileStatus, isDirectory, isRegularFile)
+import System.Posix.Types (UserID)
+import System.Posix.User (getEffectiveUserID)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, proc, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -71,14 +77,102 @@ data GitHubGatewayConfig = GitHubGatewayConfig
   }
   deriving stock (Eq, Show)
 
-validateGitHubGatewayConfig :: GitHubGatewayConfig -> Either Text ()
-validateGitHubGatewayConfig config = do
+validateGitHubGatewayConfig :: GitHubGatewayConfig -> IO (Either Text ())
+validateGitHubGatewayConfig config =
+  case validateGatewayPaths config of
+    Left err -> pure (Left err)
+    Right () -> validateGatewayCredentialFiles config
+
+validateGatewayPaths :: GitHubGatewayConfig -> Either Text ()
+validateGatewayPaths config = do
   validateGatewayBaseUrl (gatewayBaseUrl config)
   validateAbsoluteFile "gateway CA file" (gatewayCaFile config)
   validateAbsoluteFile "gateway client certificate file" (gatewayClientCertificateFile config)
   validateAbsoluteFile "gateway client key file" (gatewayClientKeyFile config)
   validateExecutable "gateway curl path" (gatewayCurlPath config)
   validateExecutable "gateway git path" (gatewayGitPath config)
+
+validateGatewayCredentialFiles :: GitHubGatewayConfig -> IO (Either Text ())
+validateGatewayCredentialFiles config = do
+  effectiveUid <- getEffectiveUserID
+  caResult <- validateCredentialFile "gateway CA file" (gatewayCaFile config)
+  case caResult of
+    Left err -> pure (Left err)
+    Right () -> do
+      certificateResult <- validateCredentialFile "gateway client certificate file" (gatewayClientCertificateFile config)
+      case certificateResult of
+        Left err -> pure (Left err)
+        Right () -> validateKeyFile effectiveUid (gatewayClientKeyFile config)
+
+validateCredentialFile :: String -> FilePath -> IO (Either Text ())
+validateCredentialFile label path = do
+  statusResult <- try (getFileStatus path) :: IO (Either IOException FileStatus)
+  pure $ case statusResult of
+    Left _ -> Left (T.pack (label <> " does not exist or cannot be inspected"))
+    Right status
+      | not (isRegularFile status) -> Left (T.pack (label <> " must be a regular file"))
+      | fileMode status .&. 0o022 /= 0 -> Left (T.pack (label <> " must not be group or world writable"))
+      | otherwise -> Right ()
+
+validateKeyFile :: UserID -> FilePath -> IO (Either Text ())
+validateKeyFile effectiveUid path = do
+  statusResult <- try (getFileStatus path) :: IO (Either IOException FileStatus)
+  case statusResult of
+    Left _ -> pure (Left "gateway client key file does not exist or cannot be inspected")
+    Right status
+      | not (isRegularFile status) -> pure (Left "gateway client key file must be a regular file")
+      | otherwise ->
+          case validateKeyFileOwner (fileOwner status) effectiveUid of
+            Left err -> pure (Left err)
+            Right ()
+              | fileMode status .&. 0o077 /= 0 ->
+                  pure (Left "gateway client key file must not allow group or other access")
+              | otherwise -> validateKeyParentDirectory path
+
+validateKeyFileOwner :: UserID -> UserID -> Either Text ()
+validateKeyFileOwner owner effectiveUid
+  | owner == 0 || owner == effectiveUid = Right ()
+  | otherwise = Left "gateway client key file must be owned by the effective user or root"
+
+validateKeyParentDirectory :: FilePath -> IO (Either Text ())
+validateKeyParentDirectory path = do
+  statusResult <- try (getFileStatus (takeDirectory path)) :: IO (Either IOException FileStatus)
+  pure $ case statusResult of
+    Left _ -> Left "gateway client key file parent directory does not exist or cannot be inspected"
+    Right status
+      | not (isDirectory status) -> Left "gateway client key file parent directory is not a directory"
+      | fileMode status .&. 0o022 /= 0 && fileMode status .&. 0o1000 == 0 ->
+          Left "gateway client key file parent directory must not be group or world writable"
+      | otherwise -> Right ()
+
+newtype ValidatedGatewayConfig = ValidatedGatewayConfig GitHubGatewayConfig
+
+requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -> IO (Either Text a)
+requireValidGatewayConfig config failure action =
+  withValidatedGatewayConfig config failure (const action)
+
+withValidatedGatewayConfig :: GitHubGatewayConfig -> Text -> (ValidatedGatewayConfig -> IO (Either Text a)) -> IO (Either Text a)
+withValidatedGatewayConfig config failure action = do
+  validation <- validateGatewayConfigFor failure config
+  case validation of
+    Left _ -> pure (Left failure)
+    Right () -> action (ValidatedGatewayConfig config)
+
+validateGatewayConfigFor :: Text -> GitHubGatewayConfig -> IO (Either Text ())
+validateGatewayConfigFor failure config = do
+  validation <- validateGitHubGatewayConfig config
+  case validation of
+    Left reason -> do
+      hPutStrLn stderr ("gateway configuration invalid (" <> T.unpack failure <> "): " <> T.unpack (sanitizeGatewayFailureReason reason))
+      pure (Left failure)
+    Right () -> pure (Right ())
+
+sanitizeGatewayFailureReason :: Text -> Text
+sanitizeGatewayFailureReason = T.take 512 . T.map replaceControl
+  where
+    replaceControl c
+      | isControl c || c == '\DEL' = ' '
+      | otherwise = c
 
 validateGatewayBaseUrl :: Text -> Either Text ()
 validateGatewayBaseUrl raw
@@ -123,16 +217,11 @@ validateAbsoluteFile label path = case path of
   _ -> Left (T.pack (label <> " must be absolute"))
 
 validateExecutable :: String -> FilePath -> Either Text ()
-validateExecutable label path
-  | null path = Left (T.pack (label <> " is empty"))
-  | any (\c -> c == '\NUL' || c == '\n' || c == '\r') path = Left (T.pack (label <> " is invalid"))
-  | otherwise = Right ()
+validateExecutable label = validateAbsoluteFile label
 
 gatewayResolveRepository :: GitHubGatewayConfig -> RepositoryUrl -> IO (Either Text RepositoryResolution)
 gatewayResolveRepository config requested =
-  case validateGitHubGatewayConfig config of
-    Left _ -> pure (Left "github_unavailable")
-    Right () -> do
+  requireValidGatewayConfig config "github_unavailable" $ do
       let endpoint = gatewayBaseUrl config <> "/v1/repositories/resolve"
           payload = BL.toStrict (Aeson.encode (object ["repository_url" .= renderRepositoryUrl requested]))
       response <- runGatewayCurl config endpoint payload
@@ -140,9 +229,7 @@ gatewayResolveRepository config requested =
 
 gatewayResolveRepositoryWithPublication :: GitHubGatewayConfig -> RepositoryUrl -> IO (Either Text RepositoryResolution)
 gatewayResolveRepositoryWithPublication config requested =
-  case validateGitHubGatewayConfig config of
-    Left _ -> pure (Left "github_unavailable")
-    Right () -> do
+  requireValidGatewayConfig config "github_unavailable" $ do
       let endpoint = gatewayBaseUrl config <> "/v1/repositories/resolve"
           payload = BL.toStrict (Aeson.encode (object ["repository_url" .= renderRepositoryUrl requested]))
       response <- runGatewayCurl config endpoint payload
@@ -275,19 +362,21 @@ gatewayGitEnvironment homeDirectory = do
 
 gatewayPostJson :: GitHubGatewayConfig -> Int -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
 gatewayPostJson config timeoutSeconds path payload =
-  case (validateGitHubGatewayConfig config, validateGatewayJsonPath path) of
-    (Left _, _) -> pure (Left "github_unavailable")
-    (_, Left _) -> pure (Left "invalid_request")
-    (Right (), Right ()) ->
+  withValidatedGatewayConfig config "github_unavailable" $ \validatedConfig ->
+    gatewayPostJsonValidated validatedConfig timeoutSeconds path payload
+
+gatewayPostJsonValidated :: ValidatedGatewayConfig -> Int -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
+gatewayPostJsonValidated (ValidatedGatewayConfig config) timeoutSeconds path payload =
+  case validateGatewayJsonPath path of
+    Left _ -> pure (Left "invalid_request")
+    Right () ->
       runGatewayCurlWithTimeout config timeoutSeconds (gatewayBaseUrl config <> path) payload
 
 gatewayInspectPullRequest :: GitHubGatewayConfig -> RepositoryUrl -> Integer -> Integer -> IO (Either Text TaskPullRequestBinding)
 gatewayInspectPullRequest config requested expectedRepositoryId pullRequestNumber
   | expectedRepositoryId <= 0 || pullRequestNumber <= 0 || pullRequestNumber > 1000000000 = pure (Left "invalid_pull_request")
   | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
+      requireValidGatewayConfig config "github_unavailable" $ do
           let endpoint = gatewayBaseUrl config <> "/v1/pull-requests/inspect"
               payload =
                 BL.toStrict
@@ -356,9 +445,7 @@ gatewayPullRequestCi config requested expectedRepositoryId pullRequestNumber hea
   | expectedRepositoryId <= 0 || pullRequestNumber <= 0 || pullRequestNumber > 1000000000 || not (validGatewaySha40 headSha) =
       pure (Left "invalid_pull_request")
   | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
+      requireValidGatewayConfig config "github_unavailable" $ do
           let endpoint = gatewayBaseUrl config <> "/v1/pull-requests/ci"
               payload =
                 BL.toStrict
@@ -447,9 +534,7 @@ gatewayVerifyPullRequestMerge :: GitHubGatewayConfig -> PullRequestMergeTarget -
 gatewayVerifyPullRequestMerge config target
   | not (validMergeTarget target) = pure (Left "invalid_merge_request")
   | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
+      requireValidGatewayConfig config "github_unavailable" $ do
           let endpoint = gatewayBaseUrl config <> "/v1/pull-request-merges/verify"
               payload = BL.toStrict (Aeson.encode (mergeTargetJson target))
           response <- runGatewayCurl config endpoint payload
@@ -479,9 +564,7 @@ gatewayExecutePullRequestMerge config operationId policyDigest target
   | not (validMergeTarget target) || T.null operationId || T.length operationId > 200 || not (validGatewayDigest policyDigest) =
       pure (Left "invalid_merge_request")
   | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
+      withValidatedGatewayConfig config "github_unavailable" $ \validatedConfig -> do
           let payload =
                 BL.toStrict
                   ( Aeson.encode
@@ -499,7 +582,7 @@ gatewayExecutePullRequestMerge config operationId policyDigest target
                           ]
                       )
                   )
-          response <- gatewayPostJson config 60 "/v1/pull-request-merges/execute" payload
+          response <- gatewayPostJsonValidated validatedConfig 60 "/v1/pull-request-merges/execute" payload
           pure $ case response of
             Left _ -> Right MergeExecutionOutcomeUnknown
             Right (200, body) ->
@@ -601,43 +684,40 @@ gatewayReconcilePullRequestMerge ::
 gatewayReconcilePullRequestMerge config operationId repositoryId pullRequestNumber
   | T.null operationId || T.length operationId > 200 || repositoryId <= 0 || pullRequestNumber <= 0 || pullRequestNumber > 1000000000 =
       pure (Left "invalid_merge_request")
-  | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
-          let payload =
-                BL.toStrict
-                  ( Aeson.encode
-                      ( object
-                          [ "operation_id" .= operationId
-                          , "repository_id" .= repositoryId
-                          , "pull_request_number" .= pullRequestNumber
-                          ]
-                      )
+  | otherwise = do
+      let payload =
+            BL.toStrict
+              ( Aeson.encode
+                  ( object
+                      [ "operation_id" .= operationId
+                      , "repository_id" .= repositoryId
+                      , "pull_request_number" .= pullRequestNumber
+                      ]
                   )
-          response <- gatewayPostJson config 30 "/v1/pull-request-merges/reconcile" payload
-          pure $ case response of
-            Left _ -> Left "github_unavailable"
-            Right (200, body) ->
-              case eitherDecodeStrict' body of
+              )
+      response <- gatewayPostJson config 30 "/v1/pull-request-merges/reconcile" payload
+      pure $ case response of
+        Left _ -> Left "github_unavailable"
+        Right (200, body) ->
+          case eitherDecodeStrict' body of
+            Left _ -> Left "github_invalid_response"
+            Right value ->
+              case parseEither parseReconcileResponse value of
                 Left _ -> Left "github_invalid_response"
-                Right value ->
-                  case parseEither parseReconcileResponse value of
-                    Left _ -> Left "github_invalid_response"
-                    Right (stateText, mergeCommitShaValue) -> case stateText of
-                      "reconciled_merged" ->
-                        case mergeCommitShaValue of
-                          Nothing -> Right (MergeReconciledMerged Nothing)
-                          Just sha
-                            | validGatewaySha40 sha -> Right (MergeReconciledMerged (Just sha))
-                            | otherwise -> Left "github_invalid_response"
-                      "reconciled_open" -> Right MergeReconciledOpen
-                      "reconciled_closed" -> Right MergeReconciledClosed
-                      _ -> Left "github_invalid_response"
-            Right (status, body) ->
-              if status == 429 || status >= 500
-                then Left "github_unavailable"
-                else Left (mergeGatewayErrorCode status body)
+                Right (stateText, mergeCommitShaValue) -> case stateText of
+                  "reconciled_merged" ->
+                    case mergeCommitShaValue of
+                      Nothing -> Right (MergeReconciledMerged Nothing)
+                      Just sha
+                        | validGatewaySha40 sha -> Right (MergeReconciledMerged (Just sha))
+                        | otherwise -> Left "github_invalid_response"
+                  "reconciled_open" -> Right MergeReconciledOpen
+                  "reconciled_closed" -> Right MergeReconciledClosed
+                  _ -> Left "github_invalid_response"
+        Right (status, body) ->
+          if status == 429 || status >= 500
+            then Left "github_unavailable"
+            else Left (mergeGatewayErrorCode status body)
 
 parseReconcileResponse :: Value -> Parser (Text, Maybe Text)
 parseReconcileResponse = withObject "gateway merge reconcile" $ \objectValue -> do
@@ -654,25 +734,22 @@ gatewayVerifyPullRequestUpdate ::
 gatewayVerifyPullRequestUpdate config target additions deletions
   | not (validUpdateTarget target) || null (additions <> [(path, "", "") | path <- deletions]) =
       pure (Left "invalid_update_request")
-  | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
-          let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
-          response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/verify" payload
-          pure $ case response of
-            Left _ -> Left "github_unavailable"
-            Right (200, body) ->
-              case eitherDecodeStrict' body of
-                Left _ -> Left "github_invalid_response"
-                Right value ->
-                  case parseEither parseUpdatePolicyDigest value of
-                    Right digest | validGatewayDigest digest -> Right digest
-                    _ -> Left "github_invalid_response"
-            Right (status, body) ->
-              if status == 429 || status >= 500
-                then Left "github_unavailable"
-                else Left (updateGatewayErrorCode status body)
+  | otherwise = do
+      let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
+      response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/verify" payload
+      pure $ case response of
+        Left _ -> Left "github_unavailable"
+        Right (200, body) ->
+          case eitherDecodeStrict' body of
+            Left _ -> Left "github_invalid_response"
+            Right value ->
+              case parseEither parseUpdatePolicyDigest value of
+                Right digest | validGatewayDigest digest -> Right digest
+                _ -> Left "github_invalid_response"
+        Right (status, body) ->
+          if status == 429 || status >= 500
+            then Left "github_unavailable"
+            else Left (updateGatewayErrorCode status body)
 
 gatewayExecutePullRequestUpdate ::
   GitHubGatewayConfig ->
@@ -684,11 +761,9 @@ gatewayExecutePullRequestUpdate config target additions deletions
   | not (validUpdateTarget target) || null (additions <> [(path, "", "") | path <- deletions]) =
       pure (Left "invalid_update_request")
   | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
+      withValidatedGatewayConfig config "github_unavailable" $ \validatedConfig -> do
           let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
-          response <- gatewayPostJson config 60 "/v1/pull-requests/update-head/execute" payload
+          response <- gatewayPostJsonValidated validatedConfig 60 "/v1/pull-requests/update-head/execute" payload
           pure $ case response of
             Left _ -> Right PullRequestUpdateOutcomeUnknown
             Right (200, body) ->
@@ -719,41 +794,38 @@ gatewayReconcilePullRequestUpdate ::
 gatewayReconcilePullRequestUpdate config operationId repositoryId pullRequestNumber
   | T.null operationId || T.length operationId > 200 || repositoryId <= 0 || pullRequestNumber <= 0 || pullRequestNumber > 1000000000 =
       pure (Left "invalid_update_request")
-  | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_unavailable")
-        Right () -> do
-          let payload =
-                BL.toStrict
-                  ( Aeson.encode
-                      ( object
-                          [ "operation_id" .= operationId
-                          , "repository_id" .= repositoryId
-                          , "pull_request_number" .= pullRequestNumber
-                          ]
-                      )
+  | otherwise = do
+      let payload =
+            BL.toStrict
+              ( Aeson.encode
+                  ( object
+                      [ "operation_id" .= operationId
+                      , "repository_id" .= repositoryId
+                      , "pull_request_number" .= pullRequestNumber
+                      ]
                   )
-          response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/reconcile" payload
-          pure $ case response of
-            Left _ -> Left "github_unavailable"
-            Right (200, body) ->
-              case eitherDecodeStrict' body of
+              )
+      response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/reconcile" payload
+      pure $ case response of
+        Left _ -> Left "github_unavailable"
+        Right (200, body) ->
+          case eitherDecodeStrict' body of
+            Left _ -> Left "github_invalid_response"
+            Right value ->
+              case parseEither parseUpdateReconcileResponse value of
                 Left _ -> Left "github_invalid_response"
-                Right value ->
-                  case parseEither parseUpdateReconcileResponse value of
-                    Left _ -> Left "github_invalid_response"
-                    Right (stateText, newCommitSha) -> case stateText of
-                      "reconciled_succeeded" ->
-                        case newCommitSha of
-                          Just sha | validGatewaySha40 sha -> Right (UpdateReconciledSucceeded sha)
-                          _ -> Left "github_invalid_response"
-                      "reconciled_not_applied" -> Right UpdateReconciledNotApplied
-                      "reconciled_conflict" -> Right UpdateReconciledConflict
+                Right (stateText, newCommitSha) -> case stateText of
+                  "reconciled_succeeded" ->
+                    case newCommitSha of
+                      Just sha | validGatewaySha40 sha -> Right (UpdateReconciledSucceeded sha)
                       _ -> Left "github_invalid_response"
-            Right (status, body) ->
-              if status == 429 || status >= 500
-                then Left "github_unavailable"
-                else Left (updateGatewayErrorCode status body)
+                  "reconciled_not_applied" -> Right UpdateReconciledNotApplied
+                  "reconciled_conflict" -> Right UpdateReconciledConflict
+                  _ -> Left "github_invalid_response"
+        Right (status, body) ->
+          if status == 429 || status >= 500
+            then Left "github_unavailable"
+            else Left (updateGatewayErrorCode status body)
 
 updateRequestJson :: PullRequestUpdateTarget -> [(Text, Text, Text)] -> [Text] -> Value
 updateRequestJson target additions deletions =
@@ -810,9 +882,7 @@ gatewayFetchParentCommit :: GitHubGatewayConfig -> FilePath -> RepositoryUrl -> 
 gatewayFetchParentCommit config workDirectory requested branchName expectedSha
   | not (validGatewayBranch branchName) || not (validGatewaySha40 expectedSha) = pure (Left "invalid_fetch_request")
   | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "git_fetch_failed")
-        Right () -> do
+      requireValidGatewayConfig config "git_fetch_failed" $ do
           environment <- gatewayGitEnvironment workDirectory
           let cloneUrl =
                 gatewayBaseUrl config
@@ -855,9 +925,7 @@ gatewayFetchParentCommit config workDirectory requested branchName expectedSha
 
 gatewayCloneRepository :: GitHubGatewayConfig -> FilePath -> TaskId -> RepositoryUrl -> IO (Either Text ())
 gatewayCloneRepository config checkoutRoot tid requested =
-  case validateGitHubGatewayConfig config of
-    Left _ -> pure (Left "github_checkout_failed")
-    Right () -> do
+  requireValidGatewayConfig config "github_checkout_failed" $ do
       absoluteRoot <- makeAbsolute checkoutRoot
       let target = absoluteRoot </> T.unpack (taskIdText tid)
           cloneUrl = gatewayBaseUrl config <> "/git/" <> repositoryOwner requested <> "/" <> repositoryName requested <> ".git"
@@ -881,9 +949,7 @@ gatewayClonePullRequest config checkoutRoot tid requested pullRequestNumber expe
   | pullRequestNumber <= 0 || pullRequestNumber > 1000000000 || not (validGatewaySha40 expectedHeadSha) =
       pure (Left "invalid_pull_request")
   | otherwise =
-      case validateGitHubGatewayConfig config of
-        Left _ -> pure (Left "github_checkout_failed")
-        Right () -> do
+      requireValidGatewayConfig config "github_checkout_failed" $ do
           absoluteRoot <- makeAbsolute checkoutRoot
           let target = absoluteRoot </> T.unpack (taskIdText tid)
               cloneUrl = gatewayBaseUrl config <> "/git/" <> repositoryOwner requested <> "/" <> repositoryName requested <> ".git"
