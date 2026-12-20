@@ -58,6 +58,12 @@ const resumeTaskSchema = z.object({
   task_id: taskIdSchema,
 });
 
+const sendMessageSchema = z.object({
+  task_id: taskIdSchema,
+  prompt: z.string().min(1).max(maxPromptChars),
+  model: z.string().max(maxModelChars).optional(),
+});
+
 type JsonObject = Record<string, unknown>;
 
 function isObject(value: unknown): value is JsonObject {
@@ -317,6 +323,27 @@ export function createMcpServer(api: ApiClient): McpServer {
     async ({ task_id }) => {
       try {
         return success(pick(await api.resumeTask(task_id), ["task_id", "attempt_id", "state"]));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "send_message",
+    {
+      title: "Send message",
+      description:
+        "Continue a finished task by starting a new attempt in its existing workspace and Pi session with the supplied follow-up prompt (and optional model override). Does not steer a running task.",
+      inputSchema: sendMessageSchema,
+    },
+    async (input) => {
+      try {
+        const response = await api.sendMessage(input.task_id, {
+          prompt: input.prompt,
+          ...(input.model !== undefined ? { model: input.model } : {}),
+        });
+        return success(pick(response, ["task_id", "attempt_id", "state"]));
       } catch (error) {
         return failure(error);
       }

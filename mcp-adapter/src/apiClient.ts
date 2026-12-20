@@ -224,6 +224,13 @@ export interface ResumeTaskResponse {
   state: string;
 }
 
+export type SendMessageResponse = ResumeTaskResponse;
+
+export interface SendMessageInput {
+  prompt: string;
+  model?: string;
+}
+
 export interface ListSessionsInput {
   limit?: number;
   cursor?: string;
@@ -233,6 +240,7 @@ export interface ApiClient {
   startTask(input: StartTaskInput): Promise<StartTaskResponse>;
   getStatus(taskId: string): Promise<unknown>;
   resumeTask(taskId: string): Promise<ResumeTaskResponse>;
+  sendMessage(taskId: string, input: SendMessageInput): Promise<SendMessageResponse>;
   listSessions(input: ListSessionsInput): Promise<unknown>;
   getSession(sessionId: string): Promise<unknown>;
 }
@@ -325,6 +333,33 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
         throw new ApiError("invalid_response", "home-agents API returned an invalid response");
       }
       return body as ResumeTaskResponse;
+    },
+    async sendMessage(taskId, input) {
+      if (!isValidTaskId(taskId)) {
+        throw new ApiError("invalid_request", "invalid task_id");
+      }
+      const body = await request(
+        `/v1/tasks/${encodeURIComponent(taskId)}/messages`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            prompt: input.prompt,
+            ...(input.model !== undefined ? { model: input.model } : {}),
+          }),
+        },
+        "home-agents API request timed out; message may have succeeded",
+      );
+      if (
+        typeof body !== "object" ||
+        body === null ||
+        typeof (body as SendMessageResponse).task_id !== "string" ||
+        typeof (body as SendMessageResponse).attempt_id !== "string" ||
+        typeof (body as SendMessageResponse).state !== "string" ||
+        (body as SendMessageResponse).task_id !== taskId
+      ) {
+        throw new ApiError("invalid_response", "home-agents API returned an invalid response");
+      }
+      return body as SendMessageResponse;
     },
     async listSessions(input) {
       if (input.cursor !== undefined && !isValidTaskId(input.cursor)) {

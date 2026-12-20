@@ -29,6 +29,9 @@ function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     async resumeTask(taskId) {
       return { task_id: taskId, attempt_id: "attempt-2", state: "queued" };
     },
+    async sendMessage(taskId, input) {
+      return { task_id: taskId, attempt_id: "attempt-2", state: "queued" };
+    },
     async listSessions(input) {
       return { items: [], next_cursor: null, input };
     },
@@ -58,7 +61,7 @@ test("exposes the task and session tools", async () => {
     const result = await client.listTools();
     assert.deepEqual(
       result.tools.map((tool) => tool.name).sort(),
-      ["get_session", "get_status", "list_sessions", "resume_task", "start_task"],
+      ["get_session", "get_status", "list_sessions", "resume_task", "send_message", "start_task"],
     );
   });
 });
@@ -90,6 +93,68 @@ test("resumes a task and returns its new attempt", async () => {
       attempt_id: "attempt-2",
       state: "queued",
     });
+  });
+});
+
+test("sends a message and returns the new attempt", async () => {
+  const calls: Array<{ taskId: string; input: { prompt: string; model?: string } }> = [];
+  const api = fakeApi({
+    async sendMessage(taskId, input) {
+      calls.push({ taskId, input });
+      return {
+        task_id: taskId,
+        attempt_id: "attempt-2",
+        state: "queued",
+        future_secret: "do not expose",
+      } as { task_id: string; attempt_id: string; state: string };
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const withoutModel = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-1", prompt: "run the tests" },
+    });
+    assert.equal(withoutModel.isError, undefined);
+    const withoutModelContent = withoutModel.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(withoutModelContent[0].text), {
+      task_id: "task-1",
+      attempt_id: "attempt-2",
+      state: "queued",
+    });
+
+    const withModel = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-1", prompt: "fix the tests", model: "test/model" },
+    });
+    assert.equal(withModel.isError, undefined);
+    const withModelContent = withModel.content as Array<{ type: string; text: string }>;
+    assert.deepEqual(JSON.parse(withModelContent[0].text), {
+      task_id: "task-1",
+      attempt_id: "attempt-2",
+      state: "queued",
+    });
+  });
+  assert.deepEqual(calls, [
+    { taskId: "task-1", input: { prompt: "run the tests" } },
+    { taskId: "task-1", input: { prompt: "fix the tests", model: "test/model" } },
+  ]);
+});
+
+test("returns send_message errors without HTTP details", async () => {
+  const api = fakeApi({
+    async sendMessage() {
+      throw new ApiError("task_not_resumable", "task is still running", 409);
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    const result = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-1", prompt: "follow up" },
+    });
+    assert.equal(result.isError, true);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.match(content[0].text, /task_not_resumable/);
+    assert.doesNotMatch(content[0].text, /409/);
   });
 });
 
@@ -199,6 +264,46 @@ test("rejects invalid tool input", async () => {
       assert.equal(oversizedResource.isError, true);
     }
   });
+});
+
+test("rejects invalid send_message input before calling the API", async () => {
+  let called = false;
+  const api = fakeApi({
+    async sendMessage(taskId) {
+      called = true;
+      return { task_id: taskId, attempt_id: "attempt-2", state: "queued" };
+    },
+  });
+  await withMcpClient(api, async (client) => {
+    for (const taskId of ["", "..", "task/1", "\uD800"]) {
+      const result = await client.callTool({
+        name: "send_message",
+        arguments: { task_id: taskId, prompt: "hello" },
+      });
+      assert.equal(result.isError, true);
+    }
+    const missingPrompt = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-1" },
+    });
+    assert.equal(missingPrompt.isError, true);
+    const emptyPrompt = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-1", prompt: "" },
+    });
+    assert.equal(emptyPrompt.isError, true);
+    const oversizedPrompt = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-1", prompt: "x".repeat(131073) },
+    });
+    assert.equal(oversizedPrompt.isError, true);
+    const oversizedModel = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-1", prompt: "hello", model: "x".repeat(129) },
+    });
+    assert.equal(oversizedModel.isError, true);
+  });
+  assert.equal(called, false);
 });
 
 test("returns session errors without HTTP details", async () => {
@@ -343,6 +448,104 @@ test("rejects mismatched resume responses and dot-segment IDs", async () => {
     return true;
   });
   assert.equal(called, false);
+});
+
+test("sends messages with prompt and optional model", async () => {
+  const requests: Array<{ url: string; init: RequestInit }> = [];
+  const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    requests.push({ url: String(url), init: init ?? {} });
+    return new Response(
+      JSON.stringify({ task_id: "task-1", attempt_id: "attempt-2", state: "queued" }),
+      { status: 202, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+  const api = createApiClient(config, fakeFetch);
+
+  assert.deepEqual(await api.sendMessage("task-1", { prompt: "hello" }), {
+    task_id: "task-1",
+    attempt_id: "attempt-2",
+    state: "queued",
+  });
+  assert.deepEqual(await api.sendMessage("task-1", { prompt: "hello", model: "test/model" }), {
+    task_id: "task-1",
+    attempt_id: "attempt-2",
+    state: "queued",
+  });
+
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].url, "http://127.0.0.1:8080/v1/tasks/task-1/messages");
+  assert.equal(requests[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(String(requests[0].init.body)), { prompt: "hello" });
+  assert.equal(requests[1].url, "http://127.0.0.1:8080/v1/tasks/task-1/messages");
+  assert.equal(requests[1].init.method, "POST");
+  assert.deepEqual(JSON.parse(String(requests[1].init.body)), {
+    prompt: "hello",
+    model: "test/model",
+  });
+});
+
+test("rejects mismatched or incomplete message responses", async () => {
+  for (const payload of [
+    { task_id: "task-other", attempt_id: "attempt-2", state: "queued" },
+    { task_id: "task-1", state: "queued" },
+    { task_id: "task-1", attempt_id: "attempt-2" },
+    { task_id: "task-1", attempt_id: "attempt-2", state: 3 },
+  ]) {
+    const api = createApiClient(
+      config,
+      (async () =>
+        new Response(JSON.stringify(payload), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch,
+    );
+    await assert.rejects(api.sendMessage("task-1", { prompt: "hello" }), (error: unknown) => {
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.code, "invalid_response");
+      return true;
+    });
+  }
+});
+
+test("rejects invalid message task IDs before fetching", async () => {
+  let called = false;
+  const api = createApiClient(
+    config,
+    (async () => {
+      called = true;
+      return new Response("{}", { status: 202 });
+    }) as typeof fetch,
+  );
+  for (const taskId of ["", "..", "task/1", "\uD800"]) {
+    await assert.rejects(api.sendMessage(taskId, { prompt: "hello" }), (error: unknown) => {
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.code, "invalid_request");
+      return true;
+    });
+  }
+  assert.equal(called, false);
+});
+
+test("maps message backend errors with code and status", async () => {
+  for (const code of ["task_not_resumable", "model_override_unavailable"]) {
+    const api = createApiClient(
+      config,
+      (async () =>
+        new Response(JSON.stringify({ error: { code, message: "denied" } }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch,
+    );
+    await assert.rejects(
+      api.sendMessage("task-1", { prompt: "hello", model: "test/model" }),
+      (error: unknown) => {
+        assert.ok(error instanceof ApiError);
+        assert.equal(error.code, code);
+        assert.equal(error.status, 409);
+        return true;
+      },
+    );
+  }
 });
 
 test("requests sessions with pagination and validated IDs", async () => {
