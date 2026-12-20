@@ -1049,14 +1049,16 @@ function fakeFaviconEnvironment() {
   const context = {
     font: "",
     beginPath() {},
-    arc() {},
+    arc(x, y, radius) {
+      calls.push(["arc", x, y, radius]);
+    },
     fill() {},
     stroke() {},
     drawImage() {
       calls.push(["drawImage"]);
     },
-    fillText(label) {
-      calls.push(["fillText", label, this.font]);
+    fillText(label, x, y) {
+      calls.push(["fillText", label, this.font, x, y]);
     },
   };
   const document = {
@@ -1110,7 +1112,7 @@ test("favicon updates counts, handles multi-digit labels, and restores the base 
   const labels = env.calls.filter((call) => call[0] === "fillText");
   assert.deepEqual(labels.map((call) => call[1]), ["12", "99+"]);
   assert.match(labels[0][2], /24px/);
-  assert.match(labels[1][2], /18px/);
+  assert.match(labels[1][2], /16px/);
   assert.equal(env.link.href, "/favicon.png");
 });
 
@@ -1121,4 +1123,28 @@ test("favicon draws the badge even when the base image fails to load", () => {
   env.baseImage.finish("error", 0);
   assert.deepEqual(env.calls.filter((call) => call[0] === "fillText").map((call) => call[1]), ["5"]);
   assert.equal(env.link.href, "data:image/png;base64,STUB");
+});
+
+test("favicon badge and stroke stay inside the canvas for all label sizes", () => {
+  const env = fakeFaviconEnvironment();
+  const updater = makeFaviconUpdater(env);
+  env.baseImage.finish("load", 64);
+  updater.update(1);
+  updater.update(12);
+  updater.update(99);
+  updater.update(100);
+  const arcs = env.calls.filter((call) => call[0] === "arc");
+  assert.equal(arcs.length, 4);
+  for (const [, x, y, radius] of arcs) {
+    assert.ok(x + radius + 1.5 <= 64, "right edge inside canvas");
+    assert.ok(y + radius + 1.5 <= 64, "bottom edge inside canvas");
+    assert.ok(x - radius - 1.5 >= 0, "left edge inside canvas");
+    assert.ok(y - radius - 1.5 >= 0, "top edge inside canvas");
+  }
+  const texts = env.calls.filter((call) => call[0] === "fillText");
+  assert.deepEqual(texts.map((call) => call[1]), ["1", "12", "99", "99+"]);
+  for (const [, , , x, y] of texts) {
+    assert.ok(x > 0 && x < 64);
+    assert.ok(y > 0 && y < 64);
+  }
 });

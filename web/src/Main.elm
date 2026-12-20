@@ -1,4 +1,4 @@
-port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, unfinishedTaskCount, update, view)
+port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, staleUnfinishedTaskIds, unfinishedTaskCount, update, view)
 
 import Api
 import Browser
@@ -225,6 +225,7 @@ type Msg
     | LoadMoreSessions
     | GotSessions Int Bool (Result Api.Error Api.SessionsPage)
     | GotPollSessions Int (Result Api.Error Api.SessionsPage)
+    | GotPolledSummary String (Result Api.Error Api.SessionDetail)
     | Poll
     | LoadLogs
     | LoadNewerLogs
@@ -921,6 +922,12 @@ updateMessage msg model =
 
                             replaceList =
                                 emptyPage || disjoint || page.nextCursor == Nothing
+                            staleIds =
+                                if replaceList then
+                                    []
+
+                                else
+                                    staleUnfinishedTaskIds model.sessions page.items
                         in
                         ( { model
                             | sessions =
@@ -939,7 +946,11 @@ updateMessage msg model =
                                     model.nextCursor
                             , pollInFlight = False
                           }
-                        , Cmd.none
+                        , Cmd.batch
+                            (List.map
+                                (\taskId -> Api.fetchSession taskId (GotPolledSummary taskId))
+                                staleIds
+                            )
                         )
 
                     Err _ ->
@@ -991,6 +1002,14 @@ updateMessage msg model =
                             ( withDetail, Cmd.none )
             in
             ( withLogs, Cmd.batch [ sessionsCommand, detailCommand, logsCommand ] )
+
+        GotPolledSummary taskId result ->
+            case result of
+                Ok detail ->
+                    ( { model | sessions = syncSummary detail model.sessions }, Cmd.none )
+
+                Err _ ->
+                    ( model, Cmd.none )
 
         LoadLogs ->
             case model.status of
@@ -2307,6 +2326,23 @@ mergePolledSessions current pageItems =
             List.filter (\row -> Dict.get row.taskId pageIds == Nothing) current
     in
     mergedPage ++ rest
+
+
+staleUnfinishedTaskIds : List Api.SessionSummary -> List Api.SessionSummary -> List String
+staleUnfinishedTaskIds current pageItems =
+    let
+        pageIds =
+            Dict.fromList (List.map (\row -> ( row.taskId, () )) pageItems)
+    in
+    List.filterMap
+        (\row ->
+            if unfinishedState row.state && Dict.get row.taskId pageIds == Nothing then
+                Just row.taskId
+
+            else
+                Nothing
+        )
+        current
 
 
 mergeRows : List Api.SessionSummary -> List Api.SessionSummary -> List Api.SessionSummary

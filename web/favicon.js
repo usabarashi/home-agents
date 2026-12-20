@@ -27,10 +27,11 @@
         context.drawImage(baseImage, 0, 0, 64, 64);
       }
       var label = count > 99 ? "99+" : String(count);
-      var fontSize = label.length >= 3 ? 18 : label.length === 2 ? 24 : 30;
-      var radius = label.length >= 3 ? 19 : 22;
+      var fontSize = label.length >= 3 ? 16 : label.length === 2 ? 24 : 28;
+      var radius = label.length >= 3 ? 17 : 19;
+      var center = 43;
       context.beginPath();
-      context.arc(45, 45, radius, 0, Math.PI * 2);
+      context.arc(center, center, radius, 0, Math.PI * 2);
       context.fillStyle = "#d92d20";
       context.fill();
       context.lineWidth = 3;
@@ -40,7 +41,7 @@
       context.font = "700 " + fontSize + "px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
       context.textAlign = "center";
       context.textBaseline = "middle";
-      context.fillText(label, 45, 46);
+      context.fillText(label, center, center + 1);
       link.href = canvas.toDataURL("image/png");
     }
 

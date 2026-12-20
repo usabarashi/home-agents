@@ -401,7 +401,48 @@ suite =
                             , \_ -> Expect.equal (Just "next") updated.nextCursor
                             ]
                             ()
-                , test "ignores load more while a session refresh is in flight" <|
+                , test "identifies unfinished rows missing from the polling page" <|
+                \_ ->
+                    let
+                        current =
+                            [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running"
+                            , pollSummary "task-b" "2026-01-01T00:03:00Z" "succeeded"
+                            , pollSummary "task-c" "2026-01-01T00:01:00Z" "queued"
+                            ]
+
+                        pageItems =
+                            [ pollSummary "task-b" "2026-01-01T00:03:00Z" "succeeded" ]
+                    in
+                    Main.staleUnfinishedTaskIds current pageItems
+                        |> Expect.equal [ "task-a", "task-c" ]
+            , test "updates a stale polled summary from its detail response" <|
+                \_ ->
+                    let
+                        base =
+                            { modelForPoll
+                                | sessions =
+                                    [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running"
+                                    , pollSummary "task-b" "2026-01-01T00:03:00Z" "running"
+                                    ]
+                            }
+
+                        detail =
+                            { sampleDetail
+                                | session =
+                                    { sampleSession
+                                        | taskId = "task-a"
+                                        , state = "succeeded"
+                                        , updatedAt = "2026-01-01T00:05:00Z"
+                                    }
+                            }
+
+                        ( updated, _ ) =
+                            Main.update (Main.GotPolledSummary "task-a" (Ok detail)) base
+                    in
+                    Expect.equal
+                        [ "succeeded", "running" ]
+                        (List.map .state updated.sessions)
+            , test "ignores load more while a session refresh is in flight" <|
                     \_ ->
                         let
                             loading =
