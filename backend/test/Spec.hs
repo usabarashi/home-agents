@@ -1433,7 +1433,7 @@ runTests = hspec $ do
             agentsMdPath = "/nix/store/home-agents-AGENTS.md"
             wrapper = "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/AGENTS.md && chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
         createDirectoryIfMissing True workspace
-        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
+        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> shellQuote argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
@@ -1484,7 +1484,7 @@ runTests = hspec $ do
             agentsMdPath = "/nix/store/home-agents-AGENTS.md"
             wrapper = "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && cp \"$2\" /tmp/pi-agent/AGENTS.md && chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift 2 && exec \"$@\""
         createDirectoryIfMissing True workspace
-        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
+        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> shellQuote argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
         actions <- nspawnActions NspawnConfig
           { nspawnExecutable = script
