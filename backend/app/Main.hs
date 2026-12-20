@@ -101,7 +101,7 @@ main = do
           , runnerResumeStart = nspawnStartResume <$> helperSocket
           }
   runner <- newRunnerWithPersistence persistence runnerConfig store
-  env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) GitHubAccessDisabled)
+  env <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port host extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) GitHubAccessDisabled)
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 
@@ -145,7 +145,7 @@ warnIfNonLoopback :: String -> IO ()
 warnIfNonLoopback host =
   if isLoopbackHost host
     then pure ()
-    else hPutStrLn stderr "warning: HOME_AGENTS_HOST is non-loopback; Host allowlisting is not authentication."
+    else hPutStrLn stderr "warning: HOME_AGENTS_HOST is non-loopback; the API does not authenticate requests. Host allowlisting is only DNS rebinding protection; any reachable client can submit tasks, execute code, read state, cancel tasks, and request publication/merge operations."
 
 lookupModel :: IO String
 lookupModel = do

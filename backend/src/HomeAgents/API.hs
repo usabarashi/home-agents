@@ -59,6 +59,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import HomeAgents.Config (isLoopbackHost)
 import HomeAgents.Container (ContainerRequest (..), encodeContainerRequest)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..), RepositoryUrl (..), parseRepositoryUrl, repositoryUrlText)
 import HomeAgents.GitHub.Broker (BrokerOperatorRequest, BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
@@ -358,6 +359,7 @@ data GitHubAccess
 
 data ApiConfig = ApiConfig
   { apiPort :: Int
+  , apiBindHost :: String
   , apiAllowedHosts :: [BS.ByteString]
   , apiRepositoryPolicy :: RepositoryPolicy
   , apiGitHubAccess :: GitHubAccess
@@ -419,11 +421,16 @@ allowedHost config host =
       Right decoded -> T.toLower decoded `elem` configured
   where
     port = T.pack (show (apiPort config))
+    loopbackHosts =
+      if isLoopbackHost (apiBindHost config)
+        then
+          [ "127.0.0.1:" <> port
+          , "localhost:" <> port
+          , "[::1]:" <> port
+          ]
+        else []
     configured =
-      [ "127.0.0.1:" <> port
-      , "localhost:" <> port
-      , "[::1]:" <> port
-      ]
+      loopbackHosts
         <> map (T.toLower . TE.decodeUtf8With lenientDecode) (apiAllowedHosts config)
 
 bodyLimitGuard :: Application -> Application

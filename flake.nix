@@ -209,6 +209,28 @@
                 services.home-agents.runner = "nspawn";
                 services.home-agents.agentsMd = "test instructions";
               };
+              accessJwtSystem = evalSystem {
+                services.home-agents.mcp.accessTeamDomain = "https://team.cloudflareaccess.com";
+                services.home-agents.mcp.accessAudience = "aud-123";
+              };
+              accessJwtCertsSystem = evalSystem {
+                services.home-agents.mcp.accessTeamDomain = "https://team.cloudflareaccess.com";
+                services.home-agents.mcp.accessAudience = "aud-123";
+                services.home-agents.mcp.accessCertsUrl = "https://certs.example.test/cdn-cgi/access/certs";
+              };
+              defaultMcpEnv = defaultSystem.config.systemd.services.home-agents-mcp.environment;
+              accessJwtEnv = accessJwtSystem.config.systemd.services.home-agents-mcp.environment;
+              accessJwtCertsEnv = accessJwtCertsSystem.config.systemd.services.home-agents-mcp.environment;
+              accessJwtEnvOk =
+                !(defaultMcpEnv ? HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN)
+                && !(defaultMcpEnv ? HOME_AGENTS_MCP_ACCESS_AUD)
+                && !(defaultMcpEnv ? HOME_AGENTS_MCP_ACCESS_CERTS_URL)
+                && accessJwtEnv.HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN == "https://team.cloudflareaccess.com"
+                && accessJwtEnv.HOME_AGENTS_MCP_ACCESS_AUD == "aud-123"
+                && !(accessJwtEnv ? HOME_AGENTS_MCP_ACCESS_CERTS_URL)
+                &&
+                  accessJwtCertsEnv.HOME_AGENTS_MCP_ACCESS_CERTS_URL
+                  == "https://certs.example.test/cdn-cgi/access/certs";
               piSettingsDefaultsOk =
                 !(defaultSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre)
                 && !(
@@ -317,11 +339,47 @@
                     services.home-agents.agentsMd = "test instructions";
                     services.home-agents.containerHelper.store = "/other-store";
                   }
+              &&
+                assertionFailure
+                  "services.home-agents.mcp.accessTeamDomain and services.home-agents.mcp.accessAudience must be set together."
+                  {
+                    services.home-agents.mcp.accessTeamDomain = "https://team.cloudflareaccess.com";
+                  }
+              &&
+                assertionFailure
+                  "services.home-agents.mcp.accessTeamDomain and services.home-agents.mcp.accessAudience must be set together."
+                  {
+                    services.home-agents.mcp.accessAudience = "aud-123";
+                  }
+              &&
+                assertionFailure
+                  "services.home-agents.mcp.accessCertsUrl requires services.home-agents.mcp.accessTeamDomain and services.home-agents.mcp.accessAudience."
+                  {
+                    services.home-agents.mcp.accessCertsUrl = "https://certs.example.test/cdn-cgi/access/certs";
+                  }
+              && assertionFailure "services.home-agents.mcp.accessTeamDomain must be an HTTPS origin" {
+                services.home-agents.mcp.accessTeamDomain = "http://team.cloudflareaccess.com";
+                services.home-agents.mcp.accessAudience = "aud-123";
+              }
+              && assertionFailure "services.home-agents.mcp.accessCertsUrl must be an HTTPS URL" {
+                services.home-agents.mcp.accessTeamDomain = "https://team.cloudflareaccess.com";
+                services.home-agents.mcp.accessAudience = "aud-123";
+                services.home-agents.mcp.accessCertsUrl = "http://certs.example.test/certs";
+              }
+              && assertionFailure "services.home-agents.mcp.accessAudience must be non-empty" {
+                services.home-agents.mcp.accessTeamDomain = "https://team.cloudflareaccess.com";
+                services.home-agents.mcp.accessAudience = " ";
+              }
+              && !(assertionFailure "services.home-agents.mcp.accessTeamDomain must be an HTTPS origin" {
+                services.home-agents.mcp.accessTeamDomain = "https://team.cloudflareaccess.com/";
+                services.home-agents.mcp.accessAudience = "aud-123";
+              })
               && piSettingsDefaultsOk
               && piSettingsLocalOk
               && piSettingsNspawnOk
               && agentsMdLocalOk
               && agentsMdNspawnOk
+              && accessJwtEnvOk
             then
               pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else

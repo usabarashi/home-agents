@@ -41,6 +41,14 @@ let
   validHttpsOrigin =
     value:
     builtins.match "https://[^/?#@[:space:][:cntrl:]]+" value != null && !(hasUnsafeUrlChar value);
+  validHttpsOriginAllowTrailingSlash =
+    value:
+    validHttpsOrigin value
+    || (lib.hasSuffix "/" value && validHttpsOrigin (lib.removeSuffix "/" value));
+  validHttpsUrl =
+    value:
+    builtins.match "https://[^/?#@[:space:][:cntrl:]]+([/?][^#[:space:][:cntrl:]]*)?" value != null
+    && !(hasUnsafeUrlChar value);
   loopbackUrlAuthority = "(${
     lib.concatStringsSep "|" (
       map lib.escapeRegex [
@@ -107,7 +115,7 @@ in
     address = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
-      description = "Address for the Web API. Host allowlisting mitigates DNS rebinding but is not authentication; a non-loopback binding accepts unauthenticated task submission.";
+      description = "Address for the Web API. The API does not authenticate requests: network reachability grants full task execution, reading, cancellation, and publication/merge-request authority. Host allowlisting only mitigates DNS rebinding and is not authentication; a non-loopback binding requires allowedHosts and accepts unauthenticated task submission.";
     };
 
     port = lib.mkOption {
@@ -237,7 +245,7 @@ in
     allowedHosts = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Additional host:port values for the HTTP Host allowlist.";
+      description = "Additional host:port values for the HTTP Host allowlist. Host allowlisting is only DNS rebinding protection, not authentication. Loopback Host headers are accepted automatically only for loopback binds; non-loopback binds must list every accepted Host value.";
     };
     mcp = {
       enable = lib.mkEnableOption "the MCP adapter";
@@ -249,7 +257,7 @@ in
       address = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1";
-        description = "Address for the MCP adapter. A non-loopback binding accepts unauthenticated task submission unless a separate authentication layer is used.";
+        description = "Address for the MCP adapter. The adapter does not authenticate requests unless accessTeamDomain and accessAudience enable Cloudflare Access JWT verification; otherwise network reachability grants authority over every MCP tool, including task submission/execution, reading, publication, and merge/update requests. A non-loopback binding also requires allowedHosts for DNS rebinding protection.";
       };
       port = lib.mkOption {
         type = lib.types.port;
@@ -259,7 +267,7 @@ in
       allowedHosts = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Allowed Host header values for DNS rebinding protection when the MCP adapter listens on a non-loopback address.";
+        description = "Allowed Host header values for DNS rebinding protection when the MCP adapter listens on a non-loopback address. Host allowlisting is not authentication; enable accessTeamDomain/accessAudience or enforce network restrictions.";
       };
       apiUrl = lib.mkOption {
         type = lib.types.str;
@@ -269,7 +277,7 @@ in
       clientLabel = lib.mkOption {
         type = lib.types.str;
         default = "mcp-adapter";
-        description = "Self-declared client label sent to the HTTP API.";
+        description = "Self-declared client label sent to the HTTP API. It is not authentication and any reachable client can choose any label.";
       };
       apiTimeoutMs = lib.mkOption {
         type = lib.types.ints.positive;
@@ -290,6 +298,21 @@ in
         type = lib.types.ints.positive;
         default = 100;
         description = "Maximum concurrent MCP sessions.";
+      };
+      accessTeamDomain = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Cloudflare Access team domain (HTTPS origin such as https://team.cloudflareaccess.com) for verifying Cf-Access-Jwt-Assertion on /mcp. Must be set together with accessAudience. Default null leaves the MCP adapter unauthenticated; network reachability then grants full tool authority.";
+      };
+      accessAudience = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Cloudflare Access application audience (AUD) tag required when accessTeamDomain is set. Default null leaves the MCP adapter unauthenticated.";
+      };
+      accessCertsUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional HTTPS URL for the Cloudflare Access JWKS certificates endpoint. Defaults to <accessTeamDomain>/cdn-cgi/access/certs when accessTeamDomain is set.";
       };
     };
 
@@ -372,6 +395,37 @@ in
           !cfg.mcp.enable
           || builtins.all (host: lib.trim host != "" && !(lib.hasInfix "," host)) cfg.mcp.allowedHosts;
         message = "services.home-agents.mcp.allowedHosts entries must be non-empty and must not contain commas.";
+      }
+      {
+        assertion =
+          !cfg.mcp.enable || (cfg.mcp.accessTeamDomain == null) == (cfg.mcp.accessAudience == null);
+        message = "services.home-agents.mcp.accessTeamDomain and services.home-agents.mcp.accessAudience must be set together.";
+      }
+      {
+        assertion = !cfg.mcp.enable || cfg.mcp.accessCertsUrl == null || cfg.mcp.accessTeamDomain != null;
+        message = "services.home-agents.mcp.accessCertsUrl requires services.home-agents.mcp.accessTeamDomain and services.home-agents.mcp.accessAudience.";
+      }
+      {
+        assertion =
+          !cfg.mcp.enable
+          || cfg.mcp.accessTeamDomain == null
+          || validHttpsOriginAllowTrailingSlash cfg.mcp.accessTeamDomain;
+        message = "services.home-agents.mcp.accessTeamDomain must be an HTTPS origin without a path, userinfo, query, fragment, or whitespace.";
+      }
+      {
+        assertion =
+          !cfg.mcp.enable || cfg.mcp.accessCertsUrl == null || validHttpsUrl cfg.mcp.accessCertsUrl;
+        message = "services.home-agents.mcp.accessCertsUrl must be an HTTPS URL without userinfo, fragment, or whitespace.";
+      }
+      {
+        assertion =
+          !cfg.mcp.enable
+          || cfg.mcp.accessAudience == null
+          || (
+            lib.trim cfg.mcp.accessAudience != ""
+            && builtins.match "[^[:cntrl:]]+" cfg.mcp.accessAudience != null
+          );
+        message = "services.home-agents.mcp.accessAudience must be non-empty and must not contain control characters.";
       }
       {
         assertion = !cfg.containerHelper.enable || cfg.containerHelper.rootfs != null;
@@ -554,6 +608,13 @@ in
         HOME_AGENTS_START_TIMEOUT_MS = toString cfg.mcp.startTimeoutMs;
         HOME_AGENTS_MCP_SESSION_TTL_MS = toString cfg.mcp.sessionTtlMs;
         HOME_AGENTS_MCP_MAX_SESSIONS = toString cfg.mcp.maxSessions;
+      }
+      // lib.optionalAttrs (cfg.mcp.accessTeamDomain != null && cfg.mcp.accessAudience != null) {
+        HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN = cfg.mcp.accessTeamDomain;
+        HOME_AGENTS_MCP_ACCESS_AUD = cfg.mcp.accessAudience;
+      }
+      // lib.optionalAttrs (cfg.mcp.accessCertsUrl != null) {
+        HOME_AGENTS_MCP_ACCESS_CERTS_URL = cfg.mcp.accessCertsUrl;
       };
     };
 

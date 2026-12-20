@@ -4,6 +4,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { AccessJwtVerifier, createAccessJwtMiddleware } from "./accessJwt.js";
 import type { ApiClient } from "./apiClient.js";
 import type { AdapterConfig } from "./config.js";
 import { createMcpServer } from "./mcpServer.js";
@@ -78,6 +79,10 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
   app.get("/healthz", (_request, response) => {
     response.json({ status: "ok" });
   });
+
+  if (config.accessJwt !== undefined) {
+    app.use("/mcp", createAccessJwtMiddleware(new AccessJwtVerifier(config.accessJwt)));
+  }
 
   app.post("/mcp", async (request, response) => {
     cleanupExpiredSessions();

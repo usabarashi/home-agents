@@ -12,10 +12,12 @@ This document defines what the home-agents application expects from a deployment
 | --- | --- |
 | HTTP API | Loopback `127.0.0.1:18080` (module/example value) |
 | MCP endpoint | Loopback or LAN adapter address; path `/mcp` |
-| Authentication | Terminated by infrastructure ingress, not the application |
+| Authentication | None by default in the API or MCP adapter; terminated by infrastructure ingress or network policy. Optional Cloudflare Access JWT verification in the MCP adapter is off by default. |
 | MCP transport | Streamable HTTP |
 | Task lifecycle | `start_task`, then poll `get_status` |
 | Secrets | Never passed into task containers or application logs |
+
+**Security model.** The API and MCP adapter do not authenticate requests by default. Network reachability equals authority: any reachable client can submit tasks (code execution), read task/session state, logs, and workspace files, cancel or resume tasks, edit files, and request publication or merge/update operations. `X-Home-Agents-Client` is a self-declared label, not authentication. Host allowlisting only mitigates DNS rebinding; it is not authentication. Binding to loopback limits network exposure but does not isolate other users or processes on the same host. A non-loopback bind requires an explicit Host allowlist for DNS rebinding protection, and the API only includes loopback Host values in its allowlist when its own bind address is loopback (otherwise loopback Host values must be listed explicitly).
 
 The application does not provide public ingress, DNS, identity-provider, or certificate configuration. An ingress in front of MCP must:
 
@@ -78,6 +80,8 @@ The flake exposes `nixosModules.default`. Replace the placeholder hostnames and 
 
 The module requires `services.home-agents.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. `piSettings` accepts a JSON-compatible attribute set that is written as Pi's `settings.json` (for local tasks, under the service user's `.pi/agent`; for nspawn tasks, copied into a writable per-container agent directory selected with `PI_CODING_AGENT_DIR`). `agentsMd` accepts a string written as Pi's user-level `AGENTS.md` for local tasks. For nspawn tasks it is appended to Pi's system prompt via `--append-system-prompt` so the container's default agent directory and profile stay in use; when `piSettings` is also set, both files are copied into the writable per-container agent directory instead. An existing JSON file can be loaded with `piSettings = builtins.fromJSON (builtins.readFile ./pi-settings.json);`, and an existing instructions file with `agentsMd = builtins.readFile ./AGENTS.md;`. The serialized settings and instructions live in the Nix store, so they must not contain credentials; real model credentials stay in the proxy outside the agent, and any local-runner authentication is provisioned separately. Setting `piSettings` or `agentsMd` to `null` leaves any previously written local file in place. With the nspawn runner, `piSettings` and `agentsMd` require `containerHelper.store = "/nix/store"` so the task container can read the generated files. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
 
+For defense in depth, the MCP adapter can verify Cloudflare Access JWTs on `/mcp` using `Cf-Access-Jwt-Assertion`. Set both `mcp.accessTeamDomain` (an HTTPS origin such as `https://team.cloudflareaccess.com`) and `mcp.accessAudience` (the Access application AUD tag); `mcp.accessCertsUrl` optionally overrides the default `<teamDomain>/cdn-cgi/access/certs` JWKS URL. Verification checks the RSA signature, `iss`, `aud`, `exp`, and optional `nbf` (with 30 seconds of clock skew leeway), rejects redirects when fetching the JWKS URL, and rejects missing tokens with `401` and invalid tokens with `403`. Verification is disabled when both options are null (the default). `/healthz` remains unauthenticated, and this check does not authenticate the direct HTTP API.
+
 ## 3. Public personal-agent example
 
 After infrastructure ingress authentication, a personal AI agent calls:
@@ -86,7 +90,7 @@ After infrastructure ingress authentication, a personal AI agent calls:
 https://mcp.example.com/mcp
 ```
 
-It calls `start_task` with a prompt and optional model/resources, then `get_status` until a terminal state. The application does not inspect agent identity; authentication and authorization belong to the ingress. An application-level bearer token is not implemented and requires an explicit decision (ADR-0007).
+It calls `start_task` with a prompt and optional model/resources, then `get_status` until a terminal state. The application does not inspect agent identity; authentication and authorization belong to the ingress. A generic application-level bearer token is not implemented and requires an explicit decision (ADR-0007); opt-in Cloudflare Access JWT verification in the MCP adapter is available as an additional layer but is off by default.
 
 ## 4. Real Pi prerequisites
 
@@ -102,7 +106,7 @@ The container rootfs needs Pi and its runtime dependencies. When `piSettings` is
 
 - `nix flake check` on the host configuration.
 - `systemctl status home-agents home-agents-mcp`.
-- An unauthenticated request to the public hostname is rejected; an authenticated MCP `initialize` succeeds.
+- An unauthenticated request to the public hostname is rejected; an authenticated MCP `initialize` succeeds. When MCP Access JWT verification is enabled, requests without a token fail with `401`, invalid tokens fail with `403`, and a valid token succeeds.
 - Direct connections from an external host to the API and MCP ports fail.
 - Direct outbound connections from a task to non-proxy destinations fail; only the loopback gateway and Web proxy ports are reachable.
 - A controlled fake-Pi task reaches `succeeded` (`failed` is not a pass).

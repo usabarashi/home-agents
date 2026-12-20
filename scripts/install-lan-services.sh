@@ -14,21 +14,40 @@ api_port="${API_PORT:-18080}"
 mcp_port="${MCP_PORT:-18090}"
 client_cidr="${CLIENT_CIDR:-}"
 allowed_hosts="${MCP_ALLOWED_HOSTS:-}"
+cleanup=0
+allow_unsafe_any_client="${ALLOW_UNSAFE_CLIENT_CIDR:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --cleanup) cleanup=1 ;;
+    --unsafe-allow-any-client) allow_unsafe_any_client=1 ;;
+    *)
+      echo "unknown argument: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
 
 validate_port() {
   case "$1" in
-    '' | *[!0-9]*) return 1 ;;
+    '' | *[!0-9]* | 0*) return 1 ;;
   esac
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
 validate_ipv4() {
-  local ip="$1" a b c d octet
+  local ip="$1" a b c d extra octet
+  case "$ip" in
+    *.) return 1 ;;
+  esac
   local IFS=.
-  read -r a b c d <<< "$ip" || return 1
+  read -r a b c d extra <<< "$ip" || return 1
+  [ -z "${extra:-}" ] || return 1
   for octet in "$a" "$b" "$c" "$d"; do
     case "$octet" in
       '' | *[!0-9]*) return 1 ;;
+      0) ;;
+      0*) return 1 ;;
     esac
     [ "$octet" -le 255 ] || return 1
   done
@@ -42,16 +61,12 @@ validate_cidr() {
   esac
   prefix="${1#*/}"
   case "$prefix" in
-    '' | *[!0-9]*) return 1 ;;
+    '' | *[!0-9]* | 0?*) return 1 ;;
   esac
   [ "$prefix" -le 32 ] || return 1
   validate_ipv4 "${1%/*}"
 }
 
-if ! validate_port "$api_port"; then
-  echo "API_PORT must be an integer between 1 and 65535." >&2
-  exit 1
-fi
 if ! validate_port "$mcp_port"; then
   echo "MCP_PORT must be an integer between 1 and 65535." >&2
   exit 1
@@ -60,9 +75,6 @@ if [ -n "$client_cidr" ] && ! validate_cidr "$client_cidr"; then
   echo "CLIENT_CIDR must be an IPv4 address with a /0-/32 prefix." >&2
   exit 1
 fi
-case "$client_cidr" in
-  */0) echo "warning: CLIENT_CIDR=$client_cidr allows every IPv4 source." >&2 ;;
-esac
 
 services_stopped() {
   for unit in home-agents-api-lan.service home-agents-mcp-lan.service; do
@@ -110,7 +122,7 @@ setup_firewall() {
   fi
 }
 
-if [ "${1:-}" = "--cleanup" ]; then
+if [ "$cleanup" -eq 1 ]; then
   if ! check_direct_rules; then
     exit 1
   fi
@@ -124,6 +136,32 @@ if [ "${1:-}" = "--cleanup" ]; then
   echo "Stopped LAN services and removed the installer-owned firewall chain."
   exit 0
 fi
+
+if ! validate_port "$api_port"; then
+  echo "API_PORT must be an integer between 1 and 65535." >&2
+  exit 1
+fi
+if [ "$api_port" -eq "$mcp_port" ]; then
+  echo "API_PORT and MCP_PORT must be distinct (both are $api_port)." >&2
+  exit 1
+fi
+
+if [ -z "$client_cidr" ]; then
+  echo "CLIENT_CIDR is required: the MCP adapter binds 0.0.0.0 without application authentication, so the firewall must restrict access to a trusted client." >&2
+  echo "Set CLIENT_CIDR=<client-ip>/32 (or a narrower trusted subnet)." >&2
+  exit 1
+fi
+case "$client_cidr" in
+  */0)
+    if [ "$allow_unsafe_any_client" != "1" ]; then
+      echo "refusing CLIENT_CIDR=$client_cidr: /0 allows every IPv4 source to reach the unauthenticated MCP adapter." >&2
+      echo "Use a narrower CIDR. To override intentionally, pass --unsafe-allow-any-client or set ALLOW_UNSAFE_CLIENT_CIDR=1." >&2
+      exit 1
+    fi
+    echo "warning: UNSAFE OVERRIDE: CLIENT_CIDR=$client_cidr allows every IPv4 source to reach the unauthenticated MCP adapter on 0.0.0.0:$mcp_port." >&2
+    echo "warning: any host that can reach this port can submit tasks, execute code, read state, cancel tasks, and request publication/merge operations." >&2
+    ;;
+esac
 
 api="$(nix eval --raw .#packages.x86_64-linux.default.outPath)"
 mcp="$(nix eval --raw .#packages.x86_64-linux.mcp-adapter.outPath)"
@@ -174,11 +212,8 @@ if ! setup_firewall; then
   clear_firewall
   exit 1
 fi
-if [ -n "$client_cidr" ]; then
-  echo "MCP port restricted to $client_cidr"
-else
-  echo "MCP port closed at the firewall; set CLIENT_CIDR to allow a trusted client."
-fi
+echo "warning: MCP adapter binds 0.0.0.0:$mcp_port without application authentication; protection relies on Host allowlisting and the firewall rule for CLIENT_CIDR=$client_cidr." >&2
+echo "MCP port restricted to $client_cidr"
 
 start_services() {
   systemd-run --unit=home-agents-api-lan \
@@ -198,6 +233,7 @@ start_services() {
     --setenv=HOME_AGENTS_TIMEOUT_SECONDS=60 \
     "$api/bin/home-agents-server" || return 1
 
+  # The installer firewall is IPv4-only iptables, so bind the adapter on IPv4 0.0.0.0 only.
   systemd-run --unit=home-agents-mcp-lan \
     --property=Restart=on-failure \
     --property=DynamicUser=yes \
