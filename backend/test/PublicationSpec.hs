@@ -262,8 +262,8 @@ spec = describe "publication orchestration" $ do
             , manifestFiles = Map.empty
             }
     rightOrFail (saveBaseManifest stateRoot (manifest 9002 Nothing))
-    prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
-      `shouldReturn` Left "base_manifest_repository_mismatch"
+    expectLeftText "base_manifest_repository_mismatch" $
+      prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
     let pullRequest =
           TaskPullRequestBinding
             { taskPullRequestNumber = 7
@@ -275,8 +275,8 @@ spec = describe "publication orchestration" $ do
             , taskPullRequestHeadSha = "head-sha"
             }
     rightOrFail (saveBaseManifest stateRoot (manifest 9001 (Just pullRequest)))
-    prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
-      `shouldReturn` Left "base_manifest_pull_request_mismatch"
+    expectLeftText "base_manifest_pull_request_mismatch" $
+      prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
     rightOrFail (saveBaseManifest stateRoot (manifest 9001 Nothing))
     prepared <- prepareSnapshotProvider store stateRoot checkoutRoot snapshotRoot 3600 t1 record binding Set.empty
     case prepared of
@@ -400,6 +400,13 @@ fakeOpsWithClock store callsRef clock policy push verifyPush createPr verifyPr =
     , opsVerifyPullRequest = \_ _ -> modifyIORef' callsRef (++ ["verify-pr"]) >> verifyPr
     , opsAudit = \_ -> pure (Right ())
     }
+
+expectLeftText :: T.Text -> IO (Either T.Text a) -> Expectation
+expectLeftText expected action = do
+  result <- action
+  case result of
+    Left err -> err `shouldBe` expected
+    Right _ -> expectationFailure ("expected Left " ++ show expected)
 
 rightOrFail :: Show a => IO (Either a b) -> IO b
 rightOrFail action = do

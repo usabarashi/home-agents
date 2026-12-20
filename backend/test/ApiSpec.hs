@@ -202,24 +202,35 @@ spec = describe "HTTP API" $ do
             }
         taskSpecValue = TaskSpec "pr" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing
         task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now taskSpecValue) {taskRepositoryBinding = Just binding}
-        pullBody currentHead stateValue mergedValue =
+        pullBody currentHead currentBaseSha stateValue mergedValue currentHeadRef currentBaseRef =
           "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"" <> stateValue <> "\",\"merged\":" <> mergedValue <> ",\"draft\":false,"
-            <> "\"base_ref\":\"main\",\"base_sha\":\"" <> T.unpack baseSha <> "\",\"head_repository_id\":9001,"
-            <> "\"head_ref\":\"renovate/scala-deps\",\"head_sha\":\"" <> T.unpack currentHead <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
+            <> "\"base_ref\":\"" <> currentBaseRef <> "\",\"base_sha\":\"" <> T.unpack currentBaseSha <> "\",\"head_repository_id\":9001,"
+            <> "\"head_ref\":\"" <> currentHeadRef <> "\",\"head_sha\":\"" <> T.unpack currentHead <> "\",\"mergeable\":true,\"mergeable_state\":\"clean\"}"
     writeFile (gatewayDirectory </> "pull-response.status") "200"
-    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha "open" "false")
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha baseSha "open" "false" "renovate/scala-deps" "main")
     revalidateTaskRepository env task `shouldReturn` Right ()
-    writeFile (gatewayDirectory </> "pull-response.body") (pullBody (T.replicate 40 "9") "open" "false")
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody (T.replicate 40 "9") baseSha "open" "false" "renovate/scala-deps" "main")
     changedHead <- revalidateTaskRepository env task
-    case changedHead of
+    changedHead `shouldBe` Right ()
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha (T.replicate 40 "8") "open" "false" "renovate/scala-deps" "main")
+    changedBase <- revalidateTaskRepository env task
+    changedBase `shouldBe` Right ()
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha baseSha "open" "false" "other-ref" "main")
+    changedHeadRef <- revalidateTaskRepository env task
+    case changedHeadRef of
       Left _ -> pure ()
-      Right () -> expectationFailure "changed pull request head was accepted"
-    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha "closed" "false")
+      Right () -> expectationFailure "changed pull request head ref was accepted"
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha baseSha "open" "false" "renovate/scala-deps" "release")
+    changedBaseRef <- revalidateTaskRepository env task
+    case changedBaseRef of
+      Left _ -> pure ()
+      Right () -> expectationFailure "changed pull request base ref was accepted"
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha baseSha "closed" "false" "renovate/scala-deps" "main")
     closed <- revalidateTaskRepository env task
     case closed of
       Left _ -> pure ()
       Right () -> expectationFailure "closed pull request was accepted"
-    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha "open" "true")
+    writeFile (gatewayDirectory </> "pull-response.body") (pullBody headSha baseSha "open" "true" "renovate/scala-deps" "main")
     merged <- revalidateTaskRepository env task
     case merged of
       Left _ -> pure ()

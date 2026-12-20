@@ -744,9 +744,17 @@ revalidatePullRequestIdentity config binding = case bindingPullRequest binding o
         pure $ case resolved of
           Left code -> failure code "pull request revalidation failed"
           Right (resolution, currentPullRequest)
-            | bindingMatchesResolution binding resolution && currentPullRequest == pullRequest ->
+            | bindingMatchesResolution binding resolution && pullRequestIdentityMatches pullRequest currentPullRequest ->
                 success (object ["task_id" .= taskIdText (bindingTaskId binding), "valid" .= True])
             | otherwise -> failure "repository_identity_changed" "pull request binding no longer matches"
+
+pullRequestIdentityMatches :: TaskPullRequestBinding -> TaskPullRequestBinding -> Bool
+pullRequestIdentityMatches expected current =
+  taskPullRequestNumber current == taskPullRequestNumber expected
+    && taskPullRequestId current == taskPullRequestId expected
+    && taskPullRequestBaseRef current == taskPullRequestBaseRef expected
+    && taskPullRequestHeadRepositoryId current == taskPullRequestHeadRepositoryId expected
+    && taskPullRequestHeadRef current == taskPullRequestHeadRef expected
 
 handleOperatorRequest :: BrokerConfig -> Integer -> BrokerOperatorRequest -> IO BrokerResponse
 handleOperatorRequest config operatorUid request
@@ -1242,9 +1250,11 @@ updatePreparationWorker config = loop
           _ <- markPullRequestUpdatePreparationFailed (brokerStore config) (pruOperationId record) (boundedErrorCode code)
           pure ()
         Right (Just (Right (snapshotDigestValue, treeShaValue, deltaDigestValue, policyDigestValue))) -> do
+          completionNow <- brokerNow (brokerActions config)
           completed <-
             completePullRequestUpdatePreparation
               (brokerStore config)
+              completionNow
               (pruOperationId record)
               snapshotDigestValue
               treeShaValue

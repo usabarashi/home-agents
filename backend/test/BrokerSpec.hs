@@ -654,6 +654,12 @@ spec = describe "GitHub broker sockets" $ do
       valid <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
       failureCode valid `shouldBe` Nothing
       writeIORef prRef (Just (pullRequest {taskPullRequestHeadSha = T.replicate 40 "9"}))
+      changedHead <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
+      failureCode changedHead `shouldBe` Nothing
+      writeIORef prRef (Just (pullRequest {taskPullRequestBaseSha = T.replicate 40 "8"}))
+      changedBase <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
+      failureCode changedBase `shouldBe` Nothing
+      writeIORef prRef (Just (pullRequest {taskPullRequestHeadRef = "other-ref"}))
       changed <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
       failureCode changed `shouldBe` Just "repository_identity_changed"
 

@@ -603,10 +603,8 @@ currentPullRequestMatches expected current =
   taskPullRequestNumber current == taskPullRequestNumber expected
     && taskPullRequestId current == taskPullRequestId expected
     && taskPullRequestBaseRef current == taskPullRequestBaseRef expected
-    && taskPullRequestBaseSha current == taskPullRequestBaseSha expected
     && taskPullRequestHeadRepositoryId current == taskPullRequestHeadRepositoryId expected
     && taskPullRequestHeadRef current == taskPullRequestHeadRef expected
-    && taskPullRequestHeadSha current == taskPullRequestHeadSha expected
 
 gatewayResolutionMatchesBinding :: TaskRepositoryBinding -> RepositoryResolution -> Bool
 gatewayResolutionMatchesBinding binding resolution =

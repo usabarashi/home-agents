@@ -1431,7 +1431,7 @@ requestMergeOperation store now candidate =
             record = withIdentity {mergePayloadDigest = mergeRecordDigest withIdentity}
         SQLite.execute
           (brokerStoreConnection store)
-          "INSERT INTO merge_operations(operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
+          "INSERT INTO merge_operations(operation_id, task_id, attempt_id, revision, repository_id, pull_request_number, pull_request_id, head_repository_id, head_sha, base_ref, base_sha, merge_method, policy_digest, payload_digest, state, merge_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, ?, NULL)"
           (MergeInsertParameters record)
         pure (Right (record, True))
       _ -> pure (Left (BrokerStoreDecodeError "duplicate active merge operation"))
@@ -1621,6 +1621,7 @@ instance SQLite.ToRow MergeInsertParameters where
     , toField (mergePayloadDigest record)
     , toField (mergeStateToText (mergeState record))
     , toField (encodeTime (mergeRequestedAt record))
+    , toField (fmap encodeTime (mergeExpiresAt record))
     ]
 
 newtype MergeUpdateParameters = MergeUpdateParameters MergeOperationRecord
@@ -1875,11 +1876,17 @@ insertPullRequestUpdate store now candidate =
         let withTime =
               candidate
                 { pruRequestedAt = now
-                , pruExpiresAt = maybe (Just (addUTCTime (fromInteger awaitingApprovalTtlSeconds) now)) Just (pruExpiresAt candidate)
+                , pruExpiresAt =
+                    case pruExpiresAt candidate of
+                      Just existing -> Just existing
+                      Nothing
+                        | pruState candidate == UpdateAwaitingApproval ->
+                            Just (addUTCTime (fromInteger awaitingApprovalTtlSeconds) now)
+                        | otherwise -> Nothing
                 }
         SQLite.execute
           (brokerStoreConnection store)
-          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
+          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, ?, NULL)"
           (UpdateInsertParameters withTime)
         pure (Right (withTime, True))
       _ -> pure (Left (BrokerStoreDecodeError "duplicate active pull request update"))
@@ -2052,6 +2059,7 @@ instance SQLite.ToRow UpdateInsertParameters where
     , toField (pruPolicyDigest record)
     , toField (updateStateToText (pruState record))
     , toField (encodeTime (pruRequestedAt record))
+    , toField (fmap encodeTime (pruExpiresAt record))
     ]
 
 newtype UpdateUpdateParameters = UpdateUpdateParameters PullRequestUpdateRecord
@@ -2233,18 +2241,18 @@ requestPullRequestUpdateOperation store now candidate =
                 , pruApprovedAt = Nothing
                 , pruRejectedAt = Nothing
                 , pruConsumedAt = Nothing
-                , pruExpiresAt = Just (addUTCTime (fromInteger awaitingApprovalTtlSeconds) now)
+                , pruExpiresAt = Nothing
                 , pruErrorCode = Nothing
                 }
         SQLite.execute
           (brokerStoreConnection store)
-          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)"
+          "INSERT INTO pull_request_updates(operation_id, task_id, attempt_id, revision, repository_id, installation_id, pull_request_number, pull_request_id, head_repository_id, head_ref, expected_head_sha, base_ref, base_sha, snapshot_digest, tree_sha, delta_digest, commit_message, payload_digest, policy_digest, state, new_commit_sha, operator_uid, requested_at, approved_at, rejected_at, consumed_at, expires_at, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, ?, NULL)"
           (UpdateInsertParameters record)
         pure (Right (record, True))
       _ -> pure (Left (BrokerStoreDecodeError "duplicate active pull request update"))
 
-completePullRequestUpdatePreparation :: BrokerStore -> Text -> Text -> Text -> Text -> Text -> IO (Either BrokerStoreError PullRequestUpdateRecord)
-completePullRequestUpdatePreparation store operationId snapshotDigestValue treeShaValue deltaDigestValue policyDigestValue
+completePullRequestUpdatePreparation :: BrokerStore -> UTCTime -> Text -> Text -> Text -> Text -> Text -> IO (Either BrokerStoreError PullRequestUpdateRecord)
+completePullRequestUpdatePreparation store now operationId snapshotDigestValue treeShaValue deltaDigestValue policyDigestValue
   | T.null snapshotDigestValue || T.length snapshotDigestValue > 128 = pure (Left (BrokerInvalidSnapshot "update snapshot digest is invalid"))
   | not (validCommitValue treeShaValue) = pure (Left (BrokerInvalidSnapshot "update tree SHA must be 40-character hex"))
   | not (validDigest deltaDigestValue) || T.length deltaDigestValue /= 64 = pure (Left (BrokerInvalidApproval "update delta digest must be 64-character hex"))
@@ -2265,6 +2273,7 @@ completePullRequestUpdatePreparation store operationId snapshotDigestValue treeS
                   withDigests
                     { pruPayloadDigest = pullRequestUpdateDigest withDigests
                     , pruState = UpdateAwaitingApproval
+                    , pruExpiresAt = Just (addUTCTime (fromInteger awaitingApprovalTtlSeconds) now)
                     , pruErrorCode = Nothing
                     }
             writeUpdate connection updated

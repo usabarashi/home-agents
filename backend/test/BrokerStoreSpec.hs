@@ -107,6 +107,8 @@ spec = describe "GitHub App broker store" $ do
     createdAgain `shouldBe` False
     mergeOperationId existing `shouldBe` mergeOperationId record
     approveMergeOperation store t1 (mergeOperationId record) 501 "wrong" `shouldReturn` Left (BrokerInvalidApproval "merge approval digest does not match")
+    reloadedMerge <- rightOrFail (getMergeOperation store (mergeOperationId record)) >>= maybe (fail "missing merge operation") pure
+    mergeExpiresAt reloadedMerge `shouldBe` Just (addUTCTime 3600 t0)
     approved <- rightOrFail (approveMergeOperation store t1 (mergeOperationId record) 501 (mergePayloadDigest record))
     mergeState approved `shouldBe` MergeApproved
     mergeApprovedAt approved `shouldBe` Just t1
@@ -174,6 +176,8 @@ spec = describe "GitHub App broker store" $ do
     (inserted, created) <- rightOrFail (insertPullRequestUpdate store t0 record)
     created `shouldBe` True
     pruPayloadDigest inserted `shouldBe` pullRequestUpdateDigest record
+    reloadedInserted <- rightOrFail (getPullRequestUpdate store "update-task-1-1") >>= maybe (fail "missing update") pure
+    pruExpiresAt reloadedInserted `shouldBe` Just (addUTCTime 3600 t0)
     pullRequestUpdateDigest (base {pruDeltaDigest = T.replicate 64 "e"})
       `shouldNotBe` pruPayloadDigest inserted
     (existing, createdAgain) <- rightOrFail (insertPullRequestUpdate store t1 record)
@@ -619,6 +623,8 @@ spec = describe "GitHub App broker store" $ do
         updateRecord = updateBase {pruPayloadDigest = pullRequestUpdateDigest updateBase}
     (inserted, _) <- rightOrFail (insertPullRequestUpdate store t0 updateRecord)
     pruExpiresAt inserted `shouldBe` Just (addUTCTime 3600 t0)
+    reloadedInserted <- rightOrFail (getPullRequestUpdate store (pruOperationId inserted)) >>= maybe (fail "missing update") pure
+    pruExpiresAt reloadedInserted `shouldBe` Just (addUTCTime 3600 t0)
     approvePullRequestUpdate store (addUTCTime 3601 t0) (pruOperationId inserted) 501 (pruPayloadDigest inserted)
       `shouldReturn` Left (BrokerApprovalExpired (pruOperationId inserted))
     expiredUpdate <- rightOrFail (getPullRequestUpdate store (pruOperationId inserted)) >>= maybe (fail "missing update") pure
@@ -669,8 +675,12 @@ spec = describe "GitHub App broker store" $ do
             , pruExpiresAt = Nothing
             , pruErrorCode = Nothing
             }
-    _ <- rightOrFail (insertPullRequestUpdate store t0 base)
-    prepared <- rightOrFail (completePullRequestUpdatePreparation store (pruOperationId base) "snap-1" (T.replicate 40 "c") (T.replicate 64 "d") policyDigest)
+    (insertedPreparing, _) <- rightOrFail (requestPullRequestUpdateOperation store t0 base)
+    pruExpiresAt insertedPreparing `shouldBe` Nothing
+    reloadedPreparing <- rightOrFail (getPullRequestUpdate store (pruOperationId insertedPreparing)) >>= maybe (fail "missing preparing update") pure
+    pruExpiresAt reloadedPreparing `shouldBe` Nothing
+    prepared <- rightOrFail (completePullRequestUpdatePreparation store t1 (pruOperationId insertedPreparing) "snap-1" (T.replicate 40 "c") (T.replicate 64 "d") policyDigest)
+    pruExpiresAt prepared `shouldBe` Just (addUTCTime 3600 t1)
     pruPolicyDigest prepared `shouldBe` policyDigest
     pruPayloadDigest prepared `shouldBe` pullRequestUpdateDigest prepared
     pullRequestUpdateDigest (prepared {pruPolicyDigest = T.replicate 64 "f"}) `shouldNotBe` pullRequestUpdateDigest prepared
@@ -681,6 +691,7 @@ spec = describe "GitHub App broker store" $ do
     pullRequestUpdateDigest (prepared {pruBaseSha = T.replicate 40 "9"}) `shouldNotBe` pullRequestUpdateDigest prepared
     loaded <- rightOrFail (getPullRequestUpdate store (pruOperationId base)) >>= maybe (fail "missing prepared update") pure
     pruPolicyDigest loaded `shouldBe` policyDigest
+    pruExpiresAt loaded `shouldBe` Just (addUTCTime 3600 t1)
 
   it "binds publication approval digests to repository, branch, and base fields" $ withBrokerStore $ \store -> do
     seedBinding store (editableBinding taskOne attemptOne t0)
