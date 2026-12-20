@@ -85,7 +85,7 @@ module HomeAgents.GitHub.BrokerStore
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Exception (AsyncException, IOException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try)
+import Control.Exception (AsyncException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try)
 import Control.Monad (unless, when)
 import Data.Aeson (eitherDecodeStrict', encode)
 import Data.List (sort, sortOn)
@@ -848,7 +848,7 @@ requestAutomaticPublicationWithStatusBranch store now tid aid branchFor =
   withStore store $ requestPublicationUnlocked store (brokerStoreConnection store) now tid aid branchFor True
 
 requestPublicationUnlocked :: BrokerStore -> SQLite.Connection -> UTCTime -> TaskId -> AttemptId -> (TaskId -> Integer -> Text) -> Bool -> IO (Either BrokerStoreError (PublicationRecord, Bool))
-requestPublicationUnlocked store connection now tid aid branchFor automatic = do
+requestPublicationUnlocked _store connection now tid aid branchFor automatic = do
   automaticExisting <-
     if automatic
       then do
