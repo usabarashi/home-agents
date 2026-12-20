@@ -302,6 +302,7 @@ instance FromJSON LogsResponse where
 data SessionsResponse = SessionsResponse
   { sessionItems :: [SessionSummary]
   , sessionsNextCursor :: Maybe Text
+  , sessionsUnfinishedCount :: Int
   }
   deriving stock (Eq, Show)
 
@@ -310,6 +311,7 @@ instance ToJSON SessionsResponse where
     object
       [ "items" .= sessionItems response
       , "next_cursor" .= sessionsNextCursor response
+      , "unfinished_count" .= sessionsUnfinishedCount response
       ]
 
 instance FromJSON SessionsResponse where
@@ -317,6 +319,7 @@ instance FromJSON SessionsResponse where
     SessionsResponse
       <$> objectValue .: "items"
       <*> objectValue .:? "next_cursor"
+      <*> objectValue .: "unfinished_count"
 
 newtype Health = Health
   { healthStatus :: Text
@@ -1699,10 +1702,10 @@ parseSessionId raw =
     Left _ -> throwApiError status400 "invalid_request" "invalid session_id"
     Right tid -> pure tid
 
-parseSessionCursor :: Maybe Text -> Handler (Maybe TaskId)
+parseSessionCursor :: Maybe Text -> Handler (Maybe SessionCursor)
 parseSessionCursor Nothing = pure Nothing
 parseSessionCursor (Just raw) =
-  case mkTaskId raw of
+  case eitherDecode (BL.fromStrict (TE.encodeUtf8 raw)) of
     Left _ -> throwApiError status400 "invalid_cursor" "invalid session cursor"
     Right cursor -> pure (Just cursor)
 
@@ -1712,15 +1715,18 @@ sessionsHandler env limit cursor = do
   when (count <= 0 || count > maxSessionLimit) $
     throwApiError status400 "invalid_request" "invalid session limit"
   cursorId <- parseSessionCursor cursor
-  result <- liftIO $ atomically $ listSessionsPage count cursorId <$> readTVar (envStore env)
+  result <- liftIO $ atomically $ do
+    store <- readTVar (envStore env)
+    pure ((, unfinishedTaskCount store) <$> listSessionsPage count cursorId store)
   case result of
     Left (StoreTaskNotFound _) -> throwApiError status400 "invalid_cursor" "session cursor not found"
     Left _ -> throwApiError status500 "internal_error" "internal server error"
-    Right (tasks, nextCursor) ->
+    Right ((tasks, nextCursor), unfinished) ->
       pure
         SessionsResponse
           { sessionItems = map taskSessionSummary tasks
-          , sessionsNextCursor = fmap taskIdText nextCursor
+          , sessionsNextCursor = fmap (TE.decodeUtf8 . BL.toStrict . encode) nextCursor
+          , sessionsUnfinishedCount = unfinished
           }
 
 sessionHandler :: AppEnv -> Text -> Handler SessionDetail

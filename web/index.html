@@ -4,13 +4,24 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>home-agents task inspector</title>
+    <link rel="icon" type="image/png" href="/favicon.png">
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
     <div id="app"></div>
     <script src="/dist/main.js"></script>
+    <script src="/favicon.js"></script>
     <script>
+      var faviconLink = document.querySelector('link[rel="icon"]');
+      var baseFaviconHref = faviconLink ? faviconLink.getAttribute("href") : "/favicon.png";
+      var faviconUpdater = HomeAgentsFavicon.createFaviconUpdater({
+        document: document,
+        Image: Image,
+        link: faviconLink,
+        baseHref: baseFaviconHref
+      });
       var app = Elm.Main.init({ node: document.getElementById("app") });
+      app.ports.setUnfinishedTaskCount.subscribe(faviconUpdater.update);
       document.addEventListener(
         "scroll",
         function (event) {

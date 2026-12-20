@@ -479,9 +479,31 @@ runTests = hspec $ do
         Left err -> expectationFailure (show err)
         Right value -> do
           fst <$> listSessionsPage 2 Nothing value `shouldBe` Right [third, runnerTask]
-          listSessionsPage 2 Nothing value `shouldBe` Right ([third, runnerTask], Just runnerTaskId)
-          listSessionsPage 2 (Just runnerTaskId) value `shouldBe` Right ([sampleTask], Nothing)
-          listSessionsPage 2 (Just sampleTaskId) value `shouldBe` Right ([], Nothing)
+          let runnerCursor = SessionCursor True t1 runnerTaskId
+              sampleCursor = SessionCursor True t0 sampleTaskId
+          listSessionsPage 2 Nothing value `shouldBe` Right ([third, runnerTask], Just runnerCursor)
+          listSessionsPage 2 (Just runnerCursor) value `shouldBe` Right ([sampleTask], Nothing)
+          listSessionsPage 2 (Just sampleCursor) value `shouldBe` Right ([], Nothing)
+
+    it "orders unfinished tasks before newer terminal tasks and counts unfinished tasks" $ do
+      let thirdId = rightOrFail (mkTaskId "task-3")
+          thirdAttemptId = rightOrFail (mkAttemptId "attempt-3")
+          third = newTask thirdId thirdAttemptId sampleClient t2 sampleSpec
+          terminal = do
+            inserted <- insertTask third emptyStore
+            dispatched <- applyTaskEvent t2 thirdId Dispatch inserted
+            ready <- applyTaskEvent t2 thirdId AgentReady dispatched
+            applyTaskEvent t2 thirdId Complete ready
+          store = do
+            withTerminal <- terminal
+            withRunner <- insertTask runnerTask withTerminal
+            insertTask sampleTask withRunner
+      case store of
+        Left err -> expectationFailure (show err)
+        Right value -> do
+          terminalTask <- pure (rightOrFail (getTask thirdId value))
+          listSessionsPage 10 Nothing value `shouldBe` Right ([runnerTask, sampleTask, terminalTask], Nothing)
+          unfinishedTaskCount value `shouldBe` 2
 
     it "paginates identical timestamps without skipping a task" $ do
       let second = newTask runnerTaskId runnerAttemptId sampleClient t0 sampleSpec
@@ -491,10 +513,34 @@ runTests = hspec $ do
       case store of
         Left err -> expectationFailure (show err)
         Right value -> do
-          listSessionsPage 1 Nothing value `shouldBe` Right ([second], Just runnerTaskId)
-          listSessionsPage 1 (Just runnerTaskId) value `shouldBe` Right ([sampleTask], Nothing)
-          listSessionsPage 2 (Just (rightOrFail (mkTaskId "missing"))) value
-            `shouldBe` Left (StoreTaskNotFound (rightOrFail (mkTaskId "missing")))
+          let secondCursor = SessionCursor True t0 runnerTaskId
+          listSessionsPage 1 Nothing value `shouldBe` Right ([second], Just secondCursor)
+          listSessionsPage 1 (Just secondCursor) value `shouldBe` Right ([sampleTask], Nothing)
+
+    it "does not skip remaining sessions when the cursor task moves to a terminal state" $ do
+      let thirdId = rightOrFail (mkTaskId "task-3")
+          thirdAttemptId = rightOrFail (mkAttemptId "attempt-3")
+          third = newTask thirdId thirdAttemptId sampleClient t2 sampleSpec
+          initial = do
+            withSample <- insertTask sampleTask emptyStore
+            withRunner <- insertTask runnerTask withSample
+            withThird <- insertTask third withRunner
+            dispatched <- applyTaskEvent t2 thirdId Dispatch withThird
+            ready <- applyTaskEvent t2 thirdId AgentReady dispatched
+            applyTaskEvent t2 thirdId Complete ready
+      case initial of
+        Left err -> expectationFailure (show err)
+        Right store -> do
+          (firstPage, cursor) <- pure (rightOrFail (listSessionsPage 1 Nothing store))
+          map taskId firstPage `shouldBe` [runnerTaskId]
+          cursor `shouldSatisfy` maybe False (const True)
+          moved <- pure (applyTaskEvent t2 runnerTaskId Dispatch store >>= applyTaskEvent t2 runnerTaskId AgentReady >>= applyTaskEvent t2 runnerTaskId Complete)
+          case moved of
+            Left err -> expectationFailure (show err)
+            Right updatedStore -> do
+              let (nextPage, _) = rightOrFail (listSessionsPage 10 cursor updatedStore)
+              map taskId nextPage `shouldSatisfy` elem sampleTaskId
+              map taskId nextPage `shouldSatisfy` elem thirdId
 
     it "continues log sequence after loading persisted logs" $
       withSystemTempDirectory "home-agents" $ \directory -> do

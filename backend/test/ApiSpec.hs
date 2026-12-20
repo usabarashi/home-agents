@@ -45,7 +45,7 @@ import System.Posix.Files (createNamedPipe, setFileMode)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (addUTCTime, getCurrentTime)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Test.Hspec
@@ -1072,9 +1072,10 @@ spec = describe "HTTP API" $ do
     _ <- waitForTerminal env tid
     listResponse <- getSessionsPage env Nothing Nothing
     simpleStatus listResponse `shouldBe` ok200
-    SessionsResponse items nextCursor <- decodeBody listResponse
+    SessionsResponse items nextCursor unfinished <- decodeBody listResponse
     map summaryTaskId items `shouldBe` [tid]
     nextCursor `shouldBe` Nothing
+    unfinished `shouldBe` 0
     detailResponse <- getPath env ("/v1/sessions/" <> TE.encodeUtf8 (taskIdText tid))
     simpleStatus detailResponse `shouldBe` ok200
     detail <- decodeBody detailResponse
@@ -1082,19 +1083,23 @@ spec = describe "HTTP API" $ do
     length (detailAttempts detail) `shouldBe` 1
     detailLogCursor detail `shouldSatisfy` (/= "0")
 
-  it "paginates sessions newest first" $ withApi $ \env -> do
-    firstResponse <- startTask env (object ["prompt" .= ("first" :: Text)])
-    StartTaskResponse firstId <- decodeBody firstResponse
-    secondResponse <- startTask env (object ["prompt" .= ("second" :: Text)])
-    StartTaskResponse secondId <- decodeBody secondResponse
-    firstPage <- getSessionsPage env (Just 1) Nothing
-    SessionsResponse firstItems firstCursor <- decodeBody firstPage
-    map summaryTaskId firstItems `shouldBe` [secondId]
+  it "orders unfinished sessions first and paginates by updated time" $ withApi $ \env -> do
+    let activeOldId = rightOrFail (mkTaskId "task-active-old")
+        activeNewId = rightOrFail (mkTaskId "task-active-new")
+        terminalNewId = rightOrFail (mkTaskId "task-terminal-new")
+    seedTaskAt env activeOldId False (-20)
+    seedTaskAt env terminalNewId True (-5)
+    seedTaskAt env activeNewId False (-10)
+    firstPage <- getSessionsPage env (Just 2) Nothing
+    SessionsResponse firstItems firstCursor firstUnfinished <- decodeBody firstPage
+    map summaryTaskId firstItems `shouldBe` [activeNewId, activeOldId]
+    firstUnfinished `shouldBe` 2
     firstCursor `shouldSatisfy` maybe False (const True)
     let cursor = maybe "" id firstCursor
-    secondPage <- getSessionsPage env (Just 1) (Just cursor)
-    SessionsResponse secondItems secondCursor <- decodeBody secondPage
-    map summaryTaskId secondItems `shouldBe` [firstId]
+    secondPage <- getSessionsPage env (Just 2) (Just cursor)
+    SessionsResponse secondItems secondCursor secondUnfinished <- decodeBody secondPage
+    map summaryTaskId secondItems `shouldBe` [terminalNewId]
+    secondUnfinished `shouldBe` 2
     secondCursor `shouldBe` Nothing
 
   it "rejects invalid session queries and unknown sessions" $ withApi $ \env -> do
@@ -1933,6 +1938,20 @@ getPath env path =
   runSession
     (request defaultRequest {requestMethod = methodGet, rawPathInfo = path, pathInfo = pathInfoOf path, requestHeaders = [(hHost, testHost)]})
     (apiApp env)
+
+seedTaskAt :: AppEnv -> TaskId -> Bool -> Integer -> IO ()
+seedTaskAt env tid terminal offsetSeconds = do
+  now <- getCurrentTime
+  let at = addUTCTime (fromInteger offsetSeconds) now
+      aid = either (error . show) id (mkAttemptId ("attempt-" <> taskIdText tid))
+      spec = TaskSpec "workspace test" Nothing Nothing Nothing Nothing
+      task = newTask tid aid (either (error . show) id (mkClientLabel "test")) at spec
+      store0 = rightOrFail (insertTask task emptyStore)
+      store1 = rightOrFail (applyTaskEvent at tid Dispatch store0)
+      store2 = rightOrFail (applyTaskEvent at tid AgentReady store1)
+      final = if terminal then rightOrFail (applyTaskEvent at tid Complete store2) else store2
+  atomically $ modifyTVar' (envStore env) (publishTask (rightOrFail (getTask tid final)))
+
 
 seedRunningTask :: AppEnv -> TaskId -> IO ()
 seedRunningTask env tid = do

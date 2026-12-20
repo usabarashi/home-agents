@@ -1,4 +1,4 @@
-port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, update, view)
+port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, staleUnfinishedTaskIds, unfinishedTaskCount, update, view)
 
 import Api
 import Browser
@@ -19,6 +19,9 @@ import Url
 
 
 port conversationScrolled : (Int -> msg) -> Sub msg
+
+
+port setUnfinishedTaskCount : Int -> Cmd msg
 
 
 type Status
@@ -133,6 +136,7 @@ type alias Model =
     , status : Status
     , nextRequest : Int
     , sessions : List Api.SessionSummary
+    , unfinishedCount : Int
     , nextCursor : Maybe String
     , sessionsStatus : SessionsStatus
     , sessionsRequest : Int
@@ -221,6 +225,7 @@ type Msg
     | LoadMoreSessions
     | GotSessions Int Bool (Result Api.Error Api.SessionsPage)
     | GotPollSessions Int (Result Api.Error Api.SessionsPage)
+    | GotPolledSummary String (Result Api.Error Api.SessionDetail)
     | Poll
     | LoadLogs
     | LoadNewerLogs
@@ -270,6 +275,7 @@ init _ =
       , status = Idle
       , nextRequest = 0
       , sessions = []
+      , unfinishedCount = 0
       , nextCursor = Nothing
       , sessionsStatus = SessionsLoading False
       , sessionsRequest = 1
@@ -555,6 +561,17 @@ openTask model taskId =
 
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
+    let
+        ( nextModel, command ) =
+            updateMessage msg model
+    in
+    ( nextModel
+    , Cmd.batch [ command, setUnfinishedTaskCount nextModel.unfinishedCount ]
+    )
+
+
+updateMessage : Msg -> Model -> ( Model, Cmd Msg )
+updateMessage msg model =
     case msg of
         InputChanged value ->
             ( { model | input = value }, Cmd.none )
@@ -875,6 +892,7 @@ update msg model =
                         ( { model
                             | sessions = merged
                             , nextCursor = page.nextCursor
+                            , unfinishedCount = page.unfinishedCount
                             , sessionsStatus = SessionsReady
                           }
                         , Cmd.none
@@ -904,6 +922,12 @@ update msg model =
 
                             replaceList =
                                 emptyPage || disjoint || page.nextCursor == Nothing
+                            staleIds =
+                                if replaceList then
+                                    []
+
+                                else
+                                    staleUnfinishedTaskIds model.sessions page.items
                         in
                         ( { model
                             | sessions =
@@ -913,6 +937,7 @@ update msg model =
                                 else
                                     mergePolledSessions model.sessions page.items
                             , sessionsStatus = SessionsReady
+                            , unfinishedCount = page.unfinishedCount
                             , nextCursor =
                                 if List.isEmpty model.sessions || replaceList then
                                     page.nextCursor
@@ -921,7 +946,11 @@ update msg model =
                                     model.nextCursor
                             , pollInFlight = False
                           }
-                        , Cmd.none
+                        , Cmd.batch
+                            (List.map
+                                (\taskId -> Api.fetchSession taskId (GotPolledSummary taskId))
+                                staleIds
+                            )
                         )
 
                     Err _ ->
@@ -973,6 +1002,14 @@ update msg model =
                             ( withDetail, Cmd.none )
             in
             ( withLogs, Cmd.batch [ sessionsCommand, detailCommand, logsCommand ] )
+
+        GotPolledSummary taskId result ->
+            case result of
+                Ok detail ->
+                    ( { model | sessions = syncSummary detail model.sessions }, Cmd.none )
+
+                Err _ ->
+                    ( model, Cmd.none )
 
         LoadLogs ->
             case model.status of
@@ -1981,6 +2018,39 @@ resumable state =
     state == "succeeded" || state == "failed" || state == "cancelled"
 
 
+unfinishedTaskCount : List Api.SessionSummary -> Int
+unfinishedTaskCount sessions =
+    List.length (List.filter (\session -> unfinishedState session.state) sessions)
+
+
+unfinishedState : String -> Bool
+unfinishedState state =
+    state == "queued" || state == "starting" || state == "running" || state == "cancelling"
+
+
+sortSessions : List Api.SessionSummary -> List Api.SessionSummary
+sortSessions sessions =
+    List.sortWith compareSessions sessions
+
+
+compareSessions : Api.SessionSummary -> Api.SessionSummary -> Order
+compareSessions left right =
+    case ( unfinishedState left.state, unfinishedState right.state ) of
+        ( True, False ) ->
+            LT
+
+        ( False, True ) ->
+            GT
+
+        _ ->
+            case compare (normalizeSortTimestamp right.updatedAt) (normalizeSortTimestamp left.updatedAt) of
+                EQ ->
+                    compare right.taskId left.taskId
+
+                order ->
+                    order
+
+
 resumeActionable : ResumeStatus -> Bool
 resumeActionable status =
     case status of
@@ -2258,8 +2328,25 @@ mergePolledSessions current pageItems =
     mergedPage ++ rest
 
 
+staleUnfinishedTaskIds : List Api.SessionSummary -> List Api.SessionSummary -> List String
+staleUnfinishedTaskIds current pageItems =
+    let
+        pageIds =
+            Dict.fromList (List.map (\row -> ( row.taskId, () )) pageItems)
+    in
+    List.filterMap
+        (\row ->
+            if unfinishedState row.state && Dict.get row.taskId pageIds == Nothing then
+                Just row.taskId
+
+            else
+                Nothing
+        )
+        current
+
+
 mergeRows : List Api.SessionSummary -> List Api.SessionSummary -> List Api.SessionSummary
-mergeRows current =
+mergeRows current items =
     let
         byTask =
             List.foldl
@@ -2276,21 +2363,18 @@ mergeRows current =
                             Dict.insert row.taskId row index
                 )
                 Dict.empty
-                current
+                (current ++ items)
+
+        addUnique row (seen, acc) =
+            if Dict.member row.taskId seen then
+                ( seen, acc )
+
+            else
+                ( Dict.insert row.taskId () seen
+                , Maybe.withDefault row (Dict.get row.taskId byTask) :: acc
+                )
     in
-    List.map
-        (\row ->
-            case Dict.get row.taskId byTask of
-                Just existing ->
-                    if isNewer row.updatedAt existing.updatedAt then
-                        row
-
-                    else
-                        existing
-
-                Nothing ->
-                    row
-        )
+    List.reverse (Tuple.second (List.foldl addUnique ( Dict.empty, [] ) items))
 
 
 syncSummary : Api.SessionDetail -> List Api.SessionSummary -> List Api.SessionSummary
@@ -3051,13 +3135,17 @@ navItem model elementId icon label active msg =
 
 viewSidebarPreview : Model -> Html Msg
 viewSidebarPreview model =
+    let
+        visible =
+            List.take 4 (sortSessions model.sessions)
+    in
     section [ class "sidebar-preview" ]
         [ h2 [] [ text "Recent" ]
-        , if List.isEmpty model.sessions then
+        , if List.isEmpty visible then
             p [ class "hint" ] [ text "No tasks yet." ]
 
           else
-            ul [ class "preview-list" ] (List.map (viewPreviewItem model) (List.take 4 model.sessions))
+            ul [ class "preview-list" ] (List.map (viewPreviewItem model) visible)
         , button [ class "secondary", onClick ShowRecentTasks ] [ text "View all tasks" ]
         ]
 
@@ -3098,10 +3186,13 @@ viewPreviewItem model summary =
                 )
             , Html.Attributes.title summary.updatedAt
             ]
-            [ span [ class "preview-state" ]
-                [ span [ class ("task-state-dot " ++ stateClass summary.state) ] []
-                , text (stateLabel summary.state)
+            [ span
+                [ class "preview-state"
+                , attribute "role" "img"
+                , Html.Attributes.title (stateLabel summary.state)
+                , attribute "aria-label" (stateLabel summary.state)
                 ]
+                [ span [ class ("task-state-dot " ++ stateClass summary.state) ] [] ]
             , span [ class "preview-title" ] [ text summary.promptExcerpt ]
             , span [ class "preview-time" ] [ text (displayCompactTimestamp model.timeZone summary.updatedAt) ]
             ]
@@ -3406,7 +3497,7 @@ viewSessions : Model -> Html Msg
 viewSessions model =
     let
         visible =
-            model.sessions
+            sortSessions model.sessions
 
         countLabel =
             if List.length visible == 1 then

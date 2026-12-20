@@ -58,7 +58,19 @@ samplePage : List Api.SessionSummary -> Maybe String -> Api.SessionsPage
 samplePage items nextCursor =
     { items = items
     , nextCursor = nextCursor
+    , unfinishedCount = sampleUnfinishedCount items
     }
+
+
+sampleUnfinishedCount : List Api.SessionSummary -> Int
+sampleUnfinishedCount items =
+    List.length
+        (List.filter
+            (\item ->
+                item.state == "queued" || item.state == "starting" || item.state == "running" || item.state == "cancelling"
+            )
+            items
+        )
 
 
 runningDetail : Api.SessionDetail
@@ -226,6 +238,7 @@ modelWith detail =
     , status = Main.Loaded detail
     , nextRequest = 0
     , sessions = []
+    , unfinishedCount = 0
     , nextCursor = Nothing
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
@@ -321,7 +334,53 @@ sampleSummary =
 suite : Test
 suite =
     describe "task inspector"
-        [ describe "session polling"
+        [ describe "unfinished task count"
+            [ test "counts queued, starting, running, and cancelling tasks" <|
+                \_ ->
+                    Main.unfinishedTaskCount
+                        [ { sampleSummary | taskId = "a", state = "queued" }
+                        , { sampleSummary | taskId = "b", state = "starting" }
+                        , { sampleSummary | taskId = "c", state = "running" }
+                        , { sampleSummary | taskId = "d", state = "cancelling" }
+                        ]
+                        |> Expect.equal 4
+            , test "ignores terminal tasks" <|
+                \_ ->
+                    Main.unfinishedTaskCount
+                        [ { sampleSummary | taskId = "a", state = "succeeded" }
+                        , { sampleSummary | taskId = "b", state = "failed" }
+                        , { sampleSummary | taskId = "c", state = "cancelled" }
+                        , { sampleSummary | taskId = "d", state = "interrupted" }
+                        ]
+                        |> Expect.equal 0
+            , test "counts only unfinished tasks in a mixed list" <|
+                \_ ->
+                    Main.unfinishedTaskCount
+                        [ { sampleSummary | taskId = "a", state = "running" }
+                        , { sampleSummary | taskId = "b", state = "succeeded" }
+                        , { sampleSummary | taskId = "c", state = "queued" }
+                        ]
+                        |> Expect.equal 2
+            ]
+        , describe "favicon unfinished count"
+            [ test "uses the server unfinished count from the sessions page" <|
+                \_ ->
+                    let
+                        base =
+                            modelForPoll
+
+                        page =
+                            { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "queued" ]
+                            , nextCursor = Nothing
+                            , unfinishedCount = 7
+                            }
+
+                        ( updated, _ ) =
+                            Main.update (Main.GotPollSessions 3 (Ok page)) base
+                    in
+                    Expect.equal 7 updated.unfinishedCount
+            ]
+        , describe "session polling"
                 [ test "merges polled sessions without dropping loaded pages" <|
                     \_ ->
                         let
@@ -331,6 +390,7 @@ suite =
                                     , pollSummary "task-c" "2026-01-01T00:02:00Z" "queued"
                                     ]
                                 , nextCursor = Just "newer"
+                                , unfinishedCount = 0
                                 }
 
                             ( updated, _ ) =
@@ -341,7 +401,48 @@ suite =
                             , \_ -> Expect.equal (Just "next") updated.nextCursor
                             ]
                             ()
-                , test "ignores load more while a session refresh is in flight" <|
+                , test "identifies unfinished rows missing from the polling page" <|
+                \_ ->
+                    let
+                        current =
+                            [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running"
+                            , pollSummary "task-b" "2026-01-01T00:03:00Z" "succeeded"
+                            , pollSummary "task-c" "2026-01-01T00:01:00Z" "queued"
+                            ]
+
+                        pageItems =
+                            [ pollSummary "task-b" "2026-01-01T00:03:00Z" "succeeded" ]
+                    in
+                    Main.staleUnfinishedTaskIds current pageItems
+                        |> Expect.equal [ "task-a", "task-c" ]
+            , test "updates a stale polled summary from its detail response" <|
+                \_ ->
+                    let
+                        base =
+                            { modelForPoll
+                                | sessions =
+                                    [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running"
+                                    , pollSummary "task-b" "2026-01-01T00:03:00Z" "running"
+                                    ]
+                            }
+
+                        detail =
+                            { sampleDetail
+                                | session =
+                                    { sampleSession
+                                        | taskId = "task-a"
+                                        , state = "succeeded"
+                                        , updatedAt = "2026-01-01T00:05:00Z"
+                                    }
+                            }
+
+                        ( updated, _ ) =
+                            Main.update (Main.GotPolledSummary "task-a" (Ok detail)) base
+                    in
+                    Expect.equal
+                        [ "succeeded", "running" ]
+                        (List.map .state updated.sessions)
+            , test "ignores load more while a session refresh is in flight" <|
                     \_ ->
                         let
                             loading =
@@ -361,6 +462,7 @@ suite =
                             page =
                                 { items = [ pollSummary "task-a" "2026-01-01T00:03:00Z" "running" ]
                                 , nextCursor = Nothing
+                                , unfinishedCount = 0
                                 }
 
                             ( updated, _ ) =
@@ -380,6 +482,7 @@ suite =
                             page =
                                 { items = [ pollSummary "task-a" "2026-01-01T00:03:00Z" "running" ]
                                 , nextCursor = Nothing
+                                , unfinishedCount = 0
                                 }
 
                             model =
@@ -401,6 +504,7 @@ suite =
                             page =
                                 { items = []
                                 , nextCursor = Nothing
+                                , unfinishedCount = 0
                                 }
 
                             ( updated, _ ) =
@@ -420,6 +524,7 @@ suite =
                                     , pollSummary "task-new-b" "2026-01-01T00:02:00Z" "running"
                                     ]
                                 , nextCursor = Just "poll-next"
+                                , unfinishedCount = 0
                                 }
 
                             ( updated, _ ) =
@@ -439,6 +544,7 @@ suite =
                 page =
                     { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
                     , nextCursor = Just "polled"
+                    , unfinishedCount = 0
                     }
 
                 ( afterStalePoll, _ ) =
@@ -463,6 +569,7 @@ suite =
                 page =
                     { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "queued" ]
                     , nextCursor = Just "populated"
+                    , unfinishedCount = 0
                     }
 
                 ( updated, _ ) =
@@ -486,6 +593,7 @@ suite =
                 page =
                     { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "queued" ]
                     , nextCursor = Just "recovered"
+                    , unfinishedCount = 0
                     }
 
                 ( updated, _ ) =
@@ -513,6 +621,7 @@ suite =
                             page =
                                 { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
                                 , nextCursor = Nothing
+                                , unfinishedCount = 0
                                 }
 
                             ( updated, _ ) =
@@ -2245,7 +2354,7 @@ suite =
                         |> Query.find [ Selector.class "preview-item" ]
                         |> Event.simulate Event.click
                         |> Event.expect (Main.SelectSession "task-preview")
-            , test "sidebar preview shows state dot, label, time, and current selection" <|
+            , test "sidebar preview shows state dot, time, and current selection without state text" <|
                 \_ ->
                     let
                         base =
@@ -2274,8 +2383,12 @@ suite =
                                 |> Query.has
                                     [ Selector.class "task-state-dot"
                                     , Selector.class "state-running"
-                                    , Selector.text "Running"
+                                    , Selector.attribute (Attributes.attribute "role" "img")
+                                    , Selector.attribute (Attributes.attribute "aria-label" "Running")
                                     ]
+                        , \_ ->
+                            item
+                                |> Query.hasNot [ Selector.text "Running" ]
                         , \_ ->
                             item
                                 |> Query.find [ Selector.class "preview-time" ]
@@ -4839,7 +4952,170 @@ suite =
             ]
 
         , describe "session list"
-            [ test "appends the next page and updates the cursor" <|
+            [ test "orders unfinished tasks first, then most recently updated" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        activeNewer =
+                            pollSummary "task-active-newer" "2026-01-01T00:04:00Z" "queued"
+
+                        activeOlder =
+                            pollSummary "task-active-older" "2026-01-01T00:03:00Z" "running"
+
+                        finishedNewer =
+                            pollSummary "task-finished-newer" "2026-01-01T00:05:00Z" "succeeded"
+
+                        finishedOlder =
+                            pollSummary "task-finished-older" "2026-01-01T00:01:00Z" "failed"
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | sessions = [ finishedOlder, activeOlder, finishedNewer, activeNewer ]
+                                        , recentOpen = True
+                                    }
+                                )
+
+                        rows =
+                            page
+                                |> Query.find [ Selector.class "session-list" ]
+                                |> Query.findAll [ Selector.class "session-prompt" ]
+                    in
+                    Expect.all
+                        [ \_ -> Query.index 0 rows |> Query.has [ Selector.text "task-active-newer" ]
+                        , \_ -> Query.index 1 rows |> Query.has [ Selector.text "task-active-older" ]
+                        , \_ -> Query.index 2 rows |> Query.has [ Selector.text "task-finished-newer" ]
+                        , \_ -> Query.index 3 rows |> Query.has [ Selector.text "task-finished-older" ]
+                        ]
+                        ()
+            , test "breaks updated-time ties by task ID descending like the API" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        lower =
+                            pollSummary "task-1" "2026-01-01T00:04:00Z" "running"
+
+                        higher =
+                            pollSummary "task-2" "2026-01-01T00:04:00Z" "running"
+
+                        rows =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | sessions = [ lower, higher ]
+                                        , recentOpen = True
+                                    }
+                                )
+                                |> Query.find [ Selector.class "session-list" ]
+                                |> Query.findAll [ Selector.class "session-prompt" ]
+                    in
+                    Expect.all
+                        [ \_ -> Query.index 0 rows |> Query.has [ Selector.text "task-2" ]
+                        , \_ -> Query.index 1 rows |> Query.has [ Selector.text "task-1" ]
+                        ]
+                        ()
+            , test "sidebar preview uses the same unfinished-first ordering" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        finished =
+                            pollSummary "task-finished" "2026-01-01T00:09:00Z" "succeeded"
+
+                        active =
+                            pollSummary "task-active" "2026-01-01T00:01:00Z" "running"
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | sessions = [ finished, active ]
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.find [ Selector.class "sidebar-preview" ]
+                        |> Query.findAll [ Selector.class "preview-title" ]
+                        |> Query.index 0
+                        |> Query.has [ Selector.text "task-active" ]
+            , test "deduplicates a task returned again after a cursor task moves" <|
+                \_ ->
+                    let
+                        model =
+                            modelWith sampleDetail
+
+                        base =
+                            { model
+                                | sessions = [ sampleSummary ]
+                                , nextCursor = Just "task-next"
+                                , sessionsStatus = Main.SessionsReady
+                                , sessionsRequest = 1
+                            }
+
+                        ( loadingMore, _ ) =
+                            Main.update Main.LoadMoreSessions base
+
+                        movedSummary =
+                            { sampleSummary | state = "succeeded", updatedAt = "2026-01-01T00:05:00Z" }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotSessions 2 True (Ok (samplePage [ sampleSummary, movedSummary ] Nothing))) loadingMore
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal [ "task-summary" ] (List.map .taskId loaded.sessions)
+                        , \_ -> Expect.equal [ "succeeded" ] (List.map .state loaded.sessions)
+                        ]
+                        ()
+            , test "renders merged sessions in unfinished-first order after a cursor task moves" <|
+                \_ ->
+                    let
+                        model =
+                            modelWith sampleDetail
+
+                        activeA =
+                            pollSummary "task-active-a" "2026-01-01T00:05:00Z" "running"
+
+                        activeB =
+                            pollSummary "task-active-b" "2026-01-01T00:04:00Z" "running"
+
+                        activeC =
+                            pollSummary "task-active-c" "2026-01-01T00:06:00Z" "running"
+
+                        completedA =
+                            { activeA | state = "succeeded", updatedAt = "2026-01-01T00:07:00Z" }
+
+                        base =
+                            { model
+                                | sessions = [ activeA, activeB ]
+                                , nextCursor = Just "task-next"
+                                , sessionsStatus = Main.SessionsReady
+                                , sessionsRequest = 1
+                            }
+
+                        ( loadingMore, _ ) =
+                            Main.update Main.LoadMoreSessions base
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotSessions 2 True (Ok (samplePage [ activeC, completedA ] Nothing))) loadingMore
+
+                        rows =
+                            Query.fromHtml (Main.view { loaded | recentOpen = True })
+                                |> Query.find [ Selector.class "session-list" ]
+                                |> Query.findAll [ Selector.class "session-prompt" ]
+                    in
+                    Expect.all
+                        [ \_ -> Query.index 0 rows |> Query.has [ Selector.text "task-active-c" ]
+                        , \_ -> Query.index 1 rows |> Query.has [ Selector.text "task-active-b" ]
+                        , \_ -> Query.index 2 rows |> Query.has [ Selector.text "task-active-a" ]
+                        ]
+                        ()
+            , test "appends the next page and updates the cursor" <|
                 \_ ->
                     let
                         model =

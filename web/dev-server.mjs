@@ -23,6 +23,7 @@ const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
   [".html", "text/html; charset=utf-8"],
   [".js", "text/javascript; charset=utf-8"],
+  [".png", "image/png"],
 ]);
 
 const securityHeaders = {
@@ -88,7 +89,7 @@ function serveStatic(request, response, root) {
 }
 
 function isAllowedStaticPath(relative) {
-  if (relative === "index.html" || relative === "styles.css") return true;
+  if (relative === "index.html" || relative === "styles.css" || relative === "favicon.png" || relative === "favicon.js") return true;
   return relative.startsWith("dist/") && relative.length > "dist/".length;
 }
 
