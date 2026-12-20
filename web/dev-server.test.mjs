@@ -351,6 +351,9 @@ test("restricts static serving to the shell, stylesheet, and dist files", async 
   }
   assert.equal((await fetch(`${inspectorBase}/index.html`)).status, 200);
   assert.equal((await fetch(`${inspectorBase}/styles.css`)).status, 200);
+  const favicon = await fetch(`${inspectorBase}/favicon.png`);
+  assert.equal(favicon.status, 200);
+  assert.equal(favicon.headers.get("content-type"), "image/png");
 });
 
 test("does not serve static symlinks that escape the web root", async () => {

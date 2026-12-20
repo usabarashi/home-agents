@@ -321,7 +321,35 @@ sampleSummary =
 suite : Test
 suite =
     describe "task inspector"
-        [ describe "session polling"
+        [ describe "unfinished task count"
+            [ test "counts queued, starting, running, and cancelling tasks" <|
+                \_ ->
+                    Main.unfinishedTaskCount
+                        [ { sampleSummary | taskId = "a", state = "queued" }
+                        , { sampleSummary | taskId = "b", state = "starting" }
+                        , { sampleSummary | taskId = "c", state = "running" }
+                        , { sampleSummary | taskId = "d", state = "cancelling" }
+                        ]
+                        |> Expect.equal 4
+            , test "ignores terminal tasks" <|
+                \_ ->
+                    Main.unfinishedTaskCount
+                        [ { sampleSummary | taskId = "a", state = "succeeded" }
+                        , { sampleSummary | taskId = "b", state = "failed" }
+                        , { sampleSummary | taskId = "c", state = "cancelled" }
+                        , { sampleSummary | taskId = "d", state = "interrupted" }
+                        ]
+                        |> Expect.equal 0
+            , test "counts only unfinished tasks in a mixed list" <|
+                \_ ->
+                    Main.unfinishedTaskCount
+                        [ { sampleSummary | taskId = "a", state = "running" }
+                        , { sampleSummary | taskId = "b", state = "succeeded" }
+                        , { sampleSummary | taskId = "c", state = "queued" }
+                        ]
+                        |> Expect.equal 2
+            ]
+        , describe "session polling"
                 [ test "merges polled sessions without dropping loaded pages" <|
                     \_ ->
                         let
@@ -2245,7 +2273,7 @@ suite =
                         |> Query.find [ Selector.class "preview-item" ]
                         |> Event.simulate Event.click
                         |> Event.expect (Main.SelectSession "task-preview")
-            , test "sidebar preview shows state dot, label, time, and current selection" <|
+            , test "sidebar preview shows state dot, time, and current selection without state text" <|
                 \_ ->
                     let
                         base =
@@ -2274,8 +2302,10 @@ suite =
                                 |> Query.has
                                     [ Selector.class "task-state-dot"
                                     , Selector.class "state-running"
-                                    , Selector.text "Running"
                                     ]
+                        , \_ ->
+                            item
+                                |> Query.hasNot [ Selector.text "Running" ]
                         , \_ ->
                             item
                                 |> Query.find [ Selector.class "preview-time" ]
@@ -4839,7 +4869,71 @@ suite =
             ]
 
         , describe "session list"
-            [ test "appends the next page and updates the cursor" <|
+            [ test "orders unfinished tasks first, then most recently updated" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        activeNewer =
+                            pollSummary "task-active-newer" "2026-01-01T00:04:00Z" "queued"
+
+                        activeOlder =
+                            pollSummary "task-active-older" "2026-01-01T00:03:00Z" "running"
+
+                        finishedNewer =
+                            pollSummary "task-finished-newer" "2026-01-01T00:05:00Z" "succeeded"
+
+                        finishedOlder =
+                            pollSummary "task-finished-older" "2026-01-01T00:01:00Z" "failed"
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | sessions = [ finishedOlder, activeOlder, finishedNewer, activeNewer ]
+                                        , recentOpen = True
+                                    }
+                                )
+
+                        rows =
+                            page
+                                |> Query.find [ Selector.class "session-list" ]
+                                |> Query.findAll [ Selector.class "session-prompt" ]
+                    in
+                    Expect.all
+                        [ \_ -> Query.index 0 rows |> Query.has [ Selector.text "task-active-newer" ]
+                        , \_ -> Query.index 1 rows |> Query.has [ Selector.text "task-active-older" ]
+                        , \_ -> Query.index 2 rows |> Query.has [ Selector.text "task-finished-newer" ]
+                        , \_ -> Query.index 3 rows |> Query.has [ Selector.text "task-finished-older" ]
+                        ]
+                        ()
+            , test "sidebar preview uses the same unfinished-first ordering" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        finished =
+                            pollSummary "task-finished" "2026-01-01T00:09:00Z" "succeeded"
+
+                        active =
+                            pollSummary "task-active" "2026-01-01T00:01:00Z" "running"
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | sessions = [ finished, active ]
+                                    }
+                                )
+                    in
+                    page
+                        |> Query.find [ Selector.class "sidebar-preview" ]
+                        |> Query.findAll [ Selector.class "preview-title" ]
+                        |> Query.index 0
+                        |> Query.has [ Selector.text "task-active" ]
+            , test "appends the next page and updates the cursor" <|
                 \_ ->
                     let
                         model =

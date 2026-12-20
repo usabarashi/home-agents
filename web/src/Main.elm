@@ -1,4 +1,4 @@
-port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, update, view)
+port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, unfinishedTaskCount, update, view)
 
 import Api
 import Browser
@@ -19,6 +19,9 @@ import Url
 
 
 port conversationScrolled : (Int -> msg) -> Sub msg
+
+
+port setUnfinishedTaskCount : Int -> Cmd msg
 
 
 type Status
@@ -555,6 +558,17 @@ openTask model taskId =
 
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg model =
+    let
+        ( nextModel, command ) =
+            updateMessage msg model
+    in
+    ( nextModel
+    , Cmd.batch [ command, setUnfinishedTaskCount (unfinishedTaskCount nextModel.sessions) ]
+    )
+
+
+updateMessage : Msg -> Model -> ( Model, Cmd Msg )
+updateMessage msg model =
     case msg of
         InputChanged value ->
             ( { model | input = value }, Cmd.none )
@@ -1981,6 +1995,39 @@ resumable state =
     state == "succeeded" || state == "failed" || state == "cancelled"
 
 
+unfinishedTaskCount : List Api.SessionSummary -> Int
+unfinishedTaskCount sessions =
+    List.length (List.filter (\session -> unfinishedState session.state) sessions)
+
+
+unfinishedState : String -> Bool
+unfinishedState state =
+    state == "queued" || state == "starting" || state == "running" || state == "cancelling"
+
+
+sortSessions : List Api.SessionSummary -> List Api.SessionSummary
+sortSessions sessions =
+    List.sortWith compareSessions sessions
+
+
+compareSessions : Api.SessionSummary -> Api.SessionSummary -> Order
+compareSessions left right =
+    case ( unfinishedState left.state, unfinishedState right.state ) of
+        ( True, False ) ->
+            LT
+
+        ( False, True ) ->
+            GT
+
+        _ ->
+            case compare (normalizeSortTimestamp right.updatedAt) (normalizeSortTimestamp left.updatedAt) of
+                EQ ->
+                    compare left.taskId right.taskId
+
+                order ->
+                    order
+
+
 resumeActionable : ResumeStatus -> Bool
 resumeActionable status =
     case status of
@@ -3051,13 +3098,17 @@ navItem model elementId icon label active msg =
 
 viewSidebarPreview : Model -> Html Msg
 viewSidebarPreview model =
+    let
+        visible =
+            List.take 4 (sortSessions model.sessions)
+    in
     section [ class "sidebar-preview" ]
         [ h2 [] [ text "Recent" ]
-        , if List.isEmpty model.sessions then
+        , if List.isEmpty visible then
             p [ class "hint" ] [ text "No tasks yet." ]
 
           else
-            ul [ class "preview-list" ] (List.map (viewPreviewItem model) (List.take 4 model.sessions))
+            ul [ class "preview-list" ] (List.map (viewPreviewItem model) visible)
         , button [ class "secondary", onClick ShowRecentTasks ] [ text "View all tasks" ]
         ]
 
@@ -3098,10 +3149,12 @@ viewPreviewItem model summary =
                 )
             , Html.Attributes.title summary.updatedAt
             ]
-            [ span [ class "preview-state" ]
-                [ span [ class ("task-state-dot " ++ stateClass summary.state) ] []
-                , text (stateLabel summary.state)
+            [ span
+                [ class "preview-state"
+                , Html.Attributes.title (stateLabel summary.state)
+                , attribute "aria-label" (stateLabel summary.state)
                 ]
+                [ span [ class ("task-state-dot " ++ stateClass summary.state) ] [] ]
             , span [ class "preview-title" ] [ text summary.promptExcerpt ]
             , span [ class "preview-time" ] [ text (displayCompactTimestamp model.timeZone summary.updatedAt) ]
             ]
@@ -3406,7 +3459,7 @@ viewSessions : Model -> Html Msg
 viewSessions model =
     let
         visible =
-            model.sessions
+            sortSessions model.sessions
 
         countLabel =
             if List.length visible == 1 then

@@ -4,13 +4,68 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>home-agents task inspector</title>
+    <link rel="icon" type="image/png" href="/favicon.png">
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
     <div id="app"></div>
     <script src="/dist/main.js"></script>
     <script>
+      var faviconLink = document.querySelector('link[rel="icon"]');
+      var baseFaviconHref = faviconLink ? faviconLink.getAttribute("href") : "/favicon.png";
+      var baseFavicon = new Image();
+      var currentFaviconCount = null;
+      var pendingFaviconCount = null;
+      var drawFavicon = function (count) {
+        if (count <= 0) {
+          pendingFaviconCount = null;
+          if (faviconLink) faviconLink.href = baseFaviconHref;
+          return;
+        }
+        if (!baseFavicon.complete) {
+          pendingFaviconCount = count;
+          return;
+        }
+        pendingFaviconCount = null;
+        var canvas = document.createElement("canvas");
+        canvas.width = 64;
+        canvas.height = 64;
+        var context = canvas.getContext("2d");
+        if (!context || !faviconLink) return;
+        if (baseFavicon.naturalWidth > 0) {
+          context.drawImage(baseFavicon, 0, 0, 64, 64);
+        }
+        var label = count > 99 ? "99+" : String(count);
+        var fontSize = label.length >= 3 ? 18 : label.length === 2 ? 24 : 30;
+        var radius = label.length >= 3 ? 19 : 22;
+        context.beginPath();
+        context.arc(45, 45, radius, 0, Math.PI * 2);
+        context.fillStyle = "#d92d20";
+        context.fill();
+        context.lineWidth = 3;
+        context.strokeStyle = "#ffffff";
+        context.stroke();
+        context.fillStyle = "#ffffff";
+        context.font = "700 " + fontSize + "px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        context.textAlign = "center";
+        context.textBaseline = "middle";
+        context.fillText(label, 45, 46);
+        faviconLink.href = canvas.toDataURL("image/png");
+      };
+      var updateFavicon = function (count) {
+        if (count === currentFaviconCount) return;
+        currentFaviconCount = count;
+        drawFavicon(count);
+      };
+      baseFavicon.addEventListener("load", function () {
+        if (pendingFaviconCount !== null) drawFavicon(pendingFaviconCount);
+      });
+      baseFavicon.addEventListener("error", function () {
+        if (pendingFaviconCount !== null) drawFavicon(pendingFaviconCount);
+      });
+      baseFavicon.src = baseFaviconHref;
       var app = Elm.Main.init({ node: document.getElementById("app") });
+      app.ports.setUnfinishedTaskCount.subscribe(updateFavicon);
       document.addEventListener(
         "scroll",
         function (event) {
