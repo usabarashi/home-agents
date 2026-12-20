@@ -814,20 +814,9 @@ dd {
   padding: 1.5rem 0 8rem;
 }
 
-.project-header {
-  padding: 2rem 0 1.75rem;
-  text-align: center;
-}
 
 
-.project-header h2 {
-  margin: 0.5rem 0 0.25rem;
-  font-size: 1.5rem;
-  font-weight: 500;
-}
-
-
-.project-meta {
+.task-summary {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
@@ -1273,27 +1262,16 @@ textarea {
   padding: 2.25rem 0 8.5rem;
 }
 
-.project-header {
-  padding: 2.5rem 0 2rem;
-}
 
 
-.project-header h2 {
-  margin: 0.55rem 0 0.35rem;
-  font-size: 1.6rem;
-  font-weight: 600;
-  letter-spacing: -0.025em;
-}
-
-
-.project-meta {
+.task-summary {
   gap: 0.9rem;
   margin-top: 1rem;
   color: var(--muted);
   font-size: 0.76rem;
 }
 
-.project-meta .state {
+.task-summary .state {
   color: var(--text);
   font-size: 0.7rem;
   letter-spacing: 0.08em;
@@ -1540,13 +1518,6 @@ dd {
     padding: 1.25rem 0 9rem;
   }
 
-  .project-header {
-    padding: 1.5rem 0 1.25rem;
-  }
-
-  .project-header h2 {
-    font-size: 1.35rem;
-  }
 }
 
 .composer .hint:empty {
@@ -1648,10 +1619,6 @@ dd {
   padding-top: 1.75rem;
 }
 
-.project-header {
-  padding: 1.75rem 0 1.5rem;
-}
-
 
 .timeline,
 .task-actions,
@@ -1744,21 +1711,9 @@ dd {
   padding: 0;
 }
 
-.project-header {
-  padding: 1.5rem 0 1rem;
-  text-align: left;
-}
 
 
-.project-header h2 {
-  display: inline;
-  margin: 0;
-  font-size: 1.4rem;
-  vertical-align: middle;
-}
-
-
-.project-meta {
+.task-summary {
   justify-content: flex-start;
   margin-top: 0.8rem;
   gap: 0.75rem;
@@ -1819,26 +1774,13 @@ button:not(.icon-button):not(.link-button):not(.send-button) {
   min-height: 2rem;
 }
 
-.project-header {
-  padding: 1.35rem 0 0.9rem;
-}
-
-.project-header h2 {
-  display: block;
-  margin: 0;
-  font-size: 1.02rem;
-  font-weight: 500;
-  line-height: 1.6;
-  letter-spacing: -0.005em;
-}
-
-.project-meta {
+.task-summary {
   margin-top: 0.65rem;
   column-gap: 0.75rem;
   row-gap: 0.3rem;
 }
 
-.project-meta .state {
+.task-summary .state {
   color: var(--muted);
   font-size: 0.66rem;
   font-weight: 600;
@@ -1907,13 +1849,6 @@ details summary::marker {
     padding-bottom: 7rem;
   }
 
-  .project-header {
-    padding-top: 1rem;
-  }
-
-  .project-header h2 {
-    font-size: 0.98rem;
-  }
 }
 
 .composer-model {

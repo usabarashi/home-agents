@@ -3840,7 +3840,7 @@ viewSession model detail =
             [ div [ class "content-column" ]
                 [ h2 [ id "task-detail-heading", class "sr-only", attribute "tabindex" "-1" ]
                     [ text "Task" ]
-                , div [ class "state-row project-meta task-summary" ]
+                , div [ class "state-row task-summary" ]
                     [ span [ class "state" ] [ text detail.session.state ]
                     , span [] [ text detail.session.taskId ]
                     , span [] [ text ("client: " ++ detail.session.client.label) ]

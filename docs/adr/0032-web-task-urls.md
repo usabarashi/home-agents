@@ -5,6 +5,9 @@
 - Source: User request to open a task by URL
 - Deciders: User
 
+> **Update:** The UI Project concept and project selection/pages described below
+> have been removed; this ADR remains historical for task URL routing.
+
 > This ADR adds client-side routing for task detail pages. It does not change the
 > HTTP API or add server-side task rendering.
 

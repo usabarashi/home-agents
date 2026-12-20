@@ -1924,6 +1924,52 @@ suite =
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
                         ]
                         ()
+            , test "Recent tasks lists tasks from different repositories together" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        demoSummary =
+                            pollSummary "task-demo" "2026-01-01T00:00:00Z" "succeeded"
+
+                        otherSummary =
+                            pollSummary "task-other" "2026-01-01T00:00:00Z" "succeeded"
+
+                        demo =
+                            { demoSummary | repository = Just "demo" }
+
+                        other =
+                            { otherSummary | repository = Just "other" }
+
+                        general =
+                            pollSummary "task-general" "2026-01-01T00:00:00Z" "succeeded"
+
+                        page =
+                            Query.fromHtml
+                                (Main.view
+                                    { base
+                                        | sessions = [ demo, other, general ]
+                                        , recentOpen = True
+                                    }
+                                )
+                    in
+                    Expect.all
+                        [ \_ ->
+                            page
+                                |> Query.find [ Selector.class "session-list" ]
+                                |> Query.findAll [ Selector.class "session-link" ]
+                                |> Query.count (Expect.equal 3)
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.class "sidebar-preview" ]
+                                |> Query.hasNot [ Selector.text "Projects" ]
+                        , \_ ->
+                            page
+                                |> Query.findAll [ Selector.class "project-item" ]
+                                |> Query.count (Expect.equal 0)
+                        ]
+                        ()
             , test "sidebar owns the toggle and there is no top header" <|
                 \_ ->
                     let
