@@ -2,6 +2,8 @@
 
 The canonical task API. MCP and the web UI are clients of this API. The local runner uses host authentication and is not a filesystem sandbox; use it only for trusted repositories.
 
+The API does not authenticate requests. Any client that can reach it can submit tasks (code execution), read state/logs/files, cancel or resume tasks, edit workspace files, and request publication or merge/update operations. `X-Home-Agents-Client` is a self-declared label, not authentication. Host allowlisting (`HOME_AGENTS_ALLOWED_HOSTS`) only mitigates DNS rebinding; it is not authentication. Loopback Host headers are auto-accepted only when the API binds to a loopback address; on a non-loopback bind, every accepted Host value (including any loopback Host) must be listed explicitly. Keep the API on loopback or put it behind an authenticated ingress and network restrictions.
+
 ## Startup and configuration
 
 Start the API on loopback:
@@ -11,7 +13,7 @@ HOME_AGENTS_WORKSPACE=/path/to/workspace cabal run home-agents-server
 ```
 
 - `HOME_AGENTS_WORKSPACE` (required): shared workspace when a task has no repository.
-- `HOME_AGENTS_HOST` (`127.0.0.1`), `HOME_AGENTS_PORT` (`8080`), and `HOME_AGENTS_ALLOWED_HOSTS` (comma-separated `host:port` entries; not authentication).
+- `HOME_AGENTS_HOST` (`127.0.0.1`), `HOME_AGENTS_PORT` (`8080`), and `HOME_AGENTS_ALLOWED_HOSTS` (comma-separated `host:port` entries; DNS rebinding protection only, not authentication). A non-loopback bind requires at least one allowed host; loopback Host headers are only automatic for loopback binds.
 - `HOME_AGENTS_PI_PATH` (`pi`), `HOME_AGENTS_LOG_ROOT` (`var/home-agents`), `HOME_AGENTS_MODEL`.
 - `HOME_AGENTS_MAX_CONCURRENCY` (1-64, default `2`) and `HOME_AGENTS_TIMEOUT_SECONDS` (1-86400, default `1800`).
 - `HOME_AGENTS_DATABASE`: SQLite metadata file. Without it, metadata is in memory. One API process per database.
