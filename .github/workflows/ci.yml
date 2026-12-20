@@ -151,7 +151,10 @@ jobs:
           flake_pid=""
           cat "$log_dir/flake-check.log"
           exit "$flake_status"
-      - run: nix develop .#default --command bash scripts/check-e2e.sh
+      - name: Run fake-Pi end-to-end check
+        env:
+          CABAL_DIR: ${{ runner.temp }}/home-agents-cabal
+        run: nix develop .#default --command bash scripts/check-e2e.sh
       - uses: actions/cache/save@v6.1.0
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.cabal-cache.outputs.cache-hit != 'true'
         with:
