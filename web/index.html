@@ -20,6 +20,36 @@
         },
         { capture: true, passive: true }
       );
+      if (typeof ResizeObserver !== "undefined") {
+        var root = document.documentElement;
+        var observedComposer = null;
+        var composerObserver = new ResizeObserver(function (entries) {
+          root.style.setProperty(
+            "--composer-height",
+            Math.ceil(entries[0].contentRect.height) + "px"
+          );
+        });
+        var updateComposerHeight = function () {
+          var composer = document.querySelector(".composer-shell");
+          if (composer === observedComposer) return;
+          if (observedComposer) composerObserver.unobserve(observedComposer);
+          observedComposer = composer;
+          if (composer) {
+            composerObserver.observe(composer);
+            root.style.setProperty(
+              "--composer-height",
+              Math.ceil(composer.getBoundingClientRect().height) + "px"
+            );
+          } else {
+            root.style.removeProperty("--composer-height");
+          }
+        };
+        new MutationObserver(updateComposerHeight).observe(
+          document.getElementById("app"),
+          { childList: true, subtree: true }
+        );
+        updateComposerHeight();
+      }
     </script>
   </body>
 </html>

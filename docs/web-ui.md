@@ -6,8 +6,8 @@ See [`web/README.md`](../web/README.md) for build, test, and development-proxy c
 
 ## Layout and navigation
 
-- Full-width shell with a collapsible sidebar and centered conversation column.
-- Sidebar shows a Recent preview of loaded sessions; New task, Recent tasks, and Task ID lookup remain available.
+- Full-width shell with a collapsible sidebar and centered conversation column. The topbar hides its repository/title label on Recent tasks and Task ID lookup, which rely on their own headings.
+- Sidebar shows a single-line Recent preview of loaded sessions with a colored state dot, state label, truncated title, compact update time, and current-task highlight; New task, Recent tasks, and Task ID lookup remain available.
 - Desktop sidebar collapses completely and is restored from the top bar; narrow screens use an overlay drawer closed by Escape or the backdrop.
 - The session list comes from `GET /v1/sessions` (cursor pagination); the selected task comes from `GET /v1/sessions/{task_id}`. The list and selected task are refreshed by polling every five seconds.
 
@@ -18,6 +18,7 @@ See [`web/README.md`](../web/README.md) for build, test, and development-proxy c
 - Conversation items interleave user prompts, assistant `message_end` text, tool execution cards, and stderr events by timestamp; run completion markers separate attempts. Raw logs remain available in Task details.
 - Logs load automatically when a task is selected: one initial page plus up to 19 follow-up pages of 1,000 entries (20 pages total). While logs remain ready, the five-second poll continues fetching entries after the current cursor. Selecting a task forces scroll to newest content for the initial log page; automatically loaded follow-up pages and running updates scroll only when the view is near the bottom, and transition to a terminal state forces the bottom.
 - A sticky bottom composer sends `POST /v1/tasks/{task_id}/messages`; Command/Ctrl+Enter sends. It is visible while running but disabled with an explanation, and keeps its draft until acceptance while staying on the same task; selecting another task clears an unaccepted draft and returning to the original task does not restore it. It does not steer a running attempt.
+- The task state, task ID, client, and Refresh control sit directly above the composer so they remain visible while the conversation is scrolled to the newest content; refresh errors appear in the same status area.
 - The composer accepts an optional model for the next local attempt. Terminal tasks can also Resume from Task details for a fixed continuation without an instruction.
 - Creating, cancelling, resuming, sending follow-ups, and saving files are the only mutating operations. Resume and follow-ups support local and nspawn runners.
 
