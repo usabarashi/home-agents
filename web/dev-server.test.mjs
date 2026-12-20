@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { apiConnectionHostname, createInspectorServer, readConfig } from "./dev-server.mjs";
+
+const require = createRequire(import.meta.url);
+const { createFaviconUpdater } = require("./favicon.js");
 
 let upstream;
 let upstreamBase;
@@ -336,7 +340,7 @@ test("forces proxied API responses to JSON instead of trusting upstream content 
   assert.equal(await response.text(), "<html><body>unexpected html</body></html>");
 });
 
-test("restricts static serving to the shell, stylesheet, and dist files", async () => {
+test("restricts static serving to the shell assets and dist files", async () => {
   for (const path of [
     "/dev-server.mjs",
     "/src/Main.elm",
@@ -351,6 +355,7 @@ test("restricts static serving to the shell, stylesheet, and dist files", async 
   }
   assert.equal((await fetch(`${inspectorBase}/index.html`)).status, 200);
   assert.equal((await fetch(`${inspectorBase}/styles.css`)).status, 200);
+  assert.equal((await fetch(`${inspectorBase}/favicon.js`)).status, 200);
   const favicon = await fetch(`${inspectorBase}/favicon.png`);
   assert.equal(favicon.status, 200);
   assert.equal(favicon.headers.get("content-type"), "image/png");
@@ -1016,4 +1021,104 @@ test("rejects non-GET requests without contacting upstream", async () => {
 
   assert.equal(response.status, 405);
   assert.equal(upstreamRequests.length, before);
+});
+
+function fakeFaviconEnvironment() {
+  const calls = [];
+  const link = { href: "/favicon.png" };
+  const listeners = {};
+  const baseImage = {
+    complete: false,
+    naturalWidth: 0,
+    addEventListener(type, handler) {
+      listeners[type] = listeners[type] || [];
+      listeners[type].push(handler);
+    },
+    set src(value) {
+      this._src = value;
+    },
+    get src() {
+      return this._src;
+    },
+    finish(type, naturalWidth) {
+      this.complete = true;
+      this.naturalWidth = naturalWidth;
+      for (const handler of listeners[type] || []) handler();
+    },
+  };
+  const context = {
+    font: "",
+    beginPath() {},
+    arc() {},
+    fill() {},
+    stroke() {},
+    drawImage() {
+      calls.push(["drawImage"]);
+    },
+    fillText(label) {
+      calls.push(["fillText", label, this.font]);
+    },
+  };
+  const document = {
+    createElement(tag) {
+      if (tag !== "canvas") throw new Error("unexpected element " + tag);
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return context;
+        },
+        toDataURL() {
+          return "data:image/png;base64,STUB";
+        },
+      };
+    },
+  };
+  return { calls, link, baseImage, document };
+}
+
+function makeFaviconUpdater(env) {
+  return createFaviconUpdater({
+    document: env.document,
+    Image: function FakeImage() {
+      return env.baseImage;
+    },
+    link: env.link,
+    baseHref: "/favicon.png",
+  });
+}
+
+test("favicon applies the latest pending count after the base image loads", () => {
+  const env = fakeFaviconEnvironment();
+  const updater = makeFaviconUpdater(env);
+  updater.update(3);
+  updater.update(2);
+  assert.deepEqual(env.calls, []);
+  assert.equal(env.link.href, "/favicon.png");
+  env.baseImage.finish("load", 64);
+  assert.deepEqual(env.calls.filter((call) => call[0] === "fillText").map((call) => call[1]), ["2"]);
+  assert.equal(env.link.href, "data:image/png;base64,STUB");
+});
+
+test("favicon updates counts, handles multi-digit labels, and restores the base icon at zero", () => {
+  const env = fakeFaviconEnvironment();
+  const updater = makeFaviconUpdater(env);
+  env.baseImage.finish("load", 64);
+  updater.update(12);
+  updater.update(120);
+  updater.update(0);
+  const labels = env.calls.filter((call) => call[0] === "fillText");
+  assert.deepEqual(labels.map((call) => call[1]), ["12", "99+"]);
+  assert.match(labels[0][2], /24px/);
+  assert.match(labels[1][2], /18px/);
+  assert.equal(env.link.href, "/favicon.png");
+});
+
+test("favicon draws the badge even when the base image fails to load", () => {
+  const env = fakeFaviconEnvironment();
+  const updater = makeFaviconUpdater(env);
+  updater.update(5);
+  env.baseImage.finish("error", 0);
+  assert.deepEqual(env.calls.filter((call) => call[0] === "fillText").map((call) => call[1]), ["5"]);
+  assert.equal(env.link.href, "data:image/png;base64,STUB");
 });

@@ -115,6 +115,7 @@ type alias SessionSummary =
 type alias SessionsPage =
     { items : List SessionSummary
     , nextCursor : Maybe String
+    , unfinishedCount : Int
     }
 
 
@@ -741,9 +742,10 @@ decodeSessionDetail =
 
 decodeSessionsPage : Decoder SessionsPage
 decodeSessionsPage =
-    Decode.map2 SessionsPage
+    Decode.map3 SessionsPage
         (Decode.field "items" (Decode.list decodeSessionSummary))
         (Decode.field "next_cursor" (Decode.maybe Decode.string))
+        (Decode.field "unfinished_count" Decode.int)
 
 
 decodeLogsPage : Decoder LogsPage

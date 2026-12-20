@@ -89,7 +89,7 @@ function serveStatic(request, response, root) {
 }
 
 function isAllowedStaticPath(relative) {
-  if (relative === "index.html" || relative === "styles.css" || relative === "favicon.png") return true;
+  if (relative === "index.html" || relative === "styles.css" || relative === "favicon.png" || relative === "favicon.js") return true;
   return relative.startsWith("dist/") && relative.length > "dist/".length;
 }
 

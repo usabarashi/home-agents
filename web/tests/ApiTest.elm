@@ -147,7 +147,8 @@ sessionsFixture =
           "client": { "label": "other-client" }
         }
       ],
-      "next_cursor": "task-two"
+      "next_cursor": "task-two",
+      "unfinished_count": 1
     }
     """
 
@@ -170,6 +171,7 @@ sessionsSuite =
                             , states = List.map .state page.items
                             , repositories = List.map .repository page.items
                             , nextCursor = page.nextCursor
+                            , unfinishedCount = page.unfinishedCount
                             }
                         )
                     |> Expect.equal
@@ -178,6 +180,7 @@ sessionsSuite =
                             , states = [ "succeeded", "running" ]
                             , repositories = [ Just "demo", Nothing ]
                             , nextCursor = Just "task-two"
+                            , unfinishedCount = 1
                             }
                         )
         ]

@@ -9,7 +9,9 @@ module HomeAgents.Store
   , insertTask
   , getTask
   , getTasks
+  , SessionCursor (..)
   , listSessionsPage
+  , unfinishedTaskCount
   , appendLogMessage
   , logsSince
   , logsFor
@@ -41,11 +43,11 @@ module HomeAgents.Store
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, catch, mask, onException, try)
-import Data.Aeson (eitherDecodeStrict', encode)
+import Data.Aeson (FromJSON (..), ToJSON (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BL8
 import Data.Foldable (toList)
-import Data.List (findIndex, sortOn)
+import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -119,19 +121,67 @@ getTask tid store =
 getTasks :: Store -> [Task]
 getTasks = Map.elems . storeTasks
 
-listSessionsPage :: Int -> Maybe TaskId -> Store -> Either StoreError ([Task], Maybe TaskId)
-listSessionsPage limit cursor store = do
-  remaining <- case cursor of
-    Nothing -> Right ordered
-    Just cursorId -> case findIndex ((== cursorId) . taskId) ordered of
-      Nothing -> Left (StoreTaskNotFound cursorId)
-      Just index -> Right (drop (index + 1) ordered)
-  let pagePlus = take (limit + 1) remaining
+data SessionCursor = SessionCursor
+  { sessionCursorUnfinished :: Bool
+  , sessionCursorUpdatedAt :: UTCTime
+  , sessionCursorTaskId :: TaskId
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON SessionCursor where
+  toJSON cursor =
+    object
+      [ "unfinished" .= sessionCursorUnfinished cursor
+      , "updated_at" .= sessionCursorUpdatedAt cursor
+      , "task_id" .= sessionCursorTaskId cursor
+      ]
+
+instance FromJSON SessionCursor where
+  parseJSON = withObject "SessionCursor" $ \objectValue ->
+    SessionCursor
+      <$> objectValue .: "unfinished"
+      <*> objectValue .: "updated_at"
+      <*> objectValue .: "task_id"
+
+
+listSessionsPage :: Int -> Maybe SessionCursor -> Store -> Either StoreError ([Task], Maybe SessionCursor)
+listSessionsPage limit cursor store =
+  let ordered = reverse (sortOn sessionOrderKey (getTasks store))
+      remaining = case cursor of
+        Nothing -> ordered
+        Just value -> filter (\task -> sessionOrderKey task < sessionCursorKey value) ordered
+      pagePlus = take (limit + 1) remaining
       page = take limit pagePlus
-      nextCursor = if limit > 0 && length pagePlus > limit then Just (taskId (last page)) else Nothing
-  pure (page, nextCursor)
-  where
-    ordered = reverse (sortOn (\task -> (taskCreatedAt task, taskId task)) (getTasks store))
+      nextCursor =
+        if limit > 0 && length pagePlus > limit
+          then Just (sessionCursorFor (last page))
+          else Nothing
+   in Right (page, nextCursor)
+
+
+sessionOrderKey :: Task -> (Bool, UTCTime, TaskId)
+sessionOrderKey task =
+  let attempt = currentAttempt task
+   in (not (isTerminal (attemptState attempt)), attemptUpdatedAt attempt, taskId task)
+
+
+sessionCursorKey :: SessionCursor -> (Bool, UTCTime, TaskId)
+sessionCursorKey cursor =
+  ( sessionCursorUnfinished cursor
+  , sessionCursorUpdatedAt cursor
+  , sessionCursorTaskId cursor
+  )
+
+
+sessionCursorFor :: Task -> SessionCursor
+sessionCursorFor task =
+  let (unfinished, updatedAt, tid) = sessionOrderKey task
+   in SessionCursor unfinished updatedAt tid
+
+
+unfinishedTaskCount :: Store -> Int
+unfinishedTaskCount store =
+  length (filter (not . isTerminal . attemptState . currentAttempt) (getTasks store))
 
 deleteTask :: TaskId -> Store -> Either StoreError Store
 deleteTask tid store

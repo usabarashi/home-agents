@@ -136,6 +136,7 @@ type alias Model =
     , status : Status
     , nextRequest : Int
     , sessions : List Api.SessionSummary
+    , unfinishedCount : Int
     , nextCursor : Maybe String
     , sessionsStatus : SessionsStatus
     , sessionsRequest : Int
@@ -273,6 +274,7 @@ init _ =
       , status = Idle
       , nextRequest = 0
       , sessions = []
+      , unfinishedCount = 0
       , nextCursor = Nothing
       , sessionsStatus = SessionsLoading False
       , sessionsRequest = 1
@@ -563,7 +565,7 @@ update msg model =
             updateMessage msg model
     in
     ( nextModel
-    , Cmd.batch [ command, setUnfinishedTaskCount (unfinishedTaskCount nextModel.sessions) ]
+    , Cmd.batch [ command, setUnfinishedTaskCount nextModel.unfinishedCount ]
     )
 
 
@@ -889,6 +891,7 @@ updateMessage msg model =
                         ( { model
                             | sessions = merged
                             , nextCursor = page.nextCursor
+                            , unfinishedCount = page.unfinishedCount
                             , sessionsStatus = SessionsReady
                           }
                         , Cmd.none
@@ -927,6 +930,7 @@ updateMessage msg model =
                                 else
                                     mergePolledSessions model.sessions page.items
                             , sessionsStatus = SessionsReady
+                            , unfinishedCount = page.unfinishedCount
                             , nextCursor =
                                 if List.isEmpty model.sessions || replaceList then
                                     page.nextCursor
@@ -2022,7 +2026,7 @@ compareSessions left right =
         _ ->
             case compare (normalizeSortTimestamp right.updatedAt) (normalizeSortTimestamp left.updatedAt) of
                 EQ ->
-                    compare left.taskId right.taskId
+                    compare right.taskId left.taskId
 
                 order ->
                     order
@@ -2306,7 +2310,7 @@ mergePolledSessions current pageItems =
 
 
 mergeRows : List Api.SessionSummary -> List Api.SessionSummary -> List Api.SessionSummary
-mergeRows current =
+mergeRows current items =
     let
         byTask =
             List.foldl
@@ -2323,21 +2327,18 @@ mergeRows current =
                             Dict.insert row.taskId row index
                 )
                 Dict.empty
-                current
+                (current ++ items)
+
+        addUnique row (seen, acc) =
+            if Dict.member row.taskId seen then
+                ( seen, acc )
+
+            else
+                ( Dict.insert row.taskId () seen
+                , Maybe.withDefault row (Dict.get row.taskId byTask) :: acc
+                )
     in
-    List.map
-        (\row ->
-            case Dict.get row.taskId byTask of
-                Just existing ->
-                    if isNewer row.updatedAt existing.updatedAt then
-                        row
-
-                    else
-                        existing
-
-                Nothing ->
-                    row
-        )
+    List.reverse (Tuple.second (List.foldl addUnique ( Dict.empty, [] ) items))
 
 
 syncSummary : Api.SessionDetail -> List Api.SessionSummary -> List Api.SessionSummary
@@ -3151,6 +3152,7 @@ viewPreviewItem model summary =
             ]
             [ span
                 [ class "preview-state"
+                , attribute "role" "img"
                 , Html.Attributes.title (stateLabel summary.state)
                 , attribute "aria-label" (stateLabel summary.state)
                 ]
