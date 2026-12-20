@@ -1314,7 +1314,10 @@ withGatewayApi action =
           "{\"repository_id\":9001,\"owner_id\":100,\"owner_login\":\"ExampleOrg\",\"repository_name\":\"Project\",\"installation_id\":null,\"capability\":\"read_only\",\"default_branch\":\"main\",\"actions\":[\"read\"]}"
     createDirectoryIfMissing True workspace
     createDirectoryIfMissing True fixturesDirectory
+    setFileMode gatewayDirectory 0o700
     mapM_ (\name -> writeFile (gatewayDirectory </> name) "dummy\n") ["ca.pem", "client.crt", "client.key"]
+    mapM_ (\name -> setFileMode (gatewayDirectory </> name) 0o644) ["ca.pem", "client.crt"]
+    setFileMode (gatewayDirectory </> "client.key") 0o600
     writeFile (gatewayDirectory </> "response.status") "200"
     writeFile (gatewayDirectory </> "response.body") responseBody
     writeFile piPath "#!/bin/sh\nexit 0\n"

@@ -26,6 +26,7 @@ import HomeAgents.GitHub.Gateway
   ( GitHubGatewayConfig (..)
   , gatewayFetchParentCommit
   , gatewayPostJson
+  , validateGitHubGatewayConfig
   )
 import HomeAgents.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initCleanRepo)
 import HomeAgents.GitHub.Publication (PublicationOps (..), RecoveryOps (..), RecoveryResult (..))
@@ -42,7 +43,12 @@ gatewayPrepareCommit store gatewayConfig stateRoot record binding
   | bindingRepositoryId binding /= publicationRepositoryId record
       || bindingInstallationId binding /= Just (publicationInstallationId record) =
       pure (Left "repository_identity_mismatch")
-  | otherwise = do
+  | otherwise =
+      requireValidGatewayConfig gatewayConfig "git_fetch_failed" $
+        gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding
+
+gatewayPrepareCommitValidated :: BrokerStore -> GitHubGatewayConfig -> FilePath -> PublicationRecord -> RepositoryBinding -> IO (Either Text ())
+gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding = do
       let workDir = stateRoot </> "work" </> T.unpack (publicationOperationId record)
           dateValue = T.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" (publicationRequestedAt record))
       snapshotLoaded <- loadSnapshotFor store stateRoot record
@@ -71,7 +77,7 @@ gatewayPrepareCommit store gatewayConfig stateRoot record binding
                           cleanupDir workDir
                           createDirectoryIfMissing True workDir
                           _ <- try (setFileMode workDir 0o700) :: IO (Either IOException ())
-                          initResult <- initCleanRepo "git" workDir
+                          initResult <- initCleanRepo (gatewayGitPath gatewayConfig) workDir
                           case initResult of
                             Left err -> cleanupDir workDir >> pure (Left err)
                             Right () -> do
@@ -81,7 +87,7 @@ gatewayPrepareCommit store gatewayConfig stateRoot record binding
                                 Right () -> do
                                   committed <-
                                     buildSnapshotCommitAt
-                                      "git"
+                                      (gatewayGitPath gatewayConfig)
                                       workDir
                                       parentSha
                                       snapshot
@@ -101,6 +107,13 @@ gatewayPrepareCommit store gatewayConfig stateRoot record binding
                                           (commitSha commit)
                                           (commitTreeSha commit)
                                       pure (either (Left . brokerStoreErrorText) (const (Right ())) recorded)
+
+requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -> IO (Either Text a)
+requireValidGatewayConfig config failure action = do
+  validation <- validateGitHubGatewayConfig config
+  case validation of
+    Left _ -> pure (Left failure)
+    Right () -> action
 
 parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of

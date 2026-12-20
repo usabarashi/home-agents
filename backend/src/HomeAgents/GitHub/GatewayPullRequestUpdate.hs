@@ -24,6 +24,7 @@ import HomeAgents.GitHub.Gateway
   , gatewayFetchParentCommit
   , gatewayReconcilePullRequestUpdate
   , gatewayVerifyPullRequestUpdate
+  , validateGitHubGatewayConfig
   )
 import HomeAgents.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initCleanRepo)
 import HomeAgents.GitHub.Snapshot (BaseFile (..), Snapshot (..), SnapshotFile (..), collectSnapshot, loadMaterializedSnapshot, materializeSnapshot, snapshotErrorText)
@@ -125,7 +126,12 @@ computeExpectedTreeSha ::
   PullRequestUpdateRecord ->
   Snapshot ->
   IO (Either Text Text)
-computeExpectedTreeSha config stateRoot repositoryUrl record snapshot = do
+computeExpectedTreeSha config stateRoot repositoryUrl record snapshot =
+  requireValidGatewayConfig config "git_fetch_failed" $
+    computeExpectedTreeShaValidated config stateRoot repositoryUrl record snapshot
+
+computeExpectedTreeShaValidated :: GitHubGatewayConfig -> FilePath -> RepositoryUrl -> PullRequestUpdateRecord -> Snapshot -> IO (Either Text Text)
+computeExpectedTreeShaValidated config stateRoot repositoryUrl record snapshot = do
   let workDir = stateRoot </> "work" </> T.unpack (pruOperationId record)
       dateValue = T.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" (pruRequestedAt record))
   _ <- try (removePathForcibly workDir) :: IO (Either IOException ())
@@ -134,7 +140,7 @@ computeExpectedTreeSha config stateRoot repositoryUrl record snapshot = do
     Left _ -> pure (Left "update_workdir_failed")
     Right () -> do
       _ <- try (setFileMode workDir 0o700) :: IO (Either IOException ())
-      initResult <- initCleanRepo "git" workDir
+      initResult <- initCleanRepo (gatewayGitPath config) workDir
       case initResult of
         Left err -> cleanup workDir >> pure (Left err)
         Right () -> do
@@ -144,7 +150,7 @@ computeExpectedTreeSha config stateRoot repositoryUrl record snapshot = do
             Right () -> do
               committed <-
                 buildSnapshotCommitAt
-                  "git"
+                  (gatewayGitPath config)
                   workDir
                   (pruExpectedHeadSha record)
                   snapshot
@@ -184,6 +190,13 @@ buildDelta snapshot manifest =
               ]
             , deleted
             )
+
+requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -> IO (Either Text a)
+requireValidGatewayConfig config failure action = do
+  validation <- validateGitHubGatewayConfig config
+  case validation of
+    Left _ -> pure (Left failure)
+    Right () -> action
 
 parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of
