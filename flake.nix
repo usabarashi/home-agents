@@ -202,11 +202,22 @@
                 services.home-agents.runner = "nspawn";
                 services.home-agents.piSettings = { };
               };
+              localAgentsMdSystem = evalSystem {
+                services.home-agents.agentsMd = "test instructions";
+              };
+              nspawnAgentsMdSystem = evalSystem {
+                services.home-agents.runner = "nspawn";
+                services.home-agents.agentsMd = "test instructions";
+              };
               piSettingsDefaultsOk =
                 !(defaultSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre)
                 && !(
                   defaultSystem.config.systemd.services.home-agents-container-helper.environment
                     ? HOME_AGENTS_HELPER_PI_SETTINGS
+                )
+                && !(
+                  defaultSystem.config.systemd.services.home-agents-container-helper.environment
+                    ? HOME_AGENTS_HELPER_AGENTS_MD
                 );
               piSettingsLocalOk =
                 localSettingsSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre;
@@ -214,6 +225,12 @@
                 !(nspawnSettingsSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre)
                 && nspawnSettingsSystem.config.systemd.services.home-agents-container-helper.environment
                   ? HOME_AGENTS_HELPER_PI_SETTINGS;
+              agentsMdLocalOk =
+                localAgentsMdSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre;
+              agentsMdNspawnOk =
+                !(nspawnAgentsMdSystem.config.systemd.services.home-agents.serviceConfig ? ExecStartPre)
+                && nspawnAgentsMdSystem.config.systemd.services.home-agents-container-helper.environment
+                  ? HOME_AGENTS_HELPER_AGENTS_MD;
             in
             if
               safe
@@ -286,15 +303,25 @@
               }
               &&
                 assertionFailure
-                  "services.home-agents.containerHelper.store must be /nix/store when piSettings is used with the nspawn runner."
+                  "services.home-agents.containerHelper.store must be /nix/store when piSettings or agentsMd is used with the nspawn runner."
                   {
                     services.home-agents.runner = "nspawn";
                     services.home-agents.piSettings = { };
                     services.home-agents.containerHelper.store = "/other-store";
                   }
+              &&
+                assertionFailure
+                  "services.home-agents.containerHelper.store must be /nix/store when piSettings or agentsMd is used with the nspawn runner."
+                  {
+                    services.home-agents.runner = "nspawn";
+                    services.home-agents.agentsMd = "test instructions";
+                    services.home-agents.containerHelper.store = "/other-store";
+                  }
               && piSettingsDefaultsOk
               && piSettingsLocalOk
               && piSettingsNspawnOk
+              && agentsMdLocalOk
+              && agentsMdNspawnOk
             then
               pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else

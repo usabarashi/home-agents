@@ -53,6 +53,7 @@ The flake exposes `nixosModules.default`. Replace the placeholder hostnames and 
               defaultTools = [ "+codemode" ];
               defaultProjectTrust = "never";
             };
+            agentsMd = builtins.readFile ./AGENTS.md;
             workspaceRoot = "/var/lib/home-agents/workspace";
             logRoot = "/var/lib/home-agents/logs";
             containerHelper = {
@@ -75,7 +76,7 @@ The flake exposes `nixosModules.default`. Replace the placeholder hostnames and 
 }
 ```
 
-The module requires `services.home-agents.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. `piSettings` accepts a JSON-compatible attribute set that is written as Pi's `settings.json` (for local tasks, under the service user's `.pi/agent`; for nspawn tasks, copied into a writable per-container agent directory selected with `PI_CODING_AGENT_DIR`). An existing JSON file can be loaded with `piSettings = builtins.fromJSON (builtins.readFile ./pi-settings.json);`. The serialized settings live in the Nix store, so they must not contain credentials; real model credentials stay in the proxy outside the agent, and any local-runner authentication is provisioned separately. Setting `piSettings = null` leaves any previously written local `settings.json` in place. With the nspawn runner, `piSettings` requires `containerHelper.store = "/nix/store"` so the task container can read the generated settings file. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
+The module requires `services.home-agents.package`; `mcp.package` is required when MCP is enabled. The nspawn runner additionally requires an absolute `piPath`, `containerHelper.enable = true`, and a prepared `containerHelper.rootfs`. `piSettings` accepts a JSON-compatible attribute set that is written as Pi's `settings.json` (for local tasks, under the service user's `.pi/agent`; for nspawn tasks, copied into a writable per-container agent directory selected with `PI_CODING_AGENT_DIR`). `agentsMd` accepts a string written as Pi's user-level `AGENTS.md` in the same agent directory, so it applies to tasks in every working directory in addition to any workspace `AGENTS.md`. An existing JSON file can be loaded with `piSettings = builtins.fromJSON (builtins.readFile ./pi-settings.json);`, and an existing instructions file with `agentsMd = builtins.readFile ./AGENTS.md;`. The serialized settings and instructions live in the Nix store, so they must not contain credentials; real model credentials stay in the proxy outside the agent, and any local-runner authentication is provisioned separately. Setting `piSettings` or `agentsMd` to `null` leaves any previously written local file in place. With the nspawn runner, `piSettings` and `agentsMd` require `containerHelper.store = "/nix/store"` so the task container can read the generated files. The ingress must preserve the public hostname from `allowedHosts` as the upstream `Host` header (with or without port); the adapter rejects other Host values with 403.
 
 ## 3. Public personal-agent example
 
@@ -95,7 +96,7 @@ The API service user needs an absolute `piPath`, a writable `HOME`, non-interact
 
 ### Nspawn runner
 
-The container rootfs needs Pi and its runtime dependencies. When `piSettings` is set, it also needs `/bin/sh` plus `mkdir`, `cp`, and `chmod` on the container's minimal `PATH` so the task wrapper can populate the writable agent directory. Do not pass Pi credentials or upstream API keys into the container. Model credentials are held by a credential-injecting loopback proxy outside the agent and injected only on upstream requests; the task environment receives only a placeholder key and the local proxy base URL. A fake Pi remains useful for transport/lifecycle tests that do not exercise a real model session.
+The container rootfs needs Pi and its runtime dependencies. When `piSettings` or `agentsMd` is set, it also needs `/bin/sh` plus `mkdir`, `cp`, and `chmod` on the container's minimal `PATH` so the task wrapper can populate the writable agent directory. Do not pass Pi credentials or upstream API keys into the container. Model credentials are held by a credential-injecting loopback proxy outside the agent and injected only on upstream requests; the task environment receives only a placeholder key and the local proxy base URL. A fake Pi remains useful for transport/lifecycle tests that do not exercise a real model session.
 
 ## 5. Verification
 

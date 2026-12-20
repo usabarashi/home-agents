@@ -14,6 +14,8 @@ let
     [ "$agent_dir" = "/tmp/pi-agent" ] || exit 8
     [ -f "$agent_dir/settings.json" ] || exit 9
     /bin/grep -F '"defaultTools":["+codemode"]' "$agent_dir/settings.json" > /dev/null || exit 10
+    [ -f "$agent_dir/AGENTS.md" ] || exit 11
+    /bin/grep -F '# Nspawn agent instructions' "$agent_dir/AGENTS.md" > /dev/null || exit 12
     /bin/sleep 1
     exit ${toString exitCode}
     EOP
@@ -34,6 +36,9 @@ pkgs.testers.nixosTest {
         defaultTools = [ "+codemode" ];
         defaultProjectTrust = "never";
       };
+      agentsMd = ''
+        # Nspawn agent instructions
+      '';
       home = "/var/lib/home-agents-test-home";
       containerHelper = {
         enable = true;
