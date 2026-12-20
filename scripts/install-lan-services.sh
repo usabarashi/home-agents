@@ -67,16 +67,8 @@ validate_cidr() {
   validate_ipv4 "${1%/*}"
 }
 
-if ! validate_port "$api_port"; then
-  echo "API_PORT must be an integer between 1 and 65535." >&2
-  exit 1
-fi
 if ! validate_port "$mcp_port"; then
   echo "MCP_PORT must be an integer between 1 and 65535." >&2
-  exit 1
-fi
-if [ "$api_port" -eq "$mcp_port" ]; then
-  echo "API_PORT and MCP_PORT must be distinct (both are $api_port)." >&2
   exit 1
 fi
 if [ -n "$client_cidr" ] && ! validate_cidr "$client_cidr"; then
@@ -143,6 +135,15 @@ if [ "$cleanup" -eq 1 ]; then
   rm -rf "/var/lib/private/home-agents-lan"
   echo "Stopped LAN services and removed the installer-owned firewall chain."
   exit 0
+fi
+
+if ! validate_port "$api_port"; then
+  echo "API_PORT must be an integer between 1 and 65535." >&2
+  exit 1
+fi
+if [ "$api_port" -eq "$mcp_port" ]; then
+  echo "API_PORT and MCP_PORT must be distinct (both are $api_port)." >&2
+  exit 1
 fi
 
 if [ -z "$client_cidr" ]; then
@@ -232,6 +233,7 @@ start_services() {
     --setenv=HOME_AGENTS_TIMEOUT_SECONDS=60 \
     "$api/bin/home-agents-server" || return 1
 
+  # The installer firewall is IPv4-only iptables, so bind the adapter on IPv4 0.0.0.0 only.
   systemd-run --unit=home-agents-mcp-lan \
     --property=Restart=on-failure \
     --property=DynamicUser=yes \

@@ -70,7 +70,7 @@ chmod 755 /opt/home-agents/bin/pi
 
 The installer refuses to run if the host firewall already has a direct accept rule for the MCP port; it does not remove rules it does not own. Remove such a rule from the host configuration or manually before rerunning.
 
-The installer owns an `HOME_AGENTS_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. For persistence, manage the port in the host firewall configuration and run the services there instead; this installer refuses while a direct host rule exists.
+The installer owns an `HOME_AGENTS_LAN` IPv4-only `iptables` chain and starts the MCP adapter on IPv4 `0.0.0.0`. It does not configure `ip6tables` and does not expose the MCP port over IPv6; do not change the adapter bind to `::` or a dual-stack address without adding equivalent IPv6 firewall rules. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. For persistence, manage the port in the host firewall configuration and run the services there instead; this installer refuses while a direct host rule exists.
 
 The MCP port is unauthenticated. Allow only the intended client address; the installer requires `CLIENT_CIDR` to enforce this at the firewall. Cleanup refuses to remove the firewall chain if either unit remains active. Remove all installer-owned rules and services with:
 

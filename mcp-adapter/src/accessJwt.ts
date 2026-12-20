@@ -48,6 +48,7 @@ type SupportedAlgorithm = keyof typeof supportedAlgorithms;
 const defaultCacheTtlMs = 5 * 60 * 1000;
 const defaultRefreshCooldownMs = 30 * 1000;
 const defaultFetchTimeoutMs = 5000;
+const clockSkewSeconds = 30;
 
 export class AccessJwtError extends Error {
   readonly status: 401 | 403 | 503;
@@ -158,12 +159,18 @@ function validateClaims(payload: AccessJwtPayload, config: AccessJwtConfig, nowS
   if (audiences === null || audiences.some((value) => typeof value !== "string") || !audiences.includes(config.audience)) {
     throw new AccessJwtError(403, "access_jwt_invalid");
   }
-  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || nowSeconds >= payload.exp) {
+  if (
+    typeof payload.exp !== "number" ||
+    !Number.isFinite(payload.exp) ||
+    nowSeconds >= payload.exp + clockSkewSeconds
+  ) {
     throw new AccessJwtError(403, "access_jwt_invalid");
   }
   if (
     payload.nbf !== undefined &&
-    (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || nowSeconds < payload.nbf)
+    (typeof payload.nbf !== "number" ||
+      !Number.isFinite(payload.nbf) ||
+      nowSeconds + clockSkewSeconds < payload.nbf)
   ) {
     throw new AccessJwtError(403, "access_jwt_invalid");
   }
@@ -280,6 +287,7 @@ export class AccessJwtVerifier {
     try {
       response = await this.fetchImpl(this.config.certsUrl, {
         headers: { accept: "application/json" },
+        redirect: "error",
         signal: AbortSignal.timeout(this.fetchTimeoutMs),
       });
     } catch {

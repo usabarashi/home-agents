@@ -84,16 +84,19 @@ async function expectReject(promise: Promise<unknown>, status: 401 | 403 | 503, 
   });
 }
 
-test("verifies a valid Cloudflare Access JWT", async () => {
+test("verifies a valid Cloudflare Access JWT and rejects JWKS redirects", async () => {
   let fetchCount = 0;
-  const countedFetch = (async () => {
+  let redirectMode: string | undefined;
+  const countedFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     fetchCount += 1;
+    redirectMode = init?.redirect;
     return jsonResponse(jwks);
   }) as typeof fetch;
   const verifier = verifierWith(countedFetch);
   const payload = await verifier.verify(makeToken());
   assert.equal(payload.iss, accessConfig.teamDomain);
   assert.deepEqual(payload.aud, [accessConfig.audience]);
+  assert.equal(redirectMode, "error");
   await verifier.verify(makeToken({ aud: accessConfig.audience }));
   assert.equal(fetchCount, 1);
 });
@@ -133,17 +136,27 @@ test("validates issuer, audience, expiration, and not-before claims", async () =
     { aud: 123 },
     { aud: ["aud-123", 5] },
     { aud: undefined },
-    { exp: nowSeconds },
-    { exp: nowSeconds - 1 },
+    { exp: nowSeconds - 30 },
+    { exp: nowSeconds - 31 },
     { exp: undefined },
     { exp: "9999999999" },
     { exp: Number.POSITIVE_INFINITY },
-    { nbf: nowSeconds + 1 },
+    { nbf: nowSeconds + 31 },
     { nbf: "1" },
     { nbf: Number.NaN },
   ]) {
     await expectReject(verifier.verify(makeToken(payload)), 403, "access_jwt_invalid");
   }
+});
+
+test("accepts exp and nbf within clock skew leeway and rejects beyond it", async () => {
+  const verifier = verifierWith(fakeFetch([() => jsonResponse(jwks)]));
+  await verifier.verify(makeToken({ exp: nowSeconds - 1 }));
+  await verifier.verify(makeToken({ exp: nowSeconds - 29, nbf: nowSeconds + 1 }));
+  await verifier.verify(makeToken({ exp: nowSeconds + 60, nbf: nowSeconds + 30 }));
+  await expectReject(verifier.verify(makeToken({ exp: nowSeconds - 30 })), 403, "access_jwt_invalid");
+  await expectReject(verifier.verify(makeToken({ exp: nowSeconds - 31 })), 403, "access_jwt_invalid");
+  await expectReject(verifier.verify(makeToken({ nbf: nowSeconds + 31 })), 403, "access_jwt_invalid");
 });
 
 test("accepts trailing slash issuer normalization and string audience", async () => {
@@ -354,17 +367,30 @@ test("adapter enforces Cloudflare Access JWT on /mcp while keeping /healthz publ
     const health = await fetch(`${base}/healthz`);
     assert.equal(health.status, 200);
 
-    const missing = await fetch(`${base}/mcp`, { method: "POST", headers: mcpHeaders, body: initializeBody });
-    assert.equal(missing.status, 401);
-    assert.deepEqual(await missing.json(), { error: "access_jwt_required" });
+    for (const method of ["POST", "GET", "DELETE"] as const) {
+      const baseInit: RequestInit =
+        method === "POST" ? { method, headers: mcpHeaders, body: initializeBody } : { method };
 
-    const invalid = await fetch(`${base}/mcp`, {
-      method: "POST",
-      headers: { ...mcpHeaders, "Cf-Access-Jwt-Assertion": invalidToken },
-      body: initializeBody,
-    });
-    assert.equal(invalid.status, 403);
-    assert.deepEqual(await invalid.json(), { error: "access_jwt_invalid" });
+      const missing = await fetch(`${base}/mcp`, baseInit);
+      assert.equal(missing.status, 401);
+      assert.deepEqual(await missing.json(), { error: "access_jwt_required" });
+
+      const invalid = await fetch(`${base}/mcp`, {
+        ...baseInit,
+        headers: { ...mcpHeaders, "Cf-Access-Jwt-Assertion": invalidToken },
+      });
+      assert.equal(invalid.status, 403);
+      assert.deepEqual(await invalid.json(), { error: "access_jwt_invalid" });
+    }
+
+    for (const method of ["GET", "DELETE"] as const) {
+      const authed = await fetch(`${base}/mcp`, {
+        method,
+        headers: { "Cf-Access-Jwt-Assertion": validToken },
+      });
+      assert.equal(authed.status, 400);
+      assert.deepEqual(await authed.json(), { error: "invalid_mcp_session" });
+    }
 
     const valid = await fetch(`${base}/mcp`, {
       method: "POST",
