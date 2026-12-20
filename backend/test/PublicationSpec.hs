@@ -230,7 +230,6 @@ spec = describe "publication orchestration" $ do
     result <- executeApprovedPublication store ops (publicationOperationId record)
     result `shouldBe` Left "repository_identity_mismatch"
     readIORef calls `shouldReturn` ["policy"]
-    closeBrokerStore store
 
     seedEditable store taskTwo
     secondRecord <- approvedRecordFor store taskTwo t4
@@ -241,6 +240,7 @@ spec = describe "publication orchestration" $ do
     resultTwo <- executeApprovedPublication store opsTwo (publicationOperationId secondRecord)
     resultTwo `shouldBe` Left "repository_identity_mismatch"
     readIORef callsTwo `shouldReturn` ["policy", "push", "verify-push"]
+    closeBrokerStore store
 
   it "refuses publication snapshots whose base manifest belongs to another repository or pull request" $ withSystemTempDirectory "home-agents-publication" $ \directory -> do
     let path = directory </> "broker.db"
