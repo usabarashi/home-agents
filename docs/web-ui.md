@@ -7,9 +7,7 @@ See [`web/README.md`](../web/README.md) for build, test, and development-proxy c
 ## Layout and navigation
 
 - Full-width shell with a collapsible sidebar and centered conversation column.
-- Sidebar groups loaded sessions by repository value (canonical GitHub URL for broker/gateway tasks, allowlist ID for legacy tasks); tasks without a repository appear under `General`.
-- Selecting a project opens its latest loaded task, or the filtered task list when none is loaded.
-- New task, Recent tasks, and Task ID lookup remain available.
+- Sidebar shows a Recent preview of loaded sessions; New task, Recent tasks, and Task ID lookup remain available.
 - Desktop sidebar collapses completely and is restored from the top bar; narrow screens use an overlay drawer closed by Escape or the backdrop.
 - The session list comes from `GET /v1/sessions` (cursor pagination); the selected task comes from `GET /v1/sessions/{task_id}`. The list and selected task are refreshed by polling every five seconds.
 
@@ -38,6 +36,6 @@ For a terminal non-interrupted repository task, the Workspace section lists a di
 - Only regular UTF-8 text files up to 96 KiB are editable. `.git`, traversal, symlinks, hardlinks, FIFOs, devices, and non-UTF-8 content are rejected.
 - Saves preserve file mode and are refused after a conflict (`409 file_conflict`). Uniform CRLF files preserve CRLF; mixed endings are normalized to LF with a visible editor notice.
 - A retained draft remains available for copying or explicit discard even when the listing fails or the task is not editable.
-- Unsaved edits block task switching, project switching, directory navigation, and follow-up submission.
+- Unsaved edits block task switching, directory navigation, and follow-up submission.
 
 UI labels use Task terminology; read routes retain the historical `sessions` name (`session_id == task_id`, ADR-0012).

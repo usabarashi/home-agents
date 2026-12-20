@@ -1,4 +1,4 @@
-port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, update, view)
+port module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ResumeStatus(..), ScrollMeasurement, ScrollMode(..), ScrollRequest, ScrollTarget(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, shouldFollowScroll, update, view)
 
 import Api
 import Browser
@@ -74,12 +74,6 @@ type Route
     | RouteInvalid String
 
 
-type ProjectFilter
-    = AllProjects
-    | GeneralProject
-    | RepositoryProject String
-
-
 type WorkspaceStatus
     = WorkspaceIdle
     | WorkspaceLoading
@@ -139,7 +133,6 @@ type alias Model =
     , status : Status
     , nextRequest : Int
     , sessions : List Api.SessionSummary
-    , projectFilter : ProjectFilter
     , nextCursor : Maybe String
     , sessionsStatus : SessionsStatus
     , sessionsRequest : Int
@@ -267,7 +260,6 @@ type Msg
     | RefreshSession
     | GotRefresh Int String (Result Api.Error Api.SessionDetail)
     | SelectSession String
-    | SelectProject ProjectFilter
     | UrlChanged Url.Url
     | UrlRequested Browser.UrlRequest
 
@@ -278,7 +270,6 @@ init _ =
       , status = Idle
       , nextRequest = 0
       , sessions = []
-      , projectFilter = AllProjects
       , nextCursor = Nothing
       , sessionsStatus = SessionsLoading False
       , sessionsRequest = 1
@@ -651,7 +642,7 @@ update msg model =
                 ( model, Cmd.none )
 
             else
-                ( { model | createOpen = False, recentOpen = True, lookupOpen = False, createStatus = CreateIdle, projectFilter = AllProjects }
+                ( { model | createOpen = False, recentOpen = True, lookupOpen = False, createStatus = CreateIdle }
                 , Cmd.batch [ resetDetailScroll, focusRecentTasks, navigateHome model ]
                 )
 
@@ -785,13 +776,6 @@ update msg model =
 
                                             Err _ ->
                                                 model.resumeStatuses
-                                    , projectFilter =
-                                        case result of
-                                            Ok detail ->
-                                                filterForRepository detail.session.repository
-
-                                            Err _ ->
-                                                model.projectFilter
                                     , forceLogScroll = False
                                   }
 
@@ -1908,48 +1892,6 @@ update msg model =
                     _ ->
                         ( { model | refreshing = False }, Cmd.none )
 
-        SelectProject filter ->
-            if navigationBlocked model then
-                ( model, Cmd.none )
-
-            else
-                case filter of
-                    AllProjects ->
-                        ( { model
-                            | projectFilter = AllProjects
-                            , createOpen = False
-                            , recentOpen = True
-                            , lookupOpen = False
-                            , createStatus = CreateIdle
-                          }
-                        , Cmd.batch [ resetDetailScroll, focusRecentTasks, navigateHome model ]
-                        )
-
-                    _ ->
-                        case latestSessionFor filter model.sessions of
-                            Just summary ->
-                                let
-                                    ( loaded, command ) =
-                                        openTask
-                                            { model
-                                                | projectFilter = filter
-                                                , createStatus = CreateIdle
-                                            }
-                                            summary.taskId
-                                in
-                                ( loaded, Cmd.batch [ selectionFocus model, command ] )
-
-                            Nothing ->
-                                ( { model
-                                    | projectFilter = filter
-                                    , createOpen = False
-                                    , recentOpen = True
-                                    , lookupOpen = False
-                                    , createStatus = CreateIdle
-                                  }
-                                , Cmd.batch [ resetDetailScroll, focusRecentTasks ]
-                                )
-
         SelectSession taskId ->
             if model.createStatus == CreatePending then
                 ( model, Cmd.none )
@@ -2107,77 +2049,6 @@ instructionInFlight model =
 
         Nothing ->
             False
-
-
-sessionMatchesFilter : ProjectFilter -> Api.SessionSummary -> Bool
-sessionMatchesFilter filter summary =
-    case ( filter, summary.repository ) of
-        ( AllProjects, _ ) ->
-            True
-
-        ( GeneralProject, Nothing ) ->
-            True
-
-        ( RepositoryProject repository, Just candidate ) ->
-            repository == candidate
-
-        _ ->
-            False
-
-
-filteredSessions : Model -> List Api.SessionSummary
-filteredSessions model =
-    List.filter (sessionMatchesFilter model.projectFilter) model.sessions
-
-
-latestSessionFor : ProjectFilter -> List Api.SessionSummary -> Maybe Api.SessionSummary
-latestSessionFor filter sessions =
-    List.head (List.filter (sessionMatchesFilter filter) sessions)
-
-
-filterForRepository : Maybe String -> ProjectFilter
-filterForRepository repository =
-    case repository of
-        Nothing ->
-            GeneralProject
-
-        Just name ->
-            RepositoryProject name
-
-
-projectLabel : ProjectFilter -> String
-projectLabel filter =
-    case filter of
-        AllProjects ->
-            "All tasks"
-
-        GeneralProject ->
-            "General"
-
-        RepositoryProject repository ->
-            repository
-
-
-projectFilters : List Api.SessionSummary -> List ProjectFilter
-projectFilters sessions =
-    let
-        addFilter summary existing =
-            let
-                filter =
-                    case summary.repository of
-                        Nothing ->
-                            GeneralProject
-
-                        Just repository ->
-                            RepositoryProject repository
-            in
-            if List.member filter existing then
-                existing
-
-            else
-                existing ++ [ filter ]
-    in
-    List.sortBy (String.toLower << projectLabel) (List.foldl addFilter [] sessions)
 
 
 fileDirty : Model -> Bool
@@ -3086,12 +2957,7 @@ viewTopbar model =
                     Maybe.withDefault "General" detail.session.repository
 
                 _ ->
-                    case model.projectFilter of
-                        AllProjects ->
-                            "home-agents"
-
-                        filter ->
-                            projectLabel filter
+                    "home-agents"
     in
     header [ class "topbar" ]
         [ button
@@ -3133,8 +2999,7 @@ viewTopbar model =
             ]
             [ span [ attribute "aria-hidden" "true" ] [ text "⌕" ] ]
         , div [ class "topbar-title" ]
-            [ span [ class "project-badge", attribute "aria-hidden" "true" ] [ text "◆" ]
-            , strong [] [ text title ]
+            [ strong [] [ text title ]
             ]
         , div [ class "topbar-actions" ]
             [ button
@@ -3179,46 +3044,13 @@ navItem model elementId icon label active msg =
 
 viewSidebarPreview : Model -> Html Msg
 viewSidebarPreview model =
-    let
-        visible =
-            filteredSessions model
-
-        projects =
-            projectFilters model.sessions
-    in
     section [ class "sidebar-preview" ]
-        [ h2 [] [ text "Projects" ]
-        , if List.isEmpty projects then
-            p [ class "hint" ] [ text "No projects yet." ]
-
-          else
-            ul [ class "preview-list" ]
-                (List.map
-                    (\filter ->
-                        li []
-                            [ button
-                                [ class
-                                    (if model.projectFilter == filter then
-                                        "project-item active"
-
-                                     else
-                                        "project-item"
-                                    )
-                                , type_ "button"
-                                , onClick (SelectProject filter)
-                                , disabled (fileDirty model)
-                                ]
-                                [ span [ class "preview-title" ] [ text (projectLabel filter) ] ]
-                            ]
-                    )
-                    projects
-                )
-        , h2 [] [ text "Recent" ]
-        , if List.isEmpty visible then
+        [ h2 [] [ text "Recent" ]
+        , if List.isEmpty model.sessions then
             p [ class "hint" ] [ text "No tasks yet." ]
 
           else
-            ul [ class "preview-list" ] (List.map (viewPreviewItem model) (List.take 4 visible))
+            ul [ class "preview-list" ] (List.map (viewPreviewItem model) (List.take 4 model.sessions))
         , button [ class "secondary", onClick ShowRecentTasks ] [ text "View all tasks" ]
         ]
 
@@ -3536,14 +3368,7 @@ viewSessions : Model -> Html Msg
 viewSessions model =
     let
         visible =
-            filteredSessions model
-
-        heading =
-            if model.projectFilter == AllProjects then
-                "Recent tasks"
-
-            else
-                projectLabel model.projectFilter
+            model.sessions
 
         countLabel =
             if List.length visible == 1 then
@@ -3555,7 +3380,7 @@ viewSessions model =
     section [ class "sessions" ]
         [ div [ class "sessions-header" ]
             [ div [ class "sessions-title" ]
-                [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text heading ]
+                [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text "Recent tasks" ]
                 , p [ class "sessions-subtitle" ] [ text countLabel ]
                 ]
             , button

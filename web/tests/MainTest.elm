@@ -220,25 +220,12 @@ modelForPoll =
 
 
 
-projectSummary : String -> String -> String -> Api.SessionSummary
-projectSummary taskId repository state =
-    { taskId = taskId
-    , createdAt = "2026-01-01T00:00:00Z"
-    , updatedAt = "2026-01-01T00:01:00Z"
-    , state = state
-    , promptExcerpt = taskId
-    , repository = if repository == "" then Nothing else Just repository
-    , client = { label = "web" }
-    }
-
-
 modelWith : Api.SessionDetail -> Main.Model
 modelWith detail =
     { input = detail.session.taskId
     , status = Main.Loaded detail
     , nextRequest = 0
     , sessions = []
-    , projectFilter = Main.AllProjects
     , nextCursor = Nothing
     , sessionsStatus = Main.SessionsReady
     , sessionsRequest = 0
@@ -1487,34 +1474,6 @@ suite =
                             Query.fromHtml (Main.view (modelWith resumed))
                     in
                     page |> Query.has [ Selector.text "Resume" ]
-            , test "selects the latest task in a project" <|
-                \_ ->
-                    let
-                        demo =
-                            projectSummary "task-demo" "demo" "succeeded"
-
-                        general =
-                            projectSummary "task-general" "" "succeeded"
-
-                        base =
-                            modelWith sampleDetail
-
-                        ( selected, _ ) =
-                            Main.update
-                                (Main.SelectProject (Main.RepositoryProject "demo"))
-                                { base | sessions = [ demo, general ] }
-                    in
-                    Expect.all
-                        [ \_ -> Expect.equal (Main.RepositoryProject "demo") selected.projectFilter
-                        , \_ ->
-                            case selected.status of
-                                Main.Loading taskId _ ->
-                                    Expect.equal "task-demo" taskId
-
-                                _ ->
-                                    Expect.fail "the project did not select its latest task"
-                        ]
-                        ()
             , test "disables the composer while a file is dirty" <|
                 \_ ->
                     let
