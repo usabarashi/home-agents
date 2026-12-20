@@ -7,10 +7,11 @@ module HomeAgents.GitHub.GatewayPublication
   , gatewayRecoveryOps
   ) where
 
-import Control.Exception (IOException, try)
-import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
+import Control.Exception (IOException, bracket, try)
+import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import Data.List (sortOn)
@@ -20,7 +21,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Time (defaultTimeLocale, formatTime)
 import Data.Time.Clock (getCurrentTime)
 import HomeAgents.GitHub (PublicationTemplate (..), RepositoryUrl, parseRepositoryUrl, publicationTemplate)
-import HomeAgents.GitHub.Audit (BrokerAuditEvent (..), appendBrokerAudit)
+import HomeAgents.GitHub.Audit (appendBrokerAudit)
 import HomeAgents.GitHub.BrokerStore
 import HomeAgents.GitHub.Gateway
   ( GitHubGatewayConfig (..)
@@ -32,10 +33,12 @@ import HomeAgents.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initClea
 import HomeAgents.GitHub.Publication (PublicationOps (..), RecoveryOps (..), RecoveryResult (..))
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.GitHub.Snapshot (Snapshot (..), SnapshotFile (..), loadMaterializedSnapshot)
-import HomeAgents.Types (taskIdText)
-import System.Directory (createDirectoryIfMissing, removePathForcibly)
-import System.FilePath ((</>))
+import HomeAgents.SafeDelete (deleteTreeAt)
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.Posix.Files (setFileMode)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd)
 
 gatewayPrepareCommit :: BrokerStore -> GitHubGatewayConfig -> FilePath -> PublicationRecord -> RepositoryBinding -> IO (Either Text ())
 gatewayPrepareCommit store gatewayConfig stateRoot record _binding
@@ -168,8 +171,14 @@ loadSnapshotFor _ stateRoot record =
 
 cleanupDir :: FilePath -> IO ()
 cleanupDir path = do
-  _ <- try (removePathForcibly path) :: IO (Either IOException ())
-  pure ()
+  let parent = takeDirectory path
+      name = takeFileName path
+  opened <- try (openFd parent ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure ()
+    Right parentFd -> bracket (pure parentFd) closeFd $ \directoryFd -> do
+      _ <- try (deleteTreeAt directoryFd (BS8.pack name)) :: IO (Either IOException (Either String ()))
+      pure ()
 
 gatewayPublicationOps :: BrokerStore -> GitHubGatewayConfig -> FilePath -> IO PublicationOps
 gatewayPublicationOps store gatewayConfig stateRoot =

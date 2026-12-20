@@ -28,7 +28,7 @@ import Foreign.C (CInt (..), CString, withCString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import GHC.Generics (Generic)
 import HomeAgents.Types (TaskId, taskIdText)
-import System.FilePath ((</>))
+import System.FilePath (isAbsolute, splitDirectories, (</>))
 import System.IO (Handle, hClose, hFlush)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.IO.Unsafe (unsafePerformIO)
@@ -90,14 +90,48 @@ fileFlags = defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}
 
 readRetentionRecord :: FilePath -> TaskId -> IO (Either String (Maybe RetentionRecord))
 readRetentionRecord root taskId = mask $ \restore -> do
-  opened <- try (openFd (root </> "state") ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
-  case opened of
-    Left err
-      | isDoesNotExistError err -> pure (Right Nothing)
-      | otherwise -> pure (Left "state_unreadable")
-    Right stateFd -> do
-      result <- try (bracket (pure stateFd) closeFd (\fd -> restore (readRetentionRecordAt fd taskId))) :: IO (Either IOException (Either String (Maybe RetentionRecord)))
-      pure $ either (const (Left "state_unreadable")) id result
+  walked <- openRetentionRoot root
+  case walked of
+    Left reason -> pure (Left reason)
+    Right Nothing -> pure (Right Nothing)
+    Right (Just rootFd) -> bracket (pure rootFd) closeFd $ \rootHandle -> do
+      opened <- try (openFdAt (Just rootHandle) "state" ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+      case opened of
+        Left err
+          | isDoesNotExistError err -> pure (Right Nothing)
+          | otherwise -> pure (Left "state_unreadable")
+        Right stateFd -> do
+          result <- try (bracket (pure stateFd) closeFd (\fd -> restore (readRetentionRecordAt fd taskId))) :: IO (Either IOException (Either String (Maybe RetentionRecord)))
+          pure $ either (const (Left "state_unreadable")) id result
+
+openRetentionRoot :: FilePath -> IO (Either String (Maybe Fd))
+openRetentionRoot path = mask $ \_ ->
+  if not (isAbsolute path) || any (\part -> part == "." || part == "..") (splitDirectories path)
+    then pure (Left "state_unreadable")
+    else do
+      opened <- try (openFd "/" ReadOnly directoryFlags) :: IO (Either IOException Fd)
+      case opened of
+        Left _ -> pure (Left "state_unreadable")
+        Right rootFd -> walk rootFd (filter (/= "/") (splitDirectories path))
+  where
+    walk fd components =
+      case components of
+        [] -> checkDirectory fd
+        part : rest -> do
+          nextResult <- try (openFdAt (Just fd) part ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          closeQuietly fd
+          case nextResult of
+            Left err
+              | isDoesNotExistError err -> pure (Right Nothing)
+              | otherwise -> pure (Left "state_unreadable")
+            Right next -> walk next rest
+    checkDirectory fd = do
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> closeQuietly fd >> pure (Left "state_unreadable")
+        Right status
+          | isDirectory status -> pure (Right (Just fd))
+          | otherwise -> closeQuietly fd >> pure (Left "state_unreadable")
 
 readRetentionRecordAt :: Fd -> TaskId -> IO (Either String (Maybe RetentionRecord))
 readRetentionRecordAt stateFd taskId = mask $ \restore -> do
@@ -146,10 +180,11 @@ readRecordIn retentionFd taskId = mask $ \_ -> do
 -- must re-read under the task lock before retrying.
 writeRetentionRecord :: FilePath -> TaskId -> RetentionRecord -> IO (Either String ())
 writeRetentionRecord root taskId record = mask $ \restore -> do
-  opened <- try (openFd root ReadOnly directoryFlags) :: IO (Either IOException Fd)
-  case opened of
+  walked <- openRetentionRoot root
+  case walked of
     Left _ -> pure (Left "state_unreadable")
-    Right rootFd -> do
+    Right Nothing -> pure (Left "state_unreadable")
+    Right (Just rootFd) -> do
       result <- try
         (bracket (pure rootFd) closeFd $ \rootHandle -> do
           stateOpened <- try (openFdAt (Just rootHandle) "state" ReadOnly directoryFlags) :: IO (Either IOException Fd)

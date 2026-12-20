@@ -351,14 +351,21 @@ saveFileAt parent name rawPath expected bytes = do
                     case closed of
                       Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot close temporary file"))
                       Right () -> do
-                        renamed <- (try (restore (renameAt parent tempPath name)) :: IO (Either IOException ())) `onException` removeTemp parent tempPath
-                        case renamed of
-                          Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot replace workspace file"))
-                          Right () -> do
-                            synced <- try (restore (syncFd parent)) :: IO (Either IOException ())
-                            case synced of
-                              Left _ -> pure (Left (WorkspaceIO "cannot sync workspace directory"))
-                              Right () -> pure (Right (WorkspaceFile rawPath (either (const "") id (TE.decodeUtf8' bytes)) (BS.length bytes)))
+                        recheck <- readFileAtWithStatus parent name rawPath
+                        case recheck of
+                          Left _ -> removeTemp parent tempPath >> pure (Left WorkspaceConflict)
+                          Right (currentAgain, _) ->
+                            if TE.encodeUtf8 (workspaceFileContent currentAgain) /= expected
+                              then removeTemp parent tempPath >> pure (Left WorkspaceConflict)
+                              else do
+                                renamed <- (try (restore (renameAt parent tempPath name)) :: IO (Either IOException ())) `onException` removeTemp parent tempPath
+                                case renamed of
+                                  Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot replace workspace file"))
+                                  Right () -> do
+                                    synced <- try (restore (syncFd parent)) :: IO (Either IOException ())
+                                    case synced of
+                                      Left _ -> pure (Left (WorkspaceIO "cannot sync workspace directory"))
+                                      Right () -> pure (Right (WorkspaceFile rawPath (either (const "") id (TE.decodeUtf8' bytes)) (BS.length bytes)))
 
 writeAllFd :: Fd -> FileStatus -> BS.ByteString -> IO ()
 writeAllFd fd status bytes = do

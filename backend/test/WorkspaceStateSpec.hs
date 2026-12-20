@@ -8,11 +8,12 @@ import Data.Time.Clock (UTCTime (..))
 import HomeAgents.GitHub.Snapshot (BaseFile (..))
 import HomeAgents.GitHub.WorkspaceState
 import HomeAgents.Types (TaskId, TaskPullRequestBinding (..), mkTaskId)
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Posix.Files (fileMode, getFileStatus)
+import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, setFileMode)
 import Data.Bits ((.&.))
+import Data.Either (isLeft)
 import Test.Hspec
 
 spec :: Spec
@@ -55,6 +56,32 @@ spec = describe "GitHub broker base manifest" $ do
             }
     saveBaseManifest root manifest `shouldReturn` Right ()
     loadBaseManifest root taskTwo `shouldReturn` Left "base_manifest_missing"
+
+  it "ignores a symlinked legacy temporary path and rejects symlinked targets" $ withSystemTempDirectory "home-agents-base-symlink" $ \root -> do
+    let manifest =
+          BaseManifest
+            { manifestTaskId = taskOne
+            , manifestRepositoryId = 9001
+            , manifestBaseSha = "base-sha"
+            , manifestPullRequest = Nothing
+            , manifestCapturedAt = t0
+            , manifestFiles = Map.empty
+            }
+        outside = root </> "outside"
+        target = root </> "base" </> "task-1.json"
+    writeFile outside "keep"
+    setFileMode outside 0o600
+    createDirectoryIfMissing True (root </> "base")
+    createSymbolicLink outside (root </> "base" </> "task-1.json.tmp")
+    saveBaseManifest root manifest `shouldReturn` Right ()
+    readFile outside `shouldReturn` "keep"
+    loadBaseManifest root taskOne `shouldReturn` Right manifest
+    removeFile target
+    createSymbolicLink outside target
+    loadBaseManifest root taskOne >>= (`shouldSatisfy` isLeft)
+    saveBaseManifest root manifest `shouldReturn` Right ()
+    loadBaseManifest root taskOne `shouldReturn` Right manifest
+    readFile outside `shouldReturn` "keep"
 
   it "fails closed for legacy manifests without a repository id" $ withSystemTempDirectory "home-agents-base" $ \root -> do
     createDirectoryIfMissing True (root </> "base")

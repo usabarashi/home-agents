@@ -18,19 +18,20 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Bits ((.&.))
-import Data.Text (Text, unpack)
+import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
 import Foreign.C (CInt (..), CString, withCString)
 import Foreign.C.Error (Errno (..), eACCES, eAGAIN, throwErrnoIfMinus1_)
 import GHC.IO.Exception (ioe_errno)
 import GHC.Generics (Generic)
-import System.FilePath ((</>))
+import System.FilePath (isAbsolute, splitDirectories, (</>))
 import System.IO (Handle, SeekMode (AbsoluteSeek), hClose, hFlush, hSeek, hSetFileSize)
-import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, isEOFError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, fileSize, getFdStatus, isDirectory, isRegularFile, linkCount)
-import System.Posix.IO (LockRequest (ReadLock, WriteLock), OpenFileFlags (append, cloexec, creat, directory, exclusive, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdRead, fdSeek, fdToHandle, openFd, openFdAt, setLock)
+import System.Posix.IO (LockRequest (ReadLock, WriteLock), OpenFileFlags (append, cloexec, creat, directory, exclusive, nofollow, nonBlock), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, fdSeek, fdToHandle, openFd, openFdAt, setLock)
 import System.Posix.IO.ByteString (fdWrite)
-import System.Posix.Types (ByteCount, CMode (..), Fd (..), FileOffset)
+import qualified System.Posix.IO.ByteString as PIO
+import System.Posix.Types (CMode (..), Fd (..), FileOffset)
 import System.Posix.User (getEffectiveUserID)
 import System.Posix.Unistd (fileSynchronise)
 
@@ -71,9 +72,36 @@ data AuditEvent = AuditEvent
 instance ToJSON AuditEvent
 instance FromJSON AuditEvent
 
+openAuditRoot :: FilePath -> IO (Either String Fd)
+openAuditRoot path = mask $ \_ ->
+  if not (isAbsolute path) || any (\part -> part == "." || part == "..") (splitDirectories path)
+    then pure (Left "state_unreadable")
+    else do
+      opened <- try (openFd "/" ReadOnly rootFlags) :: IO (Either IOException Fd)
+      case opened of
+        Left _ -> pure (Left "state_unreadable")
+        Right rootFd -> walk rootFd (filter (/= "/") (splitDirectories path))
+  where
+    walk fd components =
+      case components of
+        [] -> checkDirectory fd
+        part : rest -> do
+          nextResult <- try (openFdAt (Just fd) part ReadOnly directoryFlags) :: IO (Either IOException Fd)
+          void (try (closeFd fd) :: IO (Either IOException ()))
+          case nextResult of
+            Left _ -> pure (Left "state_unreadable")
+            Right next -> walk next rest
+    checkDirectory fd = do
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> void (try (closeFd fd) :: IO (Either IOException ())) >> pure (Left "state_unreadable")
+        Right status
+          | isDirectory status -> pure (Right fd)
+          | otherwise -> void (try (closeFd fd) :: IO (Either IOException ())) >> pure (Left "state_unreadable")
+
 readAuditEvents :: FilePath -> IO (Either String [AuditEvent])
 readAuditEvents root = mask $ \restore -> do
-  opened <- try (openFd root ReadOnly rootFlags) :: IO (Either IOException Fd)
+  opened <- openAuditRoot root
   case opened of
     Left _ -> pure (Left "state_unreadable")
     Right rootFd -> bracket (pure rootFd) closeFd $ \rootHandle -> do
@@ -127,7 +155,7 @@ data AuditPrune = AuditPrune
 
 pruneAuditEvents :: FilePath -> UTCTime -> Bool -> IO (Either String AuditPrune)
 pruneAuditEvents root cutoff dryRun = mask $ \restore -> do
-  opened <- try (openFd root ReadOnly rootFlags) :: IO (Either IOException Fd)
+  opened <- openAuditRoot root
   case opened of
     Left _ -> pure (Left "state_unreadable")
     Right rootFd -> bracket (pure rootFd) closeFd $ \rootHandle -> do
@@ -261,7 +289,7 @@ auditLogPath root = root </> "state" </> "audit" </> "audit.jsonl"
 
 appendAuditEvent :: FilePath -> AuditEvent -> IO (Either String ())
 appendAuditEvent root event = mask $ \restore -> do
-  opened <- try (openFd root ReadOnly rootFlags) :: IO (Either IOException Fd)
+  opened <- openAuditRoot root
   case opened of
     Left _ -> pure (Left "state_unreadable")
     Right rootFd -> bracket (pure rootFd) closeFd $ \rootHandle -> do
@@ -281,24 +309,42 @@ appendAuditEvent root event = mask $ \restore -> do
                   synced <- try (restore (fileSynchronise stateHandle)) :: IO (Either IOException ())
                   pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
 
-checkTail :: Fd -> IO (Either String ())
-checkTail fd = do
+readBoundedFd :: Fd -> Int -> IO (Either IOException BS.ByteString)
+readBoundedFd fd limit = do
+  seekResult <- try (fdSeek fd AbsoluteSeek 0) :: IO (Either IOException FileOffset)
+  case seekResult of
+    Left err -> pure (Left err)
+    Right _ -> go 0 []
+  where
+    go total chunks
+      | total >= limit = pure (Right (BS.concat (reverse chunks)))
+      | otherwise = do
+          chunkResult <- try (PIO.fdRead fd (fromIntegral (limit - total))) :: IO (Either IOException BS.ByteString)
+          case chunkResult of
+            Left err
+              | isEOFError err -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> pure (Left err)
+            Right chunk
+              | BS.null chunk -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> go (total + BS.length chunk) (chunk : chunks)
+
+validateExistingAudit :: Fd -> BS.ByteString -> IO (Either String ())
+validateExistingAudit fd line = do
   status <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
   case status of
     Left _ -> pure (Left "state_unreadable")
-    Right info ->
-      if fileSize info == 0
-        then pure (Right ())
-        else do
-          seekResult <- try (fdSeek fd AbsoluteSeek (fileSize info - 1)) :: IO (Either IOException FileOffset)
-          case seekResult of
-            Left _ -> pure (Left "state_unreadable")
-            Right _ -> do
-              readResult <- try (fdRead fd 1) :: IO (Either IOException (String, ByteCount))
-              pure $ case readResult of
-                Right ("\n", 1) -> Right ()
-                Right _ -> Left "audit_corrupt"
-                Left _ -> Left "state_unreadable"
+    Right info
+      | fileSize info > fromIntegral maxAuditReadBytes -> pure (Left "state_too_large")
+      | fromIntegral (fileSize info) + BS.length line > maxAuditReadBytes -> pure (Left "state_too_large")
+      | otherwise -> do
+          existing <- readBoundedFd fd (maxAuditReadBytes + 1)
+          pure $ case existing of
+            Left _ -> Left "state_unreadable"
+            Right bytes
+              | BS.length bytes > maxAuditReadBytes -> Left "state_too_large"
+              | not (BS.null bytes) && BS.last bytes /= 10 -> Left "audit_corrupt"
+              | Left _ <- traverse (eitherDecodeStrict' :: BS.ByteString -> Either String AuditEvent) (BS8.lines bytes) -> Left "audit_corrupt"
+              | otherwise -> Right ()
 
 validateFile :: Fd -> IO (Either String ())
 validateFile fd = do
@@ -336,11 +382,12 @@ writeEvent directory event = mask $ \_ -> do
               case backupCheck of
                 Left reason -> pure (Left reason)
                 Right () -> do
-                  tailCheck <- checkTail handle
-                  case tailCheck of
+                  let line = BL.toStrict (encode event) <> "\n"
+                  contentCheck <- validateExistingAudit handle line
+                  case contentCheck of
                     Left reason -> pure (Left reason)
                     Right () -> do
-                      stored <- try (writeBytes handle (BL.toStrict (encode event) <> "\n") >> fileSynchronise handle) :: IO (Either IOException ())
+                      stored <- try (writeBytes handle line >> fileSynchronise handle) :: IO (Either IOException ())
                       case stored of
                         Left _ -> pure (Left "state_unwritable")
                         Right () -> do

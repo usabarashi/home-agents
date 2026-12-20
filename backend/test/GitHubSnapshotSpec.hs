@@ -107,6 +107,29 @@ spec = describe "GitHub publication snapshot" $ do
     second <- materializeSnapshot (root </> "store") snapshot >>= either (fail . T.unpack . snapshotErrorText) pure
     second `shouldBe` first
 
+  it "rejects symlinked stored snapshot files" $ withSystemTempDirectory "home-agents-snapshot-symlink-load" $ \root -> do
+    createDirectoryIfMissing True (root </> "workspace")
+    writeFile (root </> "workspace" </> "a.txt") "data"
+    snapshot <- collectSnapshot (root </> "workspace") Map.empty Set.empty >>= either (fail . T.unpack . snapshotErrorText) pure
+    target <- materializeSnapshot (root </> "store") snapshot >>= either (fail . T.unpack . snapshotErrorText) pure
+    let storedFile = target </> "files" </> "a.txt"
+        outside = root </> "outside"
+    writeFile outside "outside"
+    removeFile storedFile
+    createSymbolicLink outside storedFile
+    loadMaterializedSnapshot (root </> "store") (snapshotDigestValue snapshot) >>= (`shouldSatisfy` isLeft)
+
+  it "rejects a symlinked snapshot target directory" $ withSystemTempDirectory "home-agents-snapshot-symlink-target" $ \root -> do
+    createDirectoryIfMissing True (root </> "workspace")
+    writeFile (root </> "workspace" </> "a.txt") "data"
+    snapshot <- collectSnapshot (root </> "workspace") Map.empty Set.empty >>= either (fail . T.unpack . snapshotErrorText) pure
+    let store = root </> "store"
+        target = store </> T.unpack (snapshotDigestValue snapshot)
+    createDirectoryIfMissing True store
+    createSymbolicLink (root </> "workspace") target
+    materializeSnapshot store snapshot >>= (`shouldSatisfy` isLeft)
+    loadMaterializedSnapshot store (snapshotDigestValue snapshot) >>= (`shouldSatisfy` isLeft)
+
   it "encodes snapshot digests injectively and rejects control characters in paths" $ do
     let first = snapshotManifestDigest [("A\t100644\tB", False, "C")] []
         second = snapshotManifestDigest [("A", False, "B\t100644\tC")] []

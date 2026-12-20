@@ -44,6 +44,7 @@ import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, finally, fromException, mask, onException, throwIO, try)
@@ -67,15 +68,16 @@ import HomeAgents.Persistence
 import HomeAgents.PiSession
 import HomeAgents.Repository
 import HomeAgents.Runner
+import HomeAgents.SafeDelete (deleteTreeAt)
 import HomeAgents.StateMachine (TaskEvent (..))
 import HomeAgents.Store
 import HomeAgents.Types
 import HomeAgents.Workspace
-import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory, removeDirectoryRecursive)
+import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory)
 import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
 import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestMethod, responseLBS, setRequestBodyChunks)
 import Servant
-import System.FilePath ((</>), takeExtension)
+import System.FilePath ((</>), takeExtension, takeFileName)
 import System.Posix.Files (FileStatus, getFdStatus, isDirectory)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
 import System.Posix.Types (Fd)
@@ -381,6 +383,13 @@ newAppEnv = newAppEnvWithPersistence Nothing
 
 newAppEnvWithPersistence :: Maybe Persistence -> TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
 newAppEnvWithPersistence persistence store runner workspaceRoot config = do
+  case persistence of
+    Nothing -> pure ()
+    Just handle -> do
+      locked <- acquirePersistenceLock handle
+      case locked of
+        Left err -> ioError (userError (T.unpack (persistenceErrorText err)))
+        Right () -> pure ()
   counter <- newIORef 0
   accepting <- newTVarIO True
   repositorySlots <- newTVarIO True
@@ -851,6 +860,17 @@ sendBrokerOrFailure socketPath request = do
     Left _ -> Left (status503, "github_broker_unavailable", "GitHub broker is unavailable")
     Right response -> Right response
 
+deleteWorkspaceCheckout :: AppEnv -> FilePath -> IO ()
+deleteWorkspaceCheckout env cwd = do
+  let root = envWorkspaceRoot env
+      name = takeFileName cwd
+  opened <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure ()
+    Right rootFd -> bracket (pure rootFd) closeFd $ \directoryFd -> do
+      _ <- try (deleteTreeAt directoryFd (BS8.pack name)) :: IO (Either IOException (Either String ()))
+      pure ()
+
 prepareGitHubTaskRepository ::
   AppEnv ->
   GitHubAccess ->
@@ -986,14 +1006,14 @@ startPrepared env request client now tid aid = mask $ \restore -> do
         (Just _, _, Nothing)
           | not publicationHandledByTask -> do
               when (isJust (startRepository request)) $
-                void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+                deleteWorkspaceCheckout env cwd
               pure (Left (status409, "task_publication_unavailable", "repository is not editable for automatic publication"))
         (Just mode, _, Just _) ->
           case apiGitHubAccess (envApiConfig env) of
             GitHubAccessBroker socketPath -> do
               let cleanupCheckout =
                     when (isJust (startRepository request)) $
-                      void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+                      deleteWorkspaceCheckout env cwd
               stored <- restore (sendBrokerRequest socketPath (BrokerSetPublicationIntent tid mode)) `onException` cleanupCheckout
               case stored of
                 Left _ -> do
@@ -1011,7 +1031,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
       inserted <- newIORef False
       let cleanup =
             when (isJust (startRepository request)) $
-              void (try (removeDirectoryRecursive cwd) :: IO (Either IOException ()))
+              deleteWorkspaceCheckout env cwd
           failTask = do
             failedAt <- getCurrentTime
             let transition store = (, tid) <$> applyTaskEventForAttempt failedAt tid aid (Fail StartupError) store

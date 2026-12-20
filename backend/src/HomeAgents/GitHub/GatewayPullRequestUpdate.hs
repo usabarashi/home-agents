@@ -7,9 +7,10 @@ module HomeAgents.GitHub.GatewayPullRequestUpdate
   , reconcilePullRequestUpdateViaGateway
   ) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, bracket, try)
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import Data.List (sort, sortOn)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -29,10 +30,13 @@ import HomeAgents.GitHub.Gateway
 import HomeAgents.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initCleanRepo)
 import HomeAgents.GitHub.Snapshot (BaseFile (..), Snapshot (..), SnapshotFile (..), collectSnapshot, loadMaterializedSnapshot, materializeSnapshot, snapshotErrorText)
 import HomeAgents.GitHub.WorkspaceState (BaseManifest (..), loadBaseManifest)
+import HomeAgents.SafeDelete (deleteTreeAt)
 import HomeAgents.Types (PullRequestUpdateExecutionResult, PullRequestUpdateReconciliationResult, PullRequestUpdateTarget (..), TaskPullRequestBinding (..), taskIdText)
-import System.Directory (createDirectoryIfMissing, removePathForcibly)
-import System.FilePath ((</>))
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>), takeDirectory, takeFileName)
 import System.Posix.Files (setFileMode)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.Types (Fd)
 
 preparePullRequestUpdate ::
   GitHubGatewayConfig ->
@@ -164,7 +168,7 @@ computeExpectedTreeShaValidated :: GitHubGatewayConfig -> FilePath -> Repository
 computeExpectedTreeShaValidated config stateRoot repositoryUrl record snapshot = do
   let workDir = stateRoot </> "work" </> T.unpack (pruOperationId record)
       dateValue = T.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" (pruRequestedAt record))
-  _ <- try (removePathForcibly workDir) :: IO (Either IOException ())
+  cleanupDir workDir
   created <- try (createDirectoryIfMissing True workDir) :: IO (Either IOException ())
   case created of
     Left _ -> pure (Left "update_workdir_failed")
@@ -172,11 +176,11 @@ computeExpectedTreeShaValidated config stateRoot repositoryUrl record snapshot =
       _ <- try (setFileMode workDir 0o700) :: IO (Either IOException ())
       initResult <- initCleanRepo (gatewayGitPath config) workDir
       case initResult of
-        Left err -> cleanup workDir >> pure (Left err)
+        Left err -> cleanupDir workDir >> pure (Left err)
         Right () -> do
           fetched <- gatewayFetchParentCommit config workDir repositoryUrl (pruHeadRef record) (pruExpectedHeadSha record)
           case fetched of
-            Left err -> cleanup workDir >> pure (Left err)
+            Left err -> cleanupDir workDir >> pure (Left err)
             Right () -> do
               committed <-
                 buildSnapshotCommitAt
@@ -186,11 +190,18 @@ computeExpectedTreeShaValidated config stateRoot repositoryUrl record snapshot =
                   snapshot
                   (pruCommitMessage record)
                   (Just dateValue)
-              cleanup workDir
+              cleanupDir workDir
               pure (fmap commitTreeSha committed)
-  where
-    cleanup path = do
-      _ <- try (removePathForcibly path) :: IO (Either IOException ())
+
+cleanupDir :: FilePath -> IO ()
+cleanupDir path = do
+  let parent = takeDirectory path
+      name = takeFileName path
+  opened <- try (openFd parent ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True}) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure ()
+    Right parentFd -> bracket (pure parentFd) closeFd $ \directoryFd -> do
+      _ <- try (deleteTreeAt directoryFd (BS8.pack name)) :: IO (Either IOException (Either String ()))
       pure ()
 
 buildDelta :: Snapshot -> BaseManifest -> Either Text ([(Text, Text, Text)], [Text])
