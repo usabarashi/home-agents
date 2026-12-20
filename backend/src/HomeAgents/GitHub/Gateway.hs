@@ -145,12 +145,18 @@ validateKeyParentDirectory path = do
           Left "gateway client key file parent directory must not be group or world writable"
       | otherwise -> Right ()
 
+newtype ValidatedGatewayConfig = ValidatedGatewayConfig GitHubGatewayConfig
+
 requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -> IO (Either Text a)
-requireValidGatewayConfig config failure action = do
+requireValidGatewayConfig config failure action =
+  withValidatedGatewayConfig config failure (const action)
+
+withValidatedGatewayConfig :: GitHubGatewayConfig -> Text -> (ValidatedGatewayConfig -> IO (Either Text a)) -> IO (Either Text a)
+withValidatedGatewayConfig config failure action = do
   validation <- validateGatewayConfigFor failure config
   case validation of
     Left _ -> pure (Left failure)
-    Right () -> action
+    Right () -> action (ValidatedGatewayConfig config)
 
 validateGatewayConfigFor :: Text -> GitHubGatewayConfig -> IO (Either Text ())
 validateGatewayConfigFor failure config = do
@@ -355,14 +361,12 @@ gatewayGitEnvironment homeDirectory = do
     ]
 
 gatewayPostJson :: GitHubGatewayConfig -> Int -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
-gatewayPostJson config timeoutSeconds path payload = do
-  configResult <- validateGatewayConfigFor "github_unavailable" config
-  case configResult of
-    Left failure -> pure (Left failure)
-    Right () -> gatewayPostJsonValidated config timeoutSeconds path payload
+gatewayPostJson config timeoutSeconds path payload =
+  withValidatedGatewayConfig config "github_unavailable" $ \validatedConfig ->
+    gatewayPostJsonValidated validatedConfig timeoutSeconds path payload
 
-gatewayPostJsonValidated :: GitHubGatewayConfig -> Int -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
-gatewayPostJsonValidated config timeoutSeconds path payload =
+gatewayPostJsonValidated :: ValidatedGatewayConfig -> Int -> Text -> BS.ByteString -> IO (Either Text (Int, BS.ByteString))
+gatewayPostJsonValidated (ValidatedGatewayConfig config) timeoutSeconds path payload =
   case validateGatewayJsonPath path of
     Left _ -> pure (Left "invalid_request")
     Right () ->
@@ -560,7 +564,7 @@ gatewayExecutePullRequestMerge config operationId policyDigest target
   | not (validMergeTarget target) || T.null operationId || T.length operationId > 200 || not (validGatewayDigest policyDigest) =
       pure (Left "invalid_merge_request")
   | otherwise =
-      requireValidGatewayConfig config "github_unavailable" $ do
+      withValidatedGatewayConfig config "github_unavailable" $ \validatedConfig -> do
           let payload =
                 BL.toStrict
                   ( Aeson.encode
@@ -578,7 +582,7 @@ gatewayExecutePullRequestMerge config operationId policyDigest target
                           ]
                       )
                   )
-          response <- gatewayPostJsonValidated config 60 "/v1/pull-request-merges/execute" payload
+          response <- gatewayPostJsonValidated validatedConfig 60 "/v1/pull-request-merges/execute" payload
           pure $ case response of
             Left _ -> Right MergeExecutionOutcomeUnknown
             Right (200, body) ->
@@ -680,41 +684,40 @@ gatewayReconcilePullRequestMerge ::
 gatewayReconcilePullRequestMerge config operationId repositoryId pullRequestNumber
   | T.null operationId || T.length operationId > 200 || repositoryId <= 0 || pullRequestNumber <= 0 || pullRequestNumber > 1000000000 =
       pure (Left "invalid_merge_request")
-  | otherwise =
-      requireValidGatewayConfig config "github_unavailable" $ do
-          let payload =
-                BL.toStrict
-                  ( Aeson.encode
-                      ( object
-                          [ "operation_id" .= operationId
-                          , "repository_id" .= repositoryId
-                          , "pull_request_number" .= pullRequestNumber
-                          ]
-                      )
+  | otherwise = do
+      let payload =
+            BL.toStrict
+              ( Aeson.encode
+                  ( object
+                      [ "operation_id" .= operationId
+                      , "repository_id" .= repositoryId
+                      , "pull_request_number" .= pullRequestNumber
+                      ]
                   )
-          response <- gatewayPostJsonValidated config 30 "/v1/pull-request-merges/reconcile" payload
-          pure $ case response of
-            Left _ -> Left "github_unavailable"
-            Right (200, body) ->
-              case eitherDecodeStrict' body of
+              )
+      response <- gatewayPostJson config 30 "/v1/pull-request-merges/reconcile" payload
+      pure $ case response of
+        Left _ -> Left "github_unavailable"
+        Right (200, body) ->
+          case eitherDecodeStrict' body of
+            Left _ -> Left "github_invalid_response"
+            Right value ->
+              case parseEither parseReconcileResponse value of
                 Left _ -> Left "github_invalid_response"
-                Right value ->
-                  case parseEither parseReconcileResponse value of
-                    Left _ -> Left "github_invalid_response"
-                    Right (stateText, mergeCommitShaValue) -> case stateText of
-                      "reconciled_merged" ->
-                        case mergeCommitShaValue of
-                          Nothing -> Right (MergeReconciledMerged Nothing)
-                          Just sha
-                            | validGatewaySha40 sha -> Right (MergeReconciledMerged (Just sha))
-                            | otherwise -> Left "github_invalid_response"
-                      "reconciled_open" -> Right MergeReconciledOpen
-                      "reconciled_closed" -> Right MergeReconciledClosed
-                      _ -> Left "github_invalid_response"
-            Right (status, body) ->
-              if status == 429 || status >= 500
-                then Left "github_unavailable"
-                else Left (mergeGatewayErrorCode status body)
+                Right (stateText, mergeCommitShaValue) -> case stateText of
+                  "reconciled_merged" ->
+                    case mergeCommitShaValue of
+                      Nothing -> Right (MergeReconciledMerged Nothing)
+                      Just sha
+                        | validGatewaySha40 sha -> Right (MergeReconciledMerged (Just sha))
+                        | otherwise -> Left "github_invalid_response"
+                  "reconciled_open" -> Right MergeReconciledOpen
+                  "reconciled_closed" -> Right MergeReconciledClosed
+                  _ -> Left "github_invalid_response"
+        Right (status, body) ->
+          if status == 429 || status >= 500
+            then Left "github_unavailable"
+            else Left (mergeGatewayErrorCode status body)
 
 parseReconcileResponse :: Value -> Parser (Text, Maybe Text)
 parseReconcileResponse = withObject "gateway merge reconcile" $ \objectValue -> do
@@ -731,23 +734,22 @@ gatewayVerifyPullRequestUpdate ::
 gatewayVerifyPullRequestUpdate config target additions deletions
   | not (validUpdateTarget target) || null (additions <> [(path, "", "") | path <- deletions]) =
       pure (Left "invalid_update_request")
-  | otherwise =
-      requireValidGatewayConfig config "github_unavailable" $ do
-          let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
-          response <- gatewayPostJsonValidated config 30 "/v1/pull-requests/update-head/verify" payload
-          pure $ case response of
-            Left _ -> Left "github_unavailable"
-            Right (200, body) ->
-              case eitherDecodeStrict' body of
-                Left _ -> Left "github_invalid_response"
-                Right value ->
-                  case parseEither parseUpdatePolicyDigest value of
-                    Right digest | validGatewayDigest digest -> Right digest
-                    _ -> Left "github_invalid_response"
-            Right (status, body) ->
-              if status == 429 || status >= 500
-                then Left "github_unavailable"
-                else Left (updateGatewayErrorCode status body)
+  | otherwise = do
+      let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
+      response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/verify" payload
+      pure $ case response of
+        Left _ -> Left "github_unavailable"
+        Right (200, body) ->
+          case eitherDecodeStrict' body of
+            Left _ -> Left "github_invalid_response"
+            Right value ->
+              case parseEither parseUpdatePolicyDigest value of
+                Right digest | validGatewayDigest digest -> Right digest
+                _ -> Left "github_invalid_response"
+        Right (status, body) ->
+          if status == 429 || status >= 500
+            then Left "github_unavailable"
+            else Left (updateGatewayErrorCode status body)
 
 gatewayExecutePullRequestUpdate ::
   GitHubGatewayConfig ->
@@ -759,9 +761,9 @@ gatewayExecutePullRequestUpdate config target additions deletions
   | not (validUpdateTarget target) || null (additions <> [(path, "", "") | path <- deletions]) =
       pure (Left "invalid_update_request")
   | otherwise =
-      requireValidGatewayConfig config "github_unavailable" $ do
+      withValidatedGatewayConfig config "github_unavailable" $ \validatedConfig -> do
           let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
-          response <- gatewayPostJsonValidated config 60 "/v1/pull-requests/update-head/execute" payload
+          response <- gatewayPostJsonValidated validatedConfig 60 "/v1/pull-requests/update-head/execute" payload
           pure $ case response of
             Left _ -> Right PullRequestUpdateOutcomeUnknown
             Right (200, body) ->
@@ -792,39 +794,38 @@ gatewayReconcilePullRequestUpdate ::
 gatewayReconcilePullRequestUpdate config operationId repositoryId pullRequestNumber
   | T.null operationId || T.length operationId > 200 || repositoryId <= 0 || pullRequestNumber <= 0 || pullRequestNumber > 1000000000 =
       pure (Left "invalid_update_request")
-  | otherwise =
-      requireValidGatewayConfig config "github_unavailable" $ do
-          let payload =
-                BL.toStrict
-                  ( Aeson.encode
-                      ( object
-                          [ "operation_id" .= operationId
-                          , "repository_id" .= repositoryId
-                          , "pull_request_number" .= pullRequestNumber
-                          ]
-                      )
+  | otherwise = do
+      let payload =
+            BL.toStrict
+              ( Aeson.encode
+                  ( object
+                      [ "operation_id" .= operationId
+                      , "repository_id" .= repositoryId
+                      , "pull_request_number" .= pullRequestNumber
+                      ]
                   )
-          response <- gatewayPostJsonValidated config 30 "/v1/pull-requests/update-head/reconcile" payload
-          pure $ case response of
-            Left _ -> Left "github_unavailable"
-            Right (200, body) ->
-              case eitherDecodeStrict' body of
+              )
+      response <- gatewayPostJson config 30 "/v1/pull-requests/update-head/reconcile" payload
+      pure $ case response of
+        Left _ -> Left "github_unavailable"
+        Right (200, body) ->
+          case eitherDecodeStrict' body of
+            Left _ -> Left "github_invalid_response"
+            Right value ->
+              case parseEither parseUpdateReconcileResponse value of
                 Left _ -> Left "github_invalid_response"
-                Right value ->
-                  case parseEither parseUpdateReconcileResponse value of
-                    Left _ -> Left "github_invalid_response"
-                    Right (stateText, newCommitSha) -> case stateText of
-                      "reconciled_succeeded" ->
-                        case newCommitSha of
-                          Just sha | validGatewaySha40 sha -> Right (UpdateReconciledSucceeded sha)
-                          _ -> Left "github_invalid_response"
-                      "reconciled_not_applied" -> Right UpdateReconciledNotApplied
-                      "reconciled_conflict" -> Right UpdateReconciledConflict
+                Right (stateText, newCommitSha) -> case stateText of
+                  "reconciled_succeeded" ->
+                    case newCommitSha of
+                      Just sha | validGatewaySha40 sha -> Right (UpdateReconciledSucceeded sha)
                       _ -> Left "github_invalid_response"
-            Right (status, body) ->
-              if status == 429 || status >= 500
-                then Left "github_unavailable"
-                else Left (updateGatewayErrorCode status body)
+                  "reconciled_not_applied" -> Right UpdateReconciledNotApplied
+                  "reconciled_conflict" -> Right UpdateReconciledConflict
+                  _ -> Left "github_invalid_response"
+        Right (status, body) ->
+          if status == 429 || status >= 500
+            then Left "github_unavailable"
+            else Left (updateGatewayErrorCode status body)
 
 updateRequestJson :: PullRequestUpdateTarget -> [(Text, Text, Text)] -> [Text] -> Value
 updateRequestJson target additions deletions =
