@@ -1425,13 +1425,12 @@ runTests = hspec $ do
         helperStop actions "task-2" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
-    it "passes Pi instructions through a writable agent directory" $
+    it "passes Pi instructions without replacing the default agent directory" $
       withSystemTempDirectory "home-agents-nspawn-agents-md" $ \directory -> do
         let workspace = directory </> "workspace"
             argsFile = directory </> "args"
             script = directory </> "systemd-nspawn"
             agentsMdPath = "/nix/store/home-agents-AGENTS.md"
-            wrapper = "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/AGENTS.md && chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
         createDirectoryIfMissing True workspace
         writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> shellQuote argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
@@ -1455,12 +1454,9 @@ runTests = hspec $ do
           , "--reuid=1000"
           , "--regid=1000"
           , "--clear-groups"
-          , "/bin/sh"
-          , "-c"
-          , wrapper
-          , "home-agents-pi"
-          , agentsMdPath
           , "/sw/bin/fake-pi"
+          , "--append-system-prompt"
+          , agentsMdPath
           , "--mode"
           , "json"
           , "--session-dir"
@@ -1472,6 +1468,8 @@ runTests = hspec $ do
           , "--"
           , "test-prompt"
           ]
+        "/bin/sh" `notElem` args `shouldBe` True
+        any (isInfixOf "PI_CODING_AGENT_DIR") args `shouldBe` False
         helperStop actions "task-2" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
 

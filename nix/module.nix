@@ -180,7 +180,7 @@ in
       example = ''
         Run the verification commands before proposing changes.
       '';
-      description = "Pi global AGENTS.md instructions. When set, the module writes the content to <home>/.pi/agent/AGENTS.md for the local runner and passes it to nspawn tasks through the per-container writable agent directory, where Pi loads it for every working directory in addition to any workspace AGENTS.md. The content is stored in the Nix store, so do not include credentials. Setting it to null leaves any previously written local AGENTS.md in place.";
+      description = "Pi global AGENTS.md instructions. When set, the module writes the content to <home>/.pi/agent/AGENTS.md for the local runner. For nspawn tasks it appends the content to Pi's system prompt without replacing the container's default agent directory; when piSettings is also set, both files are copied into the per-container writable agent directory selected with PI_CODING_AGENT_DIR. The content is stored in the Nix store, so do not include credentials. Setting it to null leaves any previously written local AGENTS.md in place.";
     };
 
     maxConcurrency = lib.mkOption {
