@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, encodeDraftForSave, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
 
 import Api
 import Browser
@@ -187,6 +187,7 @@ type alias Model =
     , refreshRequest : Int
     , refreshing : Bool
     , refreshError : Maybe Api.Error
+    , timeZone : Maybe Time.Zone
     , navKey : Maybe Nav.Key
     , currentPath : String
     }
@@ -206,6 +207,7 @@ type Msg
     | CloseMobileSidebar
     | KeyDown String
     | GotViewport Int
+    | GotTimeZone Time.Zone
     | NoOp
     | ReviewCreate
     | EditCreate
@@ -314,12 +316,14 @@ init _ =
       , refreshRequest = 0
       , refreshing = False
       , refreshError = Nothing
+      , timeZone = Nothing
       , navKey = Nothing
       , currentPath = "/"
       }
     , Cmd.batch
         [ Api.fetchSessions Nothing (GotSessions 1 False)
         , Browser.Dom.getViewport |> Task.perform (\viewport -> GotViewport (round viewport.viewport.width))
+        , Time.here |> Task.perform GotTimeZone
         ]
     )
 
@@ -593,6 +597,9 @@ update msg model =
 
             else
                 ( model, Cmd.none )
+
+        GotTimeZone zone ->
+            ( { model | timeZone = Just zone }, Cmd.none )
 
         GotViewport width ->
             let
@@ -3425,7 +3432,7 @@ viewSessionSummary model summary =
                     , span [ class "session-id task-id" ] [ text summary.taskId ]
                     ]
                 ]
-            , span [ class "task-time" ] [ text (displayTimestamp summary.updatedAt) ]
+            , span [ class "task-time", Html.Attributes.title summary.updatedAt ] [ text (displayCompactTimestamp model.timeZone summary.updatedAt) ]
             ]
         ]
 
@@ -3463,14 +3470,315 @@ stateClass state =
     "state-" ++ state
 
 
-displayTimestamp : String -> String
-displayTimestamp value =
+formatTimestamp : Time.Zone -> String -> String
+formatTimestamp zone value =
+    formatTimestampWithSeconds True zone value
+
+
+formatCompactTimestamp : Time.Zone -> String -> String
+formatCompactTimestamp zone value =
+    formatTimestampWithSeconds False zone value
+
+
+displayTimestamp : Maybe Time.Zone -> String -> String
+displayTimestamp maybeZone value =
+    case maybeZone of
+        Just zone ->
+            formatTimestamp zone value
+
+        Nothing ->
+            value
+
+
+displayCompactTimestamp : Maybe Time.Zone -> String -> String
+displayCompactTimestamp maybeZone value =
+    case maybeZone of
+        Just zone ->
+            formatCompactTimestamp zone value
+
+        Nothing ->
+            legacyDisplayTimestamp value
+
+
+legacyDisplayTimestamp : String -> String
+legacyDisplayTimestamp value =
     case String.split "T" value of
         [ date, time ] ->
             date ++ " " ++ String.left 5 time
 
         _ ->
             value
+
+
+formatTimestampWithSeconds : Bool -> Time.Zone -> String -> String
+formatTimestampWithSeconds includeSeconds zone value =
+    case parseUtcTimestamp value of
+        Just posix ->
+            let
+                year =
+                    String.padLeft 4 '0' (String.fromInt (Time.toYear zone posix))
+
+                month =
+                    pad2 (monthNumber (Time.toMonth zone posix))
+
+                day =
+                    pad2 (Time.toDay zone posix)
+
+                hour =
+                    pad2 (Time.toHour zone posix)
+
+                minute =
+                    pad2 (Time.toMinute zone posix)
+
+                second =
+                    pad2 (Time.toSecond zone posix)
+
+                clock =
+                    if includeSeconds then
+                        hour ++ ":" ++ minute ++ ":" ++ second
+
+                    else
+                        hour ++ ":" ++ minute
+            in
+            year ++ "-" ++ month ++ "-" ++ day ++ " " ++ clock
+
+        Nothing ->
+            value
+
+
+pad2 : Int -> String
+pad2 value =
+    String.padLeft 2 '0' (String.fromInt value)
+
+
+monthNumber : Time.Month -> Int
+monthNumber month =
+    case month of
+        Time.Jan ->
+            1
+
+        Time.Feb ->
+            2
+
+        Time.Mar ->
+            3
+
+        Time.Apr ->
+            4
+
+        Time.May ->
+            5
+
+        Time.Jun ->
+            6
+
+        Time.Jul ->
+            7
+
+        Time.Aug ->
+            8
+
+        Time.Sep ->
+            9
+
+        Time.Oct ->
+            10
+
+        Time.Nov ->
+            11
+
+        Time.Dec ->
+            12
+
+
+parseUtcTimestamp : String -> Maybe Time.Posix
+parseUtcTimestamp value =
+    if not (String.endsWith "Z" value) then
+        Nothing
+
+    else
+        case String.split "T" (String.dropRight 1 value) of
+            [ datePart, timePart ] ->
+                case String.split "-" datePart of
+                    [ yearPart, monthPart, dayPart ] ->
+                        Maybe.map3
+                            (\year month day -> ( year, month, day ))
+                            (parseFixedDigits 4 yearPart)
+                            (parseFixedDigits 2 monthPart)
+                            (parseFixedDigits 2 dayPart)
+                            |> Maybe.andThen
+                                (\( year, month, day ) ->
+                                    parseTimePart timePart
+                                        |> Maybe.andThen
+                                            (\( hour, minute, second ) ->
+                                                if validDate year month day && validTime hour minute second then
+                                                    Just
+                                                        (Time.millisToPosix
+                                                            ((((daysFromCivil year month day * 24 + hour) * 60 + minute) * 60 + second) * 1000)
+                                                        )
+
+                                                else
+                                                    Nothing
+                                            )
+                                )
+
+                    _ ->
+                        Nothing
+
+            _ ->
+                Nothing
+
+
+parseTimePart : String -> Maybe ( Int, Int, Int )
+parseTimePart timePart =
+    case String.split ":" timePart of
+        [ hourPart, minutePart, secondPart ] ->
+            case String.split "." secondPart of
+                [ secondOnly ] ->
+                    Maybe.map3
+                        (\hour minute second -> ( hour, minute, second ))
+                        (parseFixedDigits 2 hourPart)
+                        (parseFixedDigits 2 minutePart)
+                        (parseFixedDigits 2 secondOnly)
+
+                [ secondOnly, fraction ] ->
+                    if String.isEmpty fraction || not (String.all Char.isDigit fraction) then
+                        Nothing
+
+                    else
+                        Maybe.map3
+                            (\hour minute second -> ( hour, minute, second ))
+                            (parseFixedDigits 2 hourPart)
+                            (parseFixedDigits 2 minutePart)
+                            (parseFixedDigits 2 secondOnly)
+
+                _ ->
+                    Nothing
+
+        _ ->
+            Nothing
+
+
+parseFixedDigits : Int -> String -> Maybe Int
+parseFixedDigits width raw =
+    if String.length raw == width && String.all Char.isDigit raw then
+        String.toInt raw
+
+    else
+        Nothing
+
+
+validDate : Int -> Int -> Int -> Bool
+validDate year month day =
+    year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth year month
+
+
+validTime : Int -> Int -> Int -> Bool
+validTime hour minute second =
+    hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
+
+
+daysInMonth : Int -> Int -> Int
+daysInMonth year month =
+    case month of
+        1 ->
+            31
+
+        2 ->
+            if isLeapYear year then
+                29
+
+            else
+                28
+
+        3 ->
+            31
+
+        4 ->
+            30
+
+        5 ->
+            31
+
+        6 ->
+            30
+
+        7 ->
+            31
+
+        8 ->
+            31
+
+        9 ->
+            30
+
+        10 ->
+            31
+
+        11 ->
+            30
+
+        12 ->
+            31
+
+        _ ->
+            0
+
+
+isLeapYear : Int -> Bool
+isLeapYear year =
+    modBy 4 year == 0 && (modBy 100 year /= 0 || modBy 400 year == 0)
+
+
+daysFromCivil : Int -> Int -> Int -> Int
+daysFromCivil year month day =
+    let
+        adjustedYear =
+            if month <= 2 then
+                year - 1
+
+            else
+                year
+
+        era =
+            adjustedYear // 400
+
+        yearOfEra =
+            adjustedYear - era * 400
+
+        adjustedMonth =
+            if month > 2 then
+                month - 3
+
+            else
+                month + 9
+
+        dayOfYear =
+            (153 * adjustedMonth + 2) // 5 + day - 1
+
+        dayOfEra =
+            yearOfEra * 365 + yearOfEra // 4 - yearOfEra // 100 + dayOfYear
+    in
+    era * 146097 + dayOfEra - 719468
+
+
+timeElement : Maybe Time.Zone -> String -> Html msg
+timeElement maybeZone timestamp =
+    Html.node "time"
+        [ Html.Attributes.title timestamp
+        , attribute "datetime" timestamp
+        ]
+        [ text (displayTimestamp maybeZone timestamp) ]
+
+
+optionalTimeElement : Maybe Time.Zone -> String -> Maybe String -> Html msg
+optionalTimeElement maybeZone fallback maybeTimestamp =
+    case maybeTimestamp of
+        Just timestamp ->
+            timeElement maybeZone timestamp
+
+        Nothing ->
+            text fallback
 
 
 viewStatus : Model -> Html Msg
@@ -3534,7 +3842,7 @@ viewSession model detail =
                         text ""
                 , div [ class "conversation-section" ]
                     [ h3 [] [ text "Conversation" ]
-                    , Lazy.lazy2 viewConversation detail model.logs
+                    , Lazy.lazy3 viewConversation model.timeZone detail model.logs
                     , case model.logsStatus of
                         LogsFailed error ->
                             div [ class "conversation-error error", attributeRole "alert" ]
@@ -3550,8 +3858,8 @@ viewSession model detail =
                 , details [ class "task-details" ]
                     [ summary [] [ text "Task details" ]
                     , Html.node "dl" []
-                        [ definition "Created" detail.session.createdAt
-                        , definition "Updated" detail.session.updatedAt
+                        [ definitionTimestamp model.timeZone "Created" detail.session.createdAt
+                        , definitionTimestamp model.timeZone "Updated" detail.session.updatedAt
                         , definition "Repository" (Maybe.withDefault "none" detail.session.repository)
                         ]
                     , h3 [] [ text "Changed files" ]
@@ -3626,12 +3934,12 @@ viewTimelineItem model detail lastIndex index attempt =
                 ]
             ]
          )
-            ++ [ viewRunCard detail (index == lastIndex) (index + 1) attempt ]
+            ++ [ viewRunCard model.timeZone detail (index == lastIndex) (index + 1) attempt ]
         )
 
 
-viewRunCard : Api.SessionDetail -> Bool -> Int -> Api.Attempt -> Html Msg
-viewRunCard detail current number attempt =
+viewRunCard : Maybe Time.Zone -> Api.SessionDetail -> Bool -> Int -> Api.Attempt -> Html Msg
+viewRunCard maybeZone detail current number attempt =
     article [ class ("attempt run-card" ++ (if current then " current" else "")) ]
         [ div [ class "run-heading" ]
             [ strong [] [ text ("Run #" ++ String.fromInt number) ]
@@ -3652,9 +3960,10 @@ viewRunCard detail current number attempt =
             , p [] [ text ("Attempt: " ++ attempt.attemptId) ]
             , p [ class "attempt-step" ] [ text ("step: " ++ Maybe.withDefault "not reported" attempt.step) ]
             , p [ class "attempt-times" ]
-                [ text ("started: " ++ Maybe.withDefault "not started" attempt.startedAt)
+                [ text "started: "
+                , optionalTimeElement maybeZone "not started" attempt.startedAt
                 , text " / finished: "
-                , text (Maybe.withDefault "not finished" attempt.finishedAt)
+                , optionalTimeElement maybeZone "not finished" attempt.finishedAt
                 ]
             , button [ class "secondary", onClick LoadLogs ] [ text "Load logs" ]
             ]
@@ -4661,32 +4970,32 @@ normalizeSortTimestamp timestamp =
     Maybe.withDefault timestamp (normalizeTimestamp timestamp)
 
 
-viewConversation : Api.SessionDetail -> List Api.LogEntry -> Html Msg
-viewConversation detail logs =
+viewConversation : Maybe Time.Zone -> Api.SessionDetail -> List Api.LogEntry -> Html Msg
+viewConversation maybeZone detail logs =
     div [ class "conversation-thread" ]
-        (List.map (viewConversationItem detail) (conversationItems detail logs))
+        (List.map (viewConversationItem maybeZone detail) (conversationItems detail logs))
 
 
-viewConversationItem : Api.SessionDetail -> ConversationItem -> Html Msg
-viewConversationItem detail item =
+viewConversationItem : Maybe Time.Zone -> Api.SessionDetail -> ConversationItem -> Html Msg
+viewConversationItem maybeZone detail item =
     case item of
         ConversationUser _ timestamp body ->
             div [ class "chat-message user-message" ]
-                [ span [ class "chat-message-label" ] [ text ("You · " ++ displayTimestamp timestamp) ]
+                [ span [ class "chat-message-label", Html.Attributes.title timestamp ] [ text ("You · " ++ displayCompactTimestamp maybeZone timestamp) ]
                 , div [ class "chat-message-body" ] [ text body ]
                 ]
 
         ConversationResume _ timestamp ->
             div [ class "timeline-event" ]
-                [ span [ class "timeline-label" ] [ text ("Resume · " ++ displayTimestamp timestamp) ]
+                [ span [ class "timeline-label", Html.Attributes.title timestamp ] [ text ("Resume · " ++ displayCompactTimestamp maybeZone timestamp) ]
                 , span [] [ text "Continuation requested for this task." ]
                 ]
 
         ConversationChat chatItem ->
-            viewChatEntry chatItem
+            viewChatEntry maybeZone chatItem
 
         ConversationRun number attempt current ->
-            viewRunCard detail current number attempt
+            viewRunCard maybeZone detail current number attempt
 
 
 viewChat : Model -> String -> Html Msg
@@ -4699,7 +5008,7 @@ viewChat model taskId =
             LogsLoading append ->
                 if append && not (List.isEmpty model.logs) then
                     div [ class "chat-thread" ]
-                        (List.map viewChatEntry (chatEntries model.logs))
+                        (List.map (viewChatEntry model.timeZone) (chatEntries model.logs))
 
                 else
                     p [ class "hint" ] [ text "Loading conversation..." ]
@@ -4722,22 +5031,22 @@ viewChat model taskId =
                     p [ class "hint" ] [ text "No assistant messages were found in the loaded logs." ]
 
                 else
-                    div [ class "chat-thread" ] (List.map viewChatEntry entries)
+                    div [ class "chat-thread" ] (List.map (viewChatEntry model.timeZone) entries)
 
 
-viewChatEntry : ChatItem -> Html Msg
-viewChatEntry item =
+viewChatEntry : Maybe Time.Zone -> ChatItem -> Html Msg
+viewChatEntry maybeZone item =
     case item.chatEntry of
         ChatAssistant messageText ->
             div [ class "chat-message assistant-message" ]
-                [ span [ class "chat-message-label" ] [ text ("Assistant · " ++ displayTimestamp item.chatTimestamp) ]
+                [ span [ class "chat-message-label", Html.Attributes.title item.chatTimestamp ] [ text ("Assistant · " ++ displayCompactTimestamp maybeZone item.chatTimestamp) ]
                 , div [ class "chat-message-body" ] [ text messageText ]
                 ]
 
         ChatTool tool ->
             div [ class "chat-tool" ]
                 [ div [ class "chat-tool-heading" ]
-                    [ span [ class "chat-tool-label" ] [ text ("Tool · " ++ displayTimestamp item.chatTimestamp) ]
+                    [ span [ class "chat-tool-label", Html.Attributes.title item.chatTimestamp ] [ text ("Tool · " ++ displayCompactTimestamp maybeZone item.chatTimestamp) ]
                     , strong [] [ text tool.toolName ]
                     , if tool.toolDetail == "" then
                         text ""
@@ -4770,7 +5079,7 @@ viewLogs model taskId =
             LogsLoading append ->
                 if append && not (List.isEmpty model.logs) then
                     div [ class "logs" ]
-                        [ viewLogEntries (recentLogEntries model.logs)
+                        [ viewLogEntries model.timeZone (recentLogEntries model.logs)
                         , p [ class "hint" ] [ text "Loading newer logs..." ]
                         ]
 
@@ -4795,7 +5104,7 @@ viewLogs model taskId =
                         p [ class "hint" ] [ text "No log entries." ]
 
                       else
-                        viewLogEntries (recentLogEntries model.logs)
+                        viewLogEntries model.timeZone (recentLogEntries model.logs)
                     , button [ class "secondary", onClick LoadNewerLogs ] [ text "Load newer logs" ]
                     ]
 
@@ -4809,28 +5118,25 @@ recentLogEntries entries =
     List.drop (max 0 (count - 200)) entries
 
 
-viewLogEntries : List Api.LogEntry -> Html Msg
-viewLogEntries entries =
-    ul [ class "log-list" ] (List.map viewLogEntry entries)
+viewLogEntries : Maybe Time.Zone -> List Api.LogEntry -> Html Msg
+viewLogEntries maybeZone entries =
+    ul [ class "log-list" ] (List.map (viewLogEntry maybeZone) entries)
 
 
-viewLogEntry : Api.LogEntry -> Html Msg
-viewLogEntry entry =
+viewLogEntry : Maybe Time.Zone -> Api.LogEntry -> Html Msg
+viewLogEntry maybeZone entry =
     li [ class "log-entry" ]
         [ span [ class "log-meta" ]
-            [ text
-                ("#" ++ String.fromInt entry.seq
-                    ++ " " ++ entry.ts
-                    ++ " " ++ entry.stream
-                    ++ " " ++ entry.level
-                )
+            [ text ("#" ++ String.fromInt entry.seq ++ " ")
+            , timeElement maybeZone entry.ts
+            , text (" " ++ entry.stream ++ " " ++ entry.level)
             ]
         , span [ class "log-message" ] [ text entry.message ]
         ]
 
 
-viewAttempts : List Api.Attempt -> Html Msg
-viewAttempts attempts =
+viewAttempts : Maybe Time.Zone -> List Api.Attempt -> Html Msg
+viewAttempts maybeZone attempts =
     let
         lastIndex =
             List.length attempts - 1
@@ -4865,9 +5171,10 @@ viewAttempts attempts =
                         , p [ class "attempt-step" ]
                             [ text ("step: " ++ Maybe.withDefault "not reported" attempt.step) ]
                         , p [ class "attempt-times" ]
-                            [ text ("started: " ++ Maybe.withDefault "not started" attempt.startedAt)
+                            [ text "started: "
+                            , optionalTimeElement maybeZone "not started" attempt.startedAt
                             , text " / finished: "
-                            , text (Maybe.withDefault "not finished" attempt.finishedAt)
+                            , optionalTimeElement maybeZone "not finished" attempt.finishedAt
                             ]
                         ]
                 )
@@ -4879,6 +5186,14 @@ definition term value =
     div [ class "definition" ]
         [ Html.node "dt" [] [ text term ]
         , Html.node "dd" [] [ text value ]
+        ]
+
+
+definitionTimestamp : Maybe Time.Zone -> String -> String -> Html Msg
+definitionTimestamp maybeZone term timestamp =
+    div [ class "definition" ]
+        [ Html.node "dt" [] [ text term ]
+        , Html.node "dd" [] [ timeElement maybeZone timestamp ]
         ]
 
 
