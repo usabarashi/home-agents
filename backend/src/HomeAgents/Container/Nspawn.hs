@@ -557,7 +557,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                   (Just settingsPath, Nothing) ->
                     [ "/bin/sh"
                     , "-c"
-                    , "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
+                    , "/bin/mkdir -p /tmp/pi-agent && /bin/chmod 700 /tmp/pi-agent && /bin/cp \"$1\" /tmp/pi-agent/settings.json && /bin/chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
                     , "home-agents-pi"
                     , settingsPath
                     , nspawnPiPath config
@@ -570,7 +570,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                   (Just settingsPath, Just agentsMdPath) ->
                     [ "/bin/sh"
                     , "-c"
-                    , "mkdir -p /tmp/pi-agent && chmod 700 /tmp/pi-agent && cp \"$1\" /tmp/pi-agent/settings.json && chmod 600 /tmp/pi-agent/settings.json && cp \"$2\" /tmp/pi-agent/AGENTS.md && chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift 2 && exec \"$@\""
+                    , "/bin/mkdir -p /tmp/pi-agent && /bin/chmod 700 /tmp/pi-agent && /bin/cp \"$1\" /tmp/pi-agent/settings.json && /bin/chmod 600 /tmp/pi-agent/settings.json && /bin/cp \"$2\" /tmp/pi-agent/AGENTS.md && /bin/chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift 2 && exec \"$@\""
                     , "home-agents-pi"
                     , settingsPath
                     , agentsMdPath
