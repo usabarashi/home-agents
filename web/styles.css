@@ -2505,6 +2505,7 @@ details summary::marker {
 
 .preview-item {
   display: flex;
+  min-width: 0;
   gap: 0.4rem;
   align-items: center;
   white-space: nowrap;
@@ -2536,4 +2537,10 @@ details summary::marker {
 .preview-item.active {
   background: var(--panel-muted);
   box-shadow: inset 2px 0 0 var(--accent);
+}
+
+@media (max-width: 360px) {
+  .preview-time {
+    display: none;
+  }
 }

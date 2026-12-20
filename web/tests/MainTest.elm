@@ -2282,6 +2282,39 @@ suite =
                                 |> Query.has [ Selector.text "2026-01-01 00:00" ]
                         ]
                         ()
+            , test "sidebar preview does not mark the loaded task current in other views" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        withPreview =
+                            { base
+                                | sessions = [ pollSummary "task-example" "2026-01-01T00:00:00Z" "running" ]
+                            }
+
+                        ( recent, _ ) =
+                            Main.update Main.ShowRecentTasks withPreview
+
+                        ( lookup, _ ) =
+                            Main.update Main.ShowLookup withPreview
+
+                        itemOf model =
+                            Query.fromHtml (Main.view model)
+                                |> Query.find [ Selector.class "preview-item" ]
+                    in
+                    Expect.all
+                        [ \_ ->
+                            itemOf recent
+                                |> Query.hasNot [ Selector.class "active" ]
+                        , \_ ->
+                            itemOf recent
+                                |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "false") ]
+                        , \_ ->
+                            itemOf lookup
+                                |> Query.hasNot [ Selector.class "active" ]
+                        ]
+                        ()
             , test "icon-only navigation keeps accessible names" <|
                 \_ ->
                     let
@@ -2412,8 +2445,23 @@ suite =
                         , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.hasNot [ Selector.class "active" ]
                         , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.class "session-list" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
+                        , \_ -> page |> Query.find [ Selector.class "topbar-title" ] |> Query.has [ Selector.text "General" ]
                         ]
                         ()
+            , test "task view shows the repository title in the topbar" <|
+                \_ ->
+                    let
+                        detail =
+                            { sampleDetail
+                                | session = { sampleSession | repository = Just "demo" }
+                            }
+
+                        page =
+                            Query.fromHtml (Main.view (modelWith detail))
+                    in
+                    page
+                        |> Query.find [ Selector.class "topbar-title" ]
+                        |> Query.has [ Selector.text "demo" ]
             ]
         , describe "new task layout"
             [ test "shows a New task button instead of the form by default" <|

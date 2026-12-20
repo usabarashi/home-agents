@@ -2960,7 +2960,7 @@ viewTopbar model =
                     "home-agents"
 
         showTitle =
-            not (model.createOpen || model.recentOpen || model.lookupOpen)
+            not (model.recentOpen || model.lookupOpen)
     in
     header [ class "topbar" ]
         [ button
@@ -3066,12 +3066,14 @@ viewPreviewItem : Model -> Api.SessionSummary -> Html Msg
 viewPreviewItem model summary =
     let
         isCurrent =
-            case model.status of
-                Loaded detail ->
-                    detail.session.taskId == summary.taskId
+            not (model.createOpen || model.recentOpen || model.lookupOpen)
+                && (case model.status of
+                        Loaded detail ->
+                            detail.session.taskId == summary.taskId
 
-                _ ->
-                    False
+                        _ ->
+                            False
+                   )
     in
     li []
         [ button
