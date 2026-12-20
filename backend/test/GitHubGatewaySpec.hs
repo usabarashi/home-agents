@@ -36,7 +36,7 @@ spec = describe "external GitHub credential gateway consumer" $ do
     validateGitHubGatewayConfig (fixtureConfig fixture) `shouldReturn` Right ()
     let bad base = validateGitHubGatewayConfig ((fixtureConfig fixture) {gatewayBaseUrl = base})
     mapM_
-      (\base -> bad base `shouldReturn` isLeftText)
+      (\base -> bad base >>= (`shouldSatisfy` isLeftText))
       [ "http://127.0.0.1:18443"
       , "https://user@127.0.0.1:18443"
       , "https://127.0.0.1:18443/"
@@ -46,14 +46,14 @@ spec = describe "external GitHub credential gateway consumer" $ do
       , "https://127.0.0.1:0"
       , "https://127.0.0.1:65536"
       ]
-    validateGitHubGatewayConfig ((fixtureConfig fixture) {gatewayCaFile = "relative.pem"}) `shouldReturn` isLeftText
+    validateGitHubGatewayConfig ((fixtureConfig fixture) {gatewayCaFile = "relative.pem"}) >>= (`shouldSatisfy` isLeftText)
 
   it "requires absolute gateway executable paths" $ withGatewayFixture $ \fixture -> do
     let config = fixtureConfig fixture
-    validateGitHubGatewayConfig (config {gatewayCurlPath = "curl"}) `shouldReturn` isLeftText
-    validateGitHubGatewayConfig (config {gatewayGitPath = "bin/git"}) `shouldReturn` isLeftText
-    validateGitHubGatewayConfig (config {gatewayCurlPath = ""}) `shouldReturn` isLeftText
-    validateGitHubGatewayConfig (config {gatewayGitPath = "/bin/git\n"}) `shouldReturn` isLeftText
+    validateGitHubGatewayConfig (config {gatewayCurlPath = "curl"}) >>= (`shouldSatisfy` isLeftText)
+    validateGitHubGatewayConfig (config {gatewayGitPath = "bin/git"}) >>= (`shouldSatisfy` isLeftText)
+    validateGitHubGatewayConfig (config {gatewayCurlPath = ""}) >>= (`shouldSatisfy` isLeftText)
+    validateGitHubGatewayConfig (config {gatewayGitPath = "/bin/git\n"}) >>= (`shouldSatisfy` isLeftText)
     validateGitHubGatewayConfig (config {gatewayCurlPath = "/usr/bin/curl", gatewayGitPath = "/usr/bin/git"}) `shouldReturn` Right ()
 
   it "rejects missing, non-regular, or loosely permissioned gateway credential files" $ withGatewayFixture $ \fixture -> do
@@ -64,28 +64,28 @@ spec = describe "external GitHub credential gateway consumer" $ do
         keyConfig path = config {gatewayClientKeyFile = path}
     validateGitHubGatewayConfig config `shouldReturn` Right ()
     validateGitHubGatewayConfig (keyConfig (fixtureDirectory fixture </> "missing.key"))
-      `shouldReturn` leftTextContains "gateway client key file does not exist"
+      >>= (`shouldSatisfy` leftTextContains "gateway client key file does not exist")
     setFileMode keyPath 0o644
     validateGitHubGatewayConfig config
-      `shouldReturn` leftTextContains "gateway client key file must not allow group or other access"
+      >>= (`shouldSatisfy` leftTextContains "gateway client key file must not allow group or other access")
     setFileMode keyPath 0o640
     validateGitHubGatewayConfig config
-      `shouldReturn` leftTextContains "gateway client key file must not allow group or other access"
+      >>= (`shouldSatisfy` leftTextContains "gateway client key file must not allow group or other access")
     setFileMode keyPath 0o600
     validateGitHubGatewayConfig config `shouldReturn` Right ()
     validateGitHubGatewayConfig (keyConfig (fixtureDirectory fixture </> "fixtures"))
-      `shouldReturn` leftTextContains "gateway client key file must be a regular file"
+      >>= (`shouldSatisfy` leftTextContains "gateway client key file must be a regular file")
     validateGitHubGatewayConfig (config {gatewayClientCertificateFile = fixtureDirectory fixture </> "missing.crt"})
-      `shouldReturn` leftTextContains "gateway client certificate file does not exist"
+      >>= (`shouldSatisfy` leftTextContains "gateway client certificate file does not exist")
     validateGitHubGatewayConfig (config {gatewayCaFile = fixtureDirectory fixture </> "fixtures"})
-      `shouldReturn` leftTextContains "gateway CA file must be a regular file"
+      >>= (`shouldSatisfy` leftTextContains "gateway CA file must be a regular file")
     setFileMode certificatePath 0o666
     validateGitHubGatewayConfig config
-      `shouldReturn` leftTextContains "gateway client certificate file must not be group or world writable"
+      >>= (`shouldSatisfy` leftTextContains "gateway client certificate file must not be group or world writable")
     setFileMode certificatePath 0o644
     setFileMode caPath 0o664
     validateGitHubGatewayConfig config
-      `shouldReturn` leftTextContains "gateway CA file must not be group or world writable"
+      >>= (`shouldSatisfy` leftTextContains "gateway CA file must not be group or world writable")
     setFileMode caPath 0o644
     validateGitHubGatewayConfig config `shouldReturn` Right ()
 
@@ -98,10 +98,16 @@ spec = describe "external GitHub credential gateway consumer" $ do
     setFileMode keyPath 0o600
     setFileMode keyDirectory 0o777
     validateGitHubGatewayConfig (config {gatewayClientKeyFile = keyPath})
-      `shouldReturn` leftTextContains "parent directory must not be group or world writable"
+      >>= (`shouldSatisfy` leftTextContains "parent directory must not be group or world writable")
     setFileMode keyDirectory 0o1777
     validateGitHubGatewayConfig (config {gatewayClientKeyFile = keyPath}) `shouldReturn` Right ()
     setFileMode keyDirectory 0o700
+
+  it "validates gateway key file ownership against the effective uid and root" $ do
+    validateKeyFileOwner 1000 1000 `shouldBe` Right ()
+    validateKeyFileOwner 0 1000 `shouldBe` Right ()
+    validateKeyFileOwner 12345 1000
+      `shouldSatisfy` leftTextContains "gateway client key file must be owned by the effective user or root"
 
   it "rejects a gateway key owned by a different user when ownership can be changed" $ withGatewayFixture $ \fixture -> do
     effectiveUid <- getEffectiveUserID
@@ -112,7 +118,7 @@ spec = describe "external GitHub credential gateway consumer" $ do
             keyPath = gatewayClientKeyFile config
         setOwnerAndGroup keyPath 12345 0
         validateGitHubGatewayConfig config
-          `shouldReturn` leftTextContains "gateway client key file must be owned by the effective user or root"
+          >>= (`shouldSatisfy` leftTextContains "gateway client key file must be owned by the effective user or root")
         setOwnerAndGroup keyPath 0 0
         validateGitHubGatewayConfig config `shouldReturn` Right ()
 

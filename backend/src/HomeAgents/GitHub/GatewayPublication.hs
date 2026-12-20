@@ -26,7 +26,7 @@ import HomeAgents.GitHub.Gateway
   ( GitHubGatewayConfig (..)
   , gatewayFetchParentCommit
   , gatewayPostJson
-  , validateGitHubGatewayConfig
+  , requireValidGatewayConfig
   )
 import HomeAgents.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initCleanRepo)
 import HomeAgents.GitHub.Publication (PublicationOps (..), RecoveryOps (..), RecoveryResult (..))
@@ -107,13 +107,6 @@ gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding = do
                                           (commitSha commit)
                                           (commitTreeSha commit)
                                       pure (either (Left . brokerStoreErrorText) (const (Right ())) recorded)
-
-requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -> IO (Either Text a)
-requireValidGatewayConfig config failure action = do
-  validation <- validateGitHubGatewayConfig config
-  case validation of
-    Left _ -> pure (Left failure)
-    Right () -> action
 
 parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of

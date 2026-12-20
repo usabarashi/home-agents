@@ -5,6 +5,8 @@
 module HomeAgents.GitHub.Gateway
   ( GitHubGatewayConfig (..)
   , validateGitHubGatewayConfig
+  , validateKeyFileOwner
+  , requireValidGatewayConfig
   , gatewayResolveRepository
   , gatewayResolveRepositoryWithPublication
   , gatewayInspectPullRequest
@@ -56,7 +58,7 @@ import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), takeDirectory)
-import System.IO (hClose)
+import System.IO (hClose, hPutStrLn, stderr)
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, getFileStatus, isDirectory, isRegularFile)
 import System.Posix.Types (UserID)
@@ -119,11 +121,18 @@ validateKeyFile effectiveUid path = do
     Left _ -> pure (Left "gateway client key file does not exist or cannot be inspected")
     Right status
       | not (isRegularFile status) -> pure (Left "gateway client key file must be a regular file")
-      | fileOwner status /= 0 && fileOwner status /= effectiveUid ->
-          pure (Left "gateway client key file must be owned by the effective user or root")
-      | fileMode status .&. 0o077 /= 0 ->
-          pure (Left "gateway client key file must not allow group or other access")
-      | otherwise -> validateKeyParentDirectory path
+      | otherwise ->
+          case validateKeyFileOwner (fileOwner status) effectiveUid of
+            Left err -> pure (Left err)
+            Right ()
+              | fileMode status .&. 0o077 /= 0 ->
+                  pure (Left "gateway client key file must not allow group or other access")
+              | otherwise -> validateKeyParentDirectory path
+
+validateKeyFileOwner :: UserID -> UserID -> Either Text ()
+validateKeyFileOwner owner effectiveUid
+  | owner == 0 || owner == effectiveUid = Right ()
+  | otherwise = Left "gateway client key file must be owned by the effective user or root"
 
 validateKeyParentDirectory :: FilePath -> IO (Either Text ())
 validateKeyParentDirectory path = do
@@ -140,8 +149,17 @@ requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -
 requireValidGatewayConfig config failure action = do
   validation <- validateGitHubGatewayConfig config
   case validation of
-    Left _ -> pure (Left failure)
+    Left reason -> do
+      hPutStrLn stderr ("gateway configuration invalid (" <> T.unpack failure <> "): " <> T.unpack (sanitizeGatewayFailureReason reason))
+      pure (Left failure)
     Right () -> action
+
+sanitizeGatewayFailureReason :: Text -> Text
+sanitizeGatewayFailureReason = T.take 512 . T.map replaceControl
+  where
+    replaceControl c
+      | isControl c || c == '\DEL' = ' '
+      | otherwise = c
 
 validateGatewayBaseUrl :: Text -> Either Text ()
 validateGatewayBaseUrl raw

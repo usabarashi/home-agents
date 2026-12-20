@@ -24,7 +24,7 @@ import HomeAgents.GitHub.Gateway
   , gatewayFetchParentCommit
   , gatewayReconcilePullRequestUpdate
   , gatewayVerifyPullRequestUpdate
-  , validateGitHubGatewayConfig
+  , requireValidGatewayConfig
   )
 import HomeAgents.GitHub.Git (CommitResult (..), buildSnapshotCommitAt, initCleanRepo)
 import HomeAgents.GitHub.Snapshot (BaseFile (..), Snapshot (..), SnapshotFile (..), collectSnapshot, loadMaterializedSnapshot, materializeSnapshot, snapshotErrorText)
@@ -190,13 +190,6 @@ buildDelta snapshot manifest =
               ]
             , deleted
             )
-
-requireValidGatewayConfig :: GitHubGatewayConfig -> Text -> IO (Either Text a) -> IO (Either Text a)
-requireValidGatewayConfig config failure action = do
-  validation <- validateGitHubGatewayConfig config
-  case validation of
-    Left _ -> pure (Left failure)
-    Right () -> action
 
 parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of
