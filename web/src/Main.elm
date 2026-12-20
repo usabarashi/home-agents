@@ -1,4 +1,4 @@
-module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
+module Main exposing (CancelStatus(..), CreateStatus(..), FileEditStatus(..), InstructionStatus(..), LogsStatus(..), Model, Msg(..), ProjectFilter(..), ResumeStatus(..), SessionsStatus(..), Status(..), WorkspaceStatus(..), confirmCreate, displayCompactTimestamp, displayTimestamp, encodeDraftForSave, formatCompactTimestamp, formatTimestamp, init, instructionStatusFor, main, nearBottomBefore, nextLogsRequest, resumeStatusFor, shouldFocusTaskDetail, update, view)
 
 import Api
 import Browser
@@ -149,6 +149,7 @@ type alias Model =
     , logsTaskId : Maybe String
     , logsAutoRemaining : Int
     , forceLogScroll : Bool
+    , conversationSceneHeight : Float
     , cancelStatus : CancelStatus
     , cancelRequest : Int
     , resumeStatuses : Dict.Dict String ResumeStatus
@@ -223,6 +224,7 @@ type Msg
     | LoadLogs
     | LoadNewerLogs
     | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
+    | GotConversationScroll (Maybe String) (Result Browser.Dom.Error Float)
     | CancelTask
     | ConfirmCancel
     | DismissCancel
@@ -278,6 +280,7 @@ init _ =
       , logsTaskId = Nothing
       , logsAutoRemaining = 0
       , forceLogScroll = False
+      , conversationSceneHeight = 0
       , cancelStatus = CancelIdle
       , cancelRequest = 0
       , resumeStatuses = Dict.empty
@@ -443,6 +446,7 @@ clearTaskView model =
         , logsTaskId = Nothing
         , logsAutoRemaining = 0
         , forceLogScroll = False
+        , conversationSceneHeight = 0
         , cancelStatus = CancelIdle
         , instructionDraft = ""
         , instructionModel = ""
@@ -775,7 +779,7 @@ update msg model =
 
                                       else
                                         Cmd.none
-                                    , scrollConversation ScrollForce
+                                    , scrollConversation ScrollForce model.conversationSceneHeight model.logsTaskId
                                     ]
 
                             Err _ ->
@@ -1017,24 +1021,41 @@ update msg model =
                                     Cmd.none
 
                                 else
-                                    scrollConversation scrollMode
+                                    scrollConversation scrollMode finalModel.conversationSceneHeight finalModel.logsTaskId
                         in
-                        if finalModel.logsAutoRemaining > 0 && not (List.isEmpty page.entries) && page.nextCursor /= model.logCursor then
-                            let
-                                ( nextModel, nextCommand ) =
-                                    loadLogs
-                                        { finalModel | logsAutoRemaining = finalModel.logsAutoRemaining - 1 }
-                                        taskId
-                                        (Just page.nextCursor)
-                                        True
-                            in
-                            ( nextModel, Cmd.batch [ scrollCommand, nextCommand ] )
-
-                        else
-                            ( { finalModel | logsAutoRemaining = 0 }, scrollCommand )
+                        ( finalModel, scrollCommand )
 
                     Err error ->
                         ( { model | logsStatus = LogsFailed error, logsAutoRemaining = 0 }, Cmd.none )
+
+        GotConversationScroll token result ->
+            if token /= model.logsTaskId then
+                ( model, Cmd.none )
+
+            else
+                let
+                    withHeight =
+                        case result of
+                            Ok sceneHeight ->
+                                { model | conversationSceneHeight = sceneHeight }
+
+                            Err _ ->
+                                model
+                in
+                case ( withHeight.logsTaskId, withHeight.logsStatus ) of
+                    ( Just taskId, LogsReady ) ->
+                        if withHeight.logsAutoRemaining > 0 then
+                            loadLogs
+                                { withHeight | logsAutoRemaining = withHeight.logsAutoRemaining - 1 }
+                                taskId
+                                (Just withHeight.logCursor)
+                                True
+
+                        else
+                            ( withHeight, Cmd.none )
+
+                    _ ->
+                        ( withHeight, Cmd.none )
 
         CancelTask ->
             case model.status of
@@ -1790,7 +1811,7 @@ update msg model =
                                     in
                                     ( updatedModel
                                     , if becameTerminal then
-                                        scrollConversation ScrollForce
+                                        scrollConversation ScrollForce updatedModel.conversationSceneHeight updatedModel.logsTaskId
 
                                       else
                                         Cmd.none
@@ -1885,6 +1906,7 @@ loadSession model taskId =
         , logsRequest = model.logsRequest + 1
         , logsAutoRemaining = 19
         , forceLogScroll = False
+        , conversationSceneHeight = 0
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
         , instructionDraft = ""
@@ -2653,35 +2675,40 @@ type ScrollMode
     | ScrollFollow
 
 
-scrollConversation : ScrollMode -> Cmd Msg
-scrollConversation mode =
+scrollConversation : ScrollMode -> Float -> Maybe String -> Cmd Msg
+scrollConversation mode previousSceneHeight token =
     Browser.Dom.getViewportOf "conversation-scroll"
         |> Task.andThen
             (\info ->
                 if info.scene.height > info.viewport.height + 1 then
-                    if mode == ScrollForce || nearBottom info then
+                    (if mode == ScrollForce || nearBottomBefore previousSceneHeight info then
                         Browser.Dom.setViewportOf "conversation-scroll" 0 info.scene.height
 
-                    else
+                     else
                         Task.succeed ()
+                    )
+                        |> Task.map (\_ -> info.scene.height)
 
                 else
                     Browser.Dom.getViewport
                         |> Task.andThen
                             (\windowInfo ->
-                                if mode == ScrollForce || nearBottom windowInfo then
+                                (if mode == ScrollForce || nearBottomBefore previousSceneHeight windowInfo then
                                     Browser.Dom.setViewport 0 windowInfo.scene.height
 
-                                else
+                                 else
                                     Task.succeed ()
+                                )
+                                    |> Task.map (\_ -> windowInfo.scene.height)
                             )
             )
-        |> Task.attempt (\_ -> NoOp)
+        |> Task.attempt (GotConversationScroll token)
 
 
-nearBottom : Browser.Dom.Viewport -> Bool
-nearBottom info =
-    info.viewport.y + info.viewport.height >= info.scene.height - 80
+nearBottomBefore : Float -> Browser.Dom.Viewport -> Bool
+nearBottomBefore previousSceneHeight info =
+    previousSceneHeight <= 0
+        || info.viewport.y + info.viewport.height >= previousSceneHeight - 80
 
 
 focusModelTrigger : Cmd Msg

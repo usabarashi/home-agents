@@ -251,6 +251,7 @@ modelWith detail =
     , logsTaskId = Nothing
     , logsAutoRemaining = 0
     , forceLogScroll = False
+    , conversationSceneHeight = 0
     , cancelStatus = Main.CancelIdle
     , cancelRequest = 0
     , resumeStatuses = Dict.empty
@@ -4008,6 +4009,64 @@ suite =
                             Main.update (Main.GotLogs 1 "task-example" True (Ok (sampleLogsPage [ sampleLog 2 "second" ] "2"))) model
                     in
                     Expect.equal False loaded.forceLogScroll
+            , describe "scroll follow decision"
+                [ test "follows when the viewport was at the bottom before a tall page was appended" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 1000, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.equal True (Main.nearBottomBefore 1800 info)
+                , test "does not follow when the viewport was scrolled above the previous bottom" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 100, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.equal False (Main.nearBottomBefore 1800 info)
+                , test "follows an initially non-scrollable conversation that becomes scrollable" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 0, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.equal True (Main.nearBottomBefore 0 info)
+                ]
+            , test "continues auto-loading logs after recording the conversation scroll height" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsLoading False
+                                , logsAutoRemaining = 1
+                                , logCursor = ""
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [ sampleLog 1 "first" ] "1"))) model
+
+                        ( scrolled, _ ) =
+                            Main.update (Main.GotConversationScroll (Just "task-example") (Ok 640)) loaded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 1 loaded.logsAutoRemaining
+                        , \_ -> Expect.equal 640 scrolled.conversationSceneHeight
+                        , \_ -> Expect.equal 0 scrolled.logsAutoRemaining
+                        , \_ -> Expect.equal 2 scrolled.logsRequest
+                        , \_ -> Expect.equal (Main.LogsLoading True) scrolled.logsStatus
+                        ]
+                        ()
             , test "keeps newer-log loading available after an empty page" <|
                 \_ ->
                     let
