@@ -102,13 +102,56 @@ jobs:
           key: cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('backend/**/*.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ runner.name }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
-      - run: |
+      - name: Build, test, and validate
+        env:
+          CABAL_CACHE_HIT: ${{ steps.cabal-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
           export CABAL_DIR="$RUNNER_TEMP/home-agents-cabal"
           mkdir -p "$CABAL_DIR"
           printf 'repository hackage.haskell.org\n  url: https://hackage.haskell.org/\n' > "$CABAL_DIR/config"
-          nix develop .#default --command bash -c 'cabal update && cabal build all && cabal test all && bash scripts/check-helper-env.sh && bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg && bash scripts/check-tla-traces.sh && bash scripts/check-container-helper-tla.sh && bash scripts/check-launch-recovery-tla.sh && bash scripts/check-launch-recovery-trace.sh && bash scripts/check-repository-startup-tla.sh && bash scripts/check-repository-startup-mutations.sh && bash scripts/check-tla-mutations.sh && cd web && ./build.sh && elm-test && node --test dev-server.test.mjs'
-          nix flake check
-          nix develop .#default --command bash scripts/check-e2e.sh
+          if [ "$CABAL_CACHE_HIT" != "true" ] || [ ! -f "$CABAL_DIR/packages/hackage.haskell.org/01-index.tar" ]; then
+            nix develop .#default --command cabal update
+          fi
+          nix develop .#default --command cabal build all --enable-tests --jobs
+          log_dir="$(mktemp -d "$RUNNER_TEMP/home-agents-ci.XXXXXXXX")"
+          flake_pid=""
+          trap 'if [ -n "$flake_pid" ] && kill -0 "$flake_pid" 2>/dev/null; then kill "$flake_pid" 2>/dev/null || true; wait "$flake_pid" 2>/dev/null || true; fi; rm -rf "$log_dir"' EXIT
+          nix flake check > "$log_dir/flake-check.log" 2>&1 &
+          flake_pid=$!
+          main_status=0
+          nix develop .#default --command bash -c '
+            set -euo pipefail
+            cabal test all --jobs
+            bash scripts/check-helper-env.sh
+            bash scripts/check-tla.sh specs/TaskStateMachine.small.cfg
+            bash scripts/check-tla-traces.sh
+            bash scripts/check-container-helper-tla.sh
+            bash scripts/check-launch-recovery-tla.sh
+            bash scripts/check-launch-recovery-trace.sh
+            bash scripts/check-repository-startup-tla.sh
+            bash scripts/check-repository-startup-mutations.sh
+            bash scripts/check-tla-mutations.sh
+            cd web
+            ./build.sh
+            elm-test
+            node --test dev-server.test.mjs
+          ' || main_status=$?
+          if [ "$main_status" -ne 0 ]; then
+            if kill -0 "$flake_pid" 2>/dev/null; then
+              kill "$flake_pid" 2>/dev/null || true
+            fi
+            wait "$flake_pid" 2>/dev/null || true
+            flake_pid=""
+            cat "$log_dir/flake-check.log" >&2 || true
+            exit "$main_status"
+          fi
+          flake_status=0
+          wait "$flake_pid" || flake_status=$?
+          flake_pid=""
+          cat "$log_dir/flake-check.log"
+          exit "$flake_status"
+      - run: nix develop .#default --command bash scripts/check-e2e.sh
       - uses: actions/cache/save@v6.1.0
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.cabal-cache.outputs.cache-hit != 'true'
         with:
