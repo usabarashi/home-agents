@@ -96,7 +96,7 @@ The API service user needs an absolute `piPath`, a writable `HOME`, non-interact
 
 ### Nspawn runner
 
-The container rootfs needs Pi and its runtime dependencies. When `piSettings` is set, it also needs `/bin/sh` plus `mkdir`, `cp`, and `chmod` on the container's minimal `PATH` so the task wrapper can populate the writable agent directory. `agentsMd` alone does not require those utilities because Pi reads the generated store path directly. Do not pass Pi credentials or upstream API keys into the container. Model credentials are held by a credential-injecting loopback proxy outside the agent and injected only on upstream requests; the task environment receives only a placeholder key and the local proxy base URL. A fake Pi remains useful for transport/lifecycle tests that do not exercise a real model session.
+The container rootfs needs Pi and its runtime dependencies. When `piSettings` is set, it also needs `/bin/sh` plus `/bin/mkdir`, `/bin/cp`, and `/bin/chmod` in the rootfs so the task wrapper can populate the writable agent directory. `agentsMd` alone does not require those utilities because Pi reads the generated store path directly. Do not pass Pi credentials or upstream API keys into the container. Model credentials are held by a credential-injecting loopback proxy outside the agent and injected only on upstream requests; the task environment receives only a placeholder key and the local proxy base URL. A fake Pi remains useful for transport/lifecycle tests that do not exercise a real model session.
 
 ## 5. Verification
 
