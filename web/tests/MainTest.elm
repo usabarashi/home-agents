@@ -251,6 +251,12 @@ modelWith detail =
     , logsTaskId = Nothing
     , logsAutoRemaining = 0
     , forceLogScroll = False
+    , conversationSceneHeight = 0
+    , conversationScrollTarget = Nothing
+    , conversationFollowing = True
+    , conversationScrollObservation = 0
+    , conversationScrollRequest = 0
+    , conversationScrollContinueLogs = False
     , cancelStatus = Main.CancelIdle
     , cancelRequest = 0
     , resumeStatuses = Dict.empty
@@ -4008,6 +4014,396 @@ suite =
                             Main.update (Main.GotLogs 1 "task-example" True (Ok (sampleLogsPage [ sampleLog 2 "second" ] "2"))) model
                     in
                     Expect.equal False loaded.forceLogScroll
+            , describe "scroll follow decision"
+                [ test "follows when the viewport was at the bottom before a tall page was appended" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 1000, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.equal True (Main.nearBottomBefore 1800 info)
+                , test "does not follow when the viewport was scrolled above the previous bottom" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 100, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.equal False (Main.nearBottomBefore 1800 info)
+                , test "follows an initially non-scrollable conversation that becomes scrollable" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 0, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.equal True (Main.nearBottomBefore 0 info)
+                , test "follows when the internal scroll container first overflows" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 0, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal True (Main.shouldFollowScroll Main.ScrollFollow (Just Main.WindowScroll) True Main.ElementScroll 1800 info)
+                            , \_ -> Expect.equal False (Main.shouldFollowScroll Main.ScrollFollow (Just Main.ElementScroll) True Main.ElementScroll 1800 info)
+                            ]
+                            ()
+                , test "preserves follow intent when switching scroll targets while scrolled up" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 2400 }
+                                , viewport = { x = 0, y = 100, width = 800, height = 800 }
+                                }
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal False (Main.shouldFollowScroll Main.ScrollFollow (Just Main.WindowScroll) False Main.ElementScroll 1800 info)
+                            , \_ -> Expect.equal False (Main.shouldFollowScroll Main.ScrollFollow (Just Main.ElementScroll) False Main.WindowScroll 1800 info)
+                            ]
+                            ()
+                , test "refreshes the baseline after collapsing tool output while following" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 1600 }
+                                , viewport = { x = 0, y = 900, width = 800, height = 700 }
+                                }
+                        in
+                        Expect.equal True (Main.shouldFollowScroll Main.ScrollLayoutChange (Just Main.ElementScroll) True Main.ElementScroll 1800 info)
+                , test "preserves the user's scroll position after collapsing tool output when scrolled up" <|
+                    \_ ->
+                        let
+                            info =
+                                { scene = { width = 800, height = 1600 }
+                                , viewport = { x = 0, y = 100, width = 800, height = 700 }
+                                }
+                        in
+                        Expect.equal False (Main.shouldFollowScroll Main.ScrollLayoutChange (Just Main.ElementScroll) True Main.ElementScroll 1800 info)
+                ]
+            , test "continues auto-loading logs after recording the conversation scroll height" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsLoading False
+                                , logsAutoRemaining = 1
+                                , logCursor = ""
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [ sampleLog 1 "first" ] "1"))) model
+
+                        ( scrolled, _ ) =
+                            Main.update
+                                (Main.GotConversationScroll
+                                    { requestId = loaded.conversationScrollRequest
+                                    , taskId = Just "task-example"
+                                    , continueLogs = True
+                                    }
+                                    (Ok { target = Main.ElementScroll, sceneHeight = 640, following = True })
+                                )
+                                loaded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 1 loaded.logsAutoRemaining
+                        , \_ -> Expect.equal 640 scrolled.conversationSceneHeight
+                        , \_ -> Expect.equal (Just Main.ElementScroll) scrolled.conversationScrollTarget
+                        , \_ -> Expect.equal True scrolled.conversationFollowing
+                        , \_ -> Expect.equal 0 scrolled.logsAutoRemaining
+                        , \_ -> Expect.equal 2 scrolled.logsRequest
+                        , \_ -> Expect.equal (Main.LogsLoading True) scrolled.logsStatus
+                        ]
+                        ()
+            , test "stops auto-loading on an empty page" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsLoading False
+                                , logsAutoRemaining = 1
+                            }
+
+                        ( emptyPage, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [] "0"))) model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 0 emptyPage.logsAutoRemaining
+                        , \_ -> Expect.equal 0 emptyPage.conversationScrollRequest
+                        ]
+                        ()
+            , test "stops auto-loading when the log cursor does not advance" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsLoading False
+                                , logsAutoRemaining = 1
+                                , logCursor = "1"
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [ sampleLog 1 "first" ] "1"))) model
+
+                        ( scrolled, _ ) =
+                            Main.update
+                                (Main.GotConversationScroll
+                                    { requestId = loaded.conversationScrollRequest
+                                    , taskId = Just "task-example"
+                                    , continueLogs = False
+                                    }
+                                    (Ok { target = Main.ElementScroll, sceneHeight = 640, following = True })
+                                )
+                                loaded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 0 loaded.logsAutoRemaining
+                        , \_ -> Expect.equal 1 scrolled.logsRequest
+                        ]
+                        ()
+            , test "ignores a stale scroll result from the same task" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 5
+                                , logsStatus = Main.LogsReady
+                                , logsAutoRemaining = 1
+                                , logCursor = "1"
+                                , conversationSceneHeight = 100
+                                , conversationScrollTarget = Just Main.ElementScroll
+                                , conversationScrollRequest = 2
+                            }
+
+                        ( stale, _ ) =
+                            Main.update
+                                (Main.GotConversationScroll
+                                    { requestId = 1
+                                    , taskId = Just "task-example"
+                                    , continueLogs = True
+                                    }
+                                    (Ok { target = Main.WindowScroll, sceneHeight = 999, following = False })
+                                )
+                                model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 100 stale.conversationSceneHeight
+                        , \_ -> Expect.equal (Just Main.ElementScroll) stale.conversationScrollTarget
+                        , \_ -> Expect.equal 1 stale.logsAutoRemaining
+                        , \_ -> Expect.equal (Main.LogsReady) stale.logsStatus
+                        , \_ -> Expect.equal 5 stale.logsRequest
+                        ]
+                        ()
+            , test "updates follow intent from observed conversation scroll measurements" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , conversationFollowing = True
+                                , conversationScrollObservation = 1
+                                , conversationScrollTarget = Just Main.WindowScroll
+                                , conversationSceneHeight = 1800
+                            }
+
+                        ( observed, _ ) =
+                            Main.update
+                                (Main.GotConversationScrollObserved 1
+                                    (Ok { target = Main.ElementScroll, sceneHeight = 1600, following = False })
+                                )
+                                model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False observed.conversationFollowing
+                        , \_ -> Expect.equal (Just Main.ElementScroll) observed.conversationScrollTarget
+                        , \_ -> Expect.equal 1600 observed.conversationSceneHeight
+                        ]
+                        ()
+            , test "ignores stale observed conversation scroll measurements" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , conversationFollowing = False
+                                , conversationScrollObservation = 2
+                                , conversationScrollTarget = Just Main.ElementScroll
+                                , conversationSceneHeight = 1600
+                            }
+
+                        ( stale, _ ) =
+                            Main.update
+                                (Main.GotConversationScrollObserved 1
+                                    (Ok { target = Main.WindowScroll, sceneHeight = 999, following = True })
+                                )
+                                model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False stale.conversationFollowing
+                        , \_ -> Expect.equal (Just Main.ElementScroll) stale.conversationScrollTarget
+                        , \_ -> Expect.equal 1600 stale.conversationSceneHeight
+                        ]
+                        ()
+            , test "refreshes the scroll baseline on conversation layout changes without starting log loading" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsReady
+                                , logsAutoRemaining = 1
+                                , logCursor = "1"
+                                , conversationSceneHeight = 1800
+                                , conversationScrollTarget = Just Main.ElementScroll
+                                , conversationScrollRequest = 2
+                            }
+
+                        ( changed, _ ) =
+                            Main.update Main.ConversationLayoutChanged model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 3 changed.conversationScrollRequest
+                        , \_ -> Expect.equal 1 changed.logsAutoRemaining
+                        , \_ -> Expect.equal 1 changed.logsRequest
+                        , \_ -> Expect.equal (Main.LogsReady) changed.logsStatus
+                        , \_ -> Expect.equal False changed.conversationScrollContinueLogs
+                        ]
+                        ()
+            , test "carries pending auto-loading across an interleaved forced scroll" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsLoading False
+                                , logsAutoRemaining = 1
+                                , logCursor = ""
+                                , refreshRequest = 1
+                            }
+
+                        ( loaded, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok (sampleLogsPage [ sampleLog 1 "first" ] "1"))) model
+
+                        ( terminal, _ ) =
+                            Main.update (Main.GotRefresh 1 "task-example" (Ok completedRunningAttempt)) loaded
+
+                        ( staleA, _ ) =
+                            Main.update
+                                (Main.GotConversationScroll
+                                    { requestId = loaded.conversationScrollRequest
+                                    , taskId = Just "task-example"
+                                    , continueLogs = True
+                                    }
+                                    (Ok { target = Main.ElementScroll, sceneHeight = 500, following = True })
+                                )
+                                terminal
+
+                        ( latestB, _ ) =
+                            Main.update
+                                (Main.GotConversationScroll
+                                    { requestId = terminal.conversationScrollRequest
+                                    , taskId = Just "task-example"
+                                    , continueLogs = terminal.conversationScrollContinueLogs
+                                    }
+                                    (Ok { target = Main.ElementScroll, sceneHeight = 900, following = True })
+                                )
+                                staleA
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 2 terminal.conversationScrollRequest
+                        , \_ -> Expect.equal True terminal.conversationScrollContinueLogs
+                        , \_ -> Expect.equal 1 staleA.logsAutoRemaining
+                        , \_ -> Expect.equal 1 staleA.logsRequest
+                        , \_ -> Expect.equal 0 latestB.logsAutoRemaining
+                        , \_ -> Expect.equal 2 latestB.logsRequest
+                        , \_ -> Expect.equal (Main.LogsLoading True) latestB.logsStatus
+                        , \_ -> Expect.equal False latestB.conversationScrollContinueLogs
+                        ]
+                        ()
+            , test "invalidates old scroll requests when the same task is reselected" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith sampleDetail
+
+                        model =
+                            { base
+                                | logsTaskId = Just "task-example"
+                                , logsRequest = 1
+                                , logsStatus = Main.LogsReady
+                                , logsAutoRemaining = 1
+                                , logCursor = "1"
+                                , conversationSceneHeight = 100
+                                , conversationScrollTarget = Just Main.ElementScroll
+                                , conversationScrollRequest = 1
+                                , conversationScrollContinueLogs = True
+                            }
+
+                        ( switched, _ ) =
+                            Main.update (Main.SelectSession "task-other") model
+
+                        ( reselected, _ ) =
+                            Main.update (Main.SelectSession "task-example") switched
+
+                        ( stale, _ ) =
+                            Main.update
+                                (Main.GotConversationScroll
+                                    { requestId = 1
+                                    , taskId = Just "task-example"
+                                    , continueLogs = True
+                                    }
+                                    (Ok { target = Main.WindowScroll, sceneHeight = 999, following = False })
+                                )
+                                reselected
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 3 reselected.conversationScrollRequest
+                        , \_ -> Expect.equal reselected.conversationSceneHeight stale.conversationSceneHeight
+                        , \_ -> Expect.equal Nothing stale.conversationScrollTarget
+                        , \_ -> Expect.equal False stale.conversationScrollContinueLogs
+                        , \_ -> Expect.equal reselected.logsAutoRemaining stale.logsAutoRemaining
+                        , \_ -> Expect.equal reselected.logsRequest stale.logsRequest
+                        ]
+                        ()
             , test "keeps newer-log loading available after an empty page" <|
                 \_ ->
                     let
