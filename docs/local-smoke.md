@@ -44,7 +44,7 @@ Expected: the adapter listens on `127.0.0.1:8090/mcp`, and `GET /healthz` return
 
 1. Open MCP Inspector.
 2. Add a Streamable HTTP server with URL `http://127.0.0.1:8090/mcp`.
-3. Confirm the tool list contains `start_task`, `get_status`, `resume_task`, `list_sessions`, and `get_session`.
+3. Confirm the tool list contains `start_task`, `get_status`, `resume_task`, `send_message`, `list_sessions`, and `get_session`.
 4. Call `start_task`:
 
    ```json
