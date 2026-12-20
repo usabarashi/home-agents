@@ -2958,6 +2958,9 @@ viewTopbar model =
 
                 _ ->
                     "home-agents"
+
+        showTitle =
+            not (model.createOpen || model.recentOpen || model.lookupOpen)
     in
     header [ class "topbar" ]
         [ button
@@ -2998,9 +3001,13 @@ viewTopbar model =
             , Html.Attributes.title "Task ID lookup"
             ]
             [ span [ attribute "aria-hidden" "true" ] [ text "⌕" ] ]
-        , div [ class "topbar-title" ]
-            [ strong [] [ text title ]
-            ]
+        , if showTitle then
+            div [ class "topbar-title" ]
+                [ strong [] [ text title ]
+                ]
+
+          else
+            text ""
         , div [ class "topbar-actions" ]
             [ button
                 [ class "topbar-action"
@@ -3057,15 +3064,44 @@ viewSidebarPreview model =
 
 viewPreviewItem : Model -> Api.SessionSummary -> Html Msg
 viewPreviewItem model summary =
+    let
+        isCurrent =
+            case model.status of
+                Loaded detail ->
+                    detail.session.taskId == summary.taskId
+
+                _ ->
+                    False
+    in
     li []
         [ button
-            [ class "preview-item"
+            [ class
+                ("preview-item"
+                    ++ (if isCurrent then
+                            " active"
+
+                        else
+                            ""
+                       )
+                )
             , type_ "button"
             , onClick (SelectSession summary.taskId)
             , disabled (fileDirty model)
+            , attribute "aria-current"
+                (if isCurrent then
+                    "true"
+
+                 else
+                    "false"
+                )
+            , Html.Attributes.title summary.updatedAt
             ]
-            [ span [ class "preview-state" ] [ text summary.state ]
+            [ span [ class "preview-state" ]
+                [ span [ class ("task-state-dot " ++ stateClass summary.state) ] []
+                , text (stateLabel summary.state)
+                ]
             , span [ class "preview-title" ] [ text summary.promptExcerpt ]
+            , span [ class "preview-time" ] [ text (displayCompactTimestamp model.timeZone summary.updatedAt) ]
             ]
         ]
 
@@ -3840,39 +3876,6 @@ viewSession model detail =
             [ div [ class "content-column" ]
                 [ h2 [ id "task-detail-heading", class "sr-only", attribute "tabindex" "-1" ]
                     [ text "Task" ]
-                , div [ class "state-row task-summary" ]
-                    [ span [ class "state" ] [ text detail.session.state ]
-                    , span [] [ text detail.session.taskId ]
-                    , span [] [ text ("client: " ++ detail.session.client.label) ]
-                    , button
-                        [ class "link-button"
-                        , onClick RefreshSession
-                        , disabled
-                            (model.refreshing
-                                || model.cancelStatus
-                                == CancelPending
-                                || resumePending model detail.session.taskId
-                                || instructionPending model detail.session.taskId
-                            )
-                        ]
-                        [ text
-                            (if model.refreshing then
-                                "Refreshing..."
-
-                             else
-                                "Refresh"
-                            )
-                        ]
-                    ]
-                , case model.refreshError of
-                    Just error ->
-                        div [ class "error", attributeRole "alert" ]
-                            [ strong [] [ text "Cannot refresh task" ]
-                            , p [] [ text (Api.errorMessage error) ]
-                            ]
-
-                    Nothing ->
-                        text ""
                 , div [ class "conversation-section" ]
                     [ h3 [] [ text "Conversation" ]
                     , Lazy.lazy3 viewConversation model.timeZone detail model.logs
@@ -4006,7 +4009,43 @@ viewRunCard maybeZone detail current number attempt =
 viewComposer : Model -> Api.SessionDetail -> Html Msg
 viewComposer model detail =
     div [ class "composer-shell" ]
-        [ viewInstructions model detail ]
+        [ div [ class "composer-status" ]
+            [ div [ class "state-row task-summary" ]
+                [ span [ class "state" ] [ text detail.session.state ]
+                , span [] [ text detail.session.taskId ]
+                , span [] [ text ("client: " ++ detail.session.client.label) ]
+                , button
+                    [ class "link-button"
+                    , onClick RefreshSession
+                    , disabled
+                        (model.refreshing
+                            || model.cancelStatus
+                            == CancelPending
+                            || resumePending model detail.session.taskId
+                            || instructionPending model detail.session.taskId
+                        )
+                    ]
+                    [ text
+                        (if model.refreshing then
+                            "Refreshing..."
+
+                         else
+                            "Refresh"
+                        )
+                    ]
+                ]
+            , case model.refreshError of
+                Just error ->
+                    div [ class "error", attributeRole "alert" ]
+                        [ strong [] [ text "Cannot refresh task" ]
+                        , p [] [ text (Api.errorMessage error) ]
+                        ]
+
+                Nothing ->
+                    text ""
+            ]
+        , viewInstructions model detail
+        ]
 
 
 

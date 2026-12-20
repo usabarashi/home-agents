@@ -2485,3 +2485,55 @@ details summary::marker {
 .task-resume .hint {
   margin-bottom: 0;
 }
+
+.composer-status {
+  width: 100%;
+  max-width: 46rem;
+  box-sizing: border-box;
+  margin: 0 auto 0.55rem;
+  padding: 0 0.55rem;
+}
+
+.composer-status .task-summary {
+  margin: 0;
+}
+
+.composer-status .error {
+  margin: 0.35rem 0 0;
+  font-size: 0.82rem;
+}
+
+.preview-item {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.preview-item .preview-state {
+  display: inline-flex;
+  flex: none;
+  gap: 0.3rem;
+  align-items: center;
+}
+
+.preview-item .preview-title {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-time {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.6rem;
+  white-space: nowrap;
+}
+
+.preview-item.active {
+  background: var(--panel-muted);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
