@@ -95,7 +95,7 @@ saveBaseManifest stateRoot manifest = mask $ \restore -> do
     rootFd <- openFd stateRoot ReadOnly directoryFlags
     bracket (pure rootFd) closeFd $ \rootDirectory -> do
       directoryFd <- openOrCreateBaseDirectory rootDirectory
-      bracket (pure directoryFd) closeFd $ \baseFd -> restore $ do
+      bracket (pure directoryFd) closeFd $ \baseFd -> do
         setFdMode baseFd 0o700
         pid <- getProcessID
         now <- getPOSIXTime
@@ -103,30 +103,16 @@ saveBaseManifest stateRoot manifest = mask $ \restore -> do
         case created of
           Left exception -> ioError exception
           Right (tempName, tempFd) -> do
-            let cleanup = do
-                  void (try (closeFd tempFd) :: IO (Either IOException ()))
-                  void (try (unlinkAt baseFd tempName) :: IO (Either IOException ()))
-            written <- try (restore (writeAllFd tempFd bytes >> fileSynchronise tempFd)) `onException` cleanup :: IO (Either IOException ())
-            case written of
-              Left exception -> throwIO' exception
-              Right () -> do
-                closed <- try (closeFd tempFd) `onException` cleanup :: IO (Either IOException ())
-                case closed of
-                  Left exception -> throwIO' exception
-                  Right () -> pure ()
-                renamed <- try (renameAt baseFd tempName targetName) `onException` cleanup :: IO (Either IOException ())
-                case renamed of
-                  Left exception -> throwIO' exception
-                  Right () -> do
-                    synced <- try (fileSynchronise baseFd) `onException` cleanup :: IO (Either IOException ())
-                    case synced of
-                      Left exception -> throwIO' exception
-                      Right () -> pure ()
+            let closeTemp = void (try (closeFd tempFd) :: IO (Either IOException ()))
+                unlinkTemp = void (try (unlinkAt baseFd tempName) :: IO (Either IOException ()))
+            restore (writeAllFd tempFd bytes >> fileSynchronise tempFd)
+              `onException` (closeTemp >> unlinkTemp)
+            closeFd tempFd `onException` unlinkTemp
+            renameAt baseFd tempName targetName `onException` unlinkTemp
+            restore (fileSynchronise baseFd)
   case result of
     Left (_ :: IOException) -> pure (Left "base_manifest_write_failed")
     Right () -> pure (Right ())
-  where
-    throwIO' exception = ioError (userError (show exception))
 
 openOrCreateBaseDirectory :: Fd -> IO Fd
 openOrCreateBaseDirectory rootFd = do
@@ -141,7 +127,7 @@ openOrCreateBaseDirectory rootFd = do
       | otherwise -> ioError err
 
 loadBaseManifest :: FilePath -> TaskId -> IO (Either Text BaseManifest)
-loadBaseManifest stateRoot tid = do
+loadBaseManifest stateRoot tid = mask $ \restore -> do
   rootOpened <- try (openFd stateRoot ReadOnly directoryFlags) :: IO (Either IOException Fd)
   case rootOpened of
     Left err
@@ -160,14 +146,16 @@ loadBaseManifest stateRoot tid = do
               | isDoesNotExistError err -> pure (Left "base_manifest_missing")
               | otherwise -> pure (Left "base_manifest_unreadable")
             Right fd -> bracket (pure fd) closeFd $ \fileFd -> do
-              statusResult <- try (getFdStatus fileFd) :: IO (Either IOException FileStatus)
+              -- Read from the fd directly; ownership stays with this bracket and
+              -- is never transferred to a Handle with its own close lifecycle.
+              statusResult <- try (restore (getFdStatus fileFd)) :: IO (Either IOException FileStatus)
               case statusResult of
                 Left _ -> pure (Left "base_manifest_unreadable")
                 Right status
                   | not (isRegularFile status) || linkCount status /= 1 -> pure (Left "base_manifest_unreadable")
                   | fileSize status > fromIntegral maxBaseManifestBytes -> pure (Left "base_manifest_invalid")
                   | otherwise -> do
-                      bytesResult <- readBoundedFd fileFd (maxBaseManifestBytes + 1)
+                      bytesResult <- restore (readBoundedFd fileFd (maxBaseManifestBytes + 1))
                       pure $ case bytesResult of
                         Left _ -> Left "base_manifest_unreadable"
                         Right bytes
@@ -184,7 +172,10 @@ createTemp directory targetName pid timestamp attempt = do
   opened <- try (openFdAt (Just directory) name WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, cloexec = True, trunc = True}) :: IO (Either IOException Fd)
   case opened of
     Right fd -> do
-      setFdMode fd 0o600
+      let cleanup = do
+            void (try (closeFd fd) :: IO (Either IOException ()))
+            void (try (unlinkAt directory name) :: IO (Either IOException ()))
+      setFdMode fd 0o600 `onException` cleanup
       pure (Right (name, fd))
     Left err
       | isAlreadyExistsError err && attempt < 16 -> createTemp directory targetName pid timestamp (attempt + 1)

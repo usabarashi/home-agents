@@ -8,7 +8,7 @@ import Data.Time.Clock (UTCTime (..))
 import HomeAgents.GitHub.Snapshot (BaseFile (..))
 import HomeAgents.GitHub.WorkspaceState
 import HomeAgents.Types (TaskId, TaskPullRequestBinding (..), mkTaskId)
-import System.Directory (createDirectoryIfMissing, removeFile)
+import System.Directory (createDirectoryIfMissing, listDirectory, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Files (createSymbolicLink, fileMode, getFileStatus, setFileMode)
@@ -89,6 +89,20 @@ spec = describe "GitHub broker base manifest" $ do
       (root </> "base" </> "task-1.json")
       "{\"task_id\":\"task-1\",\"base_sha\":\"base-sha\",\"captured_at\":\"2026-12-15T00:00:00Z\",\"files\":{}}"
     loadBaseManifest root taskOne `shouldReturn` Left "base_manifest_invalid"
+
+  it "removes temporary files when replacing a base manifest fails" $ withSystemTempDirectory "home-agents-base-failure" $ \root -> do
+    let manifest =
+          BaseManifest
+            { manifestTaskId = taskOne
+            , manifestRepositoryId = 9001
+            , manifestBaseSha = "base-sha"
+            , manifestPullRequest = Nothing
+            , manifestCapturedAt = t0
+            , manifestFiles = Map.empty
+            }
+    createDirectoryIfMissing True (root </> "base" </> "task-1.json")
+    saveBaseManifest root manifest `shouldReturn` Left "base_manifest_write_failed"
+    listDirectory (root </> "base") `shouldReturn` ["task-1.json"]
 
 taskOne, taskTwo :: TaskId
 taskOne = either (error . show) id (mkTaskId "task-1")
