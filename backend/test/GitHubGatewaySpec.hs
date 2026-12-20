@@ -14,10 +14,10 @@ import qualified Data.Text.Encoding as TE
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import HomeAgents.GitHub
-import HomeAgents.GitHub.BrokerStore (PullRequestUpdateRecord (..), UpdateState (..))
+import HomeAgents.GitHub.BrokerStore (PullRequestUpdateRecord (..), RepositoryBinding (..), UpdateState (..), closeBrokerStore, openBrokerStore, upsertBinding)
 import HomeAgents.GitHub.GatewayPullRequestUpdate (executePullRequestUpdate)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
-import HomeAgents.GitHub.Snapshot (BaseFile (..))
+import HomeAgents.GitHub.Snapshot (BaseFile (..), snapshotManifestDigest)
 import HomeAgents.GitHub.WorkspaceState (BaseManifest (..), saveBaseManifest)
 import HomeAgents.GitHub.Gateway
 import HomeAgents.Types (MergeExecutionResult (..), MergeReconciliationResult (..), PullRequestCheckRun (..), PullRequestCiEvidence (..), PullRequestCommitStatus (..), PullRequestMergeTarget (..), PullRequestUpdateExecutionResult (..), PullRequestUpdateReconciliationResult (..), PullRequestUpdateTarget (..), TaskPullRequestBinding (..), mkAttemptId, mkTaskId, taskIdText)
@@ -240,6 +240,10 @@ spec = describe "external GitHub credential gateway consumer" $ do
     gatewayInspectPullRequest (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project") 9001 7 `shouldReturn` Left "github_invalid_response"
     writeResponse fixture 200 (replaceFirst (T.unpack headSha) "not-a-sha" pullBody)
     gatewayInspectPullRequest (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project") 9001 7 `shouldReturn` Left "github_invalid_response"
+    writeResponse fixture 200 (replaceFirst "\"state\":\"open\"" "\"state\":\"closed\"" pullBody)
+    gatewayInspectPullRequest (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project") 9001 7 `shouldReturn` Left "github_invalid_response"
+    writeResponse fixture 200 (replaceFirst "\"merged\":false" "\"merged\":true" pullBody)
+    gatewayInspectPullRequest (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project") 9001 7 `shouldReturn` Left "github_invalid_response"
     forM_ [(404, "pull_request_not_found"), (403, "pull_request_denied"), (503, "github_unavailable")] $ \(status, expected) -> do
       writeResponse fixture status "{\"token\":\"ghs_secret\"}"
       gatewayInspectPullRequest (fixtureConfig fixture) (requestedRepository "https://github.com/ExampleOrg/Project") 9001 7 `shouldReturn` Left expected
@@ -350,20 +354,46 @@ spec = describe "external GitHub credential gateway consumer" $ do
     writeResponse fixture 200 "{\"ok\":true,\"policy_digest\":\"short\"}"
     gatewayVerifyPullRequestMerge (fixtureConfig fixture) target `shouldReturn` Left "github_invalid_response"
 
-  it "rejects a prepared delta mismatch before calling the gateway" $ withGatewayFixture $ \fixture -> do
+  it "rejects a prepared delta mismatch and manifest or binding rebinding before calling the gateway" $ withGatewayFixture $ \fixture -> do
     let stateRoot = fixtureDirectory fixture </> "update-state"
         taskId = either (error . show) id (mkTaskId "task-update-mismatch")
         attemptId = either (error . show) id (mkAttemptId "attempt-1")
         content = BS8.pack "fixed\n"
         fileDigest = T.pack (sha256Hex content)
-        manifestLines = "file\tscala/build.sbt\t100644\t" <> fileDigest <> "\n"
-        snapshotDigest = T.pack (sha256Hex (TE.encodeUtf8 manifestLines))
+        snapshotDigest = snapshotManifestDigest [("scala/build.sbt", False, fileDigest)] []
         snapshotDir = stateRoot </> "snapshots" </> T.unpack snapshotDigest
         baseFileDigest = T.pack (sha256Hex (BS8.pack "old\n"))
-        baseManifest =
+        pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = T.replicate 40 "a"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "renovate/scala-deps"
+            , taskPullRequestHeadSha = T.replicate 40 "b"
+            }
+        binding =
+          RepositoryBinding
+            { bindingTaskId = taskId
+            , bindingRepositoryUrl = "https://github.com/example/private"
+            , bindingRepositoryId = 9001
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "private"
+            , bindingInstallationId = Nothing
+            , bindingCapability = RepositoryReadOnly
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Just pullRequest
+            , bindingCreatedAt = UTCTime (fromGregorian 2026 12 15) 0
+            , bindingUpdatedAt = UTCTime (fromGregorian 2026 12 15) 0
+            }
+        manifest repositoryId pr =
           BaseManifest
             { manifestTaskId = taskId
+            , manifestRepositoryId = repositoryId
             , manifestBaseSha = T.replicate 40 "b"
+            , manifestPullRequest = pr
             , manifestCapturedAt = UTCTime (fromGregorian 2026 12 15) 0
             , manifestFiles = Map.singleton "scala/build.sbt" (BaseFile False baseFileDigest)
             }
@@ -387,7 +417,7 @@ spec = describe "external GitHub credential gateway consumer" $ do
             , pruDeltaDigest = T.replicate 64 "f"
             , pruCommitMessage = "home-agents: update pull request\n\nOperation: update-task-update-mismatch-1"
             , pruPayloadDigest = T.replicate 64 "e"
-            , pruPolicyDigest = ""
+            , pruPolicyDigest = T.replicate 64 "a"
             , pruState = UpdateApproved
             , pruNewCommitSha = Nothing
             , pruOperatorUid = Just 501
@@ -398,14 +428,32 @@ spec = describe "external GitHub credential gateway consumer" $ do
             , pruExpiresAt = Nothing
             , pruErrorCode = Nothing
             }
-    rightOrFailTest (saveBaseManifest stateRoot baseManifest)
+    rightOrFailTest (saveBaseManifest stateRoot (manifest 9001 (Just pullRequest)))
     createDirectoryIfMissing True (snapshotDir </> "files" </> "scala")
     BS8.writeFile (snapshotDir </> "files" </> "scala" </> "build.sbt") content
     writeFile
       (snapshotDir </> "manifest.json")
       ( "{\"snapshot_digest\":\"" <> T.unpack snapshotDigest <> "\",\"files\":[{\"path\":\"scala/build.sbt\",\"digest\":\"" <> T.unpack fileDigest <> "\",\"executable\":false,\"size\":6}],\"deletions\":[]}" )
-    result <- executePullRequestUpdate (fixtureConfig fixture) stateRoot stateRoot record
+    store <- openBrokerStore (fixtureDirectory fixture </> "broker.db") >>= either (\err -> expectationFailure (show err) >> fail "unreachable") pure
+    upsertBinding store binding `shouldReturn` Right ()
+    upsertBinding store (binding {bindingRepositoryId = 9002}) `shouldReturn` Right ()
+    executePullRequestUpdate store (fixtureConfig fixture) stateRoot stateRoot record
+      `shouldReturn` Left "pull_request_changed"
+    upsertBinding store binding `shouldReturn` Right ()
+    upsertBinding store (binding {bindingPullRequest = Just (pullRequest {taskPullRequestHeadSha = T.replicate 40 "9"})}) `shouldReturn` Right ()
+    executePullRequestUpdate store (fixtureConfig fixture) stateRoot stateRoot record
+      `shouldReturn` Left "pull_request_changed"
+    upsertBinding store binding `shouldReturn` Right ()
+    rightOrFailTest (saveBaseManifest stateRoot (manifest 9002 (Just pullRequest)))
+    executePullRequestUpdate store (fixtureConfig fixture) stateRoot stateRoot record
+      `shouldReturn` Left "base_manifest_repository_mismatch"
+    rightOrFailTest (saveBaseManifest stateRoot (manifest 9001 (Just (pullRequest {taskPullRequestId = 701}))))
+    executePullRequestUpdate store (fixtureConfig fixture) stateRoot stateRoot record
+      `shouldReturn` Left "base_manifest_pull_request_mismatch"
+    rightOrFailTest (saveBaseManifest stateRoot (manifest 9001 (Just pullRequest)))
+    result <- executePullRequestUpdate store (fixtureConfig fixture) stateRoot stateRoot record
     result `shouldBe` Left "update_delta_changed"
+    closeBrokerStore store
     doesFileExist (fixtureDirectory fixture </> "curl-args.log") `shouldReturn` False
 
   it "reconciles an ambiguous merge outcome explicitly without auto-retrying" $ withGatewayFixture $ \fixture -> do
@@ -450,21 +498,23 @@ spec = describe "external GitHub credential gateway consumer" $ do
     body `shouldContain` "\"expected_head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
     body `shouldContain` "\"deletions\":[\"scala/old.scala\"]"
     writeResponse fixture 200 ("{\"ok\":true,\"state\":\"completed\",\"new_commit_sha\":\"" <> T.unpack newCommit <> "\",\"tree_sha\":\"" <> T.unpack (T.replicate 40 "c") <> "\"}")
-    executed <- gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions
+    executed <- gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions
     executed `shouldBe` Right (PullRequestUpdateCompleted newCommit)
     args <- lines <$> readFile (fixtureDirectory fixture </> "curl-args.log")
     args `shouldContain` ["--url", "https://127.0.0.1:18443/v1/pull-requests/update-head/execute"]
     body <- readFile (fixtureDirectory fixture </> "curl-stdin.log")
     body `shouldContain` "\"operation_id\":\"update-task-1-1\""
+    body `shouldContain` "\"policy_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
     body `shouldNotContain` "ghs_"
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target "short" additions deletions `shouldReturn` Left "invalid_update_request"
     writeResponse fixture 409 "{\"error\":{\"code\":\"update_outcome_unknown\"}}"
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
     writeResponse fixture 409 "{\"error\":{\"code\":\"update_policy_denied\"}}"
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Left "update_policy_denied"
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Left "update_policy_denied"
     writeResponse fixture 500 "{}"
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
     setFakeCurlFailure fixture
-    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
+    gatewayExecutePullRequestUpdate (fixtureConfig fixture) target policyDigest additions deletions `shouldReturn` Right PullRequestUpdateOutcomeUnknown
     gatewayVerifyPullRequestUpdate (fixtureConfig fixture) target additions deletions `shouldReturn` Left "github_unavailable"
     removePathForcibly (fixtureDirectory fixture </> "curl-fail")
     writeResponse fixture 200 ("{\"ok\":true,\"state\":\"reconciled_succeeded\",\"applied\":true,\"new_commit_sha\":\"" <> T.unpack newCommit <> "\"}")

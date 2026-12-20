@@ -82,29 +82,35 @@ recoverBrokerPublications store ops = do
             Right Nothing -> go rest
             Right (Just binding) -> do
               now <- recoveryNow ops
-              checked <- recoveryCheck ops binding record
-              case checked of
-                Left code -> auditRecovery ops now "recovery.check" "unknown" record (Just code) >> go rest
-                Right result -> case result of
-                  RecoveryPending code -> auditRecovery ops now "recovery.check" "pending" record (Just code) >> go rest
-                  RecoveryConflict code -> do
-                    _ <- markPublicationConflict store now (publicationOperationId record) code
-                    auditRecovery ops now "recovery.check" "conflict" record (Just code)
-                    go rest
-                  RecoveryCompleted -> do
-                    prepared <-
-                      if publicationState record == PublicationConsumed
-                        then beginPostWriteVerification store now (publicationOperationId record)
-                        else pure (Right record)
-                    case prepared of
-                      Left err -> pure (Left (brokerStoreErrorText err))
-                      Right current -> do
-                        finished <- completePublication store now (publicationOperationId current)
-                        case finished of
+              if not (bindingMatchesPublication binding record)
+                then do
+                  _ <- markPublicationConflict store now (publicationOperationId record) "repository_identity_mismatch"
+                  auditRecovery ops now "recovery.check" "conflict" record (Just "repository_identity_mismatch")
+                  go rest
+                else do
+                  checked <- recoveryCheck ops binding record
+                  case checked of
+                    Left code -> auditRecovery ops now "recovery.check" "unknown" record (Just code) >> go rest
+                    Right result -> case result of
+                      RecoveryPending code -> auditRecovery ops now "recovery.check" "pending" record (Just code) >> go rest
+                      RecoveryConflict code -> do
+                        _ <- markPublicationConflict store now (publicationOperationId record) code
+                        auditRecovery ops now "recovery.check" "conflict" record (Just code)
+                        go rest
+                      RecoveryCompleted -> do
+                        prepared <-
+                          if publicationState record == PublicationConsumed
+                            then beginPostWriteVerification store now (publicationOperationId record)
+                            else pure (Right record)
+                        case prepared of
                           Left err -> pure (Left (brokerStoreErrorText err))
-                          Right _ -> do
-                            auditRecovery ops now "recovery.check" "completed" current Nothing
-                            go rest
+                          Right current -> do
+                            finished <- completePublication store now (publicationOperationId current)
+                            case finished of
+                              Left err -> pure (Left (brokerStoreErrorText err))
+                              Right _ -> do
+                                auditRecovery ops now "recovery.check" "completed" current Nothing
+                                go rest
 
 auditRecovery :: RecoveryOps -> UTCTime -> Text -> Text -> PublicationRecord -> Maybe Text -> IO ()
 auditRecovery ops now operation result record detail = do
@@ -174,8 +180,7 @@ preparePublicationSnapshot store prepare operationId = do
             Left err -> pure (Left (brokerStoreErrorText err))
             Right Nothing -> failCapture "binding_missing"
             Right (Just binding)
-              | bindingRepositoryId binding /= publicationRepositoryId record
-                  || bindingInstallationId binding /= Just (publicationInstallationId record) ->
+              | not (bindingMatchesPublication binding record) ->
                   failCapture "repository_identity_mismatch"
               | otherwise -> do
                   prepared <- prepare record binding
@@ -216,83 +221,101 @@ executeApprovedPublication store ops operationId = do
         Right (Just binding) ->
           if publicationState record /= PublicationApproved
             then pure (Left ("invalid_state:" <> publicationStateToText (publicationState record)))
-            else do
-              now <- opsNow ops
-              consumed <- consumeApproval store now operationId
-              case consumed of
-                Left (BrokerApprovalExpired _) -> do
-                  audit ops now "approval.expired" "expired" record (Just "approval_expired")
-                  pure (Left "approval_expired")
-                Left err -> pure (Left (brokerStoreErrorText err))
-                Right consumedRecord -> do
-                  auditResult <- audit ops now "approval.consumed" "completed" consumedRecord Nothing
-                  case auditResult of
-                    Left code -> pure (Left code)
-                    Right () -> runGated ops now binding consumedRecord
+            else if not (bindingMatchesPublication binding record)
+              then do
+                now <- opsNow ops
+                _ <- audit ops now "binding.recheck" "failed" record (Just "repository_identity_mismatch")
+                _ <- markPublicationFailedStore ops record "repository_identity_mismatch"
+                pure (Left "repository_identity_mismatch")
+              else do
+                now <- opsNow ops
+                consumed <- consumeApproval store now operationId
+                case consumed of
+                  Left (BrokerApprovalExpired _) -> do
+                    _ <- audit ops now "approval.expired" "expired" record (Just "approval_expired")
+                    pure (Left "approval_expired")
+                  Left err -> pure (Left (brokerStoreErrorText err))
+                  Right consumedRecord -> do
+                    auditResult <- audit ops now "approval.consumed" "completed" consumedRecord Nothing
+                    case auditResult of
+                      Left code -> pure (Left code)
+                      Right () -> runGated ops now binding consumedRecord
 
 runGated :: PublicationOps -> UTCTime -> RepositoryBinding -> PublicationRecord -> IO (Either Text PublicationRecord)
-runGated ops now binding record = do
+runGated ops now _binding record = do
   allowed <- checkApprovalDeadline record now
   if not allowed
     then do
-      audit ops now "approval.expired" "failed" record (Just "approval_expired")
+      _ <- audit ops now "approval.expired" "failed" record (Just "approval_expired")
       failed <- markPublicationFailedStore ops record "approval_expired"
       pure (Left (either (const "approval_expired") (const "approval_expired") failed))
     else do
-      policy <- opsVerifyPolicy ops binding record
-      case policy of
-        Left code -> do
-          audit ops now "policy.verify" "failed" record (Just code)
-          failed <- markPublicationFailedStore ops record "policy_failed"
-          pure (Left (either (const "policy_failed") (const "policy_failed") failed))
-        Right () -> do
-          audit ops now "policy.verify" "completed" record Nothing >>= either (pure . Left) (const (pushPhase ops now binding record))
+      fresh <- refreshBinding ops record
+      case fresh of
+        Left code -> failPublicationBinding ops now record code
+        Right binding -> do
+          policy <- opsVerifyPolicy ops binding record
+          case policy of
+            Left code -> do
+              _ <- audit ops now "policy.verify" "failed" record (Just code)
+              failed <- markPublicationFailedStore ops record "policy_failed"
+              pure (Left (either (const "policy_failed") (const "policy_failed") failed))
+            Right () -> do
+              audit ops now "policy.verify" "completed" record Nothing >>= either (pure . Left) (const (pushPhase ops now binding record))
 
 pushPhase :: PublicationOps -> UTCTime -> RepositoryBinding -> PublicationRecord -> IO (Either Text PublicationRecord)
-pushPhase ops _now binding record = do
+pushPhase ops _now _binding record = do
   now <- opsNow ops
   allowed <- checkApprovalDeadline record now
   if not allowed
     then do
-      audit ops now "approval.expired" "failed" record (Just "approval_expired")
+      _ <- audit ops now "approval.expired" "failed" record (Just "approval_expired")
       failed <- markPublicationFailedStore ops record "approval_expired"
       pure (Left (either (const "approval_expired") (const "approval_expired") failed))
     else do
-      pushed <- opsPush ops binding record
-      case pushed of
-        Left code
-          | code `elem` conflictCodes -> do
-              audit ops now "branch.push" "conflict" record (Just code)
-              _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
-              pure (Left "publication_conflict")
-          | otherwise -> do
-              audit ops now "branch.push" "failed" record (Just code)
-              failed <- markPublicationFailedStore ops record "push_failed"
-              pure (Left (either (const "push_failed") (const "push_failed") failed))
-        Right () -> do
-          audit ops now "branch.push" "completed" record Nothing >>= either (pure . Left) (const (continueAfterPush ops now binding record))
+      fresh <- refreshBinding ops record
+      case fresh of
+        Left code -> failPublicationBinding ops now record code
+        Right binding -> do
+          pushed <- opsPush ops binding record
+          case pushed of
+            Left code
+              | code `elem` conflictCodes -> do
+                  _ <- audit ops now "branch.push" "conflict" record (Just code)
+                  _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
+                  pure (Left "publication_conflict")
+              | otherwise -> do
+                  _ <- audit ops now "branch.push" "failed" record (Just code)
+                  failed <- markPublicationFailedStore ops record "push_failed"
+                  pure (Left (either (const "push_failed") (const "push_failed") failed))
+            Right () -> do
+              audit ops now "branch.push" "completed" record Nothing >>= either (pure . Left) (const (continueAfterPush ops now binding record))
 
 continueAfterPush :: PublicationOps -> UTCTime -> RepositoryBinding -> PublicationRecord -> IO (Either Text PublicationRecord)
-continueAfterPush ops now binding record = do
+continueAfterPush ops now _binding record = do
   verifying <- beginPostWriteVerificationStore ops record
   case verifying of
     Left code -> pure (Left code)
     Right pending -> do
-      verified <- opsVerifyPush ops binding pending
-      case verified of
-        Left code
-          | code `elem` conflictCodes -> do
-              audit ops now "branch.verify" "conflict" pending (Just code)
-              _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId pending) code
-              pure (Left "publication_conflict")
-          | otherwise -> do
-              audit ops now "branch.verify" "unknown" pending (Just code)
-              pure (Left code)
-        Right () -> do
-          audit ops now "branch.verify" "completed" pending Nothing >>= either (pure . Left) (const (pullRequestPhase ops now binding pending))
+      fresh <- refreshBinding ops pending
+      case fresh of
+        Left code -> failPublicationBinding ops now pending code
+        Right binding -> do
+          verified <- opsVerifyPush ops binding pending
+          case verified of
+            Left code
+              | code `elem` conflictCodes -> do
+                  _ <- audit ops now "branch.verify" "conflict" pending (Just code)
+                  _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId pending) code
+                  pure (Left "publication_conflict")
+              | otherwise -> do
+                  _ <- audit ops now "branch.verify" "unknown" pending (Just code)
+                  pure (Left code)
+            Right () -> do
+              audit ops now "branch.verify" "completed" pending Nothing >>= either (pure . Left) (const (pullRequestPhase ops now binding pending))
 
 pullRequestPhase :: PublicationOps -> UTCTime -> RepositoryBinding -> PublicationRecord -> IO (Either Text PublicationRecord)
-pullRequestPhase ops _now binding record = do
+pullRequestPhase ops _now _binding record = do
   now <- opsNow ops
   allowed <- checkApprovalDeadline record now
   if not allowed
@@ -301,36 +324,44 @@ pullRequestPhase ops _now binding record = do
       case pushedPending of
         Left err -> pure (Left (brokerStoreErrorText err))
         Right pending -> do
-          audit ops now "pr.approval" "required" pending (Just "pr_approval_required")
+          _ <- audit ops now "pr.approval" "required" pending (Just "pr_approval_required")
           pure (Right pending)
     else do
-      created <- opsCreatePullRequest ops binding record
-      case created of
-        Left code
-          | code `elem` conflictCodes -> do
-              audit ops now "pr.create" "conflict" record (Just code)
-              _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
-              pure (Left "publication_conflict")
-          | otherwise -> do
-              audit ops now "pr.create" "unknown" record (Just code)
-              pure (Left code)
-        Right (prId, prNumber) -> do
-          recorded <- recordPublicationPullRequest (brokerStoreOf ops) now (publicationOperationId record) prId prNumber
-          case recorded of
-            Left err -> pure (Left (brokerStoreErrorText err))
-            Right withPr -> do
-              verified <- opsVerifyPullRequest ops binding withPr
-              case verified of
-                Left code
-                  | code `elem` conflictCodes -> do
-                      audit ops now "pr.verify" "conflict" withPr (Just code)
-                      _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
-                      pure (Left "publication_conflict")
-                  | otherwise -> do
-                      audit ops now "pr.verify" "unknown" withPr (Just code)
-                      pure (Left code)
-                Right () -> do
-                  audit ops now "pr.verify" "completed" withPr Nothing >>= either (pure . Left) (const (complete ops now withPr))
+      fresh <- refreshBinding ops record
+      case fresh of
+        Left code -> failPublicationBinding ops now record code
+        Right binding -> do
+          created <- opsCreatePullRequest ops binding record
+          case created of
+            Left code
+              | code `elem` conflictCodes -> do
+                  _ <- audit ops now "pr.create" "conflict" record (Just code)
+                  _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
+                  pure (Left "publication_conflict")
+              | otherwise -> do
+                  _ <- audit ops now "pr.create" "unknown" record (Just code)
+                  pure (Left code)
+            Right (prId, prNumber) -> do
+              recorded <- recordPublicationPullRequest (brokerStoreOf ops) now (publicationOperationId record) prId prNumber
+              case recorded of
+                Left err -> pure (Left (brokerStoreErrorText err))
+                Right withPr -> do
+                  freshPr <- refreshBinding ops withPr
+                  case freshPr of
+                    Left code -> failPublicationBinding ops now withPr code
+                    Right prBinding -> do
+                      verified <- opsVerifyPullRequest ops prBinding withPr
+                      case verified of
+                        Left code
+                          | code `elem` conflictCodes -> do
+                              _ <- audit ops now "pr.verify" "conflict" withPr (Just code)
+                              _ <- markPublicationConflict (brokerStoreOf ops) now (publicationOperationId record) code
+                              pure (Left "publication_conflict")
+                          | otherwise -> do
+                              _ <- audit ops now "pr.verify" "unknown" withPr (Just code)
+                              pure (Left code)
+                        Right () -> do
+                          audit ops now "pr.verify" "completed" withPr Nothing >>= either (pure . Left) (const (complete ops now withPr))
 
 complete :: PublicationOps -> UTCTime -> PublicationRecord -> IO (Either Text PublicationRecord)
 complete ops now record = do
@@ -338,7 +369,7 @@ complete ops now record = do
   case completed of
     Left err -> pure (Left (brokerStoreErrorText err))
     Right value -> do
-      audit ops now "publication.complete" "completed" value Nothing
+      _ <- audit ops now "publication.complete" "completed" value Nothing
       pure (Right value)
 
 conflictCodes :: [Text]
@@ -364,6 +395,22 @@ beginPostWriteVerificationStore ops record = do
   now <- opsNow ops
   result <- beginPostWriteVerification (brokerStoreOf ops) now (publicationOperationId record)
   pure (either (Left . brokerStoreErrorText) Right result)
+
+refreshBinding :: PublicationOps -> PublicationRecord -> IO (Either Text RepositoryBinding)
+refreshBinding ops record = do
+  bindingResult <- getBinding (brokerStoreOf ops) (publicationTaskId record)
+  pure $ case bindingResult of
+    Left err -> Left (brokerStoreErrorText err)
+    Right Nothing -> Left "binding_missing"
+    Right (Just binding)
+      | bindingMatchesPublication binding record -> Right binding
+      | otherwise -> Left "repository_identity_mismatch"
+
+failPublicationBinding :: PublicationOps -> UTCTime -> PublicationRecord -> Text -> IO (Either Text PublicationRecord)
+failPublicationBinding ops now record code = do
+  _ <- audit ops now "binding.recheck" "failed" record (Just code)
+  failed <- markPublicationFailedStore ops record code
+  pure (Left (either (const code) (const code) failed))
 
 checkApprovalDeadline :: PublicationRecord -> UTCTime -> IO Bool
 checkApprovalDeadline record now = pure $ case publicationExpiresAt record of

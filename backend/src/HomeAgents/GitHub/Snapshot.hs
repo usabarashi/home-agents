@@ -14,6 +14,7 @@ module HomeAgents.GitHub.Snapshot
   , maxSnapshotTotalBytes
   , maxSnapshotPathBytes
   , maxSnapshotPathComponents
+  , snapshotManifestDigest
   , collectSnapshot
   , listNewWorkspacePaths
   , materializeSnapshot
@@ -26,6 +27,7 @@ import Control.Monad (forM, unless, when)
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Types (parseEither)
 import Data.Bits ((.&.))
+import Data.Char (isControl)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Text as T
@@ -211,6 +213,7 @@ collectDirectory directoryFd parentComponents remainingFiles remainingBytes = do
 
 buildSnapshot :: Map Text BaseFile -> Set Text -> Map Text (Bool, Text, BS.ByteString) -> Either SnapshotError Snapshot
 buildSnapshot baseFiles inclusionManifest workspaceFiles = do
+  mapM_ validateManifestPath (Map.keys baseFiles)
   mapM_ validateIncluded (Set.toList inclusionManifest)
   let deleted = Map.keys (Map.difference baseFiles workspaceFiles)
       newCandidates = Map.filterWithKey (\path _ -> not (Map.member path baseFiles)) workspaceFiles
@@ -227,13 +230,12 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
         Map.union
           (Map.filterWithKey (\path _ -> Map.member path baseFiles) workspaceFiles)
           includedNew
-      manifestLines =
-        sortOn id
-          [ "file\t" <> path <> "\t" <> (if executable then "100755" else "100644") <> "\t" <> digest
+      digestText =
+        snapshotManifestDigest
+          [ (path, executable, digest)
           | (path, (executable, digest, _)) <- Map.toList allFiles
           ]
-          ++ sortOn id ["delete\t" <> path | path <- deleted]
-      digestText = T.pack (sha256Hex (TE.encodeUtf8 (T.unlines manifestLines)))
+          deleted
   pure
     Snapshot
       { snapshotFiles =
@@ -245,6 +247,7 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
       , snapshotDigestValue = digestText
       }
   where
+    validateManifestPath path = mapM_ validateComponent (T.splitOn "/" path)
     validateIncluded path =
       case Map.lookup path workspaceFiles of
         Nothing -> Left (SnapshotMissingIncludedFile path)
@@ -388,13 +391,12 @@ loadMaterializedSnapshot snapshotRoot digest
                         pure $ case sequence decoded of
                           Left err -> Left err
                           Right files ->
-                            let manifestLines =
-                                  sortOn id
-                                    [ "file\t" <> snapshotPath file <> "\t" <> (if snapshotExecutable file then "100755" else "100644") <> "\t" <> snapshotDigest file
+                            let recomputed =
+                                  snapshotManifestDigest
+                                    [ (snapshotPath file, snapshotExecutable file, snapshotDigest file)
                                     | file <- files
                                     ]
-                                    ++ sortOn id ["delete\t" <> path | path <- deletionTexts]
-                                recomputed = T.pack (sha256Hex (TE.encodeUtf8 (T.unlines manifestLines)))
+                                    deletionTexts
                              in if recomputed /= digest
                                   then Left (SnapshotStorageFailed "snapshot digest mismatch")
                                   else Right (Snapshot files deletionTexts [] digest)
@@ -428,9 +430,20 @@ loadMaterializedSnapshot snapshotRoot digest
 
 validateComponent :: Text -> Either SnapshotError ()
 validateComponent component
-  | T.null component || component == "." || component == ".." || T.any (== '\NUL') component = Left (SnapshotUnsafePath component)
+  | T.null component || component == "." || component == ".." || T.any isControl component = Left (SnapshotUnsafePath component)
   | BS.length (TE.encodeUtf8 component) > 255 = Left (SnapshotUnsafePath component)
   | otherwise = Right ()
+
+snapshotManifestDigest :: [(Text, Bool, Text)] -> [Text] -> Text
+snapshotManifestDigest files deletions =
+  let encodeField value = T.pack (show (T.length value)) <> ":" <> value
+      fileLines =
+        [ "F" <> encodeField path <> encodeField (if executable then "100755" else "100644") <> encodeField digest
+        | (path, executable, digest) <- files
+        ]
+      deletionLines = ["D" <> encodeField path | path <- deletions]
+      canonical = T.concat (sortOn id (fileLines ++ deletionLines))
+   in T.pack (sha256Hex (TE.encodeUtf8 canonical))
 
 listDirectoryNames :: Fd -> IO (Either SnapshotError [Text])
 listDirectoryNames fd = mask $ \restore -> do

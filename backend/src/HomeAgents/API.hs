@@ -26,6 +26,8 @@ module HomeAgents.API
   , Health (..)
   , ErrorResponse (..)
   , maxRequestBodyBytes
+  , revalidateTaskRepository
+  , gatewayResolutionMatchesBinding
   , startGitHubLeaseLoop
   , startTaskPublicationLoop
   , runTaskPublicationOnce
@@ -48,7 +50,7 @@ import Control.Exception (IOException, SomeAsyncException, SomeException, bracke
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.SOP.BasicFunctors (I (..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -577,8 +579,32 @@ revalidateTaskRepository env task =
               case resolved of
                 Left code -> pure (Left (brokerFailureStatus code, code, "GitHub gateway repository is no longer authorized"))
                 Right resolution
-                  | gatewayResolutionMatchesBinding binding resolution -> pure (Right ())
-                  | otherwise -> pure (Left (status403, "repository_identity_changed", "repository binding no longer matches the gateway resolution"))
+                  | not (gatewayResolutionMatchesBinding binding resolution) ->
+                      pure (Left (status403, "repository_identity_changed", "repository binding no longer matches the gateway resolution"))
+                  | otherwise ->
+                      case taskBindingPullRequest binding of
+                        Nothing -> pure (Right ())
+                        Just expectedPullRequest -> do
+                          inspected <-
+                            gatewayInspectPullRequest
+                              gatewayConfig
+                              repositoryUrl
+                              (resolvedRepositoryId resolution)
+                              (taskPullRequestNumber expectedPullRequest)
+                          pure $ case inspected of
+                            Left code -> Left (brokerFailureStatus code, code, "GitHub pull request is no longer authorized")
+                            Right currentPullRequest
+                              | currentPullRequestMatches expectedPullRequest currentPullRequest -> Right ()
+                              | otherwise ->
+                                  Left (status403, "repository_identity_changed", "pull request binding no longer matches the gateway inspection")
+
+currentPullRequestMatches :: TaskPullRequestBinding -> TaskPullRequestBinding -> Bool
+currentPullRequestMatches expected current =
+  taskPullRequestNumber current == taskPullRequestNumber expected
+    && taskPullRequestId current == taskPullRequestId expected
+    && taskPullRequestBaseRef current == taskPullRequestBaseRef expected
+    && taskPullRequestHeadRepositoryId current == taskPullRequestHeadRepositoryId expected
+    && taskPullRequestHeadRef current == taskPullRequestHeadRef expected
 
 gatewayResolutionMatchesBinding :: TaskRepositoryBinding -> RepositoryResolution -> Bool
 gatewayResolutionMatchesBinding binding resolution =
@@ -589,10 +615,17 @@ gatewayResolutionMatchesBinding binding resolution =
     && resolvedRepositoryDefaultBranch resolution == taskBindingDefaultBranch binding
     && taskBindingCapability binding == TaskRepositoryReadOnly
     && case taskBindingPullRequest binding of
-      Just _ -> True
+      Just _ -> resolvedReadOnlyCapabilityConsistent resolution
       Nothing ->
         resolvedRepositoryInstallationId resolution == taskBindingInstallationId binding
           && resolvedRepositoryCapability resolution == RepositoryReadOnly
+          && resolvedReadOnlyCapabilityConsistent resolution
+
+resolvedReadOnlyCapabilityConsistent :: RepositoryResolution -> Bool
+resolvedReadOnlyCapabilityConsistent resolution =
+  case resolvedRepositoryCapability resolution of
+    RepositoryReadOnly -> isNothing (resolvedRepositoryInstallationId resolution)
+    RepositoryEditable -> isJust (resolvedRepositoryInstallationId resolution)
 
 withEditableWorkspace :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
 withEditableWorkspace = withEditableWorkspaceUnlocked
@@ -797,6 +830,10 @@ brokerFailureStatus code = case code of
   "capture_interrupted" -> status503
   "publication_not_found" -> status404
   "binding_missing" -> status404
+  "binding_in_progress" -> status409
+  "repository_identity_mismatch" -> status403
+  "base_manifest_repository_mismatch" -> status409
+  "base_manifest_pull_request_mismatch" -> status409
   "workspace_exists" -> status409
   "github_repository_denied" -> status403
   "github_policy_error" -> status403

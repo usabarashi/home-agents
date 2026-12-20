@@ -412,11 +412,16 @@ parsePullRequestBinding expectedRepositoryId expectedNumber =
     repositoryId <- objectValue .: "repository_id"
     number <- objectValue .: "pull_request_number"
     pullRequestId <- objectValue .: "pull_request_id"
+    stateText <- objectValue .: "state"
+    merged <- objectValue .: "merged"
     baseRef <- objectValue .: "base_ref"
     baseSha <- objectValue .: "base_sha"
     headRepositoryId <- objectValue .: "head_repository_id"
     headRef <- objectValue .: "head_ref"
     headSha <- objectValue .: "head_sha"
+    if stateText /= ("open" :: Text) || merged /= False
+      then fail "gateway pull request is not open"
+      else pure ()
     if repositoryId /= expectedRepositoryId || number /= expectedNumber
       then fail "gateway pull request identity mismatch"
       else pure ()
@@ -754,15 +759,16 @@ gatewayVerifyPullRequestUpdate config target additions deletions
 gatewayExecutePullRequestUpdate ::
   GitHubGatewayConfig ->
   PullRequestUpdateTarget ->
+  Text ->
   [(Text, Text, Text)] ->
   [Text] ->
   IO (Either Text PullRequestUpdateExecutionResult)
-gatewayExecutePullRequestUpdate config target additions deletions
-  | not (validUpdateTarget target) || null (additions <> [(path, "", "") | path <- deletions]) =
+gatewayExecutePullRequestUpdate config target policyDigest additions deletions
+  | not (validUpdateTarget target) || not (validGatewayDigest policyDigest) || null (additions <> [(path, "", "") | path <- deletions]) =
       pure (Left "invalid_update_request")
   | otherwise =
       withValidatedGatewayConfig config "github_unavailable" $ \validatedConfig -> do
-          let payload = BL.toStrict (Aeson.encode (updateRequestJson target additions deletions))
+          let payload = BL.toStrict (Aeson.encode (updateExecuteRequestJson target policyDigest additions deletions))
           response <- gatewayPostJsonValidated validatedConfig 60 "/v1/pull-requests/update-head/execute" payload
           pure $ case response of
             Left _ -> Right PullRequestUpdateOutcomeUnknown
@@ -836,6 +842,20 @@ updateRequestJson target additions deletions =
     , "expected_head_sha" .= updateExpectedHeadSha target
     , "tree_sha" .= updateTreeSha target
     , "commit_message" .= updateCommitMessage target
+    , "additions" .= [object ["path" .= path, "content" .= content, "mode" .= mode] | (path, content, mode) <- additions]
+    , "deletions" .= deletions
+    ]
+
+updateExecuteRequestJson :: PullRequestUpdateTarget -> Text -> [(Text, Text, Text)] -> [Text] -> Value
+updateExecuteRequestJson target policyDigest additions deletions =
+  object
+    [ "operation_id" .= updateOperationId target
+    , "repository_id" .= updateRepositoryId target
+    , "pull_request_number" .= updatePullRequestNumber target
+    , "expected_head_sha" .= updateExpectedHeadSha target
+    , "tree_sha" .= updateTreeSha target
+    , "commit_message" .= updateCommitMessage target
+    , "policy_digest" .= policyDigest
     , "additions" .= [object ["path" .= path, "content" .= content, "mode" .= mode] | (path, content, mode) <- additions]
     , "deletions" .= deletions
     ]

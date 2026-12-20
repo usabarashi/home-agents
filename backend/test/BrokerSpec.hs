@@ -17,6 +17,7 @@ import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Time (addUTCTime)
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import HomeAgents.GitHub
@@ -92,6 +93,17 @@ spec = describe "GitHub broker sockets" $ do
             { bindingInstallationId = Just 70
             , bindingCapability = RepositoryEditable
             }
+    let pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = T.replicate 40 "a"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "feature"
+            , taskPullRequestHeadSha = T.replicate 40 "b"
+            }
+        pullRequestBinding = baseBinding {bindingPullRequest = Just pullRequest}
     bindingMatchesResolution baseBinding editableResolution `shouldBe` True
     bindingMatchesResolution baseBinding readOnlyResolution `shouldBe` True
     bindingMatchesResolution baseBinding editableResolution {resolvedRepositoryInstallationId = Nothing} `shouldBe` False
@@ -99,6 +111,10 @@ spec = describe "GitHub broker sockets" $ do
     bindingMatchesResolution editableBinding editableResolution {resolvedRepositoryInstallationId = Just 71} `shouldBe` False
     bindingMatchesResolution editableBinding readOnlyResolution `shouldBe` False
     bindingMatchesResolution baseBinding editableResolution {resolvedRepositoryId = 9002} `shouldBe` False
+    bindingMatchesResolution pullRequestBinding readOnlyResolution `shouldBe` True
+    bindingMatchesResolution pullRequestBinding editableResolution `shouldBe` True
+    bindingMatchesResolution pullRequestBinding editableResolution {resolvedRepositoryInstallationId = Nothing} `shouldBe` False
+    bindingMatchesResolution pullRequestBinding readOnlyResolution {resolvedRepositoryInstallationId = Just 70} `shouldBe` False
 
   it "resolves a pull request as a read-only binding and rejects publication" $ do
     let pullRequest =
@@ -251,7 +267,7 @@ spec = describe "GitHub broker sockets" $ do
             { brokerPreparePullRequestUpdate = \_ record _ -> do
                 pure $
                   if pruExpectedHeadSha record == headSha && pruHeadRef record == "renovate/scala-deps"
-                    then Right ("snap-update-1", T.replicate 40 "c", T.replicate 64 "d")
+                    then Right ("snap-update-1", T.replicate 40 "c", T.replicate 64 "d", T.replicate 64 "e")
                     else Left "pull_request_mismatch"
             , brokerExecutePullRequestUpdate = \record -> do
                 pure $
@@ -271,6 +287,7 @@ spec = describe "GitHub broker sockets" $ do
         fieldText replay "operation_id" `shouldBe` Just operationId
         awaiting <- waitForUpdateState config operationId "awaiting_approval"
         fieldText awaiting "snapshot_digest" `shouldBe` Just "snap-update-1"
+        fieldText awaiting "policy_digest" `shouldBe` Just (T.replicate 64 "e")
         let digest = maybe "" id (fieldText awaiting "payload_digest")
         wrongApproval <- sendOperator config (OperatorApprovePullRequestUpdate operationId "bbbb")
         failureCode wrongApproval `shouldBe` Just "invalid_approval"
@@ -553,7 +570,11 @@ spec = describe "GitHub broker sockets" $ do
         _ -> pure ()
       stillReady <- inspect config operationId
       fieldText stillReady "state" `shouldBe` Just "snapshot_ready"
-      approved <- publicationFromSuccess =<< sendOperator config (OperatorApprovePublication operationId "aa")
+      let approvalDigest = maybe "" id (fieldText stillReady "approval_digest")
+      approvalDigest `shouldNotBe` ""
+      wrongBoundDigest <- sendOperatorOrFail config (OperatorApprovePublication operationId "aa")
+      failureCode wrongBoundDigest `shouldBe` Just "approval_snapshot_mismatch"
+      approved <- publicationFromSuccess =<< sendOperator config (OperatorApprovePublication operationId approvalDigest)
       fieldText approved "state" `shouldBe` Just "approved"
       currentUid <- fromIntegral <$> getEffectiveUserID
       fieldMaybeInteger approved "operator_uid" `shouldBe` Just currentUid
@@ -583,6 +604,64 @@ spec = describe "GitHub broker sockets" $ do
       failureCode invalid `shouldBe` Just "github_policy_error"
       ok <- sendRequest config (BrokerRevalidateRepository taskTwo)
       failureCode ok `shouldBe` Just "binding_missing"
+
+  it "revalidates the stored pull request identity and resolved capability" $ do
+    prRef <- newIORef (Nothing :: Maybe TaskPullRequestBinding)
+    let resolution =
+          RepositoryResolution
+            { resolvedRepositoryId = 9001
+            , resolvedRepositoryOwnerId = 100
+            , resolvedRepositoryOwnerLogin = "example"
+            , resolvedRepositoryName = "private"
+            , resolvedRepositoryInstallationId = Just 70
+            , resolvedRepositoryCapability = RepositoryEditable
+            , resolvedRepositoryDefaultBranch = "main"
+            }
+        pullRequest =
+          TaskPullRequestBinding
+            { taskPullRequestNumber = 7
+            , taskPullRequestId = 700
+            , taskPullRequestBaseRef = "main"
+            , taskPullRequestBaseSha = T.replicate 40 "a"
+            , taskPullRequestHeadRepositoryId = 9001
+            , taskPullRequestHeadRef = "feature"
+            , taskPullRequestHeadSha = T.replicate 40 "b"
+            }
+        binding =
+          RepositoryBinding
+            { bindingTaskId = taskOne
+            , bindingRepositoryUrl = "https://github.com/example/private"
+            , bindingRepositoryId = 9001
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "private"
+            , bindingInstallationId = Nothing
+            , bindingCapability = RepositoryReadOnly
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Just pullRequest
+            , bindingCreatedAt = t0
+            , bindingUpdatedAt = t0
+            }
+        actions =
+          defaultActions
+            { brokerResolvePullRequest = \_ _ _ -> do
+                current <- readIORef prRef
+                pure (Right (resolution, maybe pullRequest id current))
+            }
+    writeIORef prRef (Just pullRequest)
+    withBrokerMode GatewayPublicationMode actions $ \config -> do
+      upsertBinding (brokerStore config) binding `shouldReturn` Right ()
+      valid <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
+      failureCode valid `shouldBe` Nothing
+      writeIORef prRef (Just (pullRequest {taskPullRequestHeadSha = T.replicate 40 "9"}))
+      changedHead <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
+      failureCode changedHead `shouldBe` Nothing
+      writeIORef prRef (Just (pullRequest {taskPullRequestBaseSha = T.replicate 40 "8"}))
+      changedBase <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
+      failureCode changedBase `shouldBe` Nothing
+      writeIORef prRef (Just (pullRequest {taskPullRequestHeadRef = "other-ref"}))
+      changed <- handleBrokerRequest config (BrokerRevalidateRepository taskOne)
+      failureCode changed `shouldBe` Just "repository_identity_changed"
 
   it "validates and applies operator inclusion manifest paths" $ do
     manifestsRef <- newIORef []
@@ -718,6 +797,37 @@ spec = describe "GitHub broker sockets" $ do
     let validRequest = eitherDecodeStrict' "{\"op\":\"get_binding\",\"task_id\":\"task-1\"}" :: Either String BrokerRequest
     validRequest `shouldSatisfy` isRight
 
+  it "invalidates automatic publication intents on expiry and repository rebinding" $ withBrokerMode GatewayPublicationMode defaultActions $ \config -> do
+    seedEditable config taskOne
+    _ <- handleBrokerRequest config (BrokerSetPublicationIntent taskOne "create_draft_pr") >>= \case
+      BrokerSuccess _ -> pure ()
+      other -> expectationFailure ("unexpected intent response: " ++ show other)
+    let expiredConfig = config {brokerActions = (brokerActions config) {brokerNow = pure (addUTCTime (8 * 24 * 3600) t0)}}
+    expired <- handleBrokerRequest expiredConfig (BrokerRequestAutomaticPublication taskOne attemptOne)
+    failureCode expired `shouldBe` Just "task_publication_unavailable"
+    seedEditable config taskTwo
+    _ <- handleBrokerRequest config (BrokerSetPublicationIntent taskTwo "create_draft_pr") >>= \case
+      BrokerSuccess _ -> pure ()
+      other -> expectationFailure ("unexpected intent response: " ++ show other)
+    let rebound =
+          RepositoryBinding
+            { bindingTaskId = taskTwo
+            , bindingRepositoryUrl = "https://github.com/example/other"
+            , bindingRepositoryId = 9002
+            , bindingOwnerId = 100
+            , bindingOwnerLogin = "example"
+            , bindingRepositoryName = "other"
+            , bindingInstallationId = Just 71
+            , bindingCapability = RepositoryEditable
+            , bindingDefaultBranch = "main"
+            , bindingPullRequest = Nothing
+            , bindingCreatedAt = t0
+            , bindingUpdatedAt = t0
+            }
+    upsertBinding (brokerStore config) rebound `shouldReturn` Right ()
+    reboundFailure <- handleBrokerRequest config (BrokerRequestAutomaticPublication taskTwo attemptOne)
+    failureCode reboundFailure `shouldBe` Just "task_publication_unavailable"
+
   it "rejects an approval after expiry" $ withBroker defaultActions $ \config -> do
     withRunningBroker config $ \_ -> do
       seedEditable config taskOne
@@ -726,7 +836,9 @@ spec = describe "GitHub broker sockets" $ do
       let operationId = maybe "" id (fieldText publication "operation_id")
       _ <- attachSnapshot config operationId "aa" t2
       operatorUid <- fromIntegral <$> getEffectiveUserID
-      response <- handleOperatorRequest (config {brokerActions = (brokerActions config) {brokerNow = pure t2}}) operatorUid (OperatorApprovePublication operationId "aa")
+      loaded <- getPublication (brokerStore config) operationId
+      let digest = either (const "") publicationApprovalDigest loaded
+      response <- handleOperatorRequest (config {brokerActions = (brokerActions config) {brokerNow = pure t2}}) operatorUid (OperatorApprovePublication operationId digest)
       failureCode response `shouldBe` Just "approval_expired"
 
 t0, t1, t2, t3 :: UTCTime

@@ -36,12 +36,25 @@ prepareSnapshotProvider store stateRoot checkoutRoot snapshotStoreRoot approvalT
   manifestResult <- loadBaseManifest stateRoot (publicationTaskId record)
   case manifestResult of
     Left err -> pure (Left err)
-    Right manifest -> do
-      prior <- listPublicationsForTask store (publicationTaskId record)
-      case prior of
-        Left err -> pure (Left (brokerStoreErrorText err))
-        Right earlier -> do
-              let completed = sortOn publicationRevision [item | item <- earlier, publicationRevision item < publicationRevision record, publicationState item == PublicationCompleted]
+    Right manifest
+      | manifestRepositoryId manifest /= publicationRepositoryId record
+          || manifestRepositoryId manifest /= bindingRepositoryId binding ->
+          pure (Left "base_manifest_repository_mismatch")
+      | manifestPullRequest manifest /= Nothing -> pure (Left "base_manifest_pull_request_mismatch")
+      | otherwise -> do
+          prior <- listPublicationsForTask store (publicationTaskId record)
+          case prior of
+            Left err -> pure (Left (brokerStoreErrorText err))
+            Right earlier -> do
+              let completed =
+                    sortOn publicationRevision
+                      [ item
+                      | item <- earlier
+                      , publicationRevision item < publicationRevision record
+                      , publicationState item == PublicationCompleted
+                      , publicationRepositoryId item == publicationRepositoryId record
+                      , publicationInstallationId item == publicationInstallationId record
+                      ]
                   workspace = checkoutRoot </> T.unpack (taskIdText (publicationTaskId record))
               updateBase <-
                 case reverse completed of
