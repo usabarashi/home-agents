@@ -4,7 +4,7 @@
 - Date: 2026-12-06
 - Scope: Expose the MCP adapter to other machines on the trusted LAN
 
-This procedure validates remote MCP access before infrastructure ingress exists. It deliberately leaves the HTTP API on loopback and exposes only the MCP adapter. The setup is not an authentication boundary: anyone who can reach the MCP port can submit tasks. Do not forward this port from the internet.
+This procedure validates remote MCP access before infrastructure ingress exists. It deliberately leaves the HTTP API on loopback and exposes only the MCP adapter. The setup is not an authentication boundary: the MCP adapter binds `0.0.0.0` without application authentication, so anyone who can reach the MCP port can call every tool, including task submission/code execution, reading, cancellation, and publication/merge requests (merge/update still need operator approval). Protection is limited to Host allowlisting (DNS rebinding only) and the installer-managed firewall rule. Do not forward this port from the internet.
 
 ## Prerequisites
 
@@ -19,7 +19,7 @@ The API and MCP adapter bind as follows:
 | HTTP API | `127.0.0.1` | `18080` |
 | MCP adapter | `0.0.0.0` | `18090` |
 
-Ports `18080` and `18090` are deployment choices; adjust the environment values if they collide.
+Ports `18080` and `18090` are deployment choices; adjust the environment values if they collide. The installer rejects identical `API_PORT` and `MCP_PORT` values.
 
 ## 1. Copy and build
 
@@ -51,6 +51,8 @@ cd /tmp/home-agents-lan
 PI_PATH=/opt/home-agents/bin/pi CLIENT_CIDR=<client-ip>/32 MCP_ALLOWED_HOSTS=<server-hostname-or-ip> bash scripts/install-lan-services.sh
 ```
 
+`CLIENT_CIDR` is required and must be a valid IPv4 CIDR narrower than `/0`; the installer fails closed without it. A `/0` CIDR is refused unless explicitly overridden with `ALLOW_UNSAFE_CLIENT_CIDR=1` or `--unsafe-allow-any-client`, which prints a strong warning that every IPv4 source can reach the unauthenticated MCP adapter.
+
 Create the fake Pi first when exercising the transport only:
 
 ```sh
@@ -68,9 +70,9 @@ chmod 755 /opt/home-agents/bin/pi
 
 The installer refuses to run if the host firewall already has a direct accept rule for the MCP port; it does not remove rules it does not own. Remove such a rule from the host configuration or manually before rerunning.
 
-The installer owns an `HOME_AGENTS_LAN` iptables chain. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. Without `CLIENT_CIDR`, the chain has no accept rule and the port stays closed. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. For persistence, manage the port in the host firewall configuration and run the services there instead; this installer refuses while a direct host rule exists.
+The installer owns an `HOME_AGENTS_LAN` IPv4-only `iptables` chain and starts the MCP adapter on IPv4 `0.0.0.0`. It does not configure `ip6tables` and does not expose the MCP port over IPv6; do not change the adapter bind to `::` or a dual-stack address without adding equivalent IPv6 firewall rules. Reinstalling flushes that chain, so changing `CLIENT_CIDR` removes the previous client instead of accumulating rules. The chain is runtime state; a reboot or firewall rebuild removes it, and the installer must be rerun. For persistence, manage the port in the host firewall configuration and run the services there instead; this installer refuses while a direct host rule exists.
 
-The MCP port is unauthenticated. Allow only the intended client address. Cleanup refuses to remove the firewall chain if either unit remains active. Remove all installer-owned rules and services with:
+The MCP port is unauthenticated. Allow only the intended client address; the installer requires `CLIENT_CIDR` to enforce this at the firewall. Cleanup refuses to remove the firewall chain if either unit remains active. Remove all installer-owned rules and services with:
 
 ```sh
 bash scripts/install-lan-services.sh --cleanup
@@ -116,7 +118,7 @@ bash scripts/install-lan-services.sh --cleanup
 ## 5. What this does not cover
 
 - Public TLS/authentication ingress; that is infrastructure-owned.
-- Authentication on the MCP endpoint.
+- Authentication on the MCP endpoint (unless you configure the NixOS module's optional Cloudflare Access JWT verification instead of this transient installer).
 - A real Pi model invocation and repository checkout.
 - NixOS module deployment of the MCP adapter; the module has the service definition, but this host uses transient units for the interim LAN check.
 

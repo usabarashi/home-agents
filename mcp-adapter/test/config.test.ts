@@ -27,6 +27,83 @@ test("loads defaults and validates the client label", () => {
   assert.equal(loadConfig({ HOME_AGENTS_MCP_PORT: "65535" }).port, 65535);
 });
 
+test("loads optional Cloudflare Access JWT verification configuration", () => {
+  assert.equal(loadConfig({}).accessJwt, undefined);
+  assert.deepEqual(
+    loadConfig({
+      HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com/",
+      HOME_AGENTS_MCP_ACCESS_AUD: "aud-123",
+    }).accessJwt,
+    {
+      teamDomain: "https://team.cloudflareaccess.com",
+      audience: "aud-123",
+      certsUrl: "https://team.cloudflareaccess.com/cdn-cgi/access/certs",
+    },
+  );
+  assert.deepEqual(
+    loadConfig({
+      HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+      HOME_AGENTS_MCP_ACCESS_AUD: "aud-123",
+      HOME_AGENTS_MCP_ACCESS_CERTS_URL: "https://certs.example.test/cdn-cgi/access/certs",
+    }).accessJwt,
+    {
+      teamDomain: "https://team.cloudflareaccess.com",
+      audience: "aud-123",
+      certsUrl: "https://certs.example.test/cdn-cgi/access/certs",
+    },
+  );
+  for (const env of [
+    { HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com" },
+    { HOME_AGENTS_MCP_ACCESS_AUD: "aud-123" },
+    { HOME_AGENTS_MCP_ACCESS_CERTS_URL: "https://certs.example.test/certs" },
+    {
+      HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
+      HOME_AGENTS_MCP_ACCESS_CERTS_URL: "https://certs.example.test/certs",
+    },
+    {
+      HOME_AGENTS_MCP_ACCESS_AUD: "aud-123",
+      HOME_AGENTS_MCP_ACCESS_CERTS_URL: "https://certs.example.test/certs",
+    },
+  ]) {
+    assert.throws(() => loadConfig(env));
+  }
+  for (const teamDomain of [
+    "http://team.cloudflareaccess.com",
+    "https://team.cloudflareaccess.com/path",
+    "https://team.cloudflareaccess.com?query=1",
+    "https://user:pass@team.cloudflareaccess.com",
+    "https://team.cloudflareaccess.com#fragment",
+    "https://team cloudflareaccess.com",
+  ]) {
+    assert.throws(() =>
+      loadConfig({
+        HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN: teamDomain,
+        HOME_AGENTS_MCP_ACCESS_AUD: "aud-123",
+      }),
+    );
+  }
+  for (const certsUrl of [
+    "http://team.cloudflareaccess.com/certs",
+    "https://user:pass@team.cloudflareaccess.com/certs",
+    "https://team.cloudflareaccess.com/certs#fragment",
+    "https://team.cloudflareaccess.com/ce rts",
+  ]) {
+    assert.throws(() =>
+      loadConfig({
+        HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
+        HOME_AGENTS_MCP_ACCESS_AUD: "aud-123",
+        HOME_AGENTS_MCP_ACCESS_CERTS_URL: certsUrl,
+      }),
+    );
+  }
+  assert.throws(() =>
+    loadConfig({
+      HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN: "https://team.cloudflareaccess.com",
+      HOME_AGENTS_MCP_ACCESS_AUD: "aud\n123",
+    }),
+  );
+});
+
 test("uses the longer start_task timeout independently of the API timeout", async () => {
   const config = loadConfig({ HOME_AGENTS_API_TIMEOUT_MS: "10", HOME_AGENTS_START_TIMEOUT_MS: "200" });
   const timeoutFetch = ((_url: string | URL | Request, init?: RequestInit) =>

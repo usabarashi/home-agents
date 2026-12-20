@@ -2,6 +2,8 @@
 
 Thin Node.js 22 + TypeScript MCP server (Streamable HTTP) in front of the HTTP API. It holds no task state or secrets.
 
+The adapter does not authenticate requests by default: anyone who can reach its port can call every tool, including `start_task` (code execution) and `request_pull_request_merge` (merge/update operations still require separate operator approval). `HOME_AGENTS_MCP_ALLOWED_HOSTS` only mitigates DNS rebinding and is not authentication. Bind to loopback and use an authenticated ingress or strict network restrictions, or enable the opt-in Cloudflare Access JWT verification described below.
+
 ## Tools
 
 - Task and sessions: `start_task`, `get_status`, `resume_task`, `send_message`, `list_sessions`, `get_session`.
@@ -37,8 +39,12 @@ The adapter listens on `http://127.0.0.1:8090/mcp` by default. Configuration:
 - `HOME_AGENTS_CLIENT_LABEL` (sent as `X-Home-Agents-Client`)
 - `HOME_AGENTS_API_TIMEOUT_MS` / `HOME_AGENTS_START_TIMEOUT_MS` (start default `180000`; may wait for checkout)
 - `HOME_AGENTS_MCP_SESSION_TTL_MS` (default `300000`) / `HOME_AGENTS_MCP_MAX_SESSIONS` (default `100`)
-- `HOME_AGENTS_MCP_ALLOWED_HOSTS` (required for non-loopback binds; comma-separated Host values, ports ignored)
+- `HOME_AGENTS_MCP_ALLOWED_HOSTS` (required for non-loopback binds; comma-separated Host values, ports ignored; DNS rebinding protection only, not authentication)
+- `HOME_AGENTS_MCP_ACCESS_TEAM_DOMAIN` / `HOME_AGENTS_MCP_ACCESS_AUD` (optional Cloudflare Access JWT verification; must be set together; default off)
+- `HOME_AGENTS_MCP_ACCESS_CERTS_URL` (optional HTTPS JWKS URL; defaults to `<team domain>/cdn-cgi/access/certs`)
 
-Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. Binding a non-loopback address exposes unauthenticated task submission; place authentication or network restrictions in front of it. The manual end-to-end procedure is in [`local-smoke.md`](./local-smoke.md); the LAN procedure is in [`deploy-lan.md`](./deploy-lan.md).
+When Access JWT verification is enabled, requests to `/mcp` must carry a valid `Cf-Access-Jwt-Assertion` token signed by the configured team's JWKS. The adapter validates the RSA signature, issuer, audience, expiration, and optional `not-before` claim (allowing 30 seconds of clock skew), refuses JWKS fetch redirects, and rejects missing tokens with `401` and invalid tokens with `403`. `/healthz` stays unauthenticated for health probes. This check only protects the MCP adapter; the direct HTTP API remains unauthenticated and should stay on loopback or behind its own restrictions.
 
-The flake exposes `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.home-agents.mcp.enable = true`; configure `services.home-agents.mcp.package`, `.address`, `.port`, and `.allowedHosts`.
+Use `http://127.0.0.1:8090/mcp` as the MCP Inspector Streamable HTTP URL. Binding a non-loopback address exposes unauthenticated task submission unless Access JWT verification or a separate authentication/network layer is used. The manual end-to-end procedure is in [`local-smoke.md`](./local-smoke.md); the LAN procedure is in [`deploy-lan.md`](./deploy-lan.md).
+
+The flake exposes `.#packages.<system>.mcp-adapter`. The NixOS module can run it with `services.home-agents.mcp.enable = true`; configure `services.home-agents.mcp.package`, `.address`, `.port`, and `.allowedHosts`, and optionally `.accessTeamDomain` / `.accessAudience` / `.accessCertsUrl` for Cloudflare Access JWT verification.
