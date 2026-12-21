@@ -2900,13 +2900,12 @@ view model =
                         ]
                         [ span [ attribute "aria-hidden" "true" ] [ text (if sidebarOpen then "«" else "»") ] ]
                     , div [ class "sidebar-brand" ]
-                        [ h1 [] [ text "home-agents" ] ]
+                        [ h1 [] [ text "Home Agents" ] ]
                     ]
                 , div [ class "sidebar-content" ]
                     [ nav [ class "sidebar-nav", attribute "aria-label" "Task navigation" ]
                         [ navItem model "new-task" "＋" "New task" model.createOpen OpenCreate
-                        , navItem model "recent-tasks" "☷" "Recent tasks" model.recentOpen ShowRecentTasks
-                        , navItem model "task-lookup" "⌕" "Task ID lookup" model.lookupOpen ShowLookup
+                        , navItem model "recent-tasks" "☷" "Tasks" model.recentOpen ShowRecentTasks
                         ]
                     , if sidebarOpen then
                         viewSidebarPreview model
@@ -2968,17 +2967,6 @@ viewTopbar model =
 
             else
                 not model.sidebarCollapsed
-
-        title =
-            case model.status of
-                Loaded detail ->
-                    Maybe.withDefault "General" detail.session.repository
-
-                _ ->
-                    "home-agents"
-
-        showTitle =
-            not (model.recentOpen || model.lookupOpen)
     in
     header [ class "topbar" ]
         [ button
@@ -3011,21 +2999,15 @@ viewTopbar model =
             ]
             [ span [ attribute "aria-hidden" "true" ] [ text "☰" ] ]
         , button
-            [ class "icon-button"
+            [ id "topbar-lookup"
+            , class "icon-button"
             , type_ "button"
             , onClick ShowLookup
             , disabled (fileDirty model)
-            , attribute "aria-label" "Task ID lookup"
-            , Html.Attributes.title "Task ID lookup"
+            , attribute "aria-label" "Search tasks"
+            , Html.Attributes.title "Search tasks"
             ]
             [ span [ attribute "aria-hidden" "true" ] [ text "⌕" ] ]
-        , if showTitle then
-            div [ class "topbar-title" ]
-                [ strong [] [ text title ]
-                ]
-
-          else
-            text ""
         , div [ class "topbar-actions" ]
             [ button
                 [ class "topbar-action"
@@ -3080,7 +3062,6 @@ viewSidebarPreview model =
 
           else
             ul [ class "preview-list" ] (List.map (viewPreviewItem model) visible)
-        , button [ class "secondary", onClick ShowRecentTasks ] [ text "View all tasks" ]
         ]
 
 
@@ -3136,7 +3117,7 @@ viewPreviewItem model summary =
 viewLookup : Model -> Html Msg
 viewLookup model =
     section [ class "lookup-pane" ]
-        [ h2 [] [ text "Task ID lookup" ]
+        [ h2 [] [ text "Search tasks" ]
         , label [ for "task-id" ] [ text "Task ID" ]
         , div [ class "lookup-row" ]
             [ input
@@ -3440,11 +3421,10 @@ viewSessions model =
             else
                 String.fromInt (List.length visible) ++ " tasks"
     in
-    section [ class "sessions" ]
+    section [ id "recent-tasks-heading", class "sessions", attribute "aria-label" "Tasks", attribute "tabindex" "-1" ]
         [ div [ class "sessions-header" ]
             [ div [ class "sessions-title" ]
-                [ h2 [ id "recent-tasks-heading", attribute "tabindex" "-1" ] [ text "Recent tasks" ]
-                , p [ class "sessions-subtitle" ] [ text countLabel ]
+                [ p [ class "sessions-subtitle" ] [ text countLabel ]
                 ]
             , button
                 [ class "secondary"
@@ -4693,10 +4673,10 @@ document model =
     { title =
         case model.status of
             Loaded detail ->
-                detail.session.taskId ++ " · home-agents"
+                detail.session.taskId ++ " · Home Agents"
 
             _ ->
-                "home-agents"
+                "Home Agents"
     , body = [ view model ]
     }
 

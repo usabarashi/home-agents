@@ -772,20 +772,6 @@ dd {
   backdrop-filter: blur(0.5rem);
 }
 
-.topbar-title {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 0.5rem;
-  margin-left: 0.35rem;
-}
-
-.topbar-title strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .topbar-actions {
   margin-left: auto;
 }
@@ -1234,12 +1220,6 @@ textarea {
   padding: 0.4rem 0.85rem;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg) 94%, transparent);
-}
-
-.topbar-title {
-  gap: 0.45rem;
-  margin-left: 0.3rem;
-  font-size: 0.9rem;
 }
 
 .topbar-action {
