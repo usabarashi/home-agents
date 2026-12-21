@@ -84,7 +84,9 @@ void home_agents_free(void *pointer) {
   free(pointer);
 }
 
-static int chown_tree_fd(int dirfd, uid_t uid, gid_t gid) {
+typedef void (*home_agents_chown_hook_fn)(const char *name);
+
+static int chown_tree_fd(int dirfd, uid_t uid, gid_t gid, home_agents_chown_hook_fn hook) {
   int dupfd = dup(dirfd);
   if (dupfd < 0) {
     return -1;
@@ -120,6 +122,9 @@ static int chown_tree_fd(int dirfd, uid_t uid, gid_t gid) {
       break;
     }
     if (S_ISDIR(st.st_mode)) {
+      if (hook != NULL) {
+        hook(name);
+      }
       int child = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       if (child < 0) {
         if (errno == ENOENT) {
@@ -128,7 +133,7 @@ static int chown_tree_fd(int dirfd, uid_t uid, gid_t gid) {
         rc = -1;
         break;
       }
-      if (chown_tree_fd(child, uid, gid) < 0 || fchown(child, uid, gid) < 0) {
+      if (chown_tree_fd(child, uid, gid, hook) < 0 || fchown(child, uid, gid) < 0) {
         int saved = errno;
         close(child);
         errno = saved;
@@ -153,9 +158,13 @@ static int chown_tree_fd(int dirfd, uid_t uid, gid_t gid) {
   return rc;
 }
 
-int home_agents_chown_tree_fd(int fd, uid_t uid, gid_t gid) {
-  if (chown_tree_fd(fd, uid, gid) < 0) {
+int home_agents_chown_tree_fd_hook(int fd, uid_t uid, gid_t gid, home_agents_chown_hook_fn hook) {
+  if (chown_tree_fd(fd, uid, gid, hook) < 0) {
     return -1;
   }
   return fchown(fd, uid, gid);
+}
+
+int home_agents_chown_tree_fd(int fd, uid_t uid, gid_t gid) {
+  return home_agents_chown_tree_fd_hook(fd, uid, gid, NULL);
 }

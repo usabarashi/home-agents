@@ -15,6 +15,7 @@ module HomeAgents.Container.Nspawn
   , completeStopWith
   , cleanupWaiterOnSuccess
   , migrateOwnership
+  , migrateOwnershipWith
   ) where
 
 import Control.Monad (forM_, void, when)
@@ -53,7 +54,8 @@ import Control.Exception (bracket)
 import Foreign.C (CString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import Foreign.C.Types (CInt (..), CUInt (..))
-import Foreign.C.String (withCString)
+import Foreign.C.String (peekCString, withCString)
+import Foreign.Ptr (FunPtr, freeHaskellFunPtr)
 import System.Process
 import System.Timeout (timeout)
 
@@ -88,8 +90,16 @@ defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing
 
 foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
 
+type ChownHook = CString -> IO ()
+
 foreign import ccall unsafe "home_agents_chown_tree_fd"
   c_chown_tree_fd :: CInt -> CUInt -> CUInt -> IO CInt
+
+foreign import ccall safe "home_agents_chown_tree_fd_hook"
+  c_chown_tree_fd_hook :: CInt -> CUInt -> CUInt -> FunPtr ChownHook -> IO CInt
+
+foreign import ccall "wrapper"
+  mkChownHook :: ChownHook -> IO (FunPtr ChownHook)
 
 data InvalidTaskId = InvalidTaskId deriving (Show)
 instance Exception InvalidTaskId
@@ -1071,22 +1081,33 @@ allocateUidShift config generation = do
     [] -> throwIO WorkspaceOwnershipFailed
 
 migrateOwnership :: FilePath -> CUid -> CGid -> IO ()
-migrateOwnership path uid gid = do
+migrateOwnership = migrateOwnershipWith Nothing
+
+migrateOwnershipWith :: Maybe (String -> IO ()) -> FilePath -> CUid -> CGid -> IO ()
+migrateOwnershipWith hook path uid gid = do
   opened <- try (openFd path ReadOnly readOnlyDirectoryFlags) :: IO (Either IOException Fd)
   case opened of
     Left _ -> throwIO WorkspaceOwnershipFailed
     Right fd -> do
-      result <-
-        ( try
-            ( throwErrnoIfMinus1_
-                "chown tree"
-                (c_chown_tree_fd (fromIntegral fd) (fromIntegral uid) (fromIntegral gid))
-            ) :: IO (Either IOException ())
-        )
-          `finally` closeFd fd
+      result <- (try (runChown fd) :: IO (Either IOException ())) `finally` closeFd fd
       either (const (throwIO WorkspaceOwnershipFailed)) pure result
   where
     readOnlyDirectoryFlags = defaultFileFlags { directory = True, nofollow = True }
+    runChown fd =
+      case hook of
+        Nothing ->
+          throwErrnoIfMinus1_
+            "chown tree"
+            (c_chown_tree_fd (fromIntegral fd) (fromIntegral uid) (fromIntegral gid))
+        Just hookAction -> do
+          wrapped <-
+            mkChownHook $ \cname ->
+              (peekCString cname >>= hookAction) `catch` \(_ :: SomeException) -> pure ()
+          let chown =
+                throwErrnoIfMinus1_
+                  "chown tree"
+                  (c_chown_tree_fd_hook (fromIntegral fd) (fromIntegral uid) (fromIntegral gid) wrapped)
+          chown `finally` freeHaskellFunPtr wrapped
 
 migrateSessionOwnership :: NspawnConfig -> String -> Integer -> IO ()
 migrateSessionOwnership config containerId shift = do

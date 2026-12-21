@@ -53,7 +53,7 @@ import qualified GitHubGatewaySpec
 import qualified GitHubSnapshotSpec
 import qualified GitHubSpec
 import qualified PersistenceSpec
-import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.Environment (getArgs, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitWith)
 import qualified System.Posix.Env as Posix
@@ -62,11 +62,11 @@ import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, createPipe, defaultFileFlags, fdToHandle, openFd)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
-import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, getSymbolicLinkStatus, isSymbolicLink, setFileMode)
+import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileGroup, fileMode, fileOwner, getFileStatus, getSymbolicLinkStatus, isSymbolicLink, setFileMode)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Posix.User (getEffectiveGroupID, getEffectiveUserID)
+import System.Posix.User (getEffectiveGroupID, getEffectiveUserID, getGroups)
 import System.Process (ProcessHandle, StdStream (NoStream), callProcess, createProcess, getPid, getProcessExitCode, proc, std_err, std_out, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -2330,6 +2330,33 @@ runTests = hspec $ do
         readFile (outside </> "marker") `shouldReturn` "outside"
         rejected <- try (migrateOwnership badRoot uid gid) :: IO (Either SomeException ())
         rejected `shouldSatisfy` isLeft
+
+    it "does not chown outside target when a directory is replaced during migration" $
+      withSystemTempDirectory "home-agents-nspawn-migrate-replace" $ \directory -> do
+        let root = directory </> "workspace"
+            target = root </> "target"
+            outside = directory </> "outside"
+        createDirectory root
+        createDirectory target
+        createDirectory outside
+        writeFile (outside </> "marker") "outside"
+        uid <- getEffectiveUserID
+        gid <- getEffectiveGroupID
+        groups <- getGroups
+        let targetGid = case filter (/= gid) groups of
+              group : _ -> group
+              [] -> gid
+        swapped <- newIORef False
+        let hook name = when (name == "target") $ do
+              already <- atomicModifyIORef' swapped (\value -> (True, value))
+              when (not already) $ do
+                removeDirectory target
+                createDirectoryLink outside target
+        rejected <- try (migrateOwnershipWith (Just hook) root uid targetGid) :: IO (Either SomeException ())
+        rejected `shouldSatisfy` isLeft
+        status <- getFileStatus (outside </> "marker")
+        fileOwner status `shouldBe` uid
+        fileGroup status `shouldBe` gid
 
     it "reuses free UID ranges after the generation counter exceeds the range count" $
       withSystemTempDirectory "home-agents-nspawn-uid-range-wrap" $ \directory -> do
