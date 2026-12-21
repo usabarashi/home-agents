@@ -3421,7 +3421,7 @@ viewSessions model =
             else
                 String.fromInt (List.length visible) ++ " tasks"
     in
-    section [ id "recent-tasks-heading", class "sessions", attribute "tabindex" "-1" ]
+    section [ id "recent-tasks-heading", class "sessions", attribute "aria-label" "Tasks", attribute "tabindex" "-1" ]
         [ div [ class "sessions-header" ]
             [ div [ class "sessions-title" ]
                 [ p [ class "sessions-subtitle" ] [ text countLabel ]

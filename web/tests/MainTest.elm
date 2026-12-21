@@ -2189,6 +2189,7 @@ suite =
                         , \_ -> Expect.equal Main.CreateIdle recent.createStatus
                         , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.class "active" ]
                         , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-current" "page") ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks-heading" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Tasks") ]
                         , \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.hasNot [ Selector.class "active" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.class "session-list" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.hasNot [ Selector.id "create-prompt" ]
@@ -2610,6 +2611,45 @@ suite =
                     Expect.all
                         [ \_ -> page |> Query.find [ Selector.id "topbar-lookup" ] |> Event.simulate Event.click |> Event.expect Main.ShowLookup
                         , \_ -> openedPage |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "task-id" ]
+                        ]
+                        ()
+            , test "topbar search loads a task by ID" <|
+                \_ ->
+                    let
+                        ( opened, _ ) =
+                            Main.update Main.ShowLookup (modelWith sampleDetail)
+
+                        openedPage =
+                            Query.fromHtml (Main.view opened)
+
+                        ( typed, _ ) =
+                            Main.update (Main.InputChanged "task-example") opened
+
+                        typedPage =
+                            Query.fromHtml (Main.view typed)
+
+                        ( loading, _ ) =
+                            Main.update Main.Load typed
+                    in
+                    Expect.all
+                        [ \_ ->
+                            openedPage
+                                |> Query.find [ Selector.id "task-id" ]
+                                |> Event.simulate (Event.input "task-example")
+                                |> Event.expect (Main.InputChanged "task-example")
+                        , \_ ->
+                            typedPage
+                                |> Query.find [ Selector.class "lookup-row" ]
+                                |> Query.find [ Selector.tag "button" ]
+                                |> Event.simulate Event.click
+                                |> Event.expect Main.Load
+                        , \_ ->
+                            case loading.status of
+                                Main.Loading taskId _ ->
+                                    Expect.equal "task-example" taskId
+
+                                _ ->
+                                    Expect.fail "search did not start loading the task"
                         ]
                         ()
             , test "Task ID lookup opens in the detail pane" <|
