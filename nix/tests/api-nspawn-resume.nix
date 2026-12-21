@@ -27,7 +27,7 @@ let
     done
     [ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
     if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
-      prompt="$(cat "$prompt_file")"
+      prompt="$(/bin/cat "$prompt_file")"
     fi
     session_file="$session_dir/session.jsonl"
     if [[ "$prompt" == *"Continue the previous task"* ]]; then
