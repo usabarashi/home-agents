@@ -559,7 +559,6 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
               FreshLaunch -> do
                 shift <- allocateUidShift config generation
                 prepareWorkspace config shift directory
-                  `onException` removeIfGeneration containers containerId generation
                 pure shift
               ResumeLaunch _ _ -> resolveResumeUidShift config generation containerId directory)
               `onException` removeIfGeneration containers containerId generation
@@ -976,8 +975,8 @@ uidRangeSize = 65536
 uidShiftBase :: Integer
 uidShiftBase = 524288
 
-maxHostUid :: Integer
-maxHostUid = 4294967295
+maxUidShift :: Integer
+maxUidShift = 1878982656
 
 nspawnTasksMax :: Word64
 nspawnTasksMax = 512
@@ -1008,10 +1007,10 @@ validUidShift :: Integer -> Bool
 validUidShift shift =
   shift >= uidShiftBase
     && shift `mod` uidRangeSize == 0
-    && shift <= maxHostUid - (uidRangeSize - 1)
+    && shift <= maxUidShift
 
 uidShiftCount :: Integer
-uidShiftCount = (maxHostUid - (uidRangeSize - 1) - uidShiftBase) `div` uidRangeSize + 1
+uidShiftCount = (maxUidShift - uidShiftBase) `div` uidRangeSize + 1
 
 shiftForGeneration :: Integer -> Maybe Integer
 shiftForGeneration generation

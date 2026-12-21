@@ -2318,7 +2318,7 @@ runTests = hspec $ do
             argsFile = directory </> "args"
             script = directory </> "systemd-nspawn"
         createDirectoryIfMissing True (workspace </> "state")
-        State.writeGenerationRecord (State.globalGenerationPath workspace) 65528
+        State.writeGenerationRecord (State.globalGenerationPath workspace) 28664
         writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
         callProcess "chmod" ["755", script]
         actions <- nspawnActions NspawnConfig
@@ -2339,7 +2339,7 @@ runTests = hspec $ do
         waitForFile argsFile
         args <- lines <$> readFile argsFile
         args `shouldSatisfy` isInfixOf ["--private-users=589824"]
-        State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 65529)
+        State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 28665)
         helperStop actions "task-2" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
