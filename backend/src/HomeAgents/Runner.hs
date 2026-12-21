@@ -312,7 +312,10 @@ localSpawnWithAttachmentRoot executable arguments attachmentRoot tid cwd spec = 
                   `onException` cleanupOnError
 
 verifyLocalAttachments :: Maybe FilePath -> TaskId -> TaskSpec -> IO (Either String ())
-verifyLocalAttachments Nothing _ _ = pure (Right ())
+verifyLocalAttachments Nothing _ spec =
+  if null (taskAttachments spec)
+    then pure (Right ())
+    else pure (Left "attachments_unavailable")
 verifyLocalAttachments (Just root) tid spec = go (taskAttachments spec)
   where
     go [] = pure (Right ())
@@ -933,9 +936,16 @@ redactLogLine bytes
   | otherwise = bytes
   where
     containsImagePayload line =
-      let hasData = BS.isInfixOf "\"data\"" line
-          hasImage = BS.isInfixOf "image/" line || BS.isInfixOf "\"mimeType\"" line || BS.isInfixOf "\"image\"" line
-       in hasData && (hasImage || BS.length line > 4096)
+      let hasData =
+            BS.isInfixOf "\"data\"" line
+              || BS.isInfixOf "data:image/" line
+              || BS.isInfixOf ";base64," line
+          hasImage =
+            BS.isInfixOf "image/" line
+              || BS.isInfixOf "\"mimeType\"" line
+              || BS.isInfixOf "\"image\"" line
+              || BS.isInfixOf "\"base64\"" line
+       in (hasData && (hasImage || BS.length line > 4096)) || (BS.length line > 4096 && hasImage)
 
 readLogs :: Runner -> TaskId -> LogStream -> Handle -> IO (Either String ())
 readLogs runner tid stream handle = do

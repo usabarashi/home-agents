@@ -13,7 +13,6 @@ module HomeAgents.API.Types
   , maxAttachmentRequestBodyBytes
   , repositoryWaitMicros
   , CancelResponses
-  , AttachmentHeaders
   , API
   , AttachmentUpload (..)
   , StartTaskRequest (..)
@@ -87,12 +86,6 @@ repositoryWaitMicros = 30 * 1000000
 
 type CancelResponses = '[WithStatus 200 CancelTaskResponse, WithStatus 202 CancelTaskResponse]
 
-type AttachmentHeaders =
-  '[ Header "Content-Type" Text
-   , Header "X-Content-Type-Options" Text
-   , Header "Cache-Control" Text
-   ]
-
 type API =
   "healthz" :> Get '[JSON] Health
     :<|> "v1" :> "tasks" :> ReqBody '[JSON] StartTaskRequest :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] StartTaskResponse
@@ -100,7 +93,7 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "resume" :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "messages" :> ReqBody '[JSON] MessageTaskRequest :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "attachments" :> Capture "attachment_id" Text :> Get '[OctetStream] (Headers AttachmentHeaders BS.ByteString)
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "attachments" :> Capture "attachment_id" Text :> Raw
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "files" :> QueryParam "path" Text :> Get '[JSON] WorkspaceListing
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> QueryParam "path" Text :> Get '[JSON] WorkspaceFileResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> ReqBody '[JSON] SaveFileRequest :> Put '[JSON] SaveFileResponse

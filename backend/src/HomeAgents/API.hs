@@ -60,7 +60,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import HomeAgents.API.Middleware (bodyLimitGuard, hostGuard)
 import HomeAgents.API.Types
 import HomeAgents.API.Workspace (fileResponse, saveResponse, withTaskRoot, withTaskWorkspaceLock, workspaceFailure)
-import HomeAgents.Attachment (attachmentErrorCode, attachmentErrorStatus, attachmentErrorText, attachmentModelSupportsImages, attachmentStoreEnabled, deleteAttachments, loadAttachment, markTaskImages, storeUploads, taskHasImages)
+import HomeAgents.Attachment (attachmentErrorCode, attachmentErrorStatus, attachmentErrorText, attachmentModelSupportsImages, attachmentStoreEnabled, deleteAttachments, loadAttachment, markTaskImages, storeUploads, taskHasImages, unmarkTaskImages)
 import HomeAgents.Container (ContainerRequest (..), encodeContainerRequest)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..), RepositoryUrl (..), parseRepositoryUrl, repositoryUrlText)
 import HomeAgents.GitHub.Broker (BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
@@ -76,7 +76,8 @@ import HomeAgents.Store
 import HomeAgents.Types
 import HomeAgents.Workspace
 import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory)
-import Network.HTTP.Types (Status, hContentType, status400, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
+import Network.Wai (Application, Response, requestMethod, responseLBS)
+import Network.HTTP.Types (Status, hContentType, methodGet, status200, status400, status405, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
 import Servant
 import System.FilePath ((</>), takeExtension, takeFileName)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
@@ -742,6 +743,9 @@ startHandler env request clientHeader = do
   case preparedAttachments of
     Left err -> throwApiError (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err)
     Right attachments -> do
+      when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnStartPromptFits tid (startPrompt request) attachments)) $ do
+        liftIO (deleteAttachments (envAttachmentStore env) tid aid attachments)
+        throwApiError status400 "prompt_too_large" "prompt is too large for the nspawn helper"
       when (not (null attachments)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
       result <- liftIO $ withCheckout env tid (startPrepared env request attachments client now tid aid)
       case result of
@@ -756,10 +760,16 @@ startHandler env request clientHeader = do
 cleanupUnusedAttachments :: AppEnv -> TaskId -> AttemptId -> [Attachment] -> IO ()
 cleanupUnusedAttachments env tid aid attachments = do
   store <- readTVarIO (envStore env)
-  let attemptExists = case getTask tid store of
+  let taskResult = getTask tid store
+      taskExists = case taskResult of
+        Left _ -> False
+        Right _ -> True
+      attemptExists = case taskResult of
         Left _ -> False
         Right task -> any ((== aid) . attemptId) (NE.toList (taskAttempts task))
-  unless (attemptExists || null attachments) (deleteAttachments (envAttachmentStore env) tid aid attachments)
+  unless attemptExists $
+    unless (null attachments) (deleteAttachments (envAttachmentStore env) tid aid attachments)
+  unless taskExists (unmarkTaskImages (envAttachmentStore env) tid)
 
 parseClientHeader :: Maybe Text -> Handler ClientLabel
 parseClientHeader clientHeader =
@@ -851,16 +861,19 @@ messageHandler env rawTaskId request clientHeader = do
   let effectiveModel = case messageModel request of
         Just modelValue -> Just modelValue
         Nothing -> existingModel
-  when (hasImages && attachmentStoreEnabled (envAttachmentStore env) && not (attachmentModelSupportsImages (envAttachmentStore env) effectiveModel)) $
+  let modelCheckApplies =
+        (not (null (messageAttachments request)) && attachmentStoreEnabled (envAttachmentStore env))
+          || (null (messageAttachments request) && hasImages)
+  when (modelCheckApplies && not (attachmentModelSupportsImages (envAttachmentStore env) effectiveModel)) $
     throwApiError status409 "attachments_model_unsupported" "the selected model does not support image input"
   preparedAttachments <- liftIO (storeUploads (envAttachmentStore env) tid aid (messageAttachments request))
   attachments <- case preparedAttachments of
     Left err -> throwApiError (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err)
-    Right values -> do
-      when (not (null values)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
-      pure values
-  when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt attachments)) $
+    Right values -> pure values
+  when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt attachments)) $ do
+    liftIO (deleteAttachments (envAttachmentStore env) tid aid attachments)
     throwApiError status400 "prompt_too_large" "prompt is too large for the nspawn helper"
+  when (not (null attachments)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
   expectedAttempt <- liftIO $ do
     store <- readTVarIO (envStore env)
     pure $ case getTask tid store of
@@ -935,21 +948,36 @@ stopActiveAttemptForMessage env tid expectedAttempt = do
                   then pure (Left (status409, "task_not_resumable", "task did not stop in time"))
                   else threadDelay 50000 >> waitForStopped (remaining - 1)
 
-attachmentHandler :: AppEnv -> Text -> Text -> Handler (Headers AttachmentHeaders BS.ByteString)
-attachmentHandler env rawTaskId rawAttachmentId = do
-  tid <- parseTaskId rawTaskId
-  store <- liftIO (readTVarIO (envStore env))
-  task <- case getTask tid store of
-    Left _ -> throwApiError status404 "task_not_found" "task not found"
-    Right value -> pure value
-  case findAttachment (NE.toList (taskAttempts task)) rawAttachmentId of
-    Nothing -> throwApiError status404 "attachment_not_found" "attachment not found"
-    Just (aid, attachment) -> do
-      loaded <- liftIO (loadAttachment (envAttachmentStore env) tid aid attachment)
-      case loaded of
-        Left err -> throwApiError (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err)
-        Right (mediaType, bytes) ->
-          pure (addHeader mediaType (addHeader ("nosniff" :: Text) (addHeader ("private, no-store" :: Text) bytes)))
+attachmentHandler :: AppEnv -> Text -> Text -> Tagged Handler Application
+attachmentHandler env rawTaskId rawAttachmentId = Tagged $ \request respond ->
+  if requestMethod request /= methodGet
+    then respond (attachmentErrorResponse status405 "method_not_allowed" "method not allowed")
+    else case mkTaskId rawTaskId of
+      Left _ -> respond (attachmentErrorResponse status400 "invalid_request" "invalid task_id")
+      Right tid -> do
+        store <- readTVarIO (envStore env)
+        case getTask tid store of
+          Left _ -> respond (attachmentErrorResponse status404 "task_not_found" "task not found")
+          Right task ->
+            case findAttachment (NE.toList (taskAttempts task)) rawAttachmentId of
+              Nothing -> respond (attachmentErrorResponse status404 "attachment_not_found" "attachment not found")
+              Just (aid, attachment) -> do
+                loaded <- loadAttachment (envAttachmentStore env) tid aid attachment
+                case loaded of
+                  Left err -> respond (attachmentErrorResponse (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err))
+                  Right (mediaType, bytes) ->
+                    respond $
+                      responseLBS
+                        status200
+                        [ (hContentType, TE.encodeUtf8 mediaType)
+                        , ("X-Content-Type-Options", "nosniff")
+                        , ("Cache-Control", "private, no-store")
+                        ]
+                        (BL.fromStrict bytes)
+
+attachmentErrorResponse :: Status -> Text -> Text -> Response
+attachmentErrorResponse status code message =
+  responseLBS status [(hContentType, "application/json")] (encode (ErrorResponse code message (object [])))
 
 findAttachment :: [Attempt] -> Text -> Maybe (AttemptId, Attachment)
 findAttachment attempts wanted =
@@ -1188,6 +1216,12 @@ isDefiniteClaimCode code = code `elem`
   , "invalid_task_id"
   , "not_ready"
   ]
+
+nspawnStartPromptFits :: TaskId -> Text -> [Attachment] -> Bool
+nspawnStartPromptFits tid prompt attachments =
+  case encodeContainerRequest (StartContainer tid prompt attachments) of
+    Left _ -> False
+    Right value -> BL.length (encode value) <= 65536
 
 nspawnPromptFits :: TaskId -> AttemptId -> Integer -> Text -> [Attachment] -> Bool
 nspawnPromptFits tid aid generation prompt attachments =

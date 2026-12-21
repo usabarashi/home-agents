@@ -472,6 +472,7 @@ startContainer config containers generations tid prompt attachments = do
     Left code -> pure (Left code)
     Right (attachmentMount, attachmentArgs) -> do
       result <- startContainerWith FreshLaunch config containers generations tid prompt attachments attachmentMount attachmentArgs
+        `onException` removeAttachmentDirectory config tid FreshLaunch attachments
       case result of
         Left _ -> removeAttachmentDirectory config tid FreshLaunch attachments >> pure result
         Right _ -> pure result
@@ -548,8 +549,9 @@ startResumeContainerNotDeleted config containers generations tid aid expected pr
         Left code -> pure (Left code)
         Right (attachmentMount, attachmentArgs) -> do
           result <-
-            startContainerWith (ResumeLaunch aid expected) config containers generations tid prompt attachments attachmentMount attachmentArgs
-              `catch` \(_ :: WorkspaceOwnershipFailed) -> pure (Left "workspace_ownership_failed")
+            (startContainerWith (ResumeLaunch aid expected) config containers generations tid prompt attachments attachmentMount attachmentArgs
+              `catch` \(_ :: WorkspaceOwnershipFailed) -> pure (Left "workspace_ownership_failed"))
+              `onException` removeAttachmentDirectory config tid (ResumeLaunch aid expected) attachments
           case result of
             Right containerId -> do
               _ <- try (Resume.removeLaunchMarker root task) :: IO (Either IOException ())
@@ -769,7 +771,14 @@ startContainerWith mode config containers generations tid prompt attachments att
               if reaped
                 then do
                   removeTaskStateOrLaunchArtifacts mode config containerId pendingGeneration `finally` removeIfGeneration containers containerId pendingGeneration
-                  startContainerWith mode config containers generations tid prompt attachments attachmentMount attachmentArgs
+                  if isFreshLaunch mode
+                    then do
+                      preparedAgain <- prepareAttachmentMount config tid mode attachments
+                      case preparedAgain of
+                        Left code -> pure (Left code)
+                        Right (newMount, newArgs) ->
+                          startContainerWith mode config containers generations tid prompt attachments newMount newArgs
+                    else startContainerWith mode config containers generations tid prompt attachments attachmentMount attachmentArgs
                 else pure (Left "cleanup_pending")
         Left (Right Nothing) -> pure (Left "already_started")
         Right () -> do

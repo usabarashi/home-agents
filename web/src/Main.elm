@@ -606,24 +606,57 @@ updateMessage msg model =
         AttachmentsSelected value ->
             case Decode.decodeValue attachmentSelectionDecoder value of
                 Ok selection ->
-                    if selection.target == "create" then
-                        case selection.error of
-                            Just message ->
+                    let
+                        existing =
+                            if selection.target == "create" then
+                                model.createAttachments
+
+                            else if selection.target == "instruction" then
+                                model.instructionAttachments
+
+                            else
+                                []
+
+                        combined = existing ++ selection.attachments
+
+                        totalBytes =
+                            List.foldl (\attachment sum -> sum + attachmentDecodedBytes attachment) 0 combined
+
+                        validationError =
+                            case selection.error of
+                                Just message ->
+                                    Just message
+
+                                Nothing ->
+                                    if List.length combined > maxAttachments then
+                                        Just "Too many attachments (maximum 4)."
+
+                                    else if totalBytes > maxAttachmentTotalBytes then
+                                        Just "Attachments are too large in total (maximum 8 MiB)."
+
+                                    else
+                                        Nothing
+                    in
+                    case validationError of
+                        Just message ->
+                            if selection.target == "create" then
                                 ( { model | createStatus = CreateFailed (Api.AttachmentRejected message) }, Cmd.none )
 
-                            Nothing ->
-                                ( { model | createAttachments = List.take maxAttachments (model.createAttachments ++ selection.attachments), createStatus = CreateIdle }, Cmd.none )
-
-                    else if selection.target == "instruction" then
-                        case selection.error of
-                            Just message ->
+                            else if selection.target == "instruction" then
                                 ( { model | instructionStatus = InstructionFailed (Api.AttachmentRejected message) }, Cmd.none )
 
-                            Nothing ->
-                                ( { model | instructionAttachments = List.take maxAttachments (model.instructionAttachments ++ selection.attachments) }, Cmd.none )
+                            else
+                                ( model, Cmd.none )
 
-                    else
-                        ( model, Cmd.none )
+                        Nothing ->
+                            if selection.target == "create" then
+                                ( { model | createAttachments = combined, createStatus = CreateIdle }, Cmd.none )
+
+                            else if selection.target == "instruction" then
+                                ( { model | instructionAttachments = combined }, Cmd.none )
+
+                            else
+                                ( model, Cmd.none )
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -3320,6 +3353,30 @@ maxResourceValue =
 maxAttachments : Int
 maxAttachments =
     4
+
+
+maxAttachmentTotalBytes : Int
+maxAttachmentTotalBytes =
+    8 * 1024 * 1024
+
+
+attachmentDecodedBytes : Api.AttachmentUpload -> Int
+attachmentDecodedBytes attachment =
+    let
+        data =
+            attachment.data
+
+        padding =
+            if String.endsWith "==" data then
+                2
+
+            else if String.endsWith "=" data then
+                1
+
+            else
+                0
+    in
+    (String.length data * 3 // 4) - padding
 
 
 type alias AttachmentSelection =

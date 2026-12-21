@@ -27,7 +27,6 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.API
 import HomeAgents.Attachment (AttachmentConfig (..), AttachmentStore, defaultAttachmentQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, verifyTaskAttachments)
-import HomeAgents.Attachment (AttachmentConfig (..), defaultAttachmentQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..))
 import HomeAgents.GitHub.Gateway (GitHubGatewayConfig (..))
 import HomeAgents.Container.Resume (ClaimPhase (..))
@@ -84,6 +83,8 @@ spec = describe "HTTP API" $ do
     served <- getPath env (TE.encodeUtf8 ("/v1/tasks/" <> taskIdText tid <> "/attachments/" <> attachmentId attachment))
     simpleStatus served `shouldBe` ok200
     BL.toStrict (simpleBody served) `shouldBe` tinyPngBytes
+    lookup hContentType (simpleHeaders served) `shouldBe` Just "image/png"
+    lookup "X-Content-Type-Options" (simpleHeaders served) `shouldBe` Just "nosniff"
     args <- readFile (envWorkspaceRoot env </> "pi-args.log")
     args `shouldContain` "@"
     args `shouldContain` T.unpack (attachmentId attachment)
@@ -133,6 +134,19 @@ spec = describe "HTTP API" $ do
     simpleStatus response `shouldBe` status415
     body <- decodeBody response
     errorCode body `shouldBe` "unsupported_attachment_type"
+
+  it "accepts a JPEG whose entropy-coded scan follows SOS" $ withAttachmentApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("with jpeg" :: Text), "attachments" .= [object ["name" .= ("shot.jpg" :: Text), "media_type" .= ("image/jpeg" :: Text), "data" .= tinyJpegBase64]]])
+    simpleStatus response `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+
+  it "rejects non-canonical Base64 padding" $ withAttachmentApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("bad base64" :: Text), "attachments" .= [object ["name" .= ("bad.png" :: Text), "media_type" .= ("image/png" :: Text), "data" .= ("AA=A" :: Text)]]])
+    simpleStatus response `shouldBe` badRequest400
+    body <- decodeBody response
+    errorCode body `shouldBe` "invalid_attachment"
 
   it "starts a read-only task through the GitHub gateway and disables edits" $ withGatewayApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)])
@@ -1217,6 +1231,8 @@ spec = describe "HTTP API" $ do
     simpleStatus trailing `shouldBe` badRequest400
     trailingBody <- decodeBody trailing
     errorCode trailingBody `shouldBe` "invalid_json"
+    spaced <- rawPost "{ \"prompt\" : \"a\" , \"model\" : null }"
+    simpleStatus spaced `shouldBe` accepted202
 
   it "returns recent logs" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -1571,6 +1587,9 @@ withAttachmentApi action =
 
 tinyPngBase64 :: Text
 tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+tinyJpegBase64 :: Text
+tinyJpegBase64 = "/9j/wAALCAABAAEBAREA/9oACAEBAAA/ABI0/wBW/9k="
 
 tinyPngBytes :: BS.ByteString
 tinyPngBytes = BS.pack [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]

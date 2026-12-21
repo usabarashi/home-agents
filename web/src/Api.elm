@@ -545,7 +545,41 @@ optionalField name value =
 
 handleStartTaskResponse : Http.Response String -> Result Error AcceptedTask
 handleStartTaskResponse =
-    responseResult errorForStartTaskStatus decodeAcceptedTask
+    responseResultWithBody startErrorForStatus decodeAcceptedTask
+
+
+startErrorForStatus : Int -> String -> Error
+startErrorForStatus status body =
+    let
+        code =
+            errorFieldFromBody "code" body
+
+        detail =
+            errorFieldFromBody "message" body
+    in
+    if isAttachmentError status code then
+        AttachmentRejected (attachmentErrorText detail)
+
+    else
+        errorForStartTaskStatus status
+
+
+isAttachmentError : Int -> String -> Bool
+isAttachmentError status code =
+    (status == 409 && (code == "attachments_model_unsupported" || code == "attachments_unavailable"))
+        || (status == 400 && (code == "invalid_attachment" || code == "too_many_attachments"))
+        || status == 413
+        || status == 415
+        || status == 507
+
+
+attachmentErrorText : String -> String
+attachmentErrorText detail =
+    if String.isEmpty detail then
+        "The attachment was rejected."
+
+    else
+        "The attachment was rejected: " ++ detail
 
 
 handleResponse : Http.Response String -> Result Error SessionDetail
@@ -610,8 +644,8 @@ instructionErrorForStatus status body =
                 "The instruction was rejected: " ++ detail
             )
 
-    else if status == 413 || status == 415 || status == 507 then
-        InstructionRejected "The attachment was rejected."
+    else if isAttachmentError status code then
+        AttachmentRejected (attachmentErrorText detail)
 
     else if status == 400 && code == "prompt_too_large" then
         InstructionRejected

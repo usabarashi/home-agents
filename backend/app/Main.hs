@@ -39,7 +39,11 @@ main = do
   extraHosts <- parseAllowedHosts <$> lookupEnv "HOME_AGENTS_ALLOWED_HOSTS"
   piPath <- maybe "pi" id <$> lookupEnv "HOME_AGENTS_PI_PATH"
   logRoot <- maybe "var/home-agents" id <$> lookupEnv "HOME_AGENTS_LOG_ROOT"
-  attachmentRoot <- makeAbsolute . maybe (logRoot </> "attachments") id =<< lookupEnv "HOME_AGENTS_ATTACHMENT_ROOT"
+  attachmentRootEnv <- lookupEnv "HOME_AGENTS_ATTACHMENT_ROOT"
+  attachmentRoot <- case attachmentRootEnv of
+    Nothing -> makeAbsolute (logRoot </> "attachments")
+    Just value | null value -> ioError (userError "HOME_AGENTS_ATTACHMENT_ROOT must not be empty")
+    Just value -> makeAbsolute value
   attachmentsEnabled <- readBoolEnv "HOME_AGENTS_ATTACHMENTS_ENABLED" False
   attachmentImageModels <- maybe [] parseCommaList <$> lookupEnv "HOME_AGENTS_ATTACHMENT_IMAGE_MODELS"
   sessionRoot <- makeAbsolute (logRoot </> "pi-sessions")

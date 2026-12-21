@@ -88,7 +88,8 @@ parseObject bytes limit depth tokens start = do
       else loop (afterOpen) Set.empty tokens
   where
     loop offset seen currentTokens = do
-      (key, afterKey) <- parseKey bytes limit offset
+      keyStart <- skipWs bytes offset limit
+      (key, afterKey) <- parseKey bytes limit keyStart
       if Set.member key seen
         then Left "duplicate JSON object key"
         else do

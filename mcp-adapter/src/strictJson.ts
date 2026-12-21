@@ -1,5 +1,7 @@
 const maxDepth = 64;
 const maxTokens = 200000;
+const maxKeyLength = 1024;
+const numberPattern = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 
 export function validateStrictJson(body: Buffer): void {
   let text: string;
@@ -62,6 +64,7 @@ class Parser {
       const keyStart = this.index;
       this.scanString();
       const key = JSON.parse(this.text.slice(keyStart, this.index)) as string;
+      if (key.length > maxKeyLength) throw new Error("JSON object key is too large");
       if (seen.has(key)) throw new Error("duplicate JSON object key");
       seen.add(key);
       this.skipWhitespace();
@@ -157,8 +160,9 @@ class Parser {
   }
 
   private scanNumber(): void {
-    const match = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(this.text.slice(this.index));
-    if (match === null || match[0].length === 0) throw new Error("invalid JSON number");
+    numberPattern.lastIndex = this.index;
+    const match = numberPattern.exec(this.text);
+    if (match === null || match.index !== this.index || match[0].length === 0) throw new Error("invalid JSON number");
     this.index += match[0].length;
   }
 

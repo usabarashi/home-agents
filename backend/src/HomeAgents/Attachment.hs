@@ -29,6 +29,7 @@ module HomeAgents.Attachment
   , defaultAttachmentQuotaEntries
   , attachmentModelSupportsImages
   , markTaskImages
+  , unmarkTaskImages
   , taskHasImages
   ) where
 
@@ -246,7 +247,8 @@ scanUsage root = go root
           case entriesResult of
             Left _ -> pure Nothing
             Right entries -> do
-              parts <- traverse (readEntry path) entries
+              let visibleEntries = if path == root then filter (`notElem` [".lock", ".history"]) entries else entries
+              parts <- traverse (readEntry path) visibleEntries
               pure (fmap (foldl' addUsage (Usage 0 0)) (sequence parts))
     readEntry path entry = do
       let child = path </> entry
@@ -478,6 +480,10 @@ markTaskImages store tid = do
   BS.writeFile path ("1\n")
   setFileMode path 0o600
 
+unmarkTaskImages :: AttachmentStore -> TaskId -> IO ()
+unmarkTaskImages store tid =
+  ignore (removeFile (historyDirectory store </> T.unpack (taskIdText tid)))
+
 taskHasImages :: AttachmentStore -> TaskId -> IO Bool
 taskHasImages store tid = doesFileExist (historyDirectory store </> T.unpack (taskIdText tid))
 
@@ -555,6 +561,7 @@ decodeBase64Strict raw
   | otherwise = do
       let (prefix, padding) = BS.span (/= 61) raw
       when (BS.length padding > 2) $ Left "attachment data is not valid Base64"
+      when (not (BS.all (== 61) padding)) $ Left "attachment data is not valid Base64"
       when (BS.length prefix `mod` 4 == 1) $ Left "attachment data is not valid Base64"
       values <- traverse decodeChar (BS.unpack prefix)
       let paddedValues = values ++ replicate (BS.length padding) 0
@@ -666,6 +673,13 @@ validateJpeg bytes
                             then Left (InvalidAttachment "invalid JPEG segment length")
                             else if marker == 0xE2 && BS.isInfixOf (BS8.pack "MPF\0") (BS.take segmentLength (BS.drop (offset + 4) bytes))
                               then Left (InvalidAttachment "multi-picture JPEG is not supported")
+                              else if marker == 0xDA then
+                                case found of
+                                  Nothing -> Left (InvalidAttachment "JPEG has no frame header")
+                                  Just () ->
+                                    if BS.isInfixOf (BS.pack [0xFF, 0xD9]) (BS.drop (offset + 2 + segmentLength) bytes)
+                                      then Right ()
+                                      else Left (InvalidAttachment "truncated JPEG data")
                               else if marker `elem` [0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF]
                                 then do
                                   when (segmentLength < 7) $ Left (InvalidAttachment "invalid JPEG frame header")

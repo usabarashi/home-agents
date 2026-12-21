@@ -15,7 +15,6 @@ const maxModelChars = 128;
 const maxResourceValue = 86400;
 const maxAttachments = 4;
 const maxAttachmentBase64Chars = 5592408;
-const maxAttachmentTotalBase64Chars = 11184816;
 
 const taskIdSchema = z
   .string()
@@ -45,11 +44,17 @@ const attachmentSchema = z.object({
     .refine((value) => value.length % 4 === 0, "invalid base64 attachment data"),
 });
 
+function base64DecodedBytes(value: string): number {
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  return (value.length * 3) / 4 - padding;
+}
+
 const attachmentsSchema = z
   .array(attachmentSchema)
   .max(maxAttachments)
   .refine(
-    (attachments) => attachments.reduce((sum, attachment) => sum + attachment.data.length, 0) <= maxAttachmentTotalBase64Chars,
+    (attachments) =>
+      attachments.reduce((sum, attachment) => sum + base64DecodedBytes(attachment.data), 0) <= 8 * 1024 * 1024,
     "attachments are too large",
   );
 

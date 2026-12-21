@@ -17,7 +17,7 @@ module HomeAgents.Cleanup
   ) where
 
 import Control.Exception (IOException, bracket, mask, onException, try)
-import Control.Monad (forM, void)
+import Control.Monad (forM)
 import Data.Aeson (eitherDecodeStrict')
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -41,7 +41,6 @@ import System.FilePath (isAbsolute, splitDirectories, (</>))
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
 import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFdStatus, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
-import System.Directory (removeFile)
 import System.Posix.IO (OpenFileFlags (cloexec, directory, nofollow, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
 import System.Posix.Types (DeviceID, Fd, FileID)
 import System.Posix.User (getEffectiveUserID)
@@ -432,13 +431,18 @@ deleteAttachmentTask task = do
                   case deleted of
                     Left _ -> pure (Left "delete_failed")
                     Right () -> do
-                      let historyMarker = root </> ".history" </> T.unpack (taskIdText task)
-                      markerStatus <- try (getSymbolicLinkStatus historyMarker) :: IO (Either IOException FileStatus)
-                      case markerStatus of
-                        Right markerInfo | isRegularFile markerInfo -> void (try (removeFile historyMarker) :: IO (Either IOException ()))
-                        _ -> pure ()
-                      synced <- try (fileSynchronise fd) :: IO (Either IOException ())
-                      pure (either (const (Left "delete_failed")) (const (Right ())) synced)
+                      historyResult <- withDirAt fd ".history" $ \historyFd ->
+                        SafeDelete.deleteFileAt historyFd (BS8.pack (T.unpack (taskIdText task)))
+                      case historyResult of
+                        Left "missing" -> finishAttachmentSync fd
+                        Left _ -> pure (Left "delete_failed")
+                        Right (Left _) -> pure (Left "delete_failed")
+                        Right (Right ()) -> finishAttachmentSync fd
+
+finishAttachmentSync :: Fd -> IO (Either String ())
+finishAttachmentSync fd = do
+  synced <- try (fileSynchronise fd) :: IO (Either IOException ())
+  pure (either (const (Left "delete_failed")) (const (Right ())) synced)
 
 failDeletion :: Fd -> TaskId -> RetentionRecord -> IO (Either String DeletionOutcome)
 failDeletion stateFd task deleting = do

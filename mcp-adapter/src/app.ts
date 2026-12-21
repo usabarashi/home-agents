@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Express, Request, Response } from "express";
+import type { Express, NextFunction, Request, Response } from "express";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import express from "express";
@@ -30,7 +30,20 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
   } else if (["127.0.0.1", "localhost", "::1"].includes(config.host)) {
     app.use(localhostHostValidation());
   }
-  app.use(express.json({ limit: config.maxBodyBytes, verify: (_request, _response, buffer) => validateStrictJson(buffer) }));
+  app.use(
+    express.json({
+      limit: config.maxBodyBytes,
+      verify: (_request, _response, buffer) => {
+        try {
+          validateStrictJson(buffer);
+        } catch (error) {
+          const invalid = error instanceof Error ? error : new Error("invalid JSON body");
+          (invalid as Error & { status?: number }).status = 400;
+          throw invalid;
+        }
+      },
+    }),
+  );
   const sessions = new Map<string, Session>();
   let pendingSessions = 0;
 
@@ -146,12 +159,15 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
 
   app.get("/mcp", handleExistingSession);
   app.delete("/mcp", handleExistingSession);
-  app.use((error: unknown, _request: Request, response: Response, _next: unknown) => {
-    const status = typeof error === "object" && error !== null && "status" in error ? Number((error as { status?: unknown }).status) : 400;
+  app.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
+    const status =
+      typeof error === "object" && error !== null && "status" in error ? Number((error as { status?: unknown }).status) : undefined;
     if (status === 413) {
       response.status(413).json({ error: "body_too_large" });
-    } else {
+    } else if (status !== undefined && status >= 400 && status < 500) {
       response.status(400).json({ error: "invalid_json" });
+    } else {
+      next(error);
     }
   });
 
