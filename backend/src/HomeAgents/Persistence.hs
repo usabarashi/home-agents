@@ -29,7 +29,7 @@ module HomeAgents.Persistence
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, fromException, mask, onException, throwIO, try)
+import Control.Exception (IOException, SomeException, bracket, mask, onException, throwIO, try)
 import Control.Monad (foldM, forM, unless, void, when)
 import qualified Data.Aeson as Aeson
 import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.:?), (.=))
@@ -41,11 +41,12 @@ import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
-import Data.Time (UTCTime, defaultTimeLocale, formatTime, getCurrentTime, parseTimeM)
+import Data.Time (UTCTime, defaultTimeLocale, formatTime, getCurrentTime)
 import Foreign.C (CInt (..), CString, withCString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
 import HomeAgents.Container.Resume (ClaimPhase (..))
+import HomeAgents.Persistence.Codec (PersistenceError (..), decodeJson, decodeTime, encodeJson, encodeMaybeJson, encodeTime, persistenceErrorText)
+import HomeAgents.Persistence.Schema (ensureSchema, trySync, withTransactionSafe)
 import HomeAgents.StateMachine (TaskEvent (Fail, HostRestart))
 import HomeAgents.Store
 import HomeAgents.Types
@@ -81,18 +82,6 @@ data Persistence = Persistence
   , persistenceJournalSyncFailure :: IORef Bool
   , persistenceInstanceLock :: IORef (Maybe Fd)
   }
-
-data PersistenceError
-  = PersistenceOpenError String
-  | PersistenceQueryError String
-  | PersistenceDecodeError String
-  deriving stock (Eq, Show)
-
-persistenceErrorText :: PersistenceError -> Text
-persistenceErrorText err = case err of
-  PersistenceOpenError message -> "cannot open database: " <> T.pack message
-  PersistenceQueryError message -> "database error: " <> T.pack message
-  PersistenceDecodeError message -> "invalid persisted metadata: " <> T.pack message
 
 openPersistence :: FilePath -> IO (Either PersistenceError Persistence)
 openPersistence path = do
@@ -173,66 +162,6 @@ renameAt directory oldName newName =
 
 fdNumber :: Fd -> CInt
 fdNumber (Fd fd) = fd
-
-ensureSchema :: SQLite.Connection -> IO ()
-ensureSchema connection =
-  withTransactionSafe connection $ do
-    SQLite.execute_
-      connection
-      "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-    SQLite.execute_
-      connection
-      "CREATE TABLE IF NOT EXISTS tasks (\
-      \ task_id TEXT PRIMARY KEY,\
-      \ prompt TEXT NOT NULL,\
-      \ repository_id TEXT,\
-      \ model TEXT,\
-      \ resources_json TEXT,\
-      \ client_label TEXT NOT NULL,\
-      \ created_at TEXT NOT NULL,\
-      \ repository_binding_json TEXT\
-      \)"
-    SQLite.execute_
-      connection
-      "CREATE TABLE IF NOT EXISTS attempts (\
-      \ attempt_id TEXT PRIMARY KEY,\
-      \ task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,\
-      \ ordinal INTEGER NOT NULL,\
-      \ state TEXT NOT NULL,\
-      \ step TEXT,\
-      \ prompt TEXT,\
-      \ created_at TEXT NOT NULL,\
-      \ updated_at TEXT NOT NULL,\
-      \ started_at TEXT,\
-      \ finished_at TEXT,\
-      \ reason TEXT,\
-      \ exit_code INTEGER,\
-      \ changed_files_json TEXT NOT NULL,\
-      \ UNIQUE(task_id, ordinal)\
-      \)"
-    SQLite.execute_
-      connection
-      "CREATE INDEX IF NOT EXISTS attempts_task_idx ON attempts(task_id, ordinal)"
-    SQLite.execute_
-      connection
-      "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '2')"
-    versions <- SQLite.query_ connection "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-    case versions of
-      [SQLite.Only version] | version == ("1" :: Text) -> do
-        SQLite.execute_ connection "ALTER TABLE attempts ADD COLUMN prompt TEXT"
-        SQLite.execute_ connection "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'"
-        migrateToThree connection
-      [SQLite.Only version] | version == ("2" :: Text) -> migrateToThree connection
-      [SQLite.Only version] | version == ("3" :: Text) -> pure ()
-      _ -> fail "unsupported database schema version"
-
-migrateToThree :: SQLite.Connection -> IO ()
-migrateToThree connection = do
-  columns <- SQLite.query_ connection "SELECT name FROM pragma_table_info('tasks')" :: IO [SQLite.Only Text]
-  let hasColumn = not (null [() | SQLite.Only name <- columns, name == "repository_binding_json"])
-  unless hasColumn $
-    SQLite.execute_ connection "ALTER TABLE tasks ADD COLUMN repository_binding_json TEXT"
-  SQLite.execute_ connection "UPDATE schema_meta SET value = '3' WHERE key = 'schema_version'"
 
 loadPersistedStore :: Persistence -> IO (Either PersistenceError Store)
 loadPersistedStore persistence =
@@ -876,14 +805,11 @@ withMetadata persistence storeVar transition =
   fmap (fmap (const ())) (withMetadataMaybe persistence storeVar (\store -> fmap (\(next, tid) -> Just (next, tid, ())) (transition store)))
 
 withMetadataPendingInsert :: Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId)) -> IO (Either StoreError ())
-withMetadataPendingInsert = withMetadataJournal MetadataPendingInsert
+withMetadataPendingInsert persistence storeVar transition =
+  fmap (fmap (const ())) (withMetadataJournalMaybe MetadataPendingInsert persistence storeVar (\store -> fmap (\(next, tid) -> Just (next, tid, ())) (transition store)))
 
 withMetadataMaybe :: Persistence -> TVar Store -> (Store -> Either StoreError (Maybe (Store, TaskId, a))) -> IO (Either StoreError (Maybe a))
 withMetadataMaybe = withMetadataJournalMaybe MetadataRecovery
-
-withMetadataJournal :: MetadataJournalMode -> Persistence -> TVar Store -> (Store -> Either StoreError (Store, TaskId)) -> IO (Either StoreError ())
-withMetadataJournal mode persistence storeVar transition =
-  fmap (fmap (const ())) (withMetadataJournalMaybe mode persistence storeVar (\store -> fmap (\(next, tid) -> Just (next, tid, ())) (transition store)))
 
 withMetadataJournalMaybe :: MetadataJournalMode -> Persistence -> TVar Store -> (Store -> Either StoreError (Maybe (Store, TaskId, a))) -> IO (Either StoreError (Maybe a))
 withMetadataJournalMaybe mode persistence storeVar transition =
@@ -1074,47 +1000,3 @@ queuedStartupAttempts store =
   , let attempt = currentAttempt task
   , attemptState attempt == Queued
   ]
-
-withTransactionSafe :: SQLite.Connection -> IO a -> IO a
-withTransactionSafe connection action =
-  mask $ \restore -> do
-    SQLite.execute_ connection "BEGIN IMMEDIATE"
-    result <- restore action `onException` rollback
-    committed <- try (SQLite.execute_ connection "COMMIT") :: IO (Either SomeException ())
-    case committed of
-      Right () -> pure result
-      Left exception -> do
-        rollback
-        throwIO exception
-  where
-    rollback =
-      void (try (SQLite.execute_ connection "ROLLBACK") :: IO (Either SomeException ()))
-
-trySync :: IO a -> IO (Either SomeException a)
-trySync action = do
-  result <- try action
-  case result of
-    Left exception
-      | Just async <- fromException exception -> throwIO (async :: SomeAsyncException)
-    _ -> pure result
-
-encodeTime :: UTCTime -> Text
-encodeTime = T.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ"
-
-decodeTime :: String -> Text -> Either PersistenceError UTCTime
-decodeTime fieldName value =
-  case parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" (T.unpack value) of
-    Just timestamp -> Right timestamp
-    Nothing -> Left (PersistenceDecodeError ("invalid timestamp in " <> fieldName <> ": " <> T.unpack value))
-
-encodeMaybeJson :: Aeson.ToJSON a => Maybe a -> Maybe Text
-encodeMaybeJson = fmap encodeJson
-
-encodeJson :: Aeson.ToJSON a => a -> Text
-encodeJson = TE.decodeUtf8 . BL.toStrict . Aeson.encode
-
-decodeJson :: Aeson.FromJSON a => String -> Text -> Either PersistenceError a
-decodeJson fieldName value =
-  case Aeson.eitherDecodeStrict' (TE.encodeUtf8 value) of
-    Left message -> Left (PersistenceDecodeError ("invalid JSON in " <> fieldName <> ": " <> message))
-    Right parsed -> Right parsed

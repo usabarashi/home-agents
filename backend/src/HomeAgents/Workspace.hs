@@ -400,7 +400,7 @@ syncFd :: Fd -> IO ()
 syncFd fd = throwErrnoIfMinus1_ "fsync" (c_fsync (fromIntegral fd))
 
 createTempFile :: Fd -> IO (Either WorkspaceError (FilePath, Fd))
-createTempFile parent = attempt 3
+createTempFile parent = attempt (3 :: Int)
   where
     attempt remaining
       | remaining <= 0 = pure (Left (WorkspaceIO "cannot create temporary file"))

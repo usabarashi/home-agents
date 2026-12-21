@@ -72,7 +72,7 @@ selectPiSessionFile root taskId expectedCwd = do
                     [entry] -> do
                       header <- readPiSessionHeader (directory </> entry)
                       pure $ case header of
-                        Just value | matches value -> Right (directory </> entry)
+                        Just headerValue | matches headerValue -> Right (directory </> entry)
                         _ -> Left PiSessionInvalid
                     _ -> pure (Left PiSessionAmbiguous)
     matches header =

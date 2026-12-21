@@ -464,23 +464,8 @@ handleCancelResponse =
 
 
 handleResumeResponse : Http.Response String -> Result Error ResumeTask
-handleResumeResponse response =
-    case response of
-        Http.BadUrl_ _ ->
-            Err InvalidResponse
-
-        Http.Timeout_ ->
-            Err BackendUnavailable
-
-        Http.NetworkError_ ->
-            Err BackendUnavailable
-
-        Http.BadStatus_ metadata body ->
-            Err (resumeErrorForStatus metadata.statusCode body)
-
-        Http.GoodStatus_ _ body ->
-            Decode.decodeString decodeResumeTask body
-                |> Result.mapError (always InvalidResponse)
+handleResumeResponse =
+    responseResultWithBody resumeErrorForStatus decodeResumeTask
 
 
 resumeErrorForStatus : Int -> String -> Error
@@ -502,23 +487,8 @@ isUnknownResumeCode code =
 
 
 handleInstructionResponse : Http.Response String -> Result Error ResumeTask
-handleInstructionResponse response =
-    case response of
-        Http.BadUrl_ _ ->
-            Err InvalidResponse
-
-        Http.Timeout_ ->
-            Err BackendUnavailable
-
-        Http.NetworkError_ ->
-            Err BackendUnavailable
-
-        Http.BadStatus_ metadata body ->
-            Err (instructionErrorForStatus metadata.statusCode body)
-
-        Http.GoodStatus_ _ body ->
-            Decode.decodeString decodeResumeTask body
-                |> Result.mapError (always InvalidResponse)
+handleInstructionResponse =
+    responseResultWithBody instructionErrorForStatus decodeResumeTask
 
 
 instructionErrorForStatus : Int -> String -> Error
@@ -592,31 +562,15 @@ handleSaveFileResponse response =
 
 
 workspaceResponse : Decoder a -> Http.Response String -> Result Error a
-workspaceResponse decoder response =
-    case response of
-        Http.BadUrl_ _ ->
-            Err InvalidResponse
-
-        Http.Timeout_ ->
-            Err BackendUnavailable
-
-        Http.NetworkError_ ->
-            Err BackendUnavailable
-
-        Http.BadStatus_ metadata body ->
-            Err (workspaceErrorForStatus metadata.statusCode body)
-
-        Http.GoodStatus_ _ body ->
-            Decode.decodeString decoder body
-                |> Result.mapError (always InvalidResponse)
+workspaceResponse =
+    responseResultWithBody workspaceErrorForStatus
 
 
 workspaceErrorForStatus : Int -> String -> Error
 workspaceErrorForStatus status body =
     let
         code =
-            Decode.decodeString (Decode.field "error" (Decode.field "code" Decode.string)) body
-                |> Result.withDefault ""
+            errorFieldFromBody "code" body
     in
     if status == 409 && code == "file_conflict" then
         FileConflict
@@ -644,7 +598,12 @@ workspaceErrorForStatus status body =
 
 
 responseResult : (Int -> Error) -> Decoder a -> Http.Response String -> Result Error a
-responseResult statusError decoder response =
+responseResult statusError =
+    responseResultWithBody (\status _ -> statusError status)
+
+
+responseResultWithBody : (Int -> String -> Error) -> Decoder a -> Http.Response String -> Result Error a
+responseResultWithBody statusError decoder response =
     case response of
         Http.BadUrl_ _ ->
             Err InvalidResponse
@@ -655,8 +614,8 @@ responseResult statusError decoder response =
         Http.NetworkError_ ->
             Err BackendUnavailable
 
-        Http.BadStatus_ metadata _ ->
-            Err (statusError metadata.statusCode)
+        Http.BadStatus_ metadata body ->
+            Err (statusError metadata.statusCode body)
 
         Http.GoodStatus_ _ body ->
             Decode.decodeString decoder body

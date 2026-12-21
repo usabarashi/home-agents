@@ -24,7 +24,6 @@ import Foreign.C.Error (throwErrnoIfMinus1_)
 import HomeAgents.GitHub.Snapshot (BaseFile (..))
 import HomeAgents.Types (TaskId, TaskPullRequestBinding, mkTaskId, taskIdText)
 import System.Directory (createDirectoryIfMissing)
-import System.FilePath ((</>))
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, isEOFError)
 import System.Posix.Files (FileStatus, fileSize, getFdStatus, isRegularFile, linkCount, setFdMode)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd, openFdAt)
@@ -51,13 +50,6 @@ data BaseManifest = BaseManifest
   , manifestFiles :: Map Text BaseFile
   }
   deriving stock (Eq, Show)
-
-instance ToJSON BaseFile where
-  toJSON file = object ["executable" .= baseExecutable file, "digest" .= baseDigest file]
-
-instance FromJSON BaseFile where
-  parseJSON = withObject "BaseFile" $ \objectValue ->
-    BaseFile <$> objectValue .: "executable" <*> objectValue .: "digest"
 
 instance ToJSON BaseManifest where
   toJSON manifest =

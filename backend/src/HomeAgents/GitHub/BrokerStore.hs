@@ -87,7 +87,7 @@ module HomeAgents.GitHub.BrokerStore
   ) where
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
-import Control.Exception (AsyncException, SomeAsyncException, SomeException, fromException, mask, onException, throwIO, try)
+import Control.Exception (AsyncException, SomeAsyncException, SomeException, fromException, throwIO, try)
 import Control.Monad (unless, when)
 import Data.Aeson (eitherDecodeStrict', encode)
 import Data.List (sort, sortOn)
@@ -96,12 +96,14 @@ import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, formatTime, parseTimeM)
+import Data.Time (UTCTime, addUTCTime, defaultTimeLocale, parseTimeM)
 import HomeAgents.GitHub
   ( RepositoryCapability (..)
   , taskBranchName
   )
 import HomeAgents.GitHub.Sha256 (sha256Hex)
+import HomeAgents.Persistence.Codec (encodeTime)
+import HomeAgents.Persistence.Schema (withReadTransactionSafe, withTransactionSafe)
 import HomeAgents.Types (AttemptId, MergeReconciliationResult (..), PullRequestUpdateReconciliationResult (..), TaskId, TaskPullRequestBinding (..), attemptIdText, mkAttemptId, mkTaskId, taskIdText)
 import qualified Database.SQLite.Simple as SQLite
 import Database.SQLite.Simple.FromRow (FromRow (..), field)
@@ -152,6 +154,7 @@ brokerStoreErrorText err = case err of
   BrokerInvalidApproval message -> "invalid publication approval: " <> message
   BrokerMergeNotFound operationId -> "merge operation not found: " <> operationId
   BrokerMergeInvalidState record -> "merge operation " <> mergeOperationId record <> " is in state " <> mergeStateToText (mergeState record)
+  BrokerMergeMethodConflict record -> "merge operation " <> mergeOperationId record <> " conflicts with the requested merge method"
   BrokerUpdateNotFound operationId -> "pull request update not found: " <> operationId
   BrokerUpdateInvalidState record -> "pull request update " <> pruOperationId record <> " is in state " <> updateStateToText (pruState record)
 
@@ -179,7 +182,7 @@ parentDirectory path =
 
 ensureBrokerSchema :: SQLite.Connection -> IO ()
 ensureBrokerSchema connection =
-  withTransaction connection $ do
+  withTransactionSafe connection $ do
     SQLite.execute_
       connection
       "CREATE TABLE IF NOT EXISTS broker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -421,31 +424,13 @@ migrateToEleven connection = do
   SQLite.execute_ connection "UPDATE publications SET state = 'failed', error_code = 'legacy_approval_digest' WHERE state = 'approved'"
   SQLite.execute_ connection "UPDATE broker_meta SET value = '11' WHERE key = 'schema_version'"
 
-withTransaction :: SQLite.Connection -> IO a -> IO a
-withTransaction connection action =
-  mask $ \restore -> do
-    SQLite.execute_ connection "BEGIN IMMEDIATE"
-    result <- restore action `onException` voidRollback connection
-    committed <- try (SQLite.execute_ connection "COMMIT") :: IO (Either SomeException ())
-    case committed of
-      Right () -> pure result
-      Left exception -> do
-        voidRollback connection
-        case fromException exception of
-          Just async -> throwIO (async :: SomeAsyncException)
-          Nothing -> throwIO exception
-  where
-    voidRollback conn = do
-      _ <- try (SQLite.execute_ conn "ROLLBACK") :: IO (Either SomeException ())
-      pure ()
-
 withStore :: forall a. BrokerStore -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)
 withStore store action =
-  withLockedStore withTransaction store action
+  withLockedStore withTransactionSafe store action
 
 withReadStore :: forall a. BrokerStore -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)
 withReadStore store action =
-  withLockedStore withReadTransaction store action
+  withLockedStore withReadTransactionSafe store action
 
 withLockedStore :: forall a. (SQLite.Connection -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)) -> BrokerStore -> IO (Either BrokerStoreError a) -> IO (Either BrokerStoreError a)
 withLockedStore transaction store action =
@@ -462,24 +447,6 @@ withLockedStore transaction store action =
         (Just _, _) -> True
         (_, Just _) -> True
         _ -> False
-
-withReadTransaction :: SQLite.Connection -> IO a -> IO a
-withReadTransaction connection action =
-  mask $ \restore -> do
-    SQLite.execute_ connection "BEGIN DEFERRED"
-    result <- restore action `onException` voidRollback connection
-    committed <- try (SQLite.execute_ connection "COMMIT") :: IO (Either SomeException ())
-    case committed of
-      Right () -> pure result
-      Left exception -> do
-        voidRollback connection
-        case fromException exception of
-          Just async -> throwIO (async :: SomeAsyncException)
-          Nothing -> throwIO exception
-  where
-    voidRollback conn = do
-      _ <- try (SQLite.execute_ conn "ROLLBACK") :: IO (Either SomeException ())
-      pure ()
 
 data RepositoryBinding = RepositoryBinding
   { bindingTaskId :: TaskId
@@ -892,7 +859,7 @@ requestPublicationUnlocked _store connection now tid aid branchFor automatic = d
           rows <- SQLite.query connection selectBinding (SQLite.Only (taskIdText tid))
           binding <- case rows of
             [] -> pure (Left (BrokerBindingMissing tid))
-            [row] -> pure (mapLeftLeft (decodeBinding row))
+            [row] -> pure (decodeBinding row)
             _ -> pure (Left (BrokerStoreDecodeError ("duplicate repository binding for task " <> T.unpack (taskIdText tid))))
           case binding of
             Left err -> pure (Left err)
@@ -1240,8 +1207,6 @@ completePublicationCommit store now operationId expectedGeneration commitShaValu
                         }
                 writePublication connection updated
                 pure (Right updated)
-  where
-    validCommitValue value = T.length value == 40 && T.all (\c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) value
 
 markPublicationPreparationFailed :: BrokerStore -> UTCTime -> Text -> Integer -> Text -> IO (Either BrokerStoreError PublicationRecord)
 markPublicationPreparationFailed store _now operationId expectedGeneration reason =
@@ -2596,17 +2561,11 @@ decodeInclusionManifest value =
     Left _ -> Left (BrokerStoreDecodeError "invalid publication inclusion manifest")
     Right manifest -> Right manifest
 
-encodeTime :: UTCTime -> Text
-encodeTime = T.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ"
-
 decodeTime :: String -> Text -> Either BrokerStoreError UTCTime
 decodeTime fieldName value =
   case parseTimeM True defaultTimeLocale "%Y-%m-%dT%H:%M:%S%QZ" (T.unpack value) of
     Nothing -> Left (BrokerStoreDecodeError ("invalid timestamp " <> fieldName <> ": " <> T.unpack value))
     Just time -> Right time
-
-mapLeftLeft :: Either BrokerStoreError a -> Either BrokerStoreError a
-mapLeftLeft = id
 
 lastMaybe :: [a] -> Maybe a
 lastMaybe [] = Nothing

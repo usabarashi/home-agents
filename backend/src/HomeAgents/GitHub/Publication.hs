@@ -19,7 +19,7 @@ import Data.Time (UTCTime)
 import Data.Time.Clock (getCurrentTime)
 import HomeAgents.GitHub.Audit (BrokerAuditEvent (..))
 import HomeAgents.GitHub.BrokerStore
-import HomeAgents.Types (attemptIdText, taskIdText)
+import HomeAgents.Types (taskIdText)
 
 data RecoveryResult
   = RecoveryCompleted

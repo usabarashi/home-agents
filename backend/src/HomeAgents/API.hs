@@ -35,35 +35,34 @@ module HomeAgents.API
   ) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, myThreadId, threadDelay)
-import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar, withMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, registerDelay, retry, writeTVar)
-import Control.Monad (filterM, forM_, unless, void, when)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.STM (atomically, modifyTVar', readTVar, readTVarIO, registerDelay, retry, writeTVar)
+import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecode, encode, object, withObject, (.:), (.:?), (.=))
+import Data.Aeson (Value (..), eitherDecode, encode, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.Aeson.Key as Key
-import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, finally, fromException, mask, onException, throwIO, try)
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.Map.Strict (Map)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Data.SOP.BasicFunctors (I (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import HomeAgents.Config (isLoopbackHost)
+import HomeAgents.API.Middleware (bodyLimitGuard, hostGuard)
+import HomeAgents.API.Types
+import HomeAgents.API.Workspace (fileResponse, saveResponse, withTaskRoot, withTaskWorkspaceLock, workspaceFailure)
 import HomeAgents.Container (ContainerRequest (..), encodeContainerRequest)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..), RepositoryUrl (..), parseRepositoryUrl, repositoryUrlText)
-import HomeAgents.GitHub.Broker (BrokerOperatorRequest, BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
-import HomeAgents.GitHub.Gateway (GitHubGatewayConfig, gatewayClonePullRequest, gatewayCloneRepository, gatewayInspectPullRequest, gatewayPullRequestCi, gatewayResolveRepository)
+import HomeAgents.GitHub.Broker (BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
+import HomeAgents.GitHub.Gateway (gatewayClonePullRequest, gatewayCloneRepository, gatewayInspectPullRequest, gatewayResolveRepository)
 import HomeAgents.Container.Resume (ClaimPhase)
 import HomeAgents.Persistence
 import HomeAgents.PiSession
@@ -75,418 +74,17 @@ import HomeAgents.Store
 import HomeAgents.Types
 import HomeAgents.Workspace
 import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory)
-import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
-import Network.Wai (Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestMethod, responseLBS, setRequestBodyChunks)
+import Network.HTTP.Types (Status, hContentType, status400, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
 import Servant
 import System.FilePath ((</>), takeExtension, takeFileName)
-import System.Posix.Files (FileStatus, getFdStatus, isDirectory)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
 import Text.Read (readMaybe)
 
-maxRequestBodyBytes :: Int
-maxRequestBodyBytes = 256 * 1024
-
-maxWorkspaceRequestBodyBytes :: Int
-maxWorkspaceRequestBodyBytes = 2 * 1024 * 1024
-
-maxLogLimit :: Int
-maxLogLimit = 1000
-
-maxSessionLimit :: Int
-maxSessionLimit = 100
-
-maxResponseBytes :: Int
-maxResponseBytes = 1024 * 1024
-
-maxPromptBytes :: Int
-maxPromptBytes = 128 * 1024
-
-repositoryWaitMicros :: Int
-repositoryWaitMicros = 30 * 1000000
-
-type CancelResponses = '[WithStatus 200 CancelTaskResponse, WithStatus 202 CancelTaskResponse]
-
-type API =
-  "healthz" :> Get '[JSON] Health
-    :<|> "v1" :> "tasks" :> ReqBody '[JSON] StartTaskRequest :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] StartTaskResponse
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> Get '[JSON] TaskStatus
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "resume" :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "messages" :> ReqBody '[JSON] MessageTaskRequest :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "files" :> QueryParam "path" Text :> Get '[JSON] WorkspaceListing
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> QueryParam "path" Text :> Get '[JSON] WorkspaceFileResponse
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> ReqBody '[JSON] SaveFileRequest :> Put '[JSON] SaveFileResponse
-    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "logs" :> QueryParam "since" Text :> QueryParam "limit" Int :> Get '[JSON] LogsResponse
-    :<|> "v1" :> "sessions" :> QueryParam "limit" Int :> QueryParam "cursor" Text :> Get '[JSON] SessionsResponse
-    :<|> "v1" :> "sessions" :> Capture "session_id" Text :> Get '[JSON] SessionDetail
-
-data StartTaskRequest = StartTaskRequest
-  { startPrompt :: Text
-  , startRepository :: Maybe Text
-  , startResearchRepository :: Maybe Text
-  , startPullRequest :: Maybe Integer
-  , startPublicationMode :: Maybe Text
-  , startModel :: Maybe Text
-  , startResources :: Maybe Resources
-  }
-  deriving stock (Eq, Show)
-
-instance FromJSON StartTaskRequest where
-  parseJSON = withObject "StartTaskRequest" $ \objectValue ->
-    StartTaskRequest
-      <$> objectValue .: "prompt"
-      <*> objectValue .:? "repository"
-      <*> objectValue .:? "research_repository"
-      <*> objectValue .:? "pull_request"
-      <*> (objectValue .:? "publication" >>= parsePublicationIntent)
-      <*> objectValue .:? "model"
-      <*> objectValue .:? "resources"
-
-parsePublicationIntent :: Maybe Value -> Parser (Maybe Text)
-parsePublicationIntent Nothing = pure Nothing
-parsePublicationIntent (Just (Object objectValue))
-  | KM.size objectValue == 1 =
-      case KM.lookup "mode" objectValue of
-        Just (String mode)
-          | mode == "create_draft_pr" || mode == "create_pr" -> pure (Just mode)
-        _ -> fail "unsupported publication mode"
-  | otherwise = fail "invalid publication intent"
-parsePublicationIntent _ = fail "invalid publication intent"
-
-data MessageTaskRequest = MessageTaskRequest
-  { messagePrompt :: Text
-  , messageModel :: Maybe Text
-  }
-  deriving stock (Eq, Show)
-
-instance FromJSON MessageTaskRequest where
-  parseJSON = withObject "MessageTaskRequest" $ \objectValue ->
-    MessageTaskRequest
-      <$> objectValue .: "prompt"
-      <*> objectValue .:? "model"
-
-newtype WorkspaceListing = WorkspaceListing
-  { listingEntries :: [WorkspaceEntry]
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON WorkspaceListing where
-  toJSON listing = object ["entries" .= map entryJSON (listingEntries listing)]
-
-entryJSON :: WorkspaceEntry -> Value
-entryJSON entry =
-  object
-    [ "name" .= workspaceEntryName entry
-    , "path" .= workspaceEntryPath entry
-    , "kind" .= entryKindJSON (workspaceEntryKind entry)
-    , "size" .= workspaceEntrySize entry
-    ]
-
-entryKindJSON :: WorkspaceEntryKind -> Text
-entryKindJSON kind = case kind of
-  WorkspaceFileEntry -> "file"
-  WorkspaceDirectoryEntry -> "directory"
-
-data WorkspaceFileResponse = WorkspaceFileResponse
-  { responseFilePath :: Text
-  , responseFileContent :: Text
-  , responseFileSize :: Int
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON WorkspaceFileResponse where
-  toJSON response =
-    object
-      [ "path" .= responseFilePath response
-      , "content" .= responseFileContent response
-      , "size" .= responseFileSize response
-      ]
-
-data SaveFileRequest = SaveFileRequest
-  { saveFilePath :: Text
-  , saveFileContent :: Text
-  , saveFileExpectedContent :: Text
-  }
-  deriving stock (Eq, Show)
-
-instance FromJSON SaveFileRequest where
-  parseJSON = withObject "SaveFileRequest" $ \objectValue ->
-    SaveFileRequest
-      <$> objectValue .: "path"
-      <*> objectValue .: "content"
-      <*> objectValue .: "expected_content"
-
-data SaveFileResponse = SaveFileResponse
-  { savedFilePath :: Text
-  , savedFileSize :: Int
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON SaveFileResponse where
-  toJSON response =
-    object
-      [ "path" .= savedFilePath response
-      , "size" .= savedFileSize response
-      ]
-
-newtype StartTaskResponse = StartTaskResponse
-  { startedTaskId :: TaskId
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON StartTaskResponse where
-  toJSON response = object ["task_id" .= startedTaskId response]
-
-instance FromJSON StartTaskResponse where
-  parseJSON = withObject "StartTaskResponse" $ \objectValue ->
-    StartTaskResponse <$> objectValue .: "task_id"
-
-data CancelTaskResponse = CancelTaskResponse
-  { cancelledTaskId :: TaskId
-  , cancelledAttemptId :: AttemptId
-  , cancelledState :: TaskState
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON CancelTaskResponse where
-  toJSON response =
-    object
-      [ "task_id" .= cancelledTaskId response
-      , "attempt_id" .= cancelledAttemptId response
-      , "state" .= cancelledState response
-      ]
-
-data ResumeTaskResponse = ResumeTaskResponse
-  { resumedTaskId :: TaskId
-  , resumedAttemptId :: AttemptId
-  , resumedState :: TaskState
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON ResumeTaskResponse where
-  toJSON response =
-    object
-      [ "task_id" .= resumedTaskId response
-      , "attempt_id" .= resumedAttemptId response
-      , "state" .= resumedState response
-      ]
-
-instance FromJSON ResumeTaskResponse where
-  parseJSON = withObject "ResumeTaskResponse" $ \objectValue ->
-    ResumeTaskResponse
-      <$> objectValue .: "task_id"
-      <*> objectValue .: "attempt_id"
-      <*> objectValue .: "state"
-
-data LogsResponse = LogsResponse
-  { logsEntries :: [LogEntry]
-  , logsNextCursor :: Text
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON LogsResponse where
-  toJSON response =
-    object
-      [ "entries" .= logsEntries response
-      , "next_cursor" .= logsNextCursor response
-      ]
-
-instance FromJSON LogsResponse where
-  parseJSON = withObject "LogsResponse" $ \objectValue ->
-    LogsResponse
-      <$> objectValue .: "entries"
-      <*> objectValue .: "next_cursor"
-
-data SessionsResponse = SessionsResponse
-  { sessionItems :: [SessionSummary]
-  , sessionsNextCursor :: Maybe Text
-  , sessionsUnfinishedCount :: Int
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON SessionsResponse where
-  toJSON response =
-    object
-      [ "items" .= sessionItems response
-      , "next_cursor" .= sessionsNextCursor response
-      , "unfinished_count" .= sessionsUnfinishedCount response
-      ]
-
-instance FromJSON SessionsResponse where
-  parseJSON = withObject "SessionsResponse" $ \objectValue ->
-    SessionsResponse
-      <$> objectValue .: "items"
-      <*> objectValue .:? "next_cursor"
-      <*> objectValue .: "unfinished_count"
-
-newtype Health = Health
-  { healthStatus :: Text
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON Health where
-  toJSON health = object ["status" .= healthStatus health]
-
-instance FromJSON Health where
-  parseJSON = withObject "Health" $ \objectValue ->
-    Health <$> objectValue .: "status"
-
-data ErrorResponse = ErrorResponse
-  { errorCode :: Text
-  , errorMessage :: Text
-  , errorDetails :: Value
-  }
-  deriving stock (Eq, Show)
-
-instance ToJSON ErrorResponse where
-  toJSON response =
-    object
-      [ "error" .= object ["code" .= errorCode response, "message" .= errorMessage response, "details" .= errorDetails response]
-      ]
-
-instance FromJSON ErrorResponse where
-  parseJSON = withObject "ErrorResponse" $ \objectValue -> do
-    errorObject <- objectValue .: "error"
-    ErrorResponse
-      <$> errorObject .: "code"
-      <*> errorObject .: "message"
-      <*> (maybe (object []) id <$> errorObject .:? "details")
-
-data GitHubAccess
-  = GitHubAccessDisabled
-  | GitHubAccessBroker FilePath
-  | GitHubAccessGateway GitHubGatewayConfig
-  deriving stock (Eq, Show)
-
-data ApiConfig = ApiConfig
-  { apiPort :: Int
-  , apiBindHost :: String
-  , apiAllowedHosts :: [BS.ByteString]
-  , apiRepositoryPolicy :: RepositoryPolicy
-  , apiGitHubAccess :: GitHubAccess
-  }
-  deriving stock (Eq, Show)
-
-data AppEnv = AppEnv
-  { envStore :: TVar Store
-  , envPersistence :: Maybe Persistence
-  , envRunner :: Runner
-  , envWorkspaceRoot :: FilePath
-  , envApiConfig :: ApiConfig
-  , envAccepting :: TVar Bool
-  , envIdCounter :: IORef Int
-  , envRepositorySlots :: TVar Bool
-  , envCheckouts :: TVar (Map (TaskId, Int) (ThreadId, MVar ()))
-  , envWorkspaceLocks :: MVar (Map TaskId (MVar ()))
-  , envBeforeLaunch :: TaskId -> IO ()
-  }
-
-newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
-newAppEnv = newAppEnvWithPersistence Nothing
-
-newAppEnvWithPersistence :: Maybe Persistence -> TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
-newAppEnvWithPersistence persistence store runner workspaceRoot config = do
-  case persistence of
-    Nothing -> pure ()
-    Just handle -> do
-      locked <- acquirePersistenceLock handle
-      case locked of
-        Left err -> ioError (userError (T.unpack (persistenceErrorText err)))
-        Right () -> pure ()
-  counter <- newIORef 0
-  accepting <- newTVarIO True
-  repositorySlots <- newTVarIO True
-  checkouts <- newTVarIO Map.empty
-  workspaceLocks <- newMVar Map.empty
-  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()))
 
 apiApp :: AppEnv -> Application
-apiApp env = hostGuard env (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
-
-hostGuard :: AppEnv -> Application -> Application
-hostGuard env app requestValue sendResponse
-  | allowedHost (envApiConfig env) (lookup hHost (requestHeaders requestValue)) = app requestValue sendResponse
-  | otherwise =
-      sendResponse $
-        responseLBS
-          status400
-          [(hContentType, "application/json")]
-          (encode (ErrorResponse "invalid_host" "invalid Host header" (object [])))
-
-allowedHost :: ApiConfig -> Maybe BS.ByteString -> Bool
-allowedHost config host =
-  case host of
-    Nothing -> False
-    Just value -> case TE.decodeUtf8' value of
-      Left _ -> False
-      Right decoded -> T.toLower decoded `elem` configured
-  where
-    port = T.pack (show (apiPort config))
-    loopbackHosts =
-      if isLoopbackHost (apiBindHost config)
-        then
-          [ "127.0.0.1:" <> port
-          , "localhost:" <> port
-          , "[::1]:" <> port
-          ]
-        else []
-    configured =
-      loopbackHosts
-        <> map (T.toLower . TE.decodeUtf8With lenientDecode) (apiAllowedHosts config)
-
-bodyLimitGuard :: Application -> Application
-bodyLimitGuard app requestValue sendResponse =
-  case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode of
-    Just lengthValue
-      | lengthValue > limit -> reject
-    _ -> do
-      body <- readRequestBody limit requestValue
-      case body of
-        Left () -> reject
-        Right bytes -> do
-          bodyRef <- newIORef (Just bytes)
-          let nextChunk =
-                atomicModifyIORef' bodyRef $ \value ->
-                  case value of
-                    Nothing -> (Nothing, BS.empty)
-                    Just chunk -> (Nothing, chunk)
-              requestWithBody =
-                (setRequestBodyChunks nextChunk requestValue)
-                  { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
-                  }
-          app requestWithBody sendResponse
-  where
-    limit =
-      if requestMethod requestValue == "PUT" && isWorkspaceSavePath (pathInfo requestValue)
-        then maxWorkspaceRequestBodyBytes
-        else maxRequestBodyBytes
-    reject =
-      sendResponse $
-        responseLBS
-          status413
-          [(hContentType, "application/json")]
-          (encode (ErrorResponse "payload_too_large" "request body is too large" (object [])))
-
-isWorkspaceSavePath :: [Text] -> Bool
-isWorkspaceSavePath segments =
-  case segments of
-    ["v1", "tasks", _, "file"] -> True
-    _ -> False
-
-readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)
-readRequestBody limit requestValue = go 0 []
-  where
-    go total chunks = do
-      chunk <- getRequestBodyChunk requestValue
-      if BS.null chunk
-        then pure (Right (BS.concat (reverse chunks)))
-        else
-          let total' = total + BS.length chunk
-           in if total' > limit
-                then pure (Left ())
-                else go total' (chunk : chunks)
+apiApp env = hostGuard (envApiConfig env) (bodyLimitGuard (serve (Proxy @API) (apiServer env)))
 
 apiServer :: AppEnv -> Server API
 apiServer env =
@@ -541,40 +139,6 @@ withCheckout env tid action = mask $ \restore -> do
     else Just <$> restore action `finally` do
       atomically $ modifyTVar' (envCheckouts env) (Map.delete requestKey)
       putMVar done ()
-
-
-withTaskWorkspaceLock :: AppEnv -> TaskId -> IO a -> IO a
-withTaskWorkspaceLock env tid action = mask $ \restore -> do
-  lock <- modifyMVar (envWorkspaceLocks env) $ \locks ->
-    case Map.lookup tid locks of
-      Just existing -> pure (locks, existing)
-      Nothing -> do
-        created <- newMVar ()
-        pure (Map.insert tid created locks, created)
-  restore (withMVar lock (\_ -> action))
-
-
-withTaskRoot :: AppEnv -> TaskId -> (Fd -> IO (Either (Status, Text, Text) a)) -> IO (Either (Status, Text, Text) a)
-withTaskRoot env tid action =
-  mask $ \restore -> do
-    let root = envWorkspaceRoot env
-    openedRoot <- try (openFd root ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
-    case openedRoot of
-      Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
-      Right rootFd ->
-        bracket (pure rootFd) closeFd $ \fd -> do
-          openedTask <- try (openFdAt (Just fd) (T.unpack (taskIdText tid)) ReadOnly defaultFileFlags {directory = True, nofollow = True}) :: IO (Either IOException Fd)
-          case openedTask of
-            Left _ -> pure (Left (status404, "workspace_missing", "task workspace is missing"))
-            Right taskFd ->
-              bracket (pure taskFd) closeFd $ \taskDirectoryFd -> restore $ do
-                statusResult <- try (getFdStatus taskDirectoryFd) :: IO (Either IOException FileStatus)
-                case statusResult of
-                  Left _ -> pure (Left (status500, "internal_error", "workspace status unavailable"))
-                  Right status ->
-                    if isDirectory status
-                      then action taskDirectoryFd
-                      else pure (Left (status404, "workspace_missing", "task workspace is missing"))
 
 
 revalidateTaskRepository :: AppEnv -> Task -> IO (Either (Status, Text, Text) ())
@@ -695,18 +259,6 @@ ensurePublicationCaptureComplete env task =
                 Right _ -> Right ()
     _ -> pure (Right ())
 
-workspaceFailure :: WorkspaceError -> (Status, Text, Text)
-workspaceFailure err = case err of
-  WorkspaceInvalidPath -> (status400, "invalid_path", "invalid workspace path")
-  WorkspaceMissing -> (status404, "file_not_found", "file not found")
-  WorkspaceNotRegular -> (status400, "file_not_regular", "only regular single-link files are editable")
-  WorkspaceTooLarge -> (status413, "file_too_large", "file is too large")
-  WorkspaceListingTooLarge -> (status413, "listing_too_large", "directory has too many entries")
-  WorkspaceNotText -> (status400, "file_not_text", "file is not valid UTF-8 text")
-  WorkspaceConflict -> (status409, "file_conflict", "file changed since it was loaded")
-  WorkspaceIO _ -> (status500, "internal_error", "workspace operation failed")
-
-
 isPersistenceFailure :: StoreError -> Bool
 isPersistenceFailure err = case err of
   StorePersistenceError _ -> True
@@ -825,7 +377,6 @@ brokerFailureStatus code = case code of
   "update_policy_denied" -> status403
   "update_policy_changed" -> status409
   "update_replay_mismatch" -> status409
-  "pull_request_mismatch" -> status409
   "pull_request_head_changed" -> status409
   "pull_request_base_changed" -> status409
   "pull_request_not_open" -> status409
@@ -1209,10 +760,10 @@ rejectActiveOperationsForTask env tid = case apiGitHubAccess (envApiConfig env) 
     pure $ do
       mergeValue <- case mergeResponse of
         Left err -> Left err
-        Right response -> brokerSuccessValue "merge lookup failed" response
+        Right response -> brokerSuccessValue response
       updateValue <- case updateResponse of
         Left err -> Left err
-        Right response -> brokerSuccessValue "update lookup failed" response
+        Right response -> brokerSuccessValue response
       mergeStateValue <- parseLatestOperationState "merge" "merge state" mergeValue
       updateStateValue <- parseLatestOperationState "update" "update state" updateValue
       case mergeStateValue of
@@ -1224,7 +775,7 @@ rejectActiveOperationsForTask env tid = case apiGitHubAccess (envApiConfig env) 
           _ -> Right ()
   _ -> pure (Right ())
   where
-    brokerSuccessValue _ response = case response of
+    brokerSuccessValue response = case response of
       BrokerSuccess value -> Right value
       BrokerFailure code message -> Left (brokerFailureStatus code, code, message)
 
@@ -1305,21 +856,6 @@ saveFileHandler env rawTaskId request = do
   case result of
     Left (status, code, message) -> throwApiError status code message
     Right response -> pure response
-
-fileResponse :: WorkspaceFile -> WorkspaceFileResponse
-fileResponse file =
-  WorkspaceFileResponse
-    { responseFilePath = workspaceFilePath file
-    , responseFileContent = workspaceFileContent file
-    , responseFileSize = workspaceFileSize file
-    }
-
-saveResponse :: WorkspaceFile -> SaveFileResponse
-saveResponse file =
-  SaveFileResponse
-    { savedFilePath = workspaceFilePath file
-    , savedFileSize = workspaceFileSize file
-    }
 
 resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
 resumePrepared env tid aid client now prompt model =
@@ -1446,8 +982,8 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start = mas
               generation <- restore (status tid) `onException` cleanup
               case generation of
                 Left code -> do
-                  let (status, message) = helperError code
-                  cleanup >> pure (Left (status, message, "resume status unavailable"))
+                  let (responseStatus, message) = helperError code
+                  cleanup >> pure (Left (responseStatus, message, "resume status unavailable"))
                 Right Nothing -> cleanup >> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
                 Right (Just observed) ->
                   if observed /= expected
@@ -1459,16 +995,16 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start = mas
                         case claimed of
                           Left code
                             | isDefiniteClaimCode code -> do
-                                let (status, message) = helperError code
-                                cleanup >> pure (Left (status, message, "resume claim rejected"))
+                                let (responseStatus, message) = helperError code
+                                cleanup >> pure (Left (responseStatus, message, "resume claim rejected"))
                             | otherwise -> releaseSlot >> pure (Left (status409, "resume_claim_unknown", "resume claim outcome is unknown"))
                           Right _ -> do
                             started <- restore (start tid aid observed prompt) `onException` releaseSlot
                             case started of
                               Left code
                                 | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
-                                    let (status, message) = helperError code
-                                    cleanup >> pure (Left (status, message, "resume start rejected"))
+                                    let (responseStatus, message) = helperError code
+                                    cleanup >> pure (Left (responseStatus, message, "resume start rejected"))
                                 | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
                               Right target -> do
                                 adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = prompt }) target) :: IO (Either SomeException (Either RunnerError ()))
@@ -1579,18 +1115,18 @@ applyResumeTransition env now tid predecessor aid prompt =
 
 failResumedAttemptBestEffort :: AppEnv -> TaskId -> AttemptId -> IO ()
 failResumedAttemptBestEffort env tid aid =
-  mask $ \_ -> retry 5
+  mask $ \_ -> go (5 :: Int)
   where
-    retry 0 = do
+    go 0 = do
       now <- getCurrentTime
       void $ appendRunnerLog (envRunner env) tid now RunnerStream "pending resume cleanup deferred to startup reconciliation"
-    retry remaining = do
+    go remaining = do
       result <- try (failResumedAttempt env tid aid) :: IO (Either IOException (Either StoreError ()))
       case result of
         Right (Right ()) -> pure ()
-        Right (Left (StorePersistenceError _)) -> threadDelay 1000000 >> retry (remaining - 1)
+        Right (Left (StorePersistenceError _)) -> threadDelay 1000000 >> go (remaining - 1)
         Right (Left _) -> pure ()
-        Left _ -> threadDelay 1000000 >> retry (remaining - 1)
+        Left _ -> threadDelay 1000000 >> go (remaining - 1)
 failResumedAttempt :: AppEnv -> TaskId -> AttemptId -> IO (Either StoreError ())
 failResumedAttempt env tid aid = do
   now <- getCurrentTime
