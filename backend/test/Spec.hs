@@ -62,11 +62,11 @@ import System.IO (hClose, hGetLine, hIsClosed)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, createPipe, defaultFileFlags, fdToHandle, openFd)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isResourceVanishedError, isUserError)
-import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, setFileMode)
+import System.Posix.Files (createLink, createNamedPipe, createSymbolicLink, fileMode, getFileStatus, getSymbolicLinkStatus, isSymbolicLink, setFileMode)
 import System.Posix.Process (getProcessGroupIDOf)
 import System.Posix.Signals (nullSignal, sigKILL, signalProcess)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Posix.User (getEffectiveUserID)
+import System.Posix.User (getEffectiveGroupID, getEffectiveUserID)
 import System.Process (ProcessHandle, StdStream (NoStream), callProcess, createProcess, getPid, getProcessExitCode, proc, std_err, std_out, terminateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -2310,6 +2310,26 @@ runTests = hspec $ do
         writePiSession workspace "task-2"
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "stale-1")) 1 `shouldReturn` Left "generation_mismatch"
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "current-2")) 2 `shouldReturn` Right Claimed
+
+    it "migrates ownership without following symlinks" $
+      withSystemTempDirectory "home-agents-nspawn-migrate" $ \directory -> do
+        let root = directory </> "workspace"
+            outside = directory </> "outside"
+            link = root </> "link"
+            badRoot = directory </> "bad-root"
+        createDirectory root
+        createDirectory outside
+        writeFile (outside </> "marker") "outside"
+        createDirectoryLink outside link
+        createSymbolicLink outside badRoot
+        uid <- getEffectiveUserID
+        gid <- getEffectiveGroupID
+        migrateOwnership root uid gid
+        status <- getSymbolicLinkStatus link
+        isSymbolicLink status `shouldBe` True
+        readFile (outside </> "marker") `shouldReturn` "outside"
+        rejected <- try (migrateOwnership badRoot uid gid) :: IO (Either SomeException ())
+        rejected `shouldSatisfy` isLeft
 
     it "reuses free UID ranges after the generation counter exceeds the range count" $
       withSystemTempDirectory "home-agents-nspawn-uid-range-wrap" $ \directory -> do

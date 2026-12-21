@@ -14,6 +14,7 @@ module HomeAgents.Container.Nspawn
   , completeStop
   , completeStopWith
   , cleanupWaiterOnSuccess
+  , migrateOwnership
   ) where
 
 import Control.Monad (forM_, void, when)
@@ -43,7 +44,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
 import System.IO (Handle)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFileMode, setOwnerAndGroup, setSymbolicLinkOwnerAndGroup)
+import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CMode (..), CPid, CUid, Fd (..))
 import System.Posix.User (getEffectiveUserID)
@@ -51,7 +52,7 @@ import System.Posix.IO (OpenFileFlags (directory, nofollow), OpenMode (ReadOnly)
 import Control.Exception (bracket)
 import Foreign.C (CString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
-import Foreign.C.Types (CInt (..))
+import Foreign.C.Types (CInt (..), CUInt (..))
 import Foreign.C.String (withCString)
 import System.Process
 import System.Timeout (timeout)
@@ -86,6 +87,9 @@ defaultNspawnHooks :: NspawnHooks
 defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 
 foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
+
+foreign import ccall unsafe "home_agents_chown_tree_fd"
+  c_chown_tree_fd :: CInt -> CUInt -> CUInt -> IO CInt
 
 data InvalidTaskId = InvalidTaskId deriving (Show)
 instance Exception InvalidTaskId
@@ -1068,18 +1072,21 @@ allocateUidShift config generation = do
 
 migrateOwnership :: FilePath -> CUid -> CGid -> IO ()
 migrateOwnership path uid gid = do
-  statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
-  status <- either (const (throwIO WorkspaceOwnershipFailed)) pure statusResult
-  if isDirectory status && not (isSymbolicLink status)
-    then do
-      entriesResult <- try (listDirectory path) :: IO (Either IOException [FilePath])
-      entries <- either (const (throwIO WorkspaceOwnershipFailed)) pure entriesResult
-      forM_ entries $ \entry -> migrateOwnership (path </> entry) uid gid
-      owned <- try (setSymbolicLinkOwnerAndGroup path uid gid) :: IO (Either IOException ())
-      either (const (throwIO WorkspaceOwnershipFailed)) pure owned
-    else do
-      owned <- try (setSymbolicLinkOwnerAndGroup path uid gid) :: IO (Either IOException ())
-      either (const (throwIO WorkspaceOwnershipFailed)) pure owned
+  opened <- try (openFd path ReadOnly readOnlyDirectoryFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> throwIO WorkspaceOwnershipFailed
+    Right fd -> do
+      result <-
+        ( try
+            ( throwErrnoIfMinus1_
+                "chown tree"
+                (c_chown_tree_fd (fromIntegral fd) (fromIntegral uid) (fromIntegral gid))
+            ) :: IO (Either IOException ())
+        )
+          `finally` closeFd fd
+      either (const (throwIO WorkspaceOwnershipFailed)) pure result
+  where
+    readOnlyDirectoryFlags = defaultFileFlags { directory = True, nofollow = True }
 
 migrateSessionOwnership :: NspawnConfig -> String -> Integer -> IO ()
 migrateSessionOwnership config containerId shift = do
