@@ -965,6 +965,12 @@ suite =
                         page =
                             Query.fromHtml (Main.view base)
 
+                        confirmingPage =
+                            Query.fromHtml (Main.view { base | cancelStatus = Main.CancelConfirming })
+
+                        failedPage =
+                            Query.fromHtml (Main.view { base | cancelStatus = Main.CancelFailed Api.BackendUnavailable })
+
                         ( afterCancel, _ ) =
                             Main.update Main.CancelTask base
 
@@ -973,6 +979,9 @@ suite =
                     in
                     Expect.all
                         [ \_ -> page |> Query.hasNot [ Selector.text "Cancel task" ]
+                        , \_ -> confirmingPage |> Query.hasNot [ Selector.text "Confirm cancel" ]
+                        , \_ -> confirmingPage |> Query.hasNot [ Selector.text "Keep running" ]
+                        , \_ -> failedPage |> Query.hasNot [ Selector.text "Try again" ]
                         , \_ -> Expect.equal Main.CancelIdle afterCancel.cancelStatus
                         , \_ -> Expect.equal Main.CancelConfirming afterConfirm.cancelStatus
                         ]

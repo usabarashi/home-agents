@@ -3843,11 +3843,15 @@ viewCancel model detail =
                     button [ class "link-button cancel-button", onClick CancelTask ] [ text "Cancel task" ]
 
             CancelConfirming ->
-                span [ class "cancel-confirm" ]
-                    [ span [] [ text "Cancel this task?" ]
-                    , button [ class "link-button cancel-confirm-button", onClick ConfirmCancel ] [ text "Confirm cancel" ]
-                    , button [ class "link-button", onClick DismissCancel ] [ text "Keep running" ]
-                    ]
+                if instructionBlocking model detail.session.taskId then
+                    text ""
+
+                else
+                    span [ class "cancel-confirm" ]
+                        [ span [] [ text "Cancel this task?" ]
+                        , button [ class "link-button cancel-confirm-button", onClick ConfirmCancel ] [ text "Confirm cancel" ]
+                        , button [ class "link-button", onClick DismissCancel ] [ text "Keep running" ]
+                        ]
 
             CancelPending ->
                 span [ class "cancel-status" ] [ text "Requesting cancellation..." ]
@@ -3855,7 +3859,11 @@ viewCancel model detail =
             CancelFailed error ->
                 span [ class "cancel-error", attributeRole "alert" ]
                     [ text ("Cannot cancel task: " ++ Api.errorMessage error)
-                    , button [ class "link-button", onClick CancelTask ] [ text "Try again" ]
+                    , if instructionBlocking model detail.session.taskId then
+                        text ""
+
+                      else
+                        button [ class "link-button", onClick CancelTask ] [ text "Try again" ]
                     ]
 
             CancelRequested ->

@@ -819,6 +819,8 @@ messageHandler env rawTaskId request clientHeader = do
     throwApiError status501 "resume_unavailable" "additional instructions are not supported by this runner"
   now <- liftIO getCurrentTime
   aid <- liftIO (newAttemptId env)
+  when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt)) $
+    throwApiError status400 "prompt_too_large" "prompt is too large for the nspawn helper"
   expectedAttempt <- liftIO $ do
     store <- readTVarIO (envStore env)
     pure $ case getTask tid store of

@@ -743,6 +743,27 @@ spec = describe "HTTP API" $ do
     simpleStatus resumed `shouldBe` accepted202
     waitForTerminal env tid `shouldReturn` "succeeded"
 
+  it "rejects an oversized nspawn interrupt before cancelling the running task" $ withNspawnMessageApi $ \env _ -> do
+    now <- getCurrentTime
+    let tid = either (error . show) id (mkTaskId "task-nspawn-large")
+        aid = either (error . show) id (mkAttemptId "attempt-nspawn-large")
+        client = either (error . show) id (mkClientLabel "test")
+        spec = TaskSpec "fix" Nothing Nothing Nothing Nothing
+        task = newTask tid aid client now spec
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      let inserted = either (error . show) id (insertTask task store)
+          dispatched = either (error . show) id (applyTaskEvent now tid Dispatch inserted)
+       in either (error . show) id (applyTaskEvent now tid AgentReady dispatched)
+    let tooLarge = T.replicate 70000 "x"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= tooLarge])
+    simpleStatus sent `shouldBe` badRequest400
+    errorBody <- decodeBody sent
+    errorCode errorBody `shouldBe` "prompt_too_large"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right storedTask -> attemptState (currentAttempt storedTask) `shouldBe` Running
+
   it "passes an additional instruction to an nspawn resume" $ withNspawnMessageApi $ \env startedPrompt -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
