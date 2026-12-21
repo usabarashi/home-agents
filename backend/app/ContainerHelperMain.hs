@@ -5,6 +5,7 @@ module Main (main) where
 import Control.Exception (IOException, catch)
 import Control.Monad (unless, when)
 import Foreign.C.Types (CUInt)
+import HomeAgents.Config (parsePositiveIntBounded)
 import HomeAgents.Container.Helper
 import HomeAgents.Container.Nspawn
 import System.Environment (getArgs, getEnv, lookupEnv)
@@ -36,6 +37,8 @@ runHelper = do
   socketPath <- readPathEnv "HOME_AGENTS_HELPER_SOCKET"
   allowedUid <- readIdEnv "HOME_AGENTS_HELPER_UID"
   allowedGid <- readIdEnv "HOME_AGENTS_HELPER_GID"
+  when (allowedUid == 1000 || allowedGid == 1000) $
+    die "HOME_AGENTS_HELPER_UID and HOME_AGENTS_HELPER_GID must not be 1000"
   workspaceRoot <- readPathEnv "HOME_AGENTS_HELPER_WORKSPACE_ROOT"
   rootfs <- readPathEnv "HOME_AGENTS_HELPER_ROOTFS"
   piPath <- readPathEnv "HOME_AGENTS_HELPER_PI"
@@ -43,6 +46,8 @@ runHelper = do
   piSettings <- readOptionalPathEnv "HOME_AGENTS_HELPER_PI_SETTINGS"
   agentsMd <- readOptionalPathEnv "HOME_AGENTS_HELPER_AGENTS_MD"
   store <- readPathEnv "HOME_AGENTS_HELPER_STORE"
+  cpuCores <- readOptionalPositiveIntEnv "HOME_AGENTS_HELPER_CPU" 2 65536
+  memoryMiB <- readOptionalPositiveIntEnv "HOME_AGENTS_HELPER_MEMORY_MIB" 4096 1048576
   timeoutSeconds <- readTimeoutEnv "HOME_AGENTS_HELPER_TIMEOUT_SECONDS"
   listeningFd <- readOptionalIdEnv "HOME_AGENTS_HELPER_LISTEN_FD"
   mapM_ validateActivation listeningFd
@@ -57,6 +62,8 @@ runHelper = do
         , nspawnStore = store
         , nspawnPiSettings = piSettings
         , nspawnAgentsMd = agentsMd
+        , nspawnCpuCores = cpuCores
+        , nspawnMemoryMiB = memoryMiB
         , nspawnHooks = defaultNspawnHooks { hookSystemd = True }
         }
   serveContainerHelper
@@ -117,6 +124,14 @@ readOptionalPathEnv name = do
   case raw of
     Nothing -> pure Nothing
     Just value -> either (\message -> die (name <> ": " <> message)) (pure . Just) (parsePath value)
+
+readOptionalPositiveIntEnv :: String -> Int -> Int -> IO Int
+readOptionalPositiveIntEnv name fallback limit = do
+  raw <- lookupEnv name
+  case raw of
+    Nothing -> pure fallback
+    Just value ->
+      either (\message -> die (name <> ": " <> message)) pure (parsePositiveIntBounded name limit value)
 
 readTimeoutEnv :: String -> IO Int
 readTimeoutEnv name = do

@@ -15,7 +15,7 @@ import Data.Bits ((.&.))
 import Data.Either (isLeft, isRight)
 import Data.Int (Int32)
 import Data.Map.Strict qualified as Map
-import Data.Word (Word8)
+import Data.Word (Word8, Word64)
 import DBus (toVariant)
 import Data.List (intercalate, isInfixOf, isPrefixOf)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
@@ -1302,6 +1302,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         previousToken <- lookupEnv "GITHUB_TOKEN"
@@ -1359,6 +1361,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         started <- helperStart actions runnerTaskId "test-prompt"
@@ -1379,6 +1383,9 @@ runTests = hspec $ do
           , "--volatile=overlay"
           , "--as-pid2"
           , "--private-network"
+          , "--private-users=589824"
+          , "--private-users-ownership=off"
+          , "--drop-capability=CAP_AUDIT_CONTROL,CAP_AUDIT_WRITE,CAP_FSETID,CAP_IPC_OWNER,CAP_LEASE,CAP_LINUX_IMMUTABLE,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_RAW,CAP_SETFCAP,CAP_SYS_BOOT,CAP_SYS_NICE,CAP_SYS_PTRACE,CAP_SYS_RESOURCE,CAP_SYS_TTY_CONFIG"
           , "--tmpfs"
           , "/tmp:mode=1777"
           , "--bind-ro"
@@ -1394,6 +1401,9 @@ runTests = hspec $ do
           , "--reuid=1000"
           , "--regid=1000"
           , "--clear-groups"
+          , "--inh-caps=-all"
+          , "--bounding-set=-all"
+          , "--no-new-privs"
           , "/sw/bin/fake-pi"
           , "--mode"
           , "json"
@@ -1439,6 +1449,8 @@ runTests = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnPiSettings = Just settingsPath
           , nspawnAgentsMd = Nothing
           , nspawnHooks = defaultNspawnHooks
@@ -1452,6 +1464,9 @@ runTests = hspec $ do
           , "--reuid=1000"
           , "--regid=1000"
           , "--clear-groups"
+          , "--inh-caps=-all"
+          , "--bounding-set=-all"
+          , "--no-new-privs"
           , "/bin/sh"
           , "-c"
           , wrapper
@@ -1488,6 +1503,8 @@ runTests = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Just agentsMdPath
           , nspawnHooks = defaultNspawnHooks
@@ -1501,6 +1518,9 @@ runTests = hspec $ do
           , "--reuid=1000"
           , "--regid=1000"
           , "--clear-groups"
+          , "--inh-caps=-all"
+          , "--bounding-set=-all"
+          , "--no-new-privs"
           , "/sw/bin/fake-pi"
           , "--append-system-prompt"
           , agentsMdPath
@@ -1538,6 +1558,8 @@ runTests = hspec $ do
           , nspawnPiPath = "/sw/bin/fake-pi"
           , nspawnModel = "test/model"
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnPiSettings = Just settingsPath
           , nspawnAgentsMd = Just agentsMdPath
           , nspawnHooks = defaultNspawnHooks
@@ -1551,6 +1573,9 @@ runTests = hspec $ do
           , "--reuid=1000"
           , "--regid=1000"
           , "--clear-groups"
+          , "--inh-caps=-all"
+          , "--bounding-set=-all"
+          , "--no-new-privs"
           , "/bin/sh"
           , "-c"
           , wrapper
@@ -1636,6 +1661,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         let writeRecord phase finished err = do
@@ -1679,6 +1706,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions (rightOrFail (mkTaskId other)) "test-prompt" `shouldReturn` Right (T.unpack other)
@@ -1718,6 +1747,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
@@ -1758,6 +1789,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True workspace
@@ -1786,6 +1819,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
             record = Retention.retentionPath workspace task
@@ -1816,6 +1851,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True target
@@ -1842,6 +1879,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True workspace
@@ -1876,6 +1915,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True workspace
@@ -1927,6 +1968,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
         createDirectoryIfMissing True (workspace </> "state")
@@ -1970,6 +2013,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
@@ -2011,6 +2056,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions (rightOrFail (mkTaskId "state")) "test-prompt" `shouldReturn` Left "invalid_task_id"
@@ -2036,6 +2083,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperDestroy actions "task-2" `shouldReturn` Right ()
@@ -2057,6 +2106,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
             seed task = do
@@ -2109,6 +2160,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Left "session_invalid"
@@ -2129,6 +2182,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True workspace
@@ -2163,6 +2218,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True workspace
@@ -2206,6 +2263,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
               }
         createDirectoryIfMissing True taskDirectory
@@ -2237,6 +2296,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
@@ -2266,6 +2327,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         first <- newEmptyMVar
@@ -2284,6 +2347,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart restarted (rightOrFail (mkTaskId "task-4")) "test-prompt" `shouldReturn` Right "task-4"
@@ -2310,6 +2375,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
@@ -2336,6 +2403,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
                   { hookAfterStop = Just sabotage
                   , hookUnitPresence = Just (\_ -> pure UnitAbsent)
@@ -2396,6 +2465,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks { hookAfterSpawn = Just recordSpawn }
               }
         actions <- nspawnActions config
@@ -2448,6 +2519,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
         createDirectoryIfMissing True (workspace </> "state")
@@ -2475,6 +2548,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
         createDirectoryIfMissing True (workspace </> "state")
@@ -2501,6 +2576,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
         createDirectoryIfMissing True (workspace </> "state")
@@ -2532,6 +2609,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
         createDirectoryIfMissing True (workspace </> "state")
@@ -2568,6 +2647,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         first <- newEmptyMVar
@@ -2604,6 +2685,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookBeforeSpawn = Just hook
             }
@@ -2642,6 +2725,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just hook
             }
@@ -2678,6 +2763,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
@@ -2730,6 +2817,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just hook
             , hookTerminate = Just $ \handle -> do
@@ -2866,6 +2955,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_create_failed"
@@ -2896,6 +2987,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_create_failed"
@@ -2927,6 +3020,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperDestroy actions "task-2" `shouldReturn` Right ()
@@ -2957,6 +3052,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
@@ -2979,6 +3076,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
               }
         createDirectoryIfMissing True (workspace </> "state")
@@ -3010,6 +3109,8 @@ runTests = hspec $ do
               , nspawnPiSettings = Nothing
               , nspawnAgentsMd = Nothing
               , nspawnStore = "/nix/store"
+              , nspawnCpuCores = 2
+              , nspawnMemoryMiB = 4096
               , nspawnHooks = defaultNspawnHooks
                   { hookSystemd = True
                   , hookBeforeSpawn = Just (setFileMode sessionRoot 0o777)
@@ -3047,6 +3148,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks { hookUnitPresence = Just (\_ -> pure UnitAbsent) }
           }
         doesFileExist sessionFile `shouldReturn` True
@@ -3070,6 +3173,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_create_failed"
@@ -3093,6 +3198,8 @@ runTests = hspec $ do
                 , nspawnPiSettings = Nothing
                 , nspawnAgentsMd = Nothing
                 , nspawnStore = "/nix/store"
+                , nspawnCpuCores = 2
+                , nspawnMemoryMiB = 4096
                 , nspawnHooks = defaultNspawnHooks
                   { hookSetOwner = hook
                   }
@@ -3151,6 +3258,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just $ \handle -> do
               putMVar handleRef (Just (handle, Nothing))
@@ -3250,6 +3359,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just $ \handle -> do
               putMVar handleRef (Just (handle, Nothing))
@@ -3321,6 +3432,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookTerminate = Just $ \handle -> do
               permitted <- readIORef allow
@@ -3361,6 +3474,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookRemoveWorkspace = Just $ \path -> do
               attempt <- atomicModifyIORef' removeCalls (\value -> (value + 1, value))
@@ -3402,6 +3517,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookAfterSpawn = Just $ \_ -> do
                 n <- atomicModifyIORef' afterCalls (\value -> (value + 1, value))
@@ -3440,6 +3557,14 @@ runTests = hspec $ do
         `shouldBe` Right (State.UnitSnapshot 7 "0aff" True (Just 7))
 
   describe "systemd unit launch" $ do
+    it "maps resource limits to unit properties" $
+      unitResourceProperties (UnitLimits 2 4096 512 86460)
+        `shouldBe` [ ("CPUQuotaPerSecUSec", 2000000 :: Word64)
+                   , ("MemoryMax", 4294967296 :: Word64)
+                   , ("TasksMax", 512 :: Word64)
+                   , ("RuntimeMaxUSec", 86460000000 :: Word64)
+                   ]
+
     it "parses unit state" $
       parseUnitShow "InvocationID=abc\nActiveState=active\nEnvironment=HOME_AGENTS_GENERATION=7\n"
         `shouldBe` Right (State.UnitSnapshot 7 "abc" True Nothing)
@@ -3532,6 +3657,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookBeforeSpawn = Just $ do
                 attempt <- atomicModifyIORef' beforeCalls (\value -> (value + 1, value))
@@ -3573,6 +3700,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
             { hookSystemd = True
             , hookStartUnit = Just (\_ -> pure (Left "lost response"))
@@ -3605,6 +3734,8 @@ runTests = hspec $ do
           , nspawnPiSettings = Nothing
           , nspawnAgentsMd = Nothing
           , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
         helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_exists"
@@ -3723,7 +3854,6 @@ runTests = hspec $ do
                   , helperMaxConnections = 16
                   , helperRequestTimeoutMicros = 2000000
                   , helperListeningFd = Nothing
-
                   , helperActions = actions
                   }
         serverThread <- forkIO (serveContainerHelper config)
@@ -3769,7 +3899,6 @@ runTests = hspec $ do
                   , helperMaxConnections = 16
                   , helperRequestTimeoutMicros = 2000000
                   , helperListeningFd = Nothing
-
                   , helperActions = actions
                   }
         serverThread <- forkIO (serveContainerHelper config)
@@ -3916,7 +4045,6 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -3991,7 +4119,6 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -4018,7 +4145,6 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -4045,7 +4171,6 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 100000
                 , helperListeningFd = Nothing
-
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)
@@ -4071,7 +4196,6 @@ runTests = hspec $ do
                 , helperMaxConnections = 1
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-
                 , helperActions = actions
                 }
         serverThread <- forkIO (serveContainerHelper config)

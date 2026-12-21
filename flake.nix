@@ -234,6 +234,21 @@
                 services.home-agents.mcp.accessAudience = "aud-123";
                 services.home-agents.mcp.accessCertsUrl = "https://certs.example.test/cdn-cgi/access/certs";
               };
+              helperService = defaultSystem.config.systemd.services.home-agents-container-helper;
+              helperEnvironment = helperService.environment;
+              helperHardeningOk =
+                helperService.serviceConfig.NoNewPrivileges == true
+                && helperService.serviceConfig.PrivateTmp == true
+                && helperService.serviceConfig.ProtectHome == true
+                && helperService.serviceConfig.ProtectKernelTunables == true
+                && helperService.serviceConfig.ProtectKernelModules == true
+                && helperService.serviceConfig.ProtectControlGroups == true
+                && helperService.serviceConfig.LimitCORE == 0
+                && helperService.serviceConfig.UMask == "0077"
+                && builtins.elem "AF_UNIX" helperService.serviceConfig.RestrictAddressFamilies
+                && builtins.elem "CAP_SYS_ADMIN" helperService.serviceConfig.CapabilityBoundingSet
+                && helperEnvironment.HOME_AGENTS_HELPER_CPU == "2"
+                && helperEnvironment.HOME_AGENTS_HELPER_MEMORY_MIB == "4096";
               defaultMcpEnv = defaultSystem.config.systemd.services.home-agents-mcp.environment;
               accessJwtEnv = accessJwtSystem.config.systemd.services.home-agents-mcp.environment;
               accessJwtCertsEnv = accessJwtCertsSystem.config.systemd.services.home-agents-mcp.environment;
@@ -305,6 +320,14 @@
               }
               && assertionFailure "services.home-agents.group must not be root." {
                 services.home-agents.group = "root";
+              }
+              && assertionFailure "services.home-agents.user and group must not use UID/GID 0 or 1000" {
+                services.home-agents.user = "uid-1000";
+                users.users."uid-1000".uid = 1000;
+              }
+              && assertionFailure "services.home-agents.user and group must not use UID/GID 0 or 1000" {
+                services.home-agents.group = "gid-1000";
+                users.groups."gid-1000".gid = 1000;
               }
               &&
                 assertionFailure
@@ -408,6 +431,7 @@
               && agentsMdLocalOk
               && agentsMdNspawnOk
               && accessJwtEnvOk
+              && helperHardeningOk
               && localDefaultOk
               && mcpIsolationOk
             then

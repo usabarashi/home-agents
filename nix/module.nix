@@ -200,13 +200,13 @@ in
     cpu = lib.mkOption {
       type = lib.types.ints.positive;
       default = 2;
-      description = "CPU limit reserved for the nspawn backend; ignored by the local runner.";
+      description = "CPU quota applied to each nspawn task unit; ignored by the local runner.";
     };
 
     memory = lib.mkOption {
       type = lib.types.ints.positive;
       default = 4096;
-      description = "Memory limit in MiB reserved for the nspawn backend; ignored by the local runner.";
+      description = "Memory limit in MiB applied to each nspawn task unit; ignored by the local runner.";
     };
 
     timeout = lib.mkOption {
@@ -436,6 +436,24 @@ in
         message = "services.home-agents.containerHelper.rootfs is required when the helper is enabled.";
       }
       {
+        assertion =
+          !cfg.containerHelper.enable
+          || (
+            let
+              userUid = config.users.users.${cfg.user}.uid;
+              groupGid = config.users.groups.${cfg.group}.gid;
+              userSafe =
+                if userUid == null then
+                  config.users.users.${cfg.user}.isSystemUser
+                else
+                  userUid != 1000 && userUid != 0;
+              groupSafe = groupGid == null || (groupGid != 1000 && groupGid != 0);
+            in
+            userSafe && groupSafe
+          );
+        message = "services.home-agents.user and group must not use UID/GID 0 or 1000 (the container task UID) when the container helper is enabled.";
+      }
+      {
         assertion = builtins.all (
           id: validRepositoryId id && validRepositoryUrl cfg.writeRepositories.${id}
         ) (lib.attrNames cfg.writeRepositories);
@@ -567,6 +585,26 @@ in
         Group = "root";
         Restart = "on-failure";
         KillMode = "process";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectHome = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_NETLINK"
+        ];
+        CapabilityBoundingSet = [
+          "CAP_CHOWN"
+          "CAP_DAC_OVERRIDE"
+          "CAP_DAC_READ_SEARCH"
+          "CAP_FOWNER"
+          "CAP_FSETID"
+          "CAP_SYS_ADMIN"
+        ];
+        LimitCORE = 0;
+        UMask = "0077";
       };
       environment = {
         HOME_AGENTS_HELPER_SOCKET = cfg.containerHelper.socketPath;
@@ -578,6 +616,8 @@ in
         HOME_AGENTS_HELPER_MODEL = cfg.model;
         HOME_AGENTS_HELPER_STORE = cfg.containerHelper.store;
         HOME_AGENTS_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
+        HOME_AGENTS_HELPER_CPU = toString cfg.cpu;
+        HOME_AGENTS_HELPER_MEMORY_MIB = toString cfg.memory;
       }
       // lib.optionalAttrs (cfg.piSettings != null) {
         HOME_AGENTS_HELPER_PI_SETTINGS = toString piSettingsFile;

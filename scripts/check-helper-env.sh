@@ -40,4 +40,14 @@ timeout -k 1s 5s env "${base[@]}" HOME_AGENTS_HELPER_SOCKET=/var/lib/../helper.s
 [ "$status" -eq 1 ]
 grep -F "HOME_AGENTS_HELPER_SOCKET: path must not contain .." "$tmp/err" >/dev/null
 
+status=0
+timeout -k 1s 5s env "${base[@]}" HOME_AGENTS_HELPER_UID=1000 "$helper" 2>"$tmp/err" || status=$?
+[ "$status" -eq 1 ]
+grep -F "HOME_AGENTS_HELPER_UID and HOME_AGENTS_HELPER_GID must not be 1000" "$tmp/err" >/dev/null
+
+status=0
+timeout -k 1s 5s env "${base[@]}" HOME_AGENTS_HELPER_CPU=0 "$helper" 2>"$tmp/err" || status=$?
+[ "$status" -eq 1 ]
+grep -F "HOME_AGENTS_HELPER_CPU: HOME_AGENTS_HELPER_CPU must be between 1 and 65536" "$tmp/err" >/dev/null
+
 echo "helper path validation passed"
