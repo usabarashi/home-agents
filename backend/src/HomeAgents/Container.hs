@@ -17,15 +17,15 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Control.Monad (unless)
 import Data.Text (Text)
-import HomeAgents.Types (AttemptId, TaskId)
+import HomeAgents.Types (AttemptId, Attachment, TaskId)
 
 data ContainerRequest
-  = StartContainer TaskId Text
+  = StartContainer TaskId Text [Attachment]
   | WaitContainer TaskId
   | StopContainer TaskId
   | DestroyContainer TaskId
   | ClaimResume TaskId AttemptId Integer
-  | StartResume TaskId AttemptId Integer Text
+  | StartResume TaskId AttemptId Integer Text [Attachment]
   | ResumeStatus TaskId
   | FenceResume TaskId AttemptId
   deriving (Eq, Show)
@@ -45,16 +45,16 @@ data ContainerResponse
 encodeContainerRequest :: ContainerRequest -> Either String Value
 encodeContainerRequest request =
   case request of
-    StartContainer tid prompt -> Right (object ["op" .= ("start" :: Text), "task_id" .= tid, "prompt" .= prompt])
+    StartContainer tid prompt attachments -> Right (object ["op" .= ("start" :: Text), "task_id" .= tid, "prompt" .= prompt, "attachments" .= attachments])
     WaitContainer tid -> Right (object ["op" .= ("wait" :: Text), "task_id" .= tid])
     StopContainer tid -> Right (object ["op" .= ("stop" :: Text), "task_id" .= tid])
     DestroyContainer tid -> Right (object ["op" .= ("destroy" :: Text), "task_id" .= tid])
     ClaimResume tid aid expected
       | expected < 1 -> Left "invalid expected generation"
       | otherwise -> Right (object ["op" .= ("claim_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected])
-    StartResume tid aid expected prompt
+    StartResume tid aid expected prompt attachments
       | expected < 1 -> Left "invalid expected generation"
-      | otherwise -> Right (object ["op" .= ("start_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected, "prompt" .= prompt])
+      | otherwise -> Right (object ["op" .= ("start_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid, "expected_generation" .= expected, "prompt" .= prompt, "attachments" .= attachments])
     ResumeStatus tid -> Right (object ["op" .= ("resume_status" :: Text), "task_id" .= tid])
     FenceResume tid aid -> Right (object ["op" .= ("fence_resume" :: Text), "task_id" .= tid, "attempt_id" .= aid])
 
@@ -66,9 +66,10 @@ decodeContainerRequest = parseEither parse
       tid <- value .: "task_id"
       case operation of
         "start" -> do
-          onlyKeys "request" ["op", "task_id", "prompt"] value
+          onlyKeys "request" ["op", "task_id", "prompt", "attachments"] value
           prompt <- value .: "prompt"
-          pure (StartContainer tid prompt)
+          attachments <- maybe [] id <$> value .:? "attachments"
+          pure (StartContainer tid prompt attachments)
         "wait" -> onlyKeys "request" ["op", "task_id"] value >> pure (WaitContainer tid)
         "stop" -> onlyKeys "request" ["op", "task_id"] value >> pure (StopContainer tid)
         "destroy" -> onlyKeys "request" ["op", "task_id"] value >> pure (DestroyContainer tid)
@@ -79,12 +80,13 @@ decodeContainerRequest = parseEither parse
           unless (expected >= 1) (fail "invalid expected generation")
           pure (ClaimResume tid aid expected)
         "start_resume" -> do
-          onlyKeys "request" ["op", "task_id", "attempt_id", "expected_generation", "prompt"] value
+          onlyKeys "request" ["op", "task_id", "attempt_id", "expected_generation", "prompt", "attachments"] value
           aid <- value .: "attempt_id"
           expected <- value .: "expected_generation"
           prompt <- value .: "prompt"
+          attachments <- maybe [] id <$> value .:? "attachments"
           unless (expected >= 1) (fail "invalid expected generation")
-          pure (StartResume tid aid expected prompt)
+          pure (StartResume tid aid expected prompt attachments)
         "resume_status" -> onlyKeys "request" ["op", "task_id"] value >> pure (ResumeStatus tid)
         "fence_resume" -> do
           onlyKeys "request" ["op", "task_id", "attempt_id"] value

@@ -1,5 +1,11 @@
 import type { AdapterConfig } from "./config.js";
 
+export interface AttachmentUpload {
+  name?: string;
+  media_type: "image/png" | "image/jpeg" | "image/webp";
+  data: string;
+}
+
 export interface StartTaskInput {
   prompt: string;
   repository?: string;
@@ -12,6 +18,7 @@ export interface StartTaskInput {
     memory_mib?: number;
     timeout_seconds?: number;
   };
+  attachments?: AttachmentUpload[];
 }
 
 export interface StartTaskResponse {
@@ -28,6 +35,10 @@ export function isValidOperationId(value: string): boolean {
 
 const allowedErrorCodes = new Set([
   "api_timeout",
+  "attachment_not_found",
+  "attachment_storage_error",
+  "attachment_too_large",
+  "attachments_unavailable",
   "api_unavailable",
   "approval_expired",
   "approval_snapshot_mismatch",
@@ -64,7 +75,9 @@ const allowedErrorCodes = new Set([
   "github_unavailable",
   "http_error",
   "internal_error",
+  "insufficient_storage",
   "invalid_approval",
+  "invalid_attachment",
   "invalid_authorization",
   "invalid_checkout_token",
   "invalid_commit_request",
@@ -112,6 +125,8 @@ const allowedErrorCodes = new Set([
   "merge_replay_mismatch",
   "missing_evidence",
   "model_override_unavailable",
+  "too_many_attachments",
+  "unsupported_attachment_type",
   "not_found",
   "not_ready",
   "preparation_failed",
@@ -229,6 +244,7 @@ export type SendMessageResponse = ResumeTaskResponse;
 export interface SendMessageInput {
   prompt: string;
   model?: string;
+  attachments?: AttachmentUpload[];
 }
 
 export interface ListSessionsInput {
@@ -349,6 +365,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
           body: JSON.stringify({
             prompt: input.prompt,
             ...(input.model !== undefined ? { model: input.model } : {}),
+            ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
           }),
         },
         "home-agents API request timed out; message may have succeeded",

@@ -16,6 +16,7 @@ test("limits concurrent sessions and removes expired sessions", async () => {
     allowedHosts: [],
     sessionTtlMs: 50,
     maxSessions: 1,
+  maxBodyBytes: 16 * 1024 * 1024,
   };
   const api = createApiClient(config, (async () => new Response("{}")) as typeof fetch);
   const app = createAdapterApp(config, api);

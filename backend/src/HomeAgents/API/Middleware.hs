@@ -13,9 +13,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import HomeAgents.API.Types (ApiConfig (..), ErrorResponse (..), maxRequestBodyBytes, maxWorkspaceRequestBodyBytes)
+import HomeAgents.API.JSON (validateJsonDocument)
+import HomeAgents.API.Types (ApiConfig (..), ErrorResponse (..), maxAttachmentRequestBodyBytes, maxRequestBodyBytes, maxWorkspaceRequestBodyBytes)
 import HomeAgents.Config (isLoopbackHost)
-import Network.HTTP.Types (hContentLength, hContentType, hHost, status400, status413)
+import Network.HTTP.Types (hContentLength, hContentType, hHost, status400, status413, status415)
 import Network.Wai (Application, Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestHeaders, requestMethod, responseLBS, setRequestBodyChunks)
 import Text.Read (readMaybe)
 
@@ -51,42 +52,76 @@ allowedHost config host =
         <> map (T.toLower . TE.decodeUtf8With lenientDecode) (apiAllowedHosts config)
 
 bodyLimitGuard :: Application -> Application
-bodyLimitGuard app requestValue sendResponse =
-  case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode of
+bodyLimitGuard app requestValue sendResponse
+  | badContentEncoding requestValue =
+      sendResponse (errorResponse status415 "unsupported_content_encoding" "unsupported Content-Encoding")
+  | badTransferEncoding requestValue =
+      sendResponse (errorResponse status400 "invalid_request" "invalid Transfer-Encoding")
+  | otherwise = case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode of
     Just lengthValue
       | lengthValue > limit -> reject
     _ -> do
       body <- readRequestBody limit requestValue
       case body of
         Left () -> reject
-        Right bytes -> do
-          bodyRef <- newIORef (Just bytes)
-          let nextChunk =
-                atomicModifyIORef' bodyRef $ \value ->
-                  case value of
-                    Nothing -> (Nothing, BS.empty)
-                    Just chunk -> (Nothing, chunk)
-              requestWithBody =
-                (setRequestBodyChunks nextChunk requestValue)
-                  { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
-                  }
-          app requestWithBody sendResponse
+        Right bytes ->
+          if BS.null bytes
+            then app requestValue sendResponse
+            else case validateJsonDocument bytes of
+              Left message -> sendResponse (errorResponse status400 "invalid_json" message)
+              Right () -> do
+                bodyRef <- newIORef (Just bytes)
+                let nextChunk =
+                      atomicModifyIORef' bodyRef $ \value ->
+                        case value of
+                          Nothing -> (Nothing, BS.empty)
+                          Just chunk -> (Nothing, chunk)
+                    requestWithBody =
+                      (setRequestBodyChunks nextChunk requestValue)
+                        { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
+                        }
+                app requestWithBody sendResponse
   where
     limit =
       if requestMethod requestValue == "PUT" && isWorkspaceSavePath (pathInfo requestValue)
         then maxWorkspaceRequestBodyBytes
-        else maxRequestBodyBytes
-    reject =
-      sendResponse $
-        responseLBS
-          status413
-          [(hContentType, "application/json")]
-          (encode (ErrorResponse "payload_too_large" "request body is too large" (object [])))
+        else if requestMethod requestValue == "POST" && isAttachmentRoute (pathInfo requestValue)
+          then maxAttachmentRequestBodyBytes
+          else maxRequestBodyBytes
+    reject = sendResponse (errorResponse status413 "payload_too_large" "request body is too large")
+    errorResponse status code message =
+      responseLBS status [(hContentType, "application/json")] (encode (ErrorResponse code message (object [])))
+
+badContentEncoding :: Request -> Bool
+badContentEncoding requestValue =
+  case lookup "Content-Encoding" (requestHeaders requestValue) of
+    Nothing -> False
+    Just value ->
+      let normalized = T.toLower (T.strip (TE.decodeUtf8With lenientDecode value))
+       in normalized /= "" && normalized /= "identity"
+
+badTransferEncoding :: Request -> Bool
+badTransferEncoding requestValue =
+  let transfer = lookup "Transfer-Encoding" (requestHeaders requestValue)
+      hasLength = lookup hContentLength (requestHeaders requestValue) /= Nothing
+      invalidTransfer = case transfer of
+        Nothing -> False
+        Just value ->
+          let normalized = T.toLower (T.strip (TE.decodeUtf8With lenientDecode value))
+           in normalized /= "" && normalized /= "chunked" && normalized /= "identity"
+   in (transfer /= Nothing && hasLength) || invalidTransfer
 
 isWorkspaceSavePath :: [Text] -> Bool
 isWorkspaceSavePath segments =
   case segments of
     ["v1", "tasks", _, "file"] -> True
+    _ -> False
+
+isAttachmentRoute :: [Text] -> Bool
+isAttachmentRoute segments =
+  case segments of
+    ["v1", "tasks"] -> True
+    ["v1", "tasks", _, "messages"] -> True
     _ -> False
 
 readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)

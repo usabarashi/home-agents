@@ -44,6 +44,7 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
+import HomeAgents.Types.Attachment (Attachment (..))
 import HomeAgents.Types.GitHub (TaskRepositoryBinding (..))
 
 newtype TaskId = TaskId Text
@@ -216,6 +217,7 @@ data TaskSpec = TaskSpec
   , taskModel :: Maybe Text
   , taskResources :: Maybe Resources
   , taskSessionFile :: Maybe FilePath
+  , taskAttachments :: [Attachment]
   }
   deriving stock (Eq, Show)
 
@@ -226,6 +228,7 @@ instance ToJSON TaskSpec where
       , "repository" .= taskRepository spec
       , "model" .= taskModel spec
       , "resources" .= taskResources spec
+      , "attachments" .= taskAttachments spec
       ]
 
 instance FromJSON TaskSpec where
@@ -236,6 +239,7 @@ instance FromJSON TaskSpec where
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
       <*> pure Nothing
+      <*> (maybe [] id <$> objectValue .:? "attachments")
 
 data LogStream
   = AgentStream
@@ -302,6 +306,7 @@ data Attempt = Attempt
   , attemptReason :: Maybe FailureReason
   , attemptExitCode :: Maybe Int
   , attemptChangedFiles :: [Text]
+  , attemptAttachments :: [Attachment]
   }
   deriving stock (Eq, Show)
 
@@ -339,6 +344,7 @@ newTask tid aid client now spec =
         , attemptReason = Nothing
         , attemptExitCode = Nothing
         , attemptChangedFiles = []
+        , attemptAttachments = taskAttachments spec
         }
 
 currentAttempt :: Task -> Attempt
@@ -361,6 +367,7 @@ instance ToJSON Attempt where
       , "reason" .= attemptReason attempt
       , "exit_code" .= attemptExitCode attempt
       , "changed_files" .= attemptChangedFiles attempt
+      , "attachments" .= attemptAttachments attempt
       ]
 
 instance FromJSON Attempt where
@@ -377,6 +384,7 @@ instance FromJSON Attempt where
       <*> objectValue .:? "reason"
       <*> objectValue .:? "exit_code"
       <*> objectValue .: "changed_files"
+      <*> (maybe [] id <$> objectValue .:? "attachments")
 
 instance ToJSON Task where
   toJSON task =

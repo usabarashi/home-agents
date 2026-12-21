@@ -33,7 +33,7 @@ import qualified Data.Map.Strict as Map
 import Foreign.C.Types (CUInt)
 import HomeAgents.Container
 import HomeAgents.Container.Resume (ClaimPhase (..))
-import HomeAgents.Types (AttemptId, TaskId, taskIdText)
+import HomeAgents.Types (Attachment, AttemptId, TaskId, taskIdText)
 import Network.Socket
 import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
@@ -46,12 +46,12 @@ import System.IO (SeekMode (AbsoluteSeek))
 import System.Timeout (timeout)
 
 data HelperActions = HelperActions
-  { helperStart :: TaskId -> Text -> IO (Either String String)
+  { helperStart :: TaskId -> Text -> [Attachment] -> IO (Either String String)
   , helperWait :: String -> IO (Either String (Int, Maybe Int))
   , helperStop :: String -> IO (Either String ())
   , helperDestroy :: String -> IO (Either String ())
   , helperClaimResume :: TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
-  , helperStartResume :: TaskId -> AttemptId -> Integer -> Text -> IO (Either String String)
+  , helperStartResume :: TaskId -> AttemptId -> Integer -> Text -> [Attachment] -> IO (Either String String)
   , helperResumeStatus :: TaskId -> IO (Either String (Maybe Integer))
   , helperFenceResume :: TaskId -> AttemptId -> IO (Either String (Maybe ClaimPhase))
   , helperClaimGate :: MVar ()
@@ -127,7 +127,7 @@ safeAction action = do
 handleContainerRequest :: MVar (Map TaskId ContainerState) -> HelperActions -> ContainerRequest -> IO ContainerResponse
 handleContainerRequest containers actions request =
   case request of
-    StartContainer tid prompt -> mask $ \restore -> do
+    StartContainer tid prompt attachments -> mask $ \restore -> do
       reserved <- modifyMVar containers $ \current ->
         case Map.lookup tid current of
           Nothing -> pure (Map.insert tid Starting current, Right ())
@@ -136,7 +136,7 @@ handleContainerRequest containers actions request =
       case reserved of
         Left code -> pure (ContainerFailed code)
         Right () -> do
-          result <- restore (helperStart actions tid prompt)
+          result <- restore (helperStart actions tid prompt attachments)
           case result of
             Left code
               | code `elem` ["workspace_exists", "workspace_create_failed", "workspace_ownership_failed", "invalid_workspace", "invalid_task_id", "not_ready", "task_id_retained", "resume_state_unreadable"] ->
@@ -233,12 +233,12 @@ handleContainerRequest containers actions request =
                         _ -> current
                     pure (ContainerFailed "claim_failed")
                   Left _ -> pure (ContainerFailed "claim_failed")
-    StartResume tid aid expected prompt ->
+    StartResume tid aid expected prompt attachments ->
       withMVar (helperClaimGate actions) $ \_ -> do
         current <- readState containers tid
         case current of
           Just (Resuming containerId) -> do
-            result <- safeAction (helperStartResume actions tid aid expected prompt)
+            result <- safeAction (helperStartResume actions tid aid expected prompt attachments)
             case result of
               Right startedId -> do
                 published <- publishRunning containers tid (Resuming containerId) (Running startedId)
@@ -436,7 +436,7 @@ serveConnection config containers connection = do
                 Just responseValue -> pure responseValue
                 Nothing -> do
                   case value of
-                    StartContainer timedOutTask _ ->
+                    StartContainer timedOutTask _ _ ->
                       modifyMVar_ containers $ \current ->
                         pure $ case Map.lookup timedOutTask current of
                           Just Starting -> Map.delete timedOutTask current

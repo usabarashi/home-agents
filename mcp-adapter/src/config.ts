@@ -10,6 +10,7 @@ export interface AdapterConfig {
   allowedHosts: string[];
   sessionTtlMs: number;
   maxSessions: number;
+  maxBodyBytes: number;
   accessJwt?: AccessJwtConfig;
 }
 
@@ -145,6 +146,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AdapterConfig 
     allowedHosts: normalizedHosts,
     sessionTtlMs: readInt("HOME_AGENTS_MCP_SESSION_TTL_MS", 300000, env),
     maxSessions: readInt("HOME_AGENTS_MCP_MAX_SESSIONS", 100, env),
+    maxBodyBytes: readInt("HOME_AGENTS_MCP_MAX_BODY_BYTES", 16 * 1024 * 1024, env),
     ...(accessJwt === undefined ? {} : { accessJwt }),
   };
 }

@@ -35,6 +35,7 @@ sampleAttempt attemptId =
     , prompt = Nothing
     , startedAt = Just "2026-01-01T00:00:00Z"
     , finishedAt = Just "2026-01-01T00:00:30Z"
+    , attachments = []
     }
 
 
@@ -85,6 +86,7 @@ runningDetail =
               , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Nothing
+              , attachments = []
               }
             ]
     }
@@ -101,6 +103,7 @@ completedRunningAttempt =
               , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:00:30Z"
+              , attachments = []
               }
             ]
     }
@@ -117,6 +120,7 @@ cancelledAttemptDetail =
               , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
+              , attachments = []
               }
             ]
     }
@@ -143,6 +147,7 @@ resumedThree =
               , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
+              , attachments = []
               }
             ]
     }
@@ -158,6 +163,7 @@ resumedAttempt =
               , prompt = Nothing
               , startedAt = Just "2026-01-01T00:00:00Z"
               , finishedAt = Just "2026-01-01T00:01:00Z"
+              , attachments = []
               }
             , { attemptId = "attempt-two"
               , state = "running"
@@ -165,6 +171,7 @@ resumedAttempt =
               , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
+              , attachments = []
               }
             ]
     }
@@ -181,6 +188,7 @@ stepDetail =
               , prompt = Nothing
               , startedAt = Just "2026-01-01T00:02:00Z"
               , finishedAt = Nothing
+              , attachments = []
               }
             ]
     }
@@ -271,6 +279,7 @@ modelWith detail =
     , resumeRequest = 0
     , resumeTokens = Dict.empty
     , instructionDraft = ""
+    , instructionAttachments = []
     , instructionModel = ""
     , modelMenuOpen = False
     , modelDraft = ""
@@ -288,6 +297,7 @@ modelWith detail =
     , fileStatus = Main.FileIdle
     , fileRequest = 0
     , createPrompt = ""
+    , createAttachments = []
     , createRepository = ""
     , createModel = ""
     , createTimeout = ""
@@ -1063,6 +1073,7 @@ suite =
                             , prompt = Nothing
                             , startedAt = Just "2026-01-01T00:02:00Z"
                             , finishedAt = Nothing
+                            , attachments = []
                             }
 
                         detail =
@@ -1715,6 +1726,7 @@ suite =
                             , prompt = Just "next"
                             , startedAt = Nothing
                             , finishedAt = Just "2026-01-01T00:01:00Z"
+                            , attachments = []
                             }
 
                         detail =
@@ -3033,7 +3045,7 @@ suite =
                             Main.confirmCreate rereviewing
                     in
                     Expect.equal
-                        (Just { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing })
+                        (Just { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing, attachments = [] })
                         request
             , test "reviews resource overrides" <|
                 \_ ->
@@ -3063,6 +3075,7 @@ suite =
                                             , memoryMiB = Nothing
                                             , timeoutSeconds = Just 600
                                             }
+                                    , attachments = []
                                     }
                                 )
                                 request
@@ -3116,6 +3129,7 @@ suite =
                                     , repository = Nothing
                                     , model = Nothing
                                     , resources = Just { cpu = Nothing, memoryMiB = Nothing, timeoutSeconds = Just 700 }
+                                    , attachments = []
                                     }
                                 )
                                 request
@@ -3172,7 +3186,7 @@ suite =
                     Expect.all
                         [ \_ ->
                             Expect.equal
-                                (Just { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing })
+                                (Just { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing, attachments = [] })
                                 reviewedRequest
                         , \_ -> Expect.equal (base.createRequest + 1) pending.createRequest
                         , \_ -> Expect.equal Nothing pendingRequest

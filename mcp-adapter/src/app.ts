@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import express from "express";
+import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
+import { validateStrictJson } from "./strictJson.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { AccessJwtVerifier, createAccessJwtMiddleware } from "./accessJwt.js";
 import type { ApiClient } from "./apiClient.js";
@@ -22,10 +24,13 @@ function sessionIdOf(request: { headers: Record<string, string | string[] | unde
 }
 
 export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express {
-  const app = createMcpExpressApp({
-    host: config.host,
-    ...(config.allowedHosts.length > 0 ? { allowedHosts: config.allowedHosts } : {}),
-  });
+  const app = express();
+  if (config.allowedHosts.length > 0) {
+    app.use(hostHeaderValidation(config.allowedHosts));
+  } else if (["127.0.0.1", "localhost", "::1"].includes(config.host)) {
+    app.use(localhostHostValidation());
+  }
+  app.use(express.json({ limit: config.maxBodyBytes, verify: (_request, _response, buffer) => validateStrictJson(buffer) }));
   const sessions = new Map<string, Session>();
   let pendingSessions = 0;
 
@@ -141,6 +146,14 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
 
   app.get("/mcp", handleExistingSession);
   app.delete("/mcp", handleExistingSession);
+  app.use((error: unknown, _request: Request, response: Response, _next: unknown) => {
+    const status = typeof error === "object" && error !== null && "status" in error ? Number((error as { status?: unknown }).status) : 400;
+    if (status === 413) {
+      response.status(413).json({ error: "body_too_large" });
+    } else {
+      response.status(400).json({ error: "invalid_json" });
+    }
+  });
 
   return app;
 }

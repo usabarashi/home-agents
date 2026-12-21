@@ -22,6 +22,66 @@
       });
       var app = Elm.Main.init({ node: document.getElementById("app") });
       app.ports.setUnfinishedTaskCount.subscribe(faviconUpdater.update);
+
+      var attachmentTypes = ["image/png", "image/jpeg", "image/webp"];
+      var maxAttachmentCount = 4;
+      var maxAttachmentBytes = 4 * 1024 * 1024;
+      var maxAttachmentTotalBytes = 8 * 1024 * 1024;
+      var readAttachment = function (file) {
+        return new Promise(function (resolve, reject) {
+          var reader = new FileReader();
+          reader.onload = function () {
+            var result = String(reader.result || "");
+            var comma = result.indexOf(",");
+            if (comma < 0) {
+              reject(new Error("cannot read file"));
+              return;
+            }
+            resolve({
+              name: file.name || null,
+              media_type: file.type || "",
+              data: result.slice(comma + 1)
+            });
+          };
+          reader.onerror = function () {
+            reject(new Error("cannot read file"));
+          };
+          reader.readAsDataURL(file);
+        });
+      };
+      var sendAttachmentSelection = function (target, input) {
+        var files = Array.prototype.slice.call(input.files || []);
+        input.value = "";
+        if (files.length === 0) return;
+        var totalBytes = files.reduce(function (sum, file) { return sum + file.size; }, 0);
+        var invalid = files.length > maxAttachmentCount
+          ? "Too many attachments (maximum 4)."
+          : files.some(function (file) { return attachmentTypes.indexOf(file.type) < 0; })
+            ? "Unsupported attachment type. Use PNG, JPEG, or WebP."
+            : files.some(function (file) { return file.size > maxAttachmentBytes; })
+              ? "An attachment is too large (maximum 4 MiB each)."
+              : totalBytes > maxAttachmentTotalBytes
+                ? "Attachments are too large in total (maximum 8 MiB)."
+                : null;
+        if (invalid !== null) {
+          app.ports.attachmentsSelected.send({ target: target, attachments: [], error: invalid });
+          return;
+        }
+        Promise.all(files.map(readAttachment)).then(
+          function (attachments) {
+            app.ports.attachmentsSelected.send({ target: target, attachments: attachments, error: null });
+          },
+          function () {
+            app.ports.attachmentsSelected.send({ target: target, attachments: [], error: "Cannot read the selected attachment." });
+          }
+        );
+      };
+      document.addEventListener("change", function (event) {
+        var input = event.target;
+        if (!input || !input.id) return;
+        if (input.id === "create-attachments") sendAttachmentSelection("create", input);
+        if (input.id === "instruction-attachments") sendAttachmentSelection("instruction", input);
+      });
       document.addEventListener(
         "scroll",
         function (event) {

@@ -684,7 +684,7 @@ test("rejects an oversized task creation body", async () => {
   const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
     method: "POST",
     headers: { origin: inspectorBase, "content-type": "application/json" },
-    body: JSON.stringify({ prompt: "x".repeat(256 * 1024) }),
+    body: JSON.stringify({ prompt: "x".repeat(16 * 1024 * 1024 + 1) }),
   });
 
   assert.equal(response.status, 413);

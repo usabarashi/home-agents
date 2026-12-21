@@ -465,7 +465,7 @@ runTests = hspec $ do
           detail = taskSessionDetail sampleTask logs
       detailLogCursor detail `shouldBe` "7"
       detailChangedFiles detail `shouldBe` []
-      detailAttempts detail `shouldBe` [SessionAttempt sampleAttemptId Queued (Just "fix the tests") Nothing Nothing]
+      detailAttempts detail `shouldBe` [SessionAttempt sampleAttemptId Queued (Just "fix the tests") Nothing Nothing []]
       infoTaskId (detailSession detail) `shouldBe` sampleTaskId
 
     it "paginates sessions newest first" $ do
@@ -697,12 +697,12 @@ runTests = hspec $ do
 
   describe "container helper protocol" $ do
     let requests =
-          [ StartContainer sampleTaskId "test-prompt"
+          [ StartContainer sampleTaskId "test-prompt" []
           , WaitContainer sampleTaskId
           , StopContainer sampleTaskId
           , DestroyContainer sampleTaskId
           , ClaimResume sampleTaskId sampleAttemptId 2
-          , StartResume sampleTaskId sampleAttemptId 2 "test-prompt"
+          , StartResume sampleTaskId sampleAttemptId 2 "test-prompt" []
           , ResumeStatus sampleTaskId
           , FenceResume sampleTaskId sampleAttemptId
           ]
@@ -730,7 +730,7 @@ runTests = hspec $ do
       decodeContainerRequest (object ["op" .= ("start_resume" :: T.Text), "task_id" .= sampleTaskId, "attempt_id" .= attempt, "expected_generation" .= (0 :: Integer)]) `shouldSatisfy` isLeft
       decodeContainerRequest (object ["op" .= ("fence_resume" :: T.Text), "task_id" .= sampleTaskId]) `shouldSatisfy` isLeft
       encodeContainerRequest (ClaimResume sampleTaskId attempt 0) `shouldSatisfy` isLeft
-      encodeContainerRequest (StartResume sampleTaskId attempt 0 "test-prompt") `shouldSatisfy` isLeft
+      encodeContainerRequest (StartResume sampleTaskId attempt 0 "test-prompt" []) `shouldSatisfy` isLeft
       decodeContainerResponse (object ["op" .= ("resume_status" :: T.Text), "stopped_generation" .= (0 :: Integer)]) `shouldSatisfy` isLeft
       encodeContainerResponse (ContainerResumeStatus (Just 0)) `shouldSatisfy` isLeft
     it "rejects unknown operations" $
@@ -772,12 +772,12 @@ runTests = hspec $ do
   describe "container helper actions" $ do
     let actions =
           HelperActions
-            { helperStart = \_ _ -> pure (Right "container-1")
+            { helperStart = \_ _ _ -> pure (Right "container-1")
             , helperWait = \_ -> pure (Right (0, Nothing))
             , helperStop = \_ -> pure (Right ())
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
@@ -785,19 +785,19 @@ runTests = hspec $ do
             }
         failedStart =
           actions
-            { helperStart = \_ _ -> pure (Left "failed")
+            { helperStart = \_ _ _ -> pure (Left "failed")
             }
         retainedStart =
           actions
-            { helperStart = \_ _ -> pure (Left "task_id_retained")
+            { helperStart = \_ _ _ -> pure (Left "task_id_retained")
             }
         unreadableStart =
           actions
-            { helperStart = \_ _ -> pure (Left "resume_state_unreadable")
+            { helperStart = \_ _ _ -> pure (Left "resume_state_unreadable")
             }
     it "tracks start and destroy by task ID" $ do
       containers <- newMVar Map.empty
-      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerStarted "container-1"
       handleContainerRequest containers actions (DestroyContainer sampleTaskId)
         `shouldReturn` ContainerDestroyed
@@ -805,20 +805,20 @@ runTests = hspec $ do
         `shouldReturn` ContainerFailed "not_found"
     it "reports duplicate starts and action failures" $ do
       containers <- newMVar Map.empty
-      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
-      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
+      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "already_started"
-      handleContainerRequest containers failedStart (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers failedStart (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "already_started"
-      handleContainerRequest containers failedStart (StartContainer (rightOrFail (mkTaskId "task-3")) "test-prompt")
+      handleContainerRequest containers failedStart (StartContainer (rightOrFail (mkTaskId "task-3")) "test-prompt" [])
         `shouldReturn` ContainerFailed "start_failed"
-      handleContainerRequest containers retainedStart (StartContainer (rightOrFail (mkTaskId "task-4")) "test-prompt")
+      handleContainerRequest containers retainedStart (StartContainer (rightOrFail (mkTaskId "task-4")) "test-prompt" [])
         `shouldReturn` ContainerFailed "task_id_retained"
-      handleContainerRequest containers unreadableStart (StartContainer (rightOrFail (mkTaskId "task-5")) "test-prompt")
+      handleContainerRequest containers unreadableStart (StartContainer (rightOrFail (mkTaskId "task-5")) "test-prompt" [])
         `shouldReturn` ContainerFailed "resume_state_unreadable"
     it "returns wait and stop action results" $ do
       containers <- newMVar Map.empty
-      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
       handleContainerRequest containers actions (StopContainer sampleTaskId)
@@ -832,15 +832,15 @@ runTests = hspec $ do
       calls <- newIORef (0 :: Int)
       let slowStart =
             actions
-              { helperStart = \_ _ -> do
+              { helperStart = \_ _ _ -> do
                   modifyIORef' calls (+ 1)
                   putMVar entered ()
                   takeMVar release
                   pure (Right "container-1")
               }
-      threadId <- forkIO (handleContainerRequest containers slowStart (StartContainer sampleTaskId "test-prompt") >>= putMVar result)
+      threadId <- forkIO (handleContainerRequest containers slowStart (StartContainer sampleTaskId "test-prompt" []) >>= putMVar result)
       takeMVar entered
-      handleContainerRequest containers slowStart (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers slowStart (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "not_ready"
       putMVar release ()
       takeMVar result `shouldReturn` ContainerStarted "container-1"
@@ -868,13 +868,13 @@ runTests = hspec $ do
                   takeMVar destroyRelease
                   pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
-      _ <- handleContainerRequest containers serialized (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers serialized (StartContainer sampleTaskId "test-prompt" [])
       stopResult <- newEmptyMVar
       stopWorker <- forkIO (handleContainerRequest containers serialized (StopContainer sampleTaskId) >>= putMVar stopResult)
       takeMVar stopEntered
@@ -900,7 +900,7 @@ runTests = hspec $ do
       let throwingWait = actions { helperWait = \_ -> ioError (userError "wait failed") }
           throwingStop = actions { helperStop = \_ -> modifyIORef' stopCalls (+ 1) >> ioError (userError "stop failed") }
           throwingDestroy = actions { helperDestroy = \_ -> modifyIORef' destroyCalls (+ 1) >> ioError (userError "destroy failed") }
-      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers throwingWait (WaitContainer sampleTaskId)
         `shouldReturn` ContainerFailed "wait_failed"
       handleContainerRequest containers throwingStop (StopContainer sampleTaskId)
@@ -911,7 +911,7 @@ runTests = hspec $ do
         `shouldReturn` ContainerFailed "not_ready"
       readIORef stopCalls `shouldReturn` 1
       let otherId = rightOrFail (mkTaskId "task-4")
-      _ <- handleContainerRequest containers actions (StartContainer otherId "test-prompt")
+      _ <- handleContainerRequest containers actions (StartContainer otherId "test-prompt" [])
       handleContainerRequest containers throwingDestroy (DestroyContainer otherId)
         `shouldReturn` ContainerFailed "destroy_failed"
       handleContainerRequest containers actions (WaitContainer otherId)
@@ -926,28 +926,28 @@ runTests = hspec $ do
       destroys <- newIORef (0 :: Int)
       let invalidFirst =
             actions
-              { helperStart = \_ _ -> do
+              { helperStart = \_ _ _ -> do
                   modifyIORef' calls (+ 1)
                   n <- readIORef calls
                   pure (Right (if n == 1 then "/invalid" else "container-1"))
               , helperDestroy = \_ -> modifyIORef' destroys (+ 1) >> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
-      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "start_failed"
       readIORef destroys `shouldReturn` 0
-      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers invalidFirst (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "not_ready"
 
     it "returns wait_failed for an out-of-range exit signal" $ do
       containers <- newMVar Map.empty
       let badWait = actions { helperWait = \_ -> pure (Right (0, Just 999)) }
-      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers badWait (WaitContainer sampleTaskId)
         `shouldReturn` ContainerFailed "wait_failed"
       handleContainerRequest containers actions (WaitContainer sampleTaskId)
@@ -957,11 +957,11 @@ runTests = hspec $ do
       containers <- newMVar Map.empty
       let throwing =
             actions
-              { helperStart = \_ _ -> ioError (userError "launch failed")
+              { helperStart = \_ _ _ -> ioError (userError "launch failed")
               }
-      handleContainerRequest containers throwing (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers throwing (StartContainer sampleTaskId "test-prompt" [])
         `shouldThrow` (\(_ :: SomeException) -> True)
-      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "not_ready"
     it "keeps an ambiguous reservation when the start action is cancelled" $ do
       containers <- newMVar Map.empty
@@ -970,27 +970,27 @@ runTests = hspec $ do
       calls <- newIORef (0 :: Int)
       let blocking =
             actions
-              { helperStart = \_ _ -> do
+              { helperStart = \_ _ _ -> do
                   modifyIORef' calls (+ 1)
                   putMVar entered ()
                   threadDelay 10000000
                   pure (Right "container-1")
               }
       worker <- forkFinally
-        (handleContainerRequest containers blocking (StartContainer sampleTaskId "test-prompt"))
+        (handleContainerRequest containers blocking (StartContainer sampleTaskId "test-prompt" []))
         (putMVar done)
       takeMVar entered
       killThread worker
       outcome <- takeMVar done
       outcome `shouldSatisfy` isLeft
-      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "not_ready"
       readIORef calls `shouldReturn` 1
 
     it "waits for the exit code after a successful stop" $ do
       containers <- newMVar Map.empty
       let stoppedWait = actions { helperWait = \_ -> pure (Right (143, Just 15)) }
-      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers actions (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers stoppedWait (WaitContainer sampleTaskId)
@@ -1003,7 +1003,7 @@ runTests = hspec $ do
           failingStop = actions { helperStop = \_ -> pure (Left "failed") }
           failingDestroy = actions { helperDestroy = \_ -> pure (Left "failed") }
       containers <- newMVar Map.empty
-      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers failingWait (WaitContainer sampleTaskId)
         `shouldReturn` ContainerFailed "wait_failed"
       handleContainerRequest containers failingStop (StopContainer sampleTaskId)
@@ -1019,11 +1019,11 @@ runTests = hspec $ do
       done <- newEmptyMVar :: IO (MVar (Either SomeException ContainerResponse))
       let serialized = actions
             { helperDestroy = \_ -> putMVar entered () >> takeMVar release >> pure (Right ())
-            , helperStart = \_ _ -> ioError (userError "start ran during destroy")
+            , helperStart = \_ _ _ -> ioError (userError "start ran during destroy")
             }
       worker <- forkFinally (handleContainerRequest containers serialized (DestroyContainer sampleTaskId)) (putMVar done)
       takeMVar entered
-      handleContainerRequest containers serialized (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers serialized (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "already_started"
       putMVar release ()
       result <- takeMVar done
@@ -1038,13 +1038,13 @@ runTests = hspec $ do
       done <- newEmptyMVar
       let blocking = actions
             { helperDestroy = \_ -> putMVar entered () >> threadDelay 10000000 >> pure (Right ())
-            , helperStart = \_ _ -> pure (Right "container-2")
+            , helperStart = \_ _ _ -> pure (Right "container-2")
             }
       worker <- forkFinally (handleContainerRequest containers blocking (DestroyContainer sampleTaskId)) (putMVar done)
       takeMVar entered
       killThread worker
       void (takeMVar done)
-      handleContainerRequest containers blocking (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers blocking (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerStarted "container-2"
 
     it "does not call wait or stop for unknown tasks" $ do
@@ -1071,7 +1071,7 @@ runTests = hspec $ do
             { helperClaimResume = \_ aid expected -> pure (if expected == 1 && aid == sampleAttemptId then Right Claimed else Left "already_claimed")
             , helperFenceResume = \_ _ -> pure (Right (Just Claimed))
             }
-      _ <- handleContainerRequest containers resumable (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers resumable (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers resumable (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers resumable (ClaimResume sampleTaskId sampleAttemptId 1)
@@ -1080,7 +1080,7 @@ runTests = hspec $ do
         `shouldReturn` ContainerResumeClaimed
       handleContainerRequest containers resumable (ClaimResume sampleTaskId sampleAttemptId2 1)
         `shouldReturn` ContainerFailed "already_claimed"
-      handleContainerRequest containers resumable (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers resumable (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "already_started"
       handleContainerRequest containers resumable (DestroyContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
@@ -1090,21 +1090,21 @@ runTests = hspec $ do
       containers <- newMVar Map.empty
       let resumable = actions
             { helperClaimResume = \_ _ _ -> pure (Right Claimed)
-            , helperStartResume = \_ aid expected _ -> pure (if expected == 1 && aid == sampleAttemptId then Right "container-1" else Left "not_claimed")
+            , helperStartResume = \_ aid expected _ _ -> pure (if expected == 1 && aid == sampleAttemptId then Right "container-1" else Left "not_claimed")
             , helperResumeStatus = \_ -> pure (Right Nothing)
             }
-      _ <- handleContainerRequest containers resumable (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers resumable (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers resumable (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers resumable (ClaimResume sampleTaskId sampleAttemptId 1)
         `shouldReturn` ContainerResumeClaimed
-      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId2 1 "test-prompt")
+      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId2 1 "test-prompt" [])
         `shouldReturn` ContainerFailed "not_claimed"
-      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId 1 "test-prompt")
+      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId 1 "test-prompt" [])
         `shouldReturn` ContainerResumeStarted
       handleContainerRequest containers resumable (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
-      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId2 1 "test-prompt")
+      handleContainerRequest containers resumable (StartResume sampleTaskId sampleAttemptId2 1 "test-prompt" [])
         `shouldReturn` ContainerFailed "not_ready"
 
     it "keeps a claimed resume retryable after a pre-launch not_ready" $ do
@@ -1112,19 +1112,19 @@ runTests = hspec $ do
       calls <- newIORef (0 :: Int)
       let flaky = actions
             { helperClaimResume = \_ _ _ -> pure (Right Claimed)
-            , helperStartResume = \_ _ _ _ -> do
+            , helperStartResume = \_ _ _ _ _ -> do
                 n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
                 pure (if n == 1 then Left "not_ready" else Right "container-1")
             , helperResumeStatus = \_ -> pure (Right Nothing)
             }
-      _ <- handleContainerRequest containers flaky (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers flaky (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers flaky (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers flaky (ClaimResume sampleTaskId sampleAttemptId 1)
         `shouldReturn` ContainerResumeClaimed
-      handleContainerRequest containers flaky (StartResume sampleTaskId sampleAttemptId 1 "test-prompt")
+      handleContainerRequest containers flaky (StartResume sampleTaskId sampleAttemptId 1 "test-prompt" [])
         `shouldReturn` ContainerFailed "not_ready"
-      handleContainerRequest containers flaky (StartResume sampleTaskId sampleAttemptId 1 "test-prompt")
+      handleContainerRequest containers flaky (StartResume sampleTaskId sampleAttemptId 1 "test-prompt" [])
         `shouldReturn` ContainerResumeStarted
       handleContainerRequest containers flaky (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
@@ -1134,19 +1134,19 @@ runTests = hspec $ do
       calls <- newIORef (0 :: Int)
       let retained = actions
             { helperClaimResume = \_ _ _ -> pure (Right Claimed)
-            , helperStartResume = \_ _ _ _ -> do
+            , helperStartResume = \_ _ _ _ _ -> do
                 n <- atomicModifyIORef' calls (\value -> (value + 1, value + 1))
                 pure (if n == 1 then Left "resume_deleted" else Right "container-1")
             , helperResumeStatus = \_ -> pure (Right Nothing)
             }
-      _ <- handleContainerRequest containers retained (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers retained (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers retained (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers retained (ClaimResume sampleTaskId sampleAttemptId 1)
         `shouldReturn` ContainerResumeClaimed
-      handleContainerRequest containers retained (StartResume sampleTaskId sampleAttemptId 1 "test-prompt")
+      handleContainerRequest containers retained (StartResume sampleTaskId sampleAttemptId 1 "test-prompt" [])
         `shouldReturn` ContainerFailed "resume_deleted"
-      handleContainerRequest containers retained (StartResume sampleTaskId sampleAttemptId 1 "test-prompt")
+      handleContainerRequest containers retained (StartResume sampleTaskId sampleAttemptId 1 "test-prompt" [])
         `shouldReturn` ContainerResumeStarted
       handleContainerRequest containers retained (WaitContainer sampleTaskId)
         `shouldReturn` ContainerExited 0 Nothing
@@ -1157,19 +1157,19 @@ runTests = hspec $ do
       release <- newEmptyMVar
       let starts = actions
             { helperClaimResume = \_ _ _ -> pure (Right Claimed)
-            , helperStartResume = \_ _ _ _ -> putMVar entered ( "test-prompt") >> takeMVar release >> pure (Right "container-1")
+            , helperStartResume = \_ _ _ _ _ -> putMVar entered ( "test-prompt") >> takeMVar release >> pure (Right "container-1")
             , helperResumeStatus = \_ -> pure (Right Nothing)
             }
-      _ <- handleContainerRequest containers starts (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers starts (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers starts (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers starts (ClaimResume sampleTaskId sampleAttemptId 1)
         `shouldReturn` ContainerResumeClaimed
       firstDone <- newEmptyMVar
       secondDone <- newEmptyMVar
-      _ <- forkIO (handleContainerRequest containers starts (StartResume sampleTaskId sampleAttemptId 1 "test-prompt") >>= putMVar firstDone)
+      _ <- forkIO (handleContainerRequest containers starts (StartResume sampleTaskId sampleAttemptId 1 "test-prompt" []) >>= putMVar firstDone)
       takeMVar entered
-      _ <- forkIO (handleContainerRequest containers starts (StartResume sampleTaskId sampleAttemptId2 1 "test-prompt") >>= putMVar secondDone)
+      _ <- forkIO (handleContainerRequest containers starts (StartResume sampleTaskId sampleAttemptId2 1 "test-prompt" []) >>= putMVar secondDone)
       blocked <- timeout 200000 (takeMVar secondDone)
       blocked `shouldBe` Nothing
       putMVar release ()
@@ -1188,7 +1188,7 @@ runTests = hspec $ do
             { helperClaimResume = \_ _ _ -> ioError (userError "claim failed")
             , helperClaimStatus = \_ _ -> pure (Right Nothing)
             }
-      _ <- handleContainerRequest containers claimed (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers claimed (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers claimed (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers claimed (ClaimResume sampleTaskId sampleAttemptId 1)
@@ -1196,7 +1196,7 @@ runTests = hspec $ do
       handleContainerRequest containers claimed (DestroyContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
       other <- newMVar Map.empty
-      _ <- handleContainerRequest other unclaimed (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest other unclaimed (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest other unclaimed (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest other unclaimed (ClaimResume sampleTaskId sampleAttemptId 1)
@@ -1207,7 +1207,7 @@ runTests = hspec $ do
     it "keeps a running task when stop preflight fails" $ do
       containers <- newMVar Map.empty
       let failing = actions { helperStop = \_ -> pure (Left "stop_preflight_failed") }
-      _ <- handleContainerRequest containers failing (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers failing (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers failing (StopContainer sampleTaskId)
         `shouldReturn` ContainerFailed "stop_failed"
       handleContainerRequest containers failing (WaitContainer sampleTaskId)
@@ -1218,10 +1218,10 @@ runTests = hspec $ do
     it "keeps a stopped task unknown when state recording fails" $ do
       containers <- newMVar Map.empty
       let failing = actions { helperStop = \_ -> pure (Left "stop_state_failed") }
-      _ <- handleContainerRequest containers failing (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers failing (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers failing (StopContainer sampleTaskId)
         `shouldReturn` ContainerFailed "stop_state_failed"
-      handleContainerRequest containers failing (StartContainer sampleTaskId "test-prompt")
+      handleContainerRequest containers failing (StartContainer sampleTaskId "test-prompt" [])
         `shouldReturn` ContainerFailed "already_started"
       handleContainerRequest containers failing (DestroyContainer sampleTaskId)
         `shouldReturn` ContainerFailed "not_ready"
@@ -1238,7 +1238,7 @@ runTests = hspec $ do
                   then putMVar entered () >> takeMVar release >> pure (Left "already_claimed")
                   else pure (Right Claimed)
             }
-      _ <- handleContainerRequest containers claims (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers claims (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers claims (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       firstDone <- newEmptyMVar
@@ -1257,7 +1257,7 @@ runTests = hspec $ do
     it "reverts a rejected resume claim to stopped" $ do
       containers <- newMVar Map.empty
       let rejected = actions { helperClaimResume = \_ _ _ -> pure (Left "generation_mismatch") }
-      _ <- handleContainerRequest containers rejected (StartContainer sampleTaskId "test-prompt")
+      _ <- handleContainerRequest containers rejected (StartContainer sampleTaskId "test-prompt" [])
       handleContainerRequest containers rejected (StopContainer sampleTaskId)
         `shouldReturn` ContainerStopped
       handleContainerRequest containers rejected (ClaimResume sampleTaskId sampleAttemptId 1)
@@ -1326,7 +1326,7 @@ runTests = hspec $ do
             Posix.setEnv "HOME" "/host-home" True
             Posix.setEnv "AGENT_GH_OP_REF" "op://host/credential" True
             mask $ \restore -> do
-              started <- helperStart actions runnerTaskId "test-prompt"
+              started <- helperStart actions runnerTaskId "test-prompt" []
               case started of
                 Left err -> expectationFailure ("unexpected start failure: " <> err)
                 Right containerId ->
@@ -1365,7 +1365,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        started <- helperStart actions runnerTaskId "test-prompt"
+        started <- helperStart actions runnerTaskId "test-prompt" []
         started `shouldBe` Right "task-2"
         let sessionTaskDirectory = workspace </> "sessions" </> "task-2"
         doesDirectoryExist sessionTaskDirectory `shouldReturn` True
@@ -1425,9 +1425,9 @@ runTests = hspec $ do
         helperDestroy actions "task-2" `shouldReturn` Right ()
         doesDirectoryExist sessionTaskDirectory `shouldReturn` False
         helperWait actions "task-2" `shouldReturn` Left "not_found"
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
-        _ <- helperStart actions (rightOrFail (mkTaskId "task-3")) "test-prompt"
+        _ <- helperStart actions (rightOrFail (mkTaskId "task-3")) "test-prompt" []
         waitForFile (otherDirectory </> ".ready")
         helperDestroy actions "task-3" `shouldReturn` Right ()
         helperWait actions "task-3" `shouldReturn` Left "not_found"
@@ -1455,7 +1455,7 @@ runTests = hspec $ do
           , nspawnAgentsMd = Nothing
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (workspace </> "task-2" </> ".ready")
         waitForFile argsFile
         args <- lines <$> readFile argsFile
@@ -1509,7 +1509,7 @@ runTests = hspec $ do
           , nspawnAgentsMd = Just agentsMdPath
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (workspace </> "task-2" </> ".ready")
         waitForFile argsFile
         args <- lines <$> readFile argsFile
@@ -1564,7 +1564,7 @@ runTests = hspec $ do
           , nspawnAgentsMd = Just agentsMdPath
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (workspace </> "task-2" </> ".ready")
         waitForFile argsFile
         args <- lines <$> readFile argsFile
@@ -1710,7 +1710,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions (rightOrFail (mkTaskId other)) "test-prompt" `shouldReturn` Right (T.unpack other)
+        helperStart actions (rightOrFail (mkTaskId other)) "test-prompt" [] `shouldReturn` Right (T.unpack other)
         waitForFile (workspace </> T.unpack other </> ".ready")
         helperStop actions (T.unpack other) `shouldReturn` Right ()
         helperDestroy actions (T.unpack other) `shouldReturn` Right ()
@@ -1751,7 +1751,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperStop actions "task-2" `shouldReturn` Right ()
         writePiSession workspace "task-2"
@@ -1765,7 +1765,7 @@ runTests = hspec $ do
         helperClaimResume actions runnerTaskId fencedAttempt 1 `shouldReturn` Left "fenced"
         helperDestroy actions "task-2" `shouldReturn` Left "not_ready"
         doesDirectoryExist taskDirectory `shouldReturn` True
-        helperStart actions (rightOrFail (mkTaskId "task-3")) "test-prompt" `shouldReturn` Right "task-3"
+        helperStart actions (rightOrFail (mkTaskId "task-3")) "test-prompt" [] `shouldReturn` Right "task-3"
         waitForFile (workspace </> "task-3" </> ".ready")
         helperStop actions "task-3" `shouldReturn` Right ()
         helperDestroy actions "task-3" `shouldReturn` Right ()
@@ -1800,10 +1800,10 @@ runTests = hspec $ do
         createDirectoryIfMissing True (workspace </> "state" </> "retention")
         BS.writeFile (Retention.retentionPath workspace task)
           (BL.toStrict (encode (mkRetentionRecord "task-2" 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing)))
-        helperStart actions task "test-prompt" `shouldReturn` Left "task_id_retained"
+        helperStart actions task "test-prompt" [] `shouldReturn` Left "task_id_retained"
         doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
         removeFile (Retention.retentionPath workspace task)
-        helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions task "test-prompt" [] `shouldReturn` Right "task-2"
 
     it "fails closed on an unreadable retention record during a fresh start" $
       withSystemTempDirectory "home-agents-nspawn-unreadable-retention" $ \directory -> do
@@ -1830,11 +1830,11 @@ runTests = hspec $ do
         actions <- nspawnActions config
         createDirectoryIfMissing True (workspace </> "state" </> "retention")
         writeFile record "not json"
-        helperStart actions task "test-prompt" `shouldReturn` Left "resume_state_unreadable"
+        helperStart actions task "test-prompt" [] `shouldReturn` Left "resume_state_unreadable"
         doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
         readFile record `shouldReturn` "not json"
         removeFile record
-        helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions task "test-prompt" [] `shouldReturn` Right "task-2"
 
     it "rejects a fresh start when the workspace root is a symlink" $
       withSystemTempDirectory "home-agents-nspawn-symlink-root" $ \directory -> do
@@ -1860,7 +1860,7 @@ runTests = hspec $ do
         writeFile script "#!/bin/sh\nexit 0\n"
         callProcess "chmod" ["755", script]
         actions <- nspawnActions config
-        helperStart actions task "test-prompt" `shouldReturn` Left "workspace_ownership_failed"
+        helperStart actions task "test-prompt" [] `shouldReturn` Left "workspace_ownership_failed"
         doesDirectoryExist (target </> "task-2") `shouldReturn` False
 
     it "keeps a resume start retryable after a retention rejection" $
@@ -1887,7 +1887,7 @@ runTests = hspec $ do
         writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nexit 0\n"
         callProcess "chmod" ["755", script]
         actions <- nspawnActions config
-        helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions task "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (workspace </> "task-2" </> ".ready")
         helperStop actions "task-2" `shouldReturn` Right ()
         writePiSession workspace "task-2"
@@ -1895,9 +1895,9 @@ runTests = hspec $ do
         createDirectoryIfMissing True (workspace </> "state" </> "retention")
         BS.writeFile (Retention.retentionPath workspace task)
           (BL.toStrict (encode (mkRetentionRecord "task-2" 1 now Retention.RetentionDeleting now Nothing "test" Nothing Nothing)))
-        helperStartResume actions task attempt 1 "resume prompt" `shouldReturn` Left "resume_deleted"
+        helperStartResume actions task attempt 1 "resume prompt" [] `shouldReturn` Left "resume_deleted"
         removeFile (Retention.retentionPath workspace task)
-        helperStartResume actions task attempt 1 "resume prompt" `shouldReturn` Right "task-2"
+        helperStartResume actions task attempt 1 "resume prompt" [] `shouldReturn` Right "task-2"
 
     it "starts a resumed generation after a claim" $
       withSystemTempDirectory "home-agents-nspawn-resume-start" $ \directory -> do
@@ -1923,7 +1923,7 @@ runTests = hspec $ do
         writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nexit 0\n")
         callProcess "chmod" ["755", script]
         actions <- nspawnActions config
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperResumeStatus actions runnerTaskId `shouldReturn` Right Nothing
         doesFileExist (resumePath workspace "task-2" <> ".lock") `shouldReturn` False
@@ -1932,7 +1932,7 @@ runTests = hspec $ do
         writePiSession workspace "task-2"
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
         restarted <- nspawnActions config
-        helperStartResume restarted runnerTaskId attempt 1 "resume prompt" `shouldReturn` Right "task-2"
+        helperStartResume restarted runnerTaskId attempt 1 "resume prompt" [] `shouldReturn` Right "task-2"
         let waitForExit = do
               result <- helperWait restarted "task-2"
               case result of
@@ -1984,7 +1984,7 @@ runTests = hspec $ do
         callProcess "chmod" ["755", script]
         actions <- nspawnActions config
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
-        helperStartResume actions runnerTaskId attempt 1 "resume prompt" `shouldReturn` Right "task-2"
+        helperStartResume actions runnerTaskId attempt 1 "resume prompt" [] `shouldReturn` Right "task-2"
         let waitForExit = do
               result <- helperWait actions "task-2"
               case result of
@@ -2017,7 +2017,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperStop actions "task-2" `shouldReturn` Right ()
         entered <- newEmptyMVar
@@ -2060,7 +2060,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions (rightOrFail (mkTaskId "state")) "test-prompt" `shouldReturn` Left "invalid_task_id"
+        helperStart actions (rightOrFail (mkTaskId "state")) "test-prompt" [] `shouldReturn` Left "invalid_task_id"
         helperClaimResume actions (rightOrFail (mkTaskId "state")) attempt 1 `shouldReturn` Left "invalid_task_id"
         helperFenceResume actions (rightOrFail (mkTaskId "state")) attempt `shouldReturn` Left "invalid_task_id"
         helperDestroy actions "state" `shouldReturn` Left "not_ready"
@@ -2300,11 +2300,11 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperStop actions "task-2" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
         helperStop actions "task-2" `shouldReturn` Right ()
         writePiSession workspace "task-2"
@@ -2381,7 +2381,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         waitForFile argsFile
         args <- lines <$> readFile argsFile
@@ -2412,8 +2412,8 @@ runTests = hspec $ do
           }
         first <- newEmptyMVar
         second <- newEmptyMVar
-        _ <- forkIO (helperStart actions runnerTaskId "test-prompt" >>= putMVar first)
-        _ <- forkIO (helperStart actions (rightOrFail (mkTaskId "task-3")) "test-prompt" >>= putMVar second)
+        _ <- forkIO (helperStart actions runnerTaskId "test-prompt" [] >>= putMVar first)
+        _ <- forkIO (helperStart actions (rightOrFail (mkTaskId "task-3")) "test-prompt" [] >>= putMVar second)
         takeMVar first `shouldReturn` Right "task-2"
         takeMVar second `shouldReturn` Right "task-3"
         State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 2)
@@ -2430,7 +2430,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart restarted (rightOrFail (mkTaskId "task-4")) "test-prompt" `shouldReturn` Right "task-4"
+        helperStart restarted (rightOrFail (mkTaskId "task-4")) "test-prompt" [] `shouldReturn` Right "task-4"
         State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 3)
         helperDestroy restarted "task-4" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
@@ -2458,7 +2458,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         createDirectory (resumePath workspace "task-2" <> ".tmp")
         helperStop actions "task-2" `shouldReturn` Left "stop_preflight_failed"
@@ -2493,10 +2493,10 @@ runTests = hspec $ do
         writeFile script "#!/bin/sh\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n"
         callProcess "chmod" ["755", script]
         actions <- nspawnActions config
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperStop actions "task-2" `shouldReturn` Left "stop_state_failed"
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "already_started"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "already_started"
         helperDestroy actions "task-2" `shouldReturn` Left "not_ready"
         createDirectoryIfMissing True (workspace </> "state")
         State.writeLaunchRecord (State.statePath workspace "task-2") (State.LaunchRecord "task-2" "task-2" 1 State.Creating "home-agents-task-2-1" Nothing Nothing)
@@ -2549,7 +2549,7 @@ runTests = hspec $ do
               , nspawnHooks = defaultNspawnHooks { hookAfterSpawn = Just recordSpawn }
               }
         actions <- nspawnActions config
-        initial <- try (helperStart actions runnerTaskId "test-prompt") :: IO (Either SomeException (Either String String))
+        initial <- try (helperStart actions runnerTaskId "test-prompt" []) :: IO (Either SomeException (Either String String))
         case initial of
           Left err -> expectationFailure ("initial launch threw: " <> show err)
           Right (Left code) -> expectationFailure ("initial launch returned: " <> code)
@@ -2563,7 +2563,7 @@ runTests = hspec $ do
         writePiSession workspace "task-2"
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
         createDirectory (resumePath workspace "task-2" <> ".tmp")
-        resumed <- try (helperStartResume actions runnerTaskId attempt 1 "test-prompt") :: IO (Either SomeException (Either String String))
+        resumed <- try (helperStartResume actions runnerTaskId attempt 1 "test-prompt" []) :: IO (Either SomeException (Either String String))
         case resumed of
           Left err -> expectationFailure ("resume launch threw: " <> show err)
           Right (Right value) -> expectationFailure ("resume launch unexpectedly succeeded: " <> value)
@@ -2579,7 +2579,7 @@ runTests = hspec $ do
           _ -> expectationFailure ("expected two launch pids: " <> show pids)
         doesFileExist (launchMarkerPath workspace "task-2") `shouldReturn` True
         restarted <- nspawnActions config
-        helperStartResume restarted runnerTaskId attempt 1 "test-prompt" `shouldReturn` Left "launch_unknown"
+        helperStartResume restarted runnerTaskId attempt 1 "test-prompt" [] `shouldReturn` Left "launch_unknown"
         pidsAfterRestart <- lines <$> readFile pidFile
         length pidsAfterRestart `shouldBe` 2
 
@@ -2702,7 +2702,7 @@ runTests = hspec $ do
         seeded `shouldBe` Right ()
         actions <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "not_ready"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "not_ready"
         helperClaimResume actions runnerTaskId attempt 1 `shouldReturn` Right Claimed
         restarted <- nspawnActions config
         doesDirectoryExist taskDirectory `shouldReturn` True
@@ -2732,8 +2732,8 @@ runTests = hspec $ do
           }
         first <- newEmptyMVar
         second <- newEmptyMVar
-        _ <- forkIO (helperStart actions runnerTaskId "test-prompt" >>= putMVar first)
-        _ <- forkIO (helperStart actions runnerTaskId "test-prompt" >>= putMVar second)
+        _ <- forkIO (helperStart actions runnerTaskId "test-prompt" [] >>= putMVar first)
+        _ <- forkIO (helperStart actions runnerTaskId "test-prompt" [] >>= putMVar second)
         a <- takeMVar first
         b <- takeMVar second
         [a, b] `shouldSatisfy` \results -> length (filter isRight results) == 1
@@ -2770,12 +2770,12 @@ runTests = hspec $ do
             { hookBeforeSpawn = Just hook
             }
           }
-        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt") (putMVar done)
+        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt" []) (putMVar done)
         takeMVar entered
         killThread worker
         outcome <- takeMVar done
         outcome `shouldSatisfy` isLeft
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "nspawn production reaping" $ do
@@ -2810,7 +2810,7 @@ runTests = hspec $ do
             { hookAfterSpawn = Just hook
             }
           }
-        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt") (putMVar done)
+        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt" []) (putMVar done)
         takeMVar entered
         waitForFile (taskDirectory </> ".ready")
         throwTo worker ThreadKilled
@@ -2821,7 +2821,7 @@ runTests = hspec $ do
           Right _ -> expectationFailure "start unexpectedly succeeded"
         pid <- read <$> readFile pidFile
         processAlive pid `shouldReturn` False
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
     it "kills a child when the leader exited before stop" $
@@ -2846,7 +2846,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         waitForFile childFile
         childPid <- read <$> readFile childFile
@@ -2918,7 +2918,7 @@ runTests = hspec $ do
                   pure True
             }
           }
-        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt") (putMVar done)
+        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt" []) (putMVar done)
         takeMVar entered
         waitForFile (taskDirectory </> ".ready")
         throwTo worker ThreadKilled
@@ -2928,17 +2928,17 @@ runTests = hspec $ do
           Left err -> expectationFailure ("unexpected exception " <> show err)
           Right _ -> expectationFailure "start unexpectedly succeeded"
         waitForFile pidFile
-        pendingResult <- helperStart actions runnerTaskId "test-prompt"
+        pendingResult <- helperStart actions runnerTaskId "test-prompt" []
         pendingResult `shouldBe` Left "cleanup_pending"
         writeIORef reapAllowed True
         writeIORef blockNext True
         retryDone <- newEmptyMVar
-        retryThread <- forkFinally (helperStart actions runnerTaskId "test-prompt") (putMVar retryDone)
+        retryThread <- forkFinally (helperStart actions runnerTaskId "test-prompt" []) (putMVar retryDone)
         (do
            enteredResult <- timeout 2000000 (takeMVar terminateEntered)
            enteredResult `shouldSatisfy` isJust
            callsBefore <- readIORef terminateCalls
-           secondStart <- timeout 2000000 (helperStart actions runnerTaskId "test-prompt")
+           secondStart <- timeout 2000000 (helperStart actions runnerTaskId "test-prompt" [])
            secondStart `shouldBe` Just (Left "already_started")
            readIORef terminateCalls `shouldReturn` callsBefore
            void (tryPutMVar terminateRelease ())
@@ -2963,19 +2963,19 @@ runTests = hspec $ do
       containers <- newMVar Map.empty
       let actions =
             HelperActions
-              { helperStart = \_ _ -> pure (Right "container-1")
+              { helperStart = \_ _ _ -> pure (Right "container-1")
               , helperWait = \_ -> pure (Right (143, Just 15))
               , helperStop = \_ -> pure (Right ())
               , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
               , helperFenceResume = \_ _ -> pure (Right Nothing)
               }
           step action = case action of
-            "start" -> handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt")
+            "start" -> handleContainerRequest containers actions (StartContainer sampleTaskId "test-prompt" [])
             "stop" -> handleContainerRequest containers actions (StopContainer sampleTaskId)
             "wait" -> handleContainerRequest containers actions (WaitContainer sampleTaskId)
             "destroy" -> handleContainerRequest containers actions (DestroyContainer sampleTaskId)
@@ -3038,7 +3038,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_create_failed"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "workspace_create_failed"
         doesDirectoryExist taskDirectory `shouldReturn` False
         doesFileExist (sessionTaskDirectory </> "existing") `shouldReturn` True
         status <- getFileStatus sessionTaskDirectory
@@ -3070,7 +3070,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_create_failed"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "workspace_create_failed"
         doesDirectoryExist taskDirectory `shouldReturn` False
         status <- getFileStatus target
         fileMode status .&. 0o777 `shouldBe` 0o755
@@ -3199,7 +3199,7 @@ runTests = hspec $ do
               }
         createDirectoryIfMissing True workspace
         actions <- nspawnActions config
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "start failed"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "start failed"
         doesFileExist recordPath `shouldReturn` True
         doesDirectoryExist sessionTaskDirectory `shouldReturn` True
         setFileMode sessionRoot 0o700
@@ -3256,7 +3256,7 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_create_failed"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "workspace_create_failed"
 
   describe "nspawn workspace ownership failure" $ do
     it "rolls back the workspace and allows a retry" $
@@ -3284,10 +3284,10 @@ runTests = hspec $ do
                   }
                 }
         failing <- nspawnActions (config (Just (\_ -> ioError (userError "chown failed"))))
-        helperStart failing runnerTaskId "test-prompt" `shouldReturn` Left "workspace_ownership_failed"
+        helperStart failing runnerTaskId "test-prompt" [] `shouldReturn` Left "workspace_ownership_failed"
         doesDirectoryExist taskDirectory `shouldReturn` False
         actions <- nspawnActions (config Nothing)
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "nspawn destroy cancellation" $ do
@@ -3360,7 +3360,7 @@ runTests = hspec $ do
             }
           }
         (do
-          helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+          helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
           waitForFile (taskDirectory </> ".ready")
           done <- newEmptyMVar
           let stop worker = do
@@ -3461,7 +3461,7 @@ runTests = hspec $ do
           }
         result <- try $
           (do
-            helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+            helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
             waitForFile (taskDirectory </> ".ready")
             done <- newEmptyMVar
             worker <- forkFinally (helperDestroy actions "task-2") (putMVar done)
@@ -3524,15 +3524,15 @@ runTests = hspec $ do
                 pure True
             }
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "not_ready"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "not_ready"
         writeIORef allow True
         result <- timeout 3000000 (helperDestroy actions "task-2")
         result `shouldBe` Just (Right ())
         doesDirectoryExist taskDirectory `shouldReturn` False
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
     it "keeps the reservation when workspace removal fails" $
@@ -3567,12 +3567,12 @@ runTests = hspec $ do
               pure True
             }
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         waitForFile (taskDirectory </> ".ready")
         helperDestroy actions "task-2" `shouldReturn` Left "destroy_failed"
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "not_ready"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "not_ready"
         helperDestroy actions "task-2" `shouldReturn` Right ()
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
     it "keeps automatic cleanup retryable when workspace removal fails" $
@@ -3607,7 +3607,7 @@ runTests = hspec $ do
                 if attempt == 0 then ioError (userError "remove failed") else removeDirectoryRecursive path
             }
           }
-        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt") (putMVar done)
+        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt" []) (putMVar done)
         timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
         finished <- timeout 5000000 (killThread worker >> takeMVar done)
         case finished of
@@ -3615,11 +3615,11 @@ runTests = hspec $ do
           other -> expectationFailure ("start did not end with ThreadKilled: " <> show other)
         readIORef removeCalls `shouldReturn` 1
         doesDirectoryExist (workspace </> "task-2") `shouldReturn` True
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "not_ready"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "not_ready"
         helperDestroy actions "task-2" `shouldReturn` Right ()
         readIORef removeCalls `shouldReturn` 2
         doesDirectoryExist (workspace </> "task-2") `shouldReturn` False
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "D-Bus unit snapshot" $ do
@@ -3750,14 +3750,14 @@ runTests = hspec $ do
             }
           }
         done <- newEmptyMVar :: IO (MVar (Either SomeException (Either String String)))
-        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt") (putMVar done)
+        worker <- forkFinally (helperStart actions runnerTaskId "test-prompt" []) (putMVar done)
         timeout 2000000 (takeMVar entered) >>= \value -> value `shouldSatisfy` isJust
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "already_started"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "already_started"
         putMVar release ()
         outcome <- timeout 5000000 (takeMVar done)
         outcome `shouldSatisfy` isJust
         void (killThread worker)
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
         doesDirectoryExist taskDirectory `shouldReturn` False
 
@@ -3787,10 +3787,10 @@ runTests = hspec $ do
             , hookUnitPresence = Just (\_ -> pure UnitUnknown)
             }
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "lost response"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "lost response"
         doesDirectoryExist taskDirectory `shouldReturn` True
         doesFileExist (State.statePath workspace "task-2") `shouldReturn` True
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "already_started"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "already_started"
         helperDestroy actions "task-2" `shouldReturn` Left "not_ready"
 
   describe "nspawn workspace preparation" $ do
@@ -3817,10 +3817,10 @@ runTests = hspec $ do
           , nspawnMemoryMiB = 4096
           , nspawnHooks = defaultNspawnHooks
           }
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Left "workspace_exists"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Left "workspace_exists"
         readFile sentinel `shouldReturn` "keep"
         removeDirectoryRecursive taskDirectory
-        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        helperStart actions runnerTaskId "test-prompt" [] `shouldReturn` Right "task-2"
         helperDestroy actions "task-2" `shouldReturn` Right ()
 
   describe "cancellation during a probe" $ do
@@ -3913,12 +3913,12 @@ runTests = hspec $ do
         uid <- fromIntegral <$> getEffectiveUserID
         let actions =
               HelperActions
-                { helperStart = \_ _ -> pure (Right "container-1")
+                { helperStart = \_ _ _ -> pure (Right "container-1")
                 , helperWait = \_ -> pure (Right (0, Nothing))
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
@@ -3942,7 +3942,7 @@ runTests = hspec $ do
         (do
            connection <- socket AF_UNIX Stream defaultProtocol
            connect connection (SockAddrUnix path)
-           NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt")))) <> "\n")
+           NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt" [])))) <> "\n")
            response <- recvLine connection
            case encodeContainerResponse (ContainerStarted "container-1") of
              Left err -> expectationFailure err
@@ -3958,12 +3958,12 @@ runTests = hspec $ do
         calls <- newIORef (0 :: Int)
         let actions =
               HelperActions
-                { helperStart = \_ _ -> modifyIORef' calls (+ 1) >> pure (Right "container-1")
+                { helperStart = \_ _ _ -> modifyIORef' calls (+ 1) >> pure (Right "container-1")
                 , helperWait = \_ -> pure (Right (0, Nothing))
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
@@ -3985,7 +3985,7 @@ runTests = hspec $ do
         (do
            connection <- socket AF_UNIX Stream defaultProtocol
            connect connection (SockAddrUnix path)
-           received <- timeout 2000000 (try (NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt")))) <> "\n") >> NSB.recv connection 4096))
+           received <- timeout 2000000 (try (NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt" [])))) <> "\n") >> NSB.recv connection 4096))
            case received of
              Just (Right bytes) -> bytes `shouldBe` BS.empty
              Just (Left err) | isResourceVanishedError err -> pure ()
@@ -4004,12 +4004,12 @@ runTests = hspec $ do
         uid <- fromIntegral <$> getEffectiveUserID
         let actions =
               HelperActions
-                { helperStart = \_ _ -> pure (Right "container-1")
+                { helperStart = \_ _ _ -> pure (Right "container-1")
                 , helperWait = \_ -> pure (Right (0, Nothing))
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
                 , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-                , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+                , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
                 , helperResumeStatus = \_ -> pure (Right Nothing)
                 , helperClaimGate = testClaimGate
                 , helperClaimStatus = \_ _ -> pure (Right Nothing)
@@ -4104,12 +4104,12 @@ runTests = hspec $ do
         uid <- fromIntegral <$> getEffectiveUserID
         let actions =
               HelperActions
-                { helperStart = \_ _ -> pure (Right "container-1")
+                { helperStart = \_ _ _ -> pure (Right "container-1")
                 , helperWait = \_ -> pure (Right (0, Nothing))
                 , helperStop = \_ -> pure (Right ())
                 , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
@@ -4142,7 +4142,7 @@ runTests = hspec $ do
                   connect connection (SockAddrUnix path)
                     `catch` \(_ :: IOException) -> threadDelay 10000 >> go (remaining - 1)
         (do
-           started <- sendRequest (StartContainer sampleTaskId "test-prompt")
+           started <- sendRequest (StartContainer sampleTaskId "test-prompt" [])
            case encodeContainerResponse (ContainerStarted "container-1") of
              Left err -> expectationFailure err
              Right expected -> started `shouldBe` Just expected
@@ -4166,7 +4166,7 @@ runTests = hspec $ do
                 , helperMaxConnections = 16
                 , helperRequestTimeoutMicros = 2000000
                 , helperListeningFd = Nothing
-                , helperActions = HelperActions (\_ _ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ _ _ -> pure (Left "not_ready")) (\_ -> pure (Right Nothing)) (\_ _ -> pure (Right Nothing)) testClaimGate (\_ _ -> pure (Right Nothing))
+                , helperActions = HelperActions (\_ _ _ -> pure (Right "c")) (\_ -> pure (Right (0, Nothing))) (\_ -> pure (Right ())) (\_ -> pure (Right ())) (\_ _ _ -> pure (Left "not_stopped")) (\_ _ _ _ _ -> pure (Left "not_ready")) (\_ -> pure (Right Nothing)) (\_ _ -> pure (Right Nothing)) testClaimGate (\_ _ -> pure (Right Nothing))
                 }
         serveContainerHelper config `shouldThrow` (\(_ :: IOException) -> True)
         doesFileExist (directory </> "helper.sock") `shouldReturn` False
@@ -4174,12 +4174,12 @@ runTests = hspec $ do
   describe "container helper socket limits" $ do
     let actions =
           HelperActions
-            { helperStart = \_ _ -> pure (Right "container-1")
+            { helperStart = \_ _ _ -> pure (Right "container-1")
             , helperWait = \_ -> pure (Right (0, Nothing))
             , helperStop = \_ -> pure (Right ())
             , helperDestroy = \_ -> pure (Right ())
               , helperClaimResume = \_ _ _ -> pure (Left "not_stopped")
-              , helperStartResume = \_ _ _ _ -> pure (Left "not_ready")
+              , helperStartResume = \_ _ _ _ _ -> pure (Left "not_ready")
               , helperResumeStatus = \_ -> pure (Right Nothing)
               , helperClaimGate = testClaimGate
               , helperClaimStatus = \_ _ -> pure (Right Nothing)
@@ -4290,7 +4290,7 @@ runTests = hspec $ do
         (do
            first <- connectFresh
            second <- connectFresh
-           NSB.sendAll second (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt")))) <> "\n")
+           NSB.sendAll second (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt" [])))) <> "\n")
            blocked <- timeout 200000 (NSB.recv second 4096)
            blocked `shouldBe` Nothing
            close first
@@ -4327,7 +4327,7 @@ runTests = hspec $ do
         serverThread <- forkIO (serveContainerHelper config)
         waitForFile path
         (do
-           _ <- requestOn (StartContainer sampleTaskId "test-prompt")
+           _ <- requestOn (StartContainer sampleTaskId "test-prompt" [])
            timedOut <- requestOn (WaitContainer sampleTaskId)
            case encodeContainerResponse (ContainerFailed "timeout") of
              Left err -> expectationFailure err
@@ -4346,7 +4346,7 @@ runTests = hspec $ do
         started <- newEmptyMVar
         let slowStart =
               actions
-                { helperStart = \_ _ -> putMVar started () >> threadDelay 10000000 >> pure (Right "container-1")
+                { helperStart = \_ _ _ -> putMVar started () >> threadDelay 10000000 >> pure (Right "container-1")
                 }
             config =
               HelperConfig
@@ -4390,7 +4390,7 @@ runTests = hspec $ do
                   | otherwise -> throwIO err
         withServer config $ \(serverThread, serverDone) ->
           withConnection $ \connection -> do
-            NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt")))) <> "\n")
+            NSB.sendAll connection (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt" [])))) <> "\n")
             timeout 2000000 (takeMVar started) >>= \entered -> entered `shouldSatisfy` isJust
             timedOut <- timeout 2000000 (killThread serverThread >> readMVar serverDone)
             case timedOut of
@@ -4402,7 +4402,7 @@ runTests = hspec $ do
             eof `shouldBe` Just BS.empty
         withServer (config { helperActions = actions }) $ \_ ->
           withConnection $ \client -> do
-            NSB.sendAll client (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt")))) <> "\n")
+            NSB.sendAll client (BL.toStrict (encode (rightOrFail (encodeContainerRequest (StartContainer sampleTaskId "test-prompt" [])))) <> "\n")
             response <- timeout 2000000 (recvLine client)
             case encodeContainerResponse (ContainerStarted "container-1") of
               Left err -> expectationFailure err
@@ -4935,7 +4935,7 @@ runTests = hspec $ do
               (testRunnerConfig directory "unused" 5)
                 { runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
                 , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-                , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "not_used"))
+                , runnerResumeStart = Just (\_ _ _ _ _ -> pure (Left "not_used"))
                 }
         runner <- newRunner config store
         cancelAllTasks runner
@@ -4949,7 +4949,7 @@ runTests = hspec $ do
     it "cancels a local pending resume when helper hooks are partial" $
       withSystemTempDirectory "home-agents-runner-shutdown-partial" $ \directory -> do
         let storeValue = rightOrFail (setAttemptStep t0 sampleTaskId (Just resumeLaunchStep) (rightOrFail (insertTask sampleTask emptyStore)))
-            config = (testRunnerConfig directory "unused" 5) { runnerResumeStart = Just (\_ _ _ _ -> pure (Left "not_used")) }
+            config = (testRunnerConfig directory "unused" 5) { runnerResumeStart = Just (\_ _ _ _ _ -> pure (Left "not_used")) }
         store <- newTVarIO storeValue
         runner <- newRunner config store
         cancelAllTasks runner
@@ -4965,7 +4965,7 @@ runTests = hspec $ do
               (testRunnerConfig directory "unused" 5)
                 { runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
                 , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-                , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "not_used"))
+                , runnerResumeStart = Just (\_ _ _ _ _ -> pure (Left "not_used"))
                 }
         store <- newTVarIO storeValue
         runner <- newRunner config store
@@ -5010,6 +5010,26 @@ runTests = hspec $ do
         case persisted of
           Left err -> expectationFailure (show err)
           Right entries -> entries `shouldSatisfy` (not . null)
+
+    it "redacts image payloads from Pi event logs" $
+      withSystemTempDirectory "home-agents-runner-redact" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "printf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"QUJDREVGRw==\"}]}}'"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right entries -> do
+            let messages = map logMessage entries
+            messages `shouldSatisfy` any (T.isInfixOf "image_payload")
+            messages `shouldSatisfy` all (not . T.isInfixOf "QUJDREVGRw==")
 
     it "continues the persisted log sequence across a new runner" $
       withSystemTempDirectory "home-agents-runner" $ \directory -> do
@@ -5538,7 +5558,7 @@ insertTaskIO store task =
       Right updated -> writeTVar store updated
 
 sampleSpec :: TaskSpec
-sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing Nothing
+sampleSpec = TaskSpec "fix the tests" Nothing Nothing Nothing Nothing []
 
 sampleTask :: Task
 sampleTask = newTask sampleTaskId sampleAttemptId sampleClient t0 sampleSpec

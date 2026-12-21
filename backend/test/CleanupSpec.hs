@@ -33,7 +33,7 @@ import HomeAgents.Types (TaskId, mkTaskId, taskIdText)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Environment (getArgs, getEnvironment, getExecutablePath)
+import System.Environment (getArgs, getEnvironment, getExecutablePath, setEnv, unsetEnv)
 import System.Info (os)
 import System.IO.Error (isDoesNotExistError)
 import System.IO (SeekMode (AbsoluteSeek))
@@ -224,6 +224,25 @@ runSpec = hspec $ do
             Retention.retentionOperatorUid record `shouldBe` Just uid
             Retention.retentionFinishedAt record `shouldSatisfy` maybe False (>= testNow)
           _ -> expectationFailure ("unexpected stored record: " <> show stored)
+
+    it "deletes the API attachment directory when configured" $
+      withStoppedTask $ \root task ->
+        withSystemTempDirectory "home-agents-attachments" $ \attachmentRoot -> do
+          let rawTask = T.unpack (taskIdText task)
+              taskDir = attachmentRoot </> rawTask
+          createDirectoryIfMissing True taskDir
+          writeFile (taskDir </> "att-1.png") "image"
+          setEnv "HOME_AGENTS_ATTACHMENT_ROOT" attachmentRoot
+          (code, out, err) <-
+            readProcessWithExitCode
+              "home-agents-cleanup"
+              ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
+              ""
+          unsetEnv "HOME_AGENTS_ATTACHMENT_ROOT"
+          code `shouldBe` ExitSuccess
+          out `shouldContain` "deletion completed"
+          err `shouldBe` ""
+          doesDirectoryExist taskDir `shouldReturn` False
 
     it "rejects --apply without a confirmation" $
       withStoppedTask $ \root task -> do

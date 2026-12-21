@@ -16,6 +16,7 @@ const config: AdapterConfig = {
   allowedHosts: [],
   sessionTtlMs: 300000,
   maxSessions: 100,
+  maxBodyBytes: 16 * 1024 * 1024,
 };
 
 function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
@@ -78,6 +79,42 @@ test("starts a task and returns its ID", async () => {
     assert.equal(text.type, "text");
     assert.deepEqual(JSON.parse(text.text), { task_id: "task-9" });
   });
+});
+
+test("forwards attachments and rejects invalid attachment input", async () => {
+  const calls: Array<{ tool: string; input: unknown }> = [];
+  const api = fakeApi({
+    async startTask(input) {
+      calls.push({ tool: "start_task", input });
+      return { task_id: "task-attachment" };
+    },
+    async sendMessage(taskId, input) {
+      calls.push({ tool: "send_message", input });
+      return { task_id: taskId, attempt_id: "attempt-2", state: "queued" };
+    },
+  });
+  const attachment = { name: "shot.png", media_type: "image/png", data: "QUJD" };
+  await withMcpClient(api, async (client) => {
+    const started = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "inspect image", attachments: [attachment] },
+    });
+    assert.equal(started.isError, undefined);
+    const followed = await client.callTool({
+      name: "send_message",
+      arguments: { task_id: "task-attachment", prompt: "follow up", attachments: [attachment] },
+    });
+    assert.equal(followed.isError, undefined);
+    const invalid = await client.callTool({
+      name: "start_task",
+      arguments: { prompt: "bad", attachments: [{ ...attachment, media_type: "image/gif" }] },
+    });
+    assert.equal(invalid.isError, true);
+  });
+  assert.deepEqual(calls, [
+    { tool: "start_task", input: { prompt: "inspect image", attachments: [attachment] } },
+    { tool: "send_message", input: { prompt: "follow up", attachments: [attachment] } },
+  ]);
 });
 
 test("resumes a task and returns its new attempt", async () => {

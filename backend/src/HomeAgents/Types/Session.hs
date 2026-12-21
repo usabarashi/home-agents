@@ -21,6 +21,7 @@ import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
+import HomeAgents.Types.Attachment (Attachment (..))
 import HomeAgents.Types.Core
 import HomeAgents.Types.GitHub (TaskRepositoryBinding)
 
@@ -30,6 +31,7 @@ data SessionAttempt = SessionAttempt
   , sessionAttemptPrompt :: Maybe Text
   , sessionAttemptStartedAt :: Maybe UTCTime
   , sessionAttemptFinishedAt :: Maybe UTCTime
+  , sessionAttemptAttachments :: [Attachment]
   }
   deriving stock (Eq, Show)
 
@@ -71,6 +73,7 @@ taskSessionAttempt attempt =
     , sessionAttemptPrompt = attemptPrompt attempt
     , sessionAttemptStartedAt = attemptStartedAt attempt
     , sessionAttemptFinishedAt = attemptFinishedAt attempt
+    , sessionAttemptAttachments = attemptAttachments attempt
     }
 
 taskSessionSummary :: Task -> SessionSummary
@@ -121,6 +124,7 @@ instance ToJSON SessionAttempt where
       , "prompt" .= sessionAttemptPrompt attempt
       , "started_at" .= sessionAttemptStartedAt attempt
       , "finished_at" .= sessionAttemptFinishedAt attempt
+      , "attachments" .= sessionAttemptAttachments attempt
       ]
 
 instance FromJSON SessionAttempt where
@@ -131,6 +135,7 @@ instance FromJSON SessionAttempt where
       <*> objectValue .:? "prompt"
       <*> objectValue .:? "started_at"
       <*> objectValue .:? "finished_at"
+      <*> (maybe [] id <$> objectValue .:? "attachments")
 
 instance ToJSON SessionSummary where
   toJSON summary =

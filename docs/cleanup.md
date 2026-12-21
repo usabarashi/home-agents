@@ -270,3 +270,14 @@ Exit status is `0` for a completed report, successful deletion, recovery, or
 audit prune, a found retention record, or an audit listing; `1` for inspection,
 deletion, recovery, audit-read, or audit-prune errors, a missing record, and a
 blocked preflight; and `2` for usage errors.
+
+## API attachment copies
+
+When `HOME_AGENTS_ATTACHMENT_ROOT` is set in the cleanup process environment,
+retention deletion and recovery also remove the API canonical attachment
+directory `<attachment-root>/<task-id>` and its `.history/<task-id>` marker.
+The helper-owned attachment copies under the workspace root are removed by the
+same task deletion flow. If the configured attachment root does not exist,
+deletion treats it as already removed; unsafe or failed removal marks the
+retention record `Failed` and remains recoverable with the existing recovery
+command.

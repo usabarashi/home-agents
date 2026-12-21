@@ -10,8 +10,8 @@ import Sessions exposing (mergePolledSessions, mergeRows, sortSessions, syncSumm
 import Dict
 import Json.Decode as Decode
 import Json.Encode as Encode
-import Html exposing (Html, article, aside, button, details, div, h1, h2, h3, header, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
-import Html.Attributes exposing (attribute, autocomplete, autofocus, class, disabled, for, id, placeholder, rows, spellcheck, type_, value)
+import Html exposing (Html, a, article, aside, button, details, div, h1, h2, h3, header, img, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
+import Html.Attributes exposing (alt, attribute, autocomplete, autofocus, class, disabled, for, href, id, placeholder, rows, spellcheck, src, type_, value)
 import Html.Events exposing (on, onClick, onInput, preventDefaultOn)
 import Html.Lazy as Lazy
 import Platform.Sub as Sub
@@ -25,6 +25,9 @@ port conversationScrolled : (Int -> msg) -> Sub msg
 
 
 port setUnfinishedTaskCount : Int -> Cmd msg
+
+
+port attachmentsSelected : (Decode.Value -> msg) -> Sub msg
 
 
 type Status
@@ -142,6 +145,7 @@ type alias Model =
     , resumeRequest : Int
     , resumeTokens : Dict.Dict String Int
     , instructionDraft : String
+    , instructionAttachments : List Api.AttachmentUpload
     , instructionModel : String
     , modelMenuOpen : Bool
     , modelDraft : String
@@ -159,6 +163,7 @@ type alias Model =
     , fileStatus : FileEditStatus
     , fileRequest : Int
     , createPrompt : String
+    , createAttachments : List Api.AttachmentUpload
     , createRepository : String
     , createModel : String
     , createTimeout : String
@@ -186,6 +191,9 @@ type Msg
     | CreateRepositoryChanged String
     | CreateModelChanged String
     | CreateTimeoutChanged String
+    | AttachmentsSelected Decode.Value
+    | RemoveCreateAttachment Int
+    | RemoveInstructionAttachment Int
     | OpenCreate
     | CloseCreate
     | ShowRecentTasks
@@ -290,6 +298,7 @@ init _ =
       , resumeRequest = 0
       , resumeTokens = Dict.empty
       , instructionDraft = ""
+      , instructionAttachments = []
       , instructionModel = ""
       , modelMenuOpen = False
       , modelDraft = ""
@@ -307,6 +316,7 @@ init _ =
       , fileStatus = FileIdle
       , fileRequest = 0
       , createPrompt = ""
+      , createAttachments = []
       , createRepository = ""
       , createModel = ""
       , createTimeout = ""
@@ -457,6 +467,7 @@ clearTaskView model =
         , conversationScrollContinueLogs = False
         , cancelStatus = CancelIdle
         , instructionDraft = ""
+        , instructionAttachments = []
         , instructionModel = ""
         , modelMenuOpen = False
         , modelDraft = ""
@@ -591,6 +602,37 @@ updateMessage msg model =
 
         CreateTimeoutChanged value ->
             updateCreateField { model | createTimeout = value }
+
+        AttachmentsSelected value ->
+            case Decode.decodeValue attachmentSelectionDecoder value of
+                Ok selection ->
+                    if selection.target == "create" then
+                        case selection.error of
+                            Just message ->
+                                ( { model | createStatus = CreateFailed (Api.AttachmentRejected message) }, Cmd.none )
+
+                            Nothing ->
+                                ( { model | createAttachments = List.take maxAttachments (model.createAttachments ++ selection.attachments), createStatus = CreateIdle }, Cmd.none )
+
+                    else if selection.target == "instruction" then
+                        case selection.error of
+                            Just message ->
+                                ( { model | instructionStatus = InstructionFailed (Api.AttachmentRejected message) }, Cmd.none )
+
+                            Nothing ->
+                                ( { model | instructionAttachments = List.take maxAttachments (model.instructionAttachments ++ selection.attachments) }, Cmd.none )
+
+                    else
+                        ( model, Cmd.none )
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        RemoveCreateAttachment index ->
+            ( { model | createAttachments = removeAt index model.createAttachments }, Cmd.none )
+
+        RemoveInstructionAttachment index ->
+            ( { model | instructionAttachments = removeAt index model.instructionAttachments }, Cmd.none )
 
         OpenCreate ->
             if model.createStatus == CreatePending || model.createOpen || fileDirty model || instructionInFlight model then
@@ -735,6 +777,7 @@ updateMessage msg model =
                             { model
                                 | createStatus = CreateAccepted accepted.taskId
                                 , createPrompt = ""
+                                , createAttachments = []
                                 , createRepository = ""
                                 , createModel = ""
                                 , createTimeout = ""
@@ -1466,6 +1509,7 @@ updateMessage msg model =
                         instructionAllowedState detail.session.state
                             && prompt /= ""
                             && String.length prompt <= 131072
+                            && List.length model.instructionAttachments <= maxAttachments
                             && not (instructionBlocking model taskId)
                             && not (resumePending model taskId)
                             && model.cancelStatus /= CancelPending
@@ -1482,7 +1526,7 @@ updateMessage msg model =
                                     , instructionRequest = requestId
                                     , instructionTaskId = Just taskId
                                   }
-                                , Api.sendInstruction taskId prompt (optionalText model.instructionModel) (GotInstruction requestId taskId)
+                                , Api.sendInstruction taskId prompt (optionalText model.instructionModel) model.instructionAttachments (GotInstruction requestId taskId)
                                 )
 
                             Nothing ->
@@ -1548,6 +1592,7 @@ updateMessage msg model =
                                                 | status = Loaded updated
                                                 , sessions = syncSummary updated model.sessions
                                                 , instructionDraft = ""
+                                                , instructionAttachments = []
                                             }
                                     in
                                     startRefresh
@@ -2248,6 +2293,7 @@ resetAttemptScopedState model =
                     model.resumeTokens
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
+        , instructionAttachments = []
         , forceLogScroll = False
         , workspaceStatus = WorkspaceIdle
         , workspaceEntries = []
@@ -2467,6 +2513,7 @@ applyResumeResponse detail response =
                          , prompt = Nothing
                          , startedAt = Nothing
                          , finishedAt = Nothing
+                    , attachments = []
                          }
                        ]
     }
@@ -3198,6 +3245,7 @@ prepareCreate model =
             , repository = optionalText model.createRepository
             , model = optionalText model.createModel
             , resources = createResources model
+            , attachments = model.createAttachments
             }
         )
 
@@ -3245,6 +3293,7 @@ createRequestValid model =
         /= ""
         && String.length prompt
         <= 131072
+        && List.length model.createAttachments <= maxAttachments
         && resourceIsValid model.createTimeout
 
 
@@ -3266,6 +3315,69 @@ resourceIsValid value =
 maxResourceValue : Int
 maxResourceValue =
     86400
+
+
+maxAttachments : Int
+maxAttachments =
+    4
+
+
+type alias AttachmentSelection =
+    { target : String
+    , attachments : List Api.AttachmentUpload
+    , error : Maybe String
+    }
+
+
+attachmentSelectionDecoder : Decode.Decoder AttachmentSelection
+attachmentSelectionDecoder =
+    Decode.map3 AttachmentSelection
+        (Decode.field "target" Decode.string)
+        (Decode.field "attachments"
+            (Decode.list
+                (Decode.map3
+                    (\name mediaType data -> { name = name, mediaType = mediaType, data = data })
+                    (Decode.maybe (Decode.field "name" Decode.string))
+                    (Decode.field "media_type" Decode.string)
+                    (Decode.field "data" Decode.string)
+                )
+            )
+        )
+        (Decode.maybe (Decode.field "error" Decode.string))
+
+
+removeAt : Int -> List a -> List a
+removeAt index items =
+    List.take index items ++ List.drop (index + 1) items
+
+
+attachmentDisplayName : Api.AttachmentUpload -> String
+attachmentDisplayName attachment =
+    Maybe.withDefault "image" attachment.name ++ " (" ++ attachment.mediaType ++ ")"
+
+
+viewAttachmentChips : (Int -> Msg) -> List Api.AttachmentUpload -> Html Msg
+viewAttachmentChips removeMsg attachments =
+    if List.isEmpty attachments then
+        text ""
+
+    else
+        ul [ class "attachment-chips" ]
+            (List.indexedMap
+                (\index attachment ->
+                    li [ class "attachment-chip" ]
+                        [ span [] [ text (attachmentDisplayName attachment) ]
+                        , button [ type_ "button", class "secondary", onClick (removeMsg index), attribute "aria-label" "Remove attachment" ] [ text "×" ]
+                        ]
+                )
+                attachments
+            )
+
+
+viewAttachmentThumbnail : String -> Api.Attachment -> Html Msg
+viewAttachmentThumbnail taskId attachment =
+    a [ href (Api.attachmentUrl taskId attachment.id), attribute "target" "_blank", class "attachment-thumbnail" ]
+        [ img [ src (Api.attachmentUrl taskId attachment.id), alt (Maybe.withDefault "attachment" attachment.name), attribute "loading" "lazy", attribute "decoding" "async" ] [] ]
 
 
 createResources : Model -> Maybe Api.Resources
@@ -3421,6 +3533,11 @@ viewCreateForm model =
             , p [ class "hint" ] [ text ("Enter 1-" ++ String.fromInt maxResourceValue ++ " seconds, or leave blank for the server default.") ]
             , p [ class "hint" ] [ text "CPU and memory overrides are not applied by the runner." ]
             ]
+        , div [ class "attachment-picker" ]
+            [ label [ for "create-attachments", class "secondary" ] [ text "Add images" ]
+            , input [ id "create-attachments", type_ "file", class "sr-only", attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
+            , viewAttachmentChips RemoveCreateAttachment model.createAttachments
+            ]
         , div [ class "actions create-actions" ]
             [ button [ class "create-submit", onClick SubmitCreate ] [ text "Start task" ]
             ]
@@ -3435,6 +3552,7 @@ viewCreateReview model =
             , definition "Repository" (Maybe.withDefault "server default" (optionalText model.createRepository))
             , definition "Model" (Maybe.withDefault "server default" (optionalText model.createModel))
             , definition "Timeout (seconds)" (Maybe.withDefault "server default" (Maybe.map String.fromInt (optionalInt model.createTimeout)))
+            , definitionPreformatted "Attachments" (if List.isEmpty model.createAttachments then "None" else String.join ", " (List.map attachmentDisplayName model.createAttachments))
             ]
         , div [ class "actions" ]
             [ button [ onClick ConfirmCreate ] [ text "Create task" ]
@@ -3760,6 +3878,11 @@ viewRunCard maybeZone detail current number attempt =
 
           else
             text ""
+        , if List.isEmpty attempt.attachments then
+            text ""
+
+          else
+            div [ class "run-attachments" ] (List.map (viewAttachmentThumbnail detail.session.taskId) attempt.attachments)
         , details [ class "run-details" ]
             [ summary [] [ text "Execution details" ]
             , p [] [ text ("Attempt: " ++ attempt.attemptId) ]
@@ -4272,6 +4395,11 @@ viewInstructions model detail =
                 ]
                 [ text "↑" ]
             ]
+         , div [ class "attachment-picker" ]
+            [ label [ for "instruction-attachments", class "secondary" ] [ text "Add images" ]
+            , input [ id "instruction-attachments", type_ "file", class "sr-only", attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
+            , viewAttachmentChips RemoveInstructionAttachment model.instructionAttachments
+            ]
          , p [ id "additional-instruction-reason", class "hint" ]
             [ text
                 (if not instructable then
@@ -4713,6 +4841,7 @@ subscriptions _ =
         , Browser.Events.onResize (\width _ -> GotViewport width)
         , Browser.Events.onKeyDown (Decode.map KeyDown (Decode.field "key" Decode.string))
         , conversationScrolled (\_ -> ConversationScrolled)
+        , attachmentsSelected AttachmentsSelected
         ]
 
 

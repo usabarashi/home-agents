@@ -394,7 +394,7 @@ createSuite =
                     |> Expect.equal (Ok { taskId = "task-new" })
         , test "omits blank optional fields from the request" <|
             \_ ->
-                Api.encodeTaskRequest { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing }
+                Api.encodeTaskRequest { prompt = "do work", repository = Nothing, model = Nothing, resources = Nothing, attachments = [] }
                     |> Encode.encode 0
                     |> Expect.equal "{\"prompt\":\"do work\"}"
         , test "encodes resource overrides and omits blanks" <|
@@ -409,7 +409,8 @@ createSuite =
                             , memoryMiB = Nothing
                             , timeoutSeconds = Just 600
                             }
-                    }
+
+                    , attachments = []}
                     |> Encode.encode 0
                     |> Expect.equal "{\"prompt\":\"do work\",\"resources\":{\"cpu\":2,\"timeout_seconds\":600}}"
         , test "encodes a single resource override" <|
@@ -424,7 +425,8 @@ createSuite =
                             , memoryMiB = Nothing
                             , timeoutSeconds = Nothing
                             }
-                    }
+
+                    , attachments = []}
                     |> Encode.encode 0
                     |> Expect.equal "{\"prompt\":\"do work\",\"resources\":{\"cpu\":2}}"
         , test "maps a 500 to a backend error" <|

@@ -20,7 +20,7 @@ module HomeAgents.Container.Nspawn
 
 import Control.Monad (forM_, void, when)
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, putMVar, readMVar, tryReadMVar, modifyMVar_, newMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, putMVar, readMVar, tryReadMVar, modifyMVar_, newMVar, withMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.Bits ((.&.))
@@ -30,6 +30,7 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import qualified Data.ByteString as BS
 import qualified Data.Text as T
 import Data.Word (Word64)
 import HomeAgents.Container.Helper (HelperActions (..))
@@ -38,18 +39,22 @@ import qualified HomeAgents.Container.State as State
 import qualified HomeAgents.Retention as Retention
 import qualified HomeAgents.PiSession as PiSession
 import HomeAgents.Container.Unit (UnitLimits (..), UnitPresence (..), UnitStopResult (..), readUnitSnapshot, runSync, startUnit, stopUnit, stopUnitDetailed, unitPresence, waitUnitExit)
-import HomeAgents.Types (AttemptId, TaskId, attemptIdText, taskIdText)
-import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
+import HomeAgents.Attachment (attachmentAttemptIdText, attachmentExtension, maxAttachmentBytes)
+import HomeAgents.GitHub.Sha256 (sha256Hex)
+import HomeAgents.Types (Attachment (..), AttemptId, TaskId, attemptIdText, taskIdText)
+import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
 import System.IO (Handle, hClose, hPutStr, hSetEncoding, utf8)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFdMode, setFileMode, setOwnerAndGroup)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.Files (FileStatus, deviceID, fileMode, fileOwner, fileSize, getFdStatus, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, setFdMode, setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
-import System.Posix.Types (CGid, CMode (..), CPid, CUid, Fd (..))
+import System.Posix.Types (CGid, CMode (..), CPid, CUid, DeviceID, Fd (..))
 import System.Posix.User (getEffectiveUserID)
-import System.Posix.IO (OpenFileFlags (creat, directory, exclusive, nofollow, trunc), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
+import System.Posix.IO (OpenFileFlags (cloexec, creat, directory, exclusive, nofollow, nonBlock, trunc), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
+import qualified System.Posix.IO.ByteString as PIO
 import Control.Exception (bracket)
 import Foreign.C (CString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
@@ -200,12 +205,12 @@ nspawnActions config = do
   recoverContainers config containers generations
   pure
     HelperActions
-      { helperStart = \tid prompt -> do
+      { helperStart = \tid prompt attachments -> do
           blocked <- freshStartBlocked config tid
           case blocked of
             Left code -> pure (Left code)
             Right () ->
-              ( (startContainer config containers generations tid prompt `catch` \WorkspaceExists -> pure (Left "workspace_exists"))
+              ( (startContainer config containers generations tid prompt attachments `catch` \WorkspaceExists -> pure (Left "workspace_exists"))
                   `catch` \WorkspaceCreateFailed -> pure (Left "workspace_create_failed")
               )
                 `catch` \WorkspaceOwnershipFailed -> pure (Left "workspace_ownership_failed")
@@ -460,8 +465,16 @@ recordGenerationAtLeast config generations target = do
     Left _ -> throwIO WorkspaceCreateFailed
     Right value -> pure value
 
-startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> T.Text -> IO (Either String String)
-startContainer config containers generations tid prompt = startContainerWith FreshLaunch config containers generations tid prompt
+startContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> T.Text -> [Attachment] -> IO (Either String String)
+startContainer config containers generations tid prompt attachments = do
+  prepared <- prepareAttachmentMount config tid FreshLaunch attachments
+  case prepared of
+    Left code -> pure (Left code)
+    Right (attachmentMount, attachmentArgs) -> do
+      result <- startContainerWith FreshLaunch config containers generations tid prompt attachments attachmentMount attachmentArgs
+      case result of
+        Left _ -> removeAttachmentDirectory config tid FreshLaunch attachments >> pure result
+        Right _ -> pure result
 
 resumeStatusContainer :: NspawnConfig -> TaskId -> IO (Either String (Maybe Integer))
 resumeStatusContainer config tid
@@ -491,17 +504,17 @@ resumeStatusContainerNotDeleted config tid = do
                 Left _ -> Left "resume_state_unreadable"
                 Right value -> Right (Resume.resumeStoppedGeneration value)
 
-startResumeContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> T.Text -> IO (Either String String)
-startResumeContainer config containers generations tid aid expected prompt
+startResumeContainer :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> T.Text -> [Attachment] -> IO (Either String String)
+startResumeContainer config containers generations tid aid expected prompt attachments
   | reservedContainerId (T.unpack (taskIdText tid)) = pure (Left "invalid_task_id")
   | otherwise = do
       blocked <- retentionBlocked config tid
       case blocked of
         Left code -> pure (Left code)
-        Right () -> startResumeContainerNotDeleted config containers generations tid aid expected prompt
+        Right () -> startResumeContainerNotDeleted config containers generations tid aid expected prompt attachments
 
-startResumeContainerNotDeleted :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> T.Text -> IO (Either String String)
-startResumeContainerNotDeleted config containers generations tid aid expected prompt = do
+startResumeContainerNotDeleted :: NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> AttemptId -> Integer -> T.Text -> [Attachment] -> IO (Either String String)
+startResumeContainerNotDeleted config containers generations tid aid expected prompt attachments = do
   let root = nspawnWorkspaceRoot config
       task = taskIdText tid
   preflight <- Resume.withResumeTaskLock root task $ do
@@ -530,20 +543,193 @@ startResumeContainerNotDeleted config containers generations tid aid expected pr
   case preflight of
     Left code -> pure (Left code)
     Right () -> do
-      result <- startContainerWith (ResumeLaunch aid expected) config containers generations tid prompt
-        `catch` \(_ :: WorkspaceOwnershipFailed) -> pure (Left "workspace_ownership_failed")
-      case result of
-        Right containerId -> do
-          _ <- try (Resume.removeLaunchMarker root task) :: IO (Either IOException ())
-          pure (Right containerId)
-        Left code
-          | code `elem` ["not_ready", "invalid_workspace", "workspace_missing", "cleanup_pending", "invalid_task_id", "workspace_ownership_failed"] -> do
+      prepared <- prepareAttachmentMount config tid (ResumeLaunch aid expected) attachments
+      case prepared of
+        Left code -> pure (Left code)
+        Right (attachmentMount, attachmentArgs) -> do
+          result <-
+            startContainerWith (ResumeLaunch aid expected) config containers generations tid prompt attachments attachmentMount attachmentArgs
+              `catch` \(_ :: WorkspaceOwnershipFailed) -> pure (Left "workspace_ownership_failed")
+          case result of
+            Right containerId -> do
               _ <- try (Resume.removeLaunchMarker root task) :: IO (Either IOException ())
+              pure (Right containerId)
+            Left code -> do
+              removeAttachmentDirectory config tid (ResumeLaunch aid expected) attachments
+              when (code `elem` ["not_ready", "invalid_workspace", "workspace_missing", "cleanup_pending", "invalid_task_id", "workspace_ownership_failed"]) $ void (try (Resume.removeLaunchMarker root task) :: IO (Either IOException ()))
               pure (Left code)
-          | otherwise -> pure (Left code)
 
-startContainerWith :: LaunchMode -> NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> T.Text -> IO (Either String String)
-startContainerWith mode config containers generations tid prompt = mask $ \restore -> do
+attachmentCopyGate :: MVar ()
+attachmentCopyGate = unsafePerformIO (newMVar ())
+{-# NOINLINE attachmentCopyGate #-}
+
+maxHelperAttachmentBytes :: Integer
+maxHelperAttachmentBytes = 512 * 1024 * 1024
+
+maxHelperAttachmentEntries :: Integer
+maxHelperAttachmentEntries = 4096
+
+helperAttachmentUsage :: NspawnConfig -> IO (Maybe (Integer, Integer))
+helperAttachmentUsage config = scanDirectory (nspawnWorkspaceRoot config </> "attachments")
+  where
+    scanDirectory path = do
+      exists <- doesDirectoryExist path
+      if not exists
+        then pure (Just (0, 0))
+        else do
+          entriesResult <- try (listDirectory path) :: IO (Either IOException [FilePath])
+          case entriesResult of
+            Left _ -> pure Nothing
+            Right entries -> do
+              parts <- traverse (scanEntry path) entries
+              pure (fmap (foldl addUsage (0, 0)) (sequence parts))
+    scanEntry path entry = do
+      let child = path </> entry
+      statusResult <- try (getSymbolicLinkStatus child) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> pure Nothing
+        Right status
+          | isDirectory status && not (isSymbolicLink status) -> do
+              childUsage <- scanDirectory child
+              pure (fmap (\(bytes, entries) -> (bytes, entries + 1)) childUsage)
+          | isRegularFile status -> pure (Just (fromIntegral (fileSize status), 1))
+          | otherwise -> pure (Just (0, 0))
+    addUsage (bytes, entries) (moreBytes, moreEntries) = (bytes + moreBytes, entries + moreEntries)
+
+attachmentTaskDirectory :: NspawnConfig -> String -> FilePath
+attachmentTaskDirectory config taskText =
+  nspawnWorkspaceRoot config </> "attachments" </> taskText
+
+prepareAttachmentMount :: NspawnConfig -> TaskId -> LaunchMode -> [Attachment] -> IO (Either String (Maybe FilePath, [String]))
+prepareAttachmentMount _ _ _ [] = pure (Right (Nothing, []))
+prepareAttachmentMount config tid mode attachments = do
+  sourceRootResult <- lookupEnv "HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT"
+  case sourceRootResult of
+    Nothing -> pure (Left "attachments_unavailable")
+    Just sourceRoot -> do
+      let taskText = taskIdText tid
+          attemptText = case mode of
+            FreshLaunch -> attachmentAttemptIdText (head attachments)
+            ResumeLaunch aid _ -> attemptIdText aid
+      if any ((/= attemptText) . attachmentAttemptIdText) attachments
+        then pure (Left "invalid_attachment")
+        else do
+          openedRoot <- try (openFd sourceRoot ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+          case openedRoot of
+            Left _ -> pure (Left "attachment_copy_failed")
+            Right sourceRootFd -> bracket (pure sourceRootFd) closeFd $ \rootFd -> do
+              rootStatusResult <- try (getFdStatus rootFd) :: IO (Either IOException FileStatus)
+              case rootStatusResult of
+                Left _ -> pure (Left "attachment_copy_failed")
+                Right rootStatus
+                  | not (isDirectory rootStatus) || isSymbolicLink rootStatus -> pure (Left "attachment_copy_failed")
+                  | otherwise -> do
+                      let destDir = attachmentTaskDirectory config (T.unpack taskText) </> T.unpack attemptText
+                          rootOwner = fileOwner rootStatus
+                          rootDevice = deviceID rootStatus
+                      withMVar attachmentCopyGate $ \_ -> do
+                        usage <- helperAttachmentUsage config
+                        let newBytes = sum (map (toInteger . attachmentSize) attachments)
+                            newEntries = toInteger (length attachments) + 2
+                        case usage of
+                          Nothing -> pure (Left "attachment_storage_full")
+                          Just (usedBytes, usedEntries)
+                            | usedBytes + newBytes > maxHelperAttachmentBytes || usedEntries + newEntries > maxHelperAttachmentEntries ->
+                                pure (Left "attachment_storage_full")
+                            | otherwise -> do
+                                result <- try $ do
+                                  createDirectoryIfMissing True destDir
+                                  copied <- withAttachmentDir rootOwner rootDevice rootFd (T.unpack taskText) $ \taskFd ->
+                                    withAttachmentDir rootOwner rootDevice taskFd (T.unpack attemptText) $ \attemptFd ->
+                                      copyAll rootOwner rootDevice attemptFd destDir attachments
+                                  case copied of
+                                    Left reason -> ioError (userError reason)
+                                    Right () -> do
+                                      setFileMode destDir 0o555
+                                      pure (Just destDir, ["@/attachments/" <> T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment | attachment <- attachments])
+                                case result of
+                                  Left (_ :: IOException) -> do
+                                    void (try (removeDirectoryRecursive destDir) :: IO (Either IOException ()))
+                                    pure (Left "attachment_copy_failed")
+                                  Right value -> pure (Right value)
+
+copyAll :: CUid -> DeviceID -> Fd -> FilePath -> [Attachment] -> IO (Either String ())
+copyAll _ _ _ _ [] = pure (Right ())
+copyAll rootOwner rootDevice attemptFd destDir (attachment : rest) = do
+  let fileName = T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment
+      dest = destDir </> fileName
+  copied <- copyAttachmentFile rootOwner rootDevice attemptFd fileName dest attachment
+  case copied of
+    Left reason -> pure (Left reason)
+    Right () -> copyAll rootOwner rootDevice attemptFd destDir rest
+
+withAttachmentDir :: CUid -> DeviceID -> Fd -> String -> (Fd -> IO (Either String a)) -> IO (Either String a)
+withAttachmentDir expectedOwner expectedDevice parent name action = do
+  opened <- try (openFdAt (Just parent) name ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> pure (Left "attachment_copy_failed")
+    Right fd -> do
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Right status
+          | isDirectory status && not (isSymbolicLink status)
+          , fileOwner status == expectedOwner
+          , deviceID status == expectedDevice ->
+              action fd `finally` closeFd fd
+        _ -> closeFd fd >> pure (Left "attachment_copy_failed")
+
+copyAttachmentFile :: CUid -> DeviceID -> Fd -> String -> FilePath -> Attachment -> IO (Either String ())
+copyAttachmentFile expectedOwner expectedDevice attemptFd fileName dest attachment = do
+  if attachmentSize attachment <= 0 || attachmentSize attachment > maxAttachmentBytes
+    then pure (Left "attachment_copy_failed")
+    else do
+      opened <- try (openFdAt (Just attemptFd) fileName ReadOnly defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)
+      case opened of
+        Left _ -> pure (Left "attachment_copy_failed")
+        Right fileFd -> bracket (pure fileFd) closeFd $ \fd -> do
+          statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+          case statusResult of
+            Right status
+              | isRegularFile status
+              , fileOwner status == expectedOwner
+              , deviceID status == expectedDevice
+              , fileSize status == fromIntegral (attachmentSize attachment) -> do
+                  bytesResult <- readAttachmentBytes fd (attachmentSize attachment)
+                  case bytesResult of
+                    Left reason -> pure (Left reason)
+                    Right bytes
+                      | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left "attachment_copy_failed")
+                      | otherwise -> do
+                          writeResult <- try (BS.writeFile dest bytes >> setFileMode dest 0o444) :: IO (Either IOException ())
+                          pure $ either (const (Left "attachment_copy_failed")) (const (Right ())) writeResult
+            _ -> pure (Left "attachment_copy_failed")
+
+readAttachmentBytes :: Fd -> Int -> IO (Either String BS.ByteString)
+readAttachmentBytes fd expectedSize = go 0 []
+  where
+    go total chunks
+      | total == expectedSize = pure (Right (BS.concat (reverse chunks)))
+      | total > expectedSize = pure (Left "attachment_copy_failed")
+      | otherwise = do
+          let remaining = expectedSize - total
+          chunkResult <- try (PIO.fdRead fd (fromIntegral (min remaining 65536))) :: IO (Either IOException BS.ByteString)
+          case chunkResult of
+            Left _ -> pure (Left "attachment_copy_failed")
+            Right chunk
+              | BS.null chunk -> pure (Left "attachment_copy_failed")
+              | otherwise -> go (total + BS.length chunk) (chunk : chunks)
+
+removeAttachmentDirectory :: NspawnConfig -> TaskId -> LaunchMode -> [Attachment] -> IO ()
+removeAttachmentDirectory _ _ _ [] = pure ()
+removeAttachmentDirectory config tid mode _ = do
+  let taskDir = attachmentTaskDirectory config (T.unpack (taskIdText tid))
+      path = case mode of
+        FreshLaunch -> taskDir
+        ResumeLaunch aid _ -> taskDir </> T.unpack (attemptIdText aid)
+  void (try (removeDirectoryRecursive path) :: IO (Either IOException ()))
+
+startContainerWith :: LaunchMode -> NspawnConfig -> MVar (Map String ContainerSlot) -> IORef Integer -> TaskId -> T.Text -> [Attachment] -> Maybe FilePath -> [String] -> IO (Either String String)
+startContainerWith mode config containers generations tid prompt attachments attachmentMount attachmentArgs = mask $ \restore -> do
   when (hookSystemd (nspawnHooks config) && isNothing (State.launchUnitName (taskIdText tid) 1)) (throwIO InvalidTaskId)
   workspace <- restore (workspacePath tid)
   case workspace of
@@ -583,7 +769,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
               if reaped
                 then do
                   removeTaskStateOrLaunchArtifacts mode config containerId pendingGeneration `finally` removeIfGeneration containers containerId pendingGeneration
-                  startContainerWith mode config containers generations tid prompt
+                  startContainerWith mode config containers generations tid prompt attachments attachmentMount attachmentArgs
                 else pure (Left "cleanup_pending")
         Left (Right Nothing) -> pure (Left "already_started")
         Right () -> do
@@ -605,6 +791,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
               removePromptFile = void (try (removeFile promptHostPath) :: IO (Either IOException ()))
               cleanupSpawnFailure = do
                 removePromptFile
+                removeAttachmentDirectory config tid mode attachments
                 removed <- try (removeTaskStateOrLaunchArtifacts mode config containerId generation) :: IO (Either IOException ())
                 case removed of
                   Left err | not (isDoesNotExistError err) ->
@@ -670,7 +857,11 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                       , directory <> ":/workspace"
                       , "--bind"
                       , sessionDirectory config containerId <> ":/sessions"
-                      , "--chdir"
+                      ]
+                      <> (case attachmentMount of
+                            Just path -> ["--bind-ro", path <> ":/attachments"]
+                            Nothing -> [])
+                      <> [ "--chdir"
                       , "/workspace"
                       , "--"
                       , "/bin/setpriv"
@@ -693,6 +884,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                          , "--"
                          , "@/sessions/" <> promptFileName
                          ]
+                         <> attachmentArgs
                     unitNameMaybe = State.launchUnitName (taskIdText tid) generation
                     command = nspawnExecutable config : args
                     stopPost = case recorder of
@@ -975,9 +1167,11 @@ removeTaskState config containerId
       workspace <- workspaceDirectory config containerId
       workspaceResult <- try (removeWorkspace config workspace) :: IO (Either IOException ())
       sessionResult <- try (removeSessionDirectory config containerId) :: IO (Either IOException ())
-      case (workspaceResult, sessionResult) of
-        (Left err, _) | not (isDoesNotExistError err) -> throwIO err
-        (_, Left err) | not (isDoesNotExistError err) -> throwIO err
+      attachmentResult <- try (removeDirectoryRecursive (attachmentTaskDirectory config containerId)) :: IO (Either IOException ())
+      case (workspaceResult, sessionResult, attachmentResult) of
+        (Left err, _, _) | not (isDoesNotExistError err) -> throwIO err
+        (_, Left err, _) | not (isDoesNotExistError err) -> throwIO err
+        (_, _, Left err) | not (isDoesNotExistError err) -> throwIO err
         _ -> pure ()
 
 removeWorkspace :: NspawnConfig -> FilePath -> IO ()

@@ -15,6 +15,7 @@ module HomeAgents.Runner
   , memoizeWait
   , localSpawn
   , localSpawnWithSession
+  , localSpawnWithSessionAndAttachments
   , RunnerStop
   , localStop
   , RunnerResumeStatus
@@ -45,7 +46,7 @@ import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, readMVa
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
 import Control.Exception (IOException, SomeException, bracketOnError, bracket_, catch, finally, mask, onException, throwIO, try, uninterruptibleMask_)
-import Control.Monad (foldM, void, when)
+import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -59,7 +60,9 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
+import HomeAgents.Attachment (attachmentAttemptIdText, attachmentExtension)
 import HomeAgents.Config (filterGitConfigEnvironment)
+import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Container.Resume (ClaimPhase)
 import HomeAgents.Persistence
 import HomeAgents.StateMachine (TaskEvent (..))
@@ -73,7 +76,7 @@ import System.FilePath (isAbsolute, makeRelative, splitDirectories, (</>))
 import System.IO (Handle, IOMode (ReadMode), hClose, hSetBinaryMode, openBinaryTempFile, openFile)
 import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Info (os)
-import System.Posix.Files (setFileMode)
+import System.Posix.Files (FileStatus, fileSize, getSymbolicLinkStatus, isRegularFile, setFileMode)
 import System.Posix.Signals (Signal, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CPid)
 import System.Process
@@ -98,7 +101,7 @@ type RunnerResumeStatus = TaskId -> IO (Either String (Maybe Integer))
 
 type RunnerResumeClaim = TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
 
-type RunnerResumeStart = TaskId -> AttemptId -> Integer -> Text -> IO (Either String RunnerTarget)
+type RunnerResumeStart = TaskId -> AttemptId -> Integer -> Text -> [Attachment] -> IO (Either String RunnerTarget)
 
 helperResumeConfigured :: RunnerConfig -> Bool
 helperResumeConfigured config =
@@ -262,44 +265,88 @@ defaultRunnerConfig executable workspaceRoot =
     }
 
 localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
-localSpawn executable arguments tid cwd spec = do
+localSpawn executable arguments = localSpawnWithAttachmentRoot executable arguments Nothing
+
+localSpawnWithAttachmentRoot :: FilePath -> (TaskSpec -> [String]) -> Maybe FilePath -> RunnerSpawn
+localSpawnWithAttachmentRoot executable arguments attachmentRoot tid cwd spec = do
   environment <- safeEnvironment
-  promptResult <- try (writePromptFile tid spec) :: IO (Either IOException FilePath)
-  case promptResult of
-    Left exception -> pure (Left ("cannot prepare prompt file: " <> show exception))
-    Right promptFile -> do
-      let cleanupPrompt = ignoreIOException (removeFile promptFile)
-          processSpec =
-            (proc executable (arguments spec ++ ["--", "@" <> promptFile]))
-              { cwd = Just cwd
-              , std_in = NoStream
-              , std_out = CreatePipe
-              , std_err = CreatePipe
-              , create_group = True
-              , close_fds = True
-              , env = Just environment
-              }
-      mask $ \_ -> do
-        spawned <- try (createProcess processSpec) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
-        case spawned of
-          Left exception -> cleanupPrompt >> pure (Left (show exception))
-          Right (_stdinHandle, Just outHandle, Just errHandle, processHandle) -> do
-            let cleanupOnError = cleanupLocalSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle] >> cleanupPrompt
-            (do
-               groupId <- getPid processHandle
-               wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
-               pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
-              )
-              `onException` cleanupOnError
-          Right (stdinHandle, outHandle, errHandle, processHandle) -> do
-            let cleanupOnError = cleanupLocalSpawn tid processHandle [stdinHandle, outHandle, errHandle] >> cleanupPrompt
-            (do
-               mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
-               groupId <- getPid processHandle
-               wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
-               pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
-              )
-              `onException` cleanupOnError
+  attachmentCheck <- verifyLocalAttachments attachmentRoot tid spec
+  case attachmentCheck of
+    Left message -> pure (Left message)
+    Right () -> do
+      promptResult <- try (writePromptFile tid spec) :: IO (Either IOException FilePath)
+      case promptResult of
+        Left exception -> pure (Left ("cannot prepare prompt file: " <> show exception))
+        Right promptFile -> do
+          let cleanupPrompt = ignoreIOException (removeFile promptFile)
+              processSpec =
+                (proc executable (arguments spec ++ ["--", "@" <> promptFile] ++ attachmentArguments attachmentRoot tid spec))
+                  { cwd = Just cwd
+                  , std_in = NoStream
+                  , std_out = CreatePipe
+                  , std_err = CreatePipe
+                  , create_group = True
+                  , close_fds = True
+                  , env = Just environment
+                  }
+          mask $ \_ -> do
+            spawned <- try (createProcess processSpec) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
+            case spawned of
+              Left exception -> cleanupPrompt >> pure (Left (show exception))
+              Right (_stdinHandle, Just outHandle, Just errHandle, processHandle) -> do
+                let cleanupOnError = cleanupLocalSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle] >> cleanupPrompt
+                (do
+                   groupId <- getPid processHandle
+                   wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
+                   pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
+                  )
+                  `onException` cleanupOnError
+              Right (stdinHandle, outHandle, errHandle, processHandle) -> do
+                let cleanupOnError = cleanupLocalSpawn tid processHandle [stdinHandle, outHandle, errHandle] >> cleanupPrompt
+                (do
+                   mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
+                   groupId <- getPid processHandle
+                   wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
+                   pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
+                  )
+                  `onException` cleanupOnError
+
+verifyLocalAttachments :: Maybe FilePath -> TaskId -> TaskSpec -> IO (Either String ())
+verifyLocalAttachments Nothing _ _ = pure (Right ())
+verifyLocalAttachments (Just root) tid spec = go (taskAttachments spec)
+  where
+    go [] = pure (Right ())
+    go (attachment : rest) = do
+      let path = attachmentPath root tid attachment
+      statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left _ -> pure (Left ("attachment file is missing: " <> path))
+        Right status
+          | not (isRegularFile status) -> pure (Left ("attachment is not a regular file: " <> path))
+          | fileSize status /= fromIntegral (attachmentSize attachment) -> pure (Left ("attachment size mismatch: " <> path))
+          | otherwise -> do
+              bytesResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+              case bytesResult of
+                Left exception -> pure (Left ("cannot read attachment: " <> show exception))
+                Right bytes
+                  | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left ("attachment integrity check failed: " <> path))
+                  | otherwise -> go rest
+
+attachmentArguments :: Maybe FilePath -> TaskId -> TaskSpec -> [String]
+attachmentArguments Nothing _ _ = []
+attachmentArguments (Just root) tid spec =
+  [ "@" <> attachmentPath root tid attachment
+  | attachment <- taskAttachments spec
+  ]
+
+attachmentPath :: FilePath -> TaskId -> Attachment -> FilePath
+attachmentPath root tid attachment =
+  root
+    </> T.unpack (taskIdText tid)
+    </> T.unpack (attachmentAttemptIdText attachment)
+    </> T.unpack (attachmentId attachment)
+    <> "."
+    <> attachmentExtension attachment
 
 writePromptFile :: TaskId -> TaskSpec -> IO FilePath
 writePromptFile tid spec = do
@@ -317,7 +364,10 @@ writePromptFile tid spec = do
     `onException` cleanup
 
 localSpawnWithSession :: FilePath -> FilePath -> (TaskId -> TaskSpec -> [String]) -> RunnerSpawn
-localSpawnWithSession executable sessionRoot arguments tid cwd spec = do
+localSpawnWithSession executable sessionRoot arguments = localSpawnWithSessionAndAttachments executable sessionRoot Nothing arguments
+
+localSpawnWithSessionAndAttachments :: FilePath -> FilePath -> Maybe FilePath -> (TaskId -> TaskSpec -> [String]) -> RunnerSpawn
+localSpawnWithSessionAndAttachments executable sessionRoot attachmentRoot arguments tid cwd spec = do
   prepared <- try $ do
     createDirectoryIfMissing True sessionRoot
     let directory = sessionDirectory sessionRoot tid
@@ -326,7 +376,7 @@ localSpawnWithSession executable sessionRoot arguments tid cwd spec = do
     setFileMode directory (if isJust (taskSessionFile spec) then 0o555 else 0o700)
   case prepared of
     Left exception -> pure (Left ("cannot prepare Pi session directory: " <> show (exception :: IOException)))
-    Right () -> localSpawn executable (arguments tid) tid cwd spec
+    Right () -> localSpawnWithAttachmentRoot executable (arguments tid) attachmentRoot tid cwd spec
 
 cleanupLocalSpawn :: TaskId -> ProcessHandle -> [Maybe Handle] -> IO ()
 cleanupLocalSpawn tid processHandle handles =
@@ -874,6 +924,19 @@ applyEvent runner now tid aid event = do
         Right current -> Left (RunnerCancelConflict (attemptId current) (attemptState current))
     Left err -> pure (Left (RunnerStoreFailure err))
 
+redactLogLine :: BS.ByteString -> BS.ByteString
+redactLogLine bytes
+  | BS.length bytes >= maxLogLineChars * 4 =
+      "{\"type\":\"home_agents_redacted\",\"reason\":\"oversized\"}"
+  | containsImagePayload bytes =
+      "{\"type\":\"home_agents_redacted\",\"reason\":\"image_payload\"}"
+  | otherwise = bytes
+  where
+    containsImagePayload line =
+      let hasData = BS.isInfixOf "\"data\"" line
+          hasImage = BS.isInfixOf "image/" line || BS.isInfixOf "\"mimeType\"" line || BS.isInfixOf "\"image\"" line
+       in hasData && (hasImage || BS.length line > 4096)
+
 readLogs :: Runner -> TaskId -> LogStream -> Handle -> IO (Either String ())
 readLogs runner tid stream handle = do
   bufferRef <- newIORef BS.empty
@@ -887,7 +950,7 @@ readLogs runner tid stream handle = do
           | BS.null bytes -> loop bufferRef
           | otherwise -> do
               now <- getCurrentTime
-              appended <- appendLog runner tid now stream (decodeUtf8With lenientDecode bytes)
+              appended <- appendLog runner tid now stream (decodeUtf8With lenientDecode (redactLogLine bytes))
               case appended of
                 Left err -> pure (Left err)
                 Right () -> loop bufferRef

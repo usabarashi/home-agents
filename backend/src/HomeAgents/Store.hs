@@ -23,6 +23,7 @@ module HomeAgents.Store
   , resumeTaskExpectedWithPrompt
   , resumeTaskExpectedPending
   , resumeTaskExpectedPendingWithPrompt
+  , resumeTaskExpectedPendingWithAttachments
   , resumeLaunchStep
   , cancelQueuedTask
   , setAttemptStep
@@ -278,16 +279,16 @@ eventReason event = case event of
   _ -> Nothing
 
 resumeTask :: UTCTime -> TaskId -> AttemptId -> Store -> Either StoreError Store
-resumeTask now tid newAttemptId = resumeTaskFrom now tid Nothing Nothing newAttemptId
+resumeTask now tid newAttemptId = resumeTaskFrom now tid Nothing Nothing [] newAttemptId
 
 resumeTaskWithPrompt :: UTCTime -> TaskId -> Text -> AttemptId -> Store -> Either StoreError Store
-resumeTaskWithPrompt now tid prompt newAttemptId = resumeTaskFrom now tid Nothing (Just prompt) newAttemptId
+resumeTaskWithPrompt now tid prompt newAttemptId = resumeTaskFrom now tid Nothing (Just prompt) [] newAttemptId
 
 resumeTaskExpected :: UTCTime -> TaskId -> AttemptId -> AttemptId -> Store -> Either StoreError Store
-resumeTaskExpected now tid expectedAttemptId newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) Nothing newAttemptId
+resumeTaskExpected now tid expectedAttemptId newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) Nothing [] newAttemptId
 
 resumeTaskExpectedWithPrompt :: UTCTime -> TaskId -> AttemptId -> Text -> AttemptId -> Store -> Either StoreError Store
-resumeTaskExpectedWithPrompt now tid expectedAttemptId prompt newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) (Just prompt) newAttemptId
+resumeTaskExpectedWithPrompt now tid expectedAttemptId prompt newAttemptId = resumeTaskFrom now tid (Just expectedAttemptId) (Just prompt) [] newAttemptId
 
 resumeTaskExpectedPending :: UTCTime -> TaskId -> AttemptId -> AttemptId -> Store -> Either StoreError Store
 resumeTaskExpectedPending now tid expectedAttemptId newAttemptId store = do
@@ -295,15 +296,19 @@ resumeTaskExpectedPending now tid expectedAttemptId newAttemptId store = do
   setAttemptStep now tid (Just resumeLaunchStep) resumed
 
 resumeTaskExpectedPendingWithPrompt :: UTCTime -> TaskId -> AttemptId -> Text -> AttemptId -> Store -> Either StoreError Store
-resumeTaskExpectedPendingWithPrompt now tid expectedAttemptId prompt newAttemptId store = do
-  resumed <- resumeTaskExpectedWithPrompt now tid expectedAttemptId prompt newAttemptId store
+resumeTaskExpectedPendingWithPrompt now tid expectedAttemptId prompt newAttemptId store =
+  resumeTaskExpectedPendingWithAttachments now tid expectedAttemptId prompt [] newAttemptId store
+
+resumeTaskExpectedPendingWithAttachments :: UTCTime -> TaskId -> AttemptId -> Text -> [Attachment] -> AttemptId -> Store -> Either StoreError Store
+resumeTaskExpectedPendingWithAttachments now tid expectedAttemptId prompt attachments newAttemptId store = do
+  resumed <- resumeTaskFrom now tid (Just expectedAttemptId) (Just prompt) attachments newAttemptId store
   setAttemptStep now tid (Just resumeLaunchStep) resumed
 
 resumeLaunchStep :: Text
 resumeLaunchStep = "resume_launch"
 
-resumeTaskFrom :: UTCTime -> TaskId -> Maybe AttemptId -> Maybe Text -> AttemptId -> Store -> Either StoreError Store
-resumeTaskFrom now tid expectedAttemptId prompt newAttemptId store = do
+resumeTaskFrom :: UTCTime -> TaskId -> Maybe AttemptId -> Maybe Text -> [Attachment] -> AttemptId -> Store -> Either StoreError Store
+resumeTaskFrom now tid expectedAttemptId prompt attachments newAttemptId store = do
   task <- getTask tid store
   let current = currentAttempt task
   case expectedAttemptId of
@@ -325,6 +330,7 @@ resumeTaskFrom now tid expectedAttemptId prompt newAttemptId store = do
                   , attemptReason = Nothing
                   , attemptExitCode = Nothing
                   , attemptChangedFiles = []
+                  , attemptAttachments = attachments
                   }
               attempts = taskAttempts task <> (attempt :| [])
            in pure store {storeTasks = Map.insert tid (task {taskAttempts = attempts}) (storeTasks store)}

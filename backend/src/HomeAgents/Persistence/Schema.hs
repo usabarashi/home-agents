@@ -28,7 +28,8 @@ ensureSchema connection =
       \ resources_json TEXT,\
       \ client_label TEXT NOT NULL,\
       \ created_at TEXT NOT NULL,\
-      \ repository_binding_json TEXT\
+      \ repository_binding_json TEXT,\
+      \ attachments_json TEXT NOT NULL DEFAULT '[]'\
       \)"
     SQLite.execute_
       connection
@@ -46,6 +47,7 @@ ensureSchema connection =
       \ reason TEXT,\
       \ exit_code INTEGER,\
       \ changed_files_json TEXT NOT NULL,\
+      \ attachments_json TEXT NOT NULL DEFAULT '[]',\
       \ UNIQUE(task_id, ordinal)\
       \)"
     SQLite.execute_
@@ -53,7 +55,7 @@ ensureSchema connection =
       "CREATE INDEX IF NOT EXISTS attempts_task_idx ON attempts(task_id, ordinal)"
     SQLite.execute_
       connection
-      "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '2')"
+      "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '4')"
     versions <- SQLite.query_ connection "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     case versions of
       [SQLite.Only version] | version == ("1" :: Text) -> do
@@ -61,8 +63,21 @@ ensureSchema connection =
         SQLite.execute_ connection "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'"
         migrateToThree connection
       [SQLite.Only version] | version == ("2" :: Text) -> migrateToThree connection
-      [SQLite.Only version] | version == ("3" :: Text) -> pure ()
+      [SQLite.Only version] | version == ("3" :: Text) -> migrateToFour connection
+      [SQLite.Only version] | version == ("4" :: Text) -> pure ()
       _ -> fail "unsupported database schema version"
+
+migrateToFour :: SQLite.Connection -> IO ()
+migrateToFour connection = do
+  taskColumns <- SQLite.query_ connection "SELECT name FROM pragma_table_info('tasks')" :: IO [SQLite.Only Text]
+  let hasTaskAttachments = not (null [() | SQLite.Only name <- taskColumns, name == "attachments_json"])
+  unless hasTaskAttachments $
+    SQLite.execute_ connection "ALTER TABLE tasks ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+  attemptColumns <- SQLite.query_ connection "SELECT name FROM pragma_table_info('attempts')" :: IO [SQLite.Only Text]
+  let hasAttemptAttachments = not (null [() | SQLite.Only name <- attemptColumns, name == "attachments_json"])
+  unless hasAttemptAttachments $
+    SQLite.execute_ connection "ALTER TABLE attempts ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+  SQLite.execute_ connection "UPDATE schema_meta SET value = '4' WHERE key = 'schema_version'"
 
 migrateToThree :: SQLite.Connection -> IO ()
 migrateToThree connection = do
@@ -71,6 +86,7 @@ migrateToThree connection = do
   unless hasColumn $
     SQLite.execute_ connection "ALTER TABLE tasks ADD COLUMN repository_binding_json TEXT"
   SQLite.execute_ connection "UPDATE schema_meta SET value = '3' WHERE key = 'schema_version'"
+  migrateToFour connection
 
 withTransactionSafe :: SQLite.Connection -> IO a -> IO a
 withTransactionSafe = withTransactionMode "BEGIN IMMEDIATE"

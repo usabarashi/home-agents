@@ -10,7 +10,9 @@ library
   exposed-modules:
       HomeAgents.Types
       HomeAgents.Types.Core
+      HomeAgents.Types.Attachment
       HomeAgents.Types.GitHub
+      HomeAgents.Attachment
       HomeAgents.Types.Session
       HomeAgents.Audit
       HomeAgents.Config
@@ -55,6 +57,7 @@ library
       HomeAgents.API
       HomeAgents.API.Types
       HomeAgents.API.Middleware
+      HomeAgents.API.JSON
       HomeAgents.API.Workspace
       HomeAgents.Cleanup
   build-depends:
@@ -278,5 +281,6 @@ executable home-agents-server
     , text
     , unix
     , warp
+    , time
   default-language: GHC2021
   ghc-options: -Wall -threaded

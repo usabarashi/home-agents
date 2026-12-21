@@ -618,6 +618,7 @@ in
         HOME_AGENTS_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
         HOME_AGENTS_HELPER_CPU = toString cfg.cpu;
         HOME_AGENTS_HELPER_MEMORY_MIB = toString cfg.memory;
+        HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT = "/attachments";
       }
       // lib.optionalAttrs (cfg.piSettings != null) {
         HOME_AGENTS_HELPER_PI_SETTINGS = toString piSettingsFile;

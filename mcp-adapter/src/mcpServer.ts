@@ -13,6 +13,9 @@ const maxPromptChars = 131072;
 const maxRepositoryChars = 2048;
 const maxModelChars = 128;
 const maxResourceValue = 86400;
+const maxAttachments = 4;
+const maxAttachmentBase64Chars = 5592408;
+const maxAttachmentTotalBase64Chars = 11184816;
 
 const taskIdSchema = z
   .string()
@@ -31,6 +34,25 @@ const resourcesSchema = z.object({
   timeout_seconds: z.number().int().positive().max(maxResourceValue).optional(),
 });
 
+const attachmentSchema = z.object({
+  name: z.string().min(1).max(255).optional(),
+  media_type: z.enum(["image/png", "image/jpeg", "image/webp"]),
+  data: z
+    .string()
+    .min(4)
+    .max(maxAttachmentBase64Chars)
+    .regex(/^[A-Za-z0-9+/]+={0,2}$/, "invalid base64 attachment data")
+    .refine((value) => value.length % 4 === 0, "invalid base64 attachment data"),
+});
+
+const attachmentsSchema = z
+  .array(attachmentSchema)
+  .max(maxAttachments)
+  .refine(
+    (attachments) => attachments.reduce((sum, attachment) => sum + attachment.data.length, 0) <= maxAttachmentTotalBase64Chars,
+    "attachments are too large",
+  );
+
 const startTaskSchema = z.object({
   prompt: z.string().min(1).max(maxPromptChars),
   repository: z.string().max(maxRepositoryChars).optional(),
@@ -39,6 +61,7 @@ const startTaskSchema = z.object({
   publication: z.object({ mode: z.enum(["create_draft_pr", "create_pr"]) }).optional(),
   model: z.string().max(maxModelChars).optional(),
   resources: resourcesSchema.optional(),
+  attachments: attachmentsSchema.optional(),
 });
 
 const getStatusSchema = z.object({
@@ -62,6 +85,7 @@ const sendMessageSchema = z.object({
   task_id: taskIdSchema,
   prompt: z.string().min(1).max(maxPromptChars),
   model: z.string().max(maxModelChars).optional(),
+  attachments: attachmentsSchema.optional(),
 });
 
 type JsonObject = Record<string, unknown>;
@@ -230,8 +254,16 @@ function projectSessionInfo(value: unknown): unknown {
   return result;
 }
 
+function projectAttachment(value: unknown): unknown {
+  return pick(value, ["id", "name", "media_type", "size", "sha256"]);
+}
+
 function projectSessionAttempt(value: unknown): unknown {
-  return pick(value, ["attempt_id", "state", "prompt", "started_at", "finished_at"]);
+  const result = pick(value, ["attempt_id", "state", "prompt", "started_at", "finished_at", "attachments"]) as JsonObject;
+  if (Object.prototype.hasOwnProperty.call(result, "attachments")) {
+    result.attachments = mapProjection(result.attachments, projectAttachment);
+  }
+  return result;
 }
 
 function projectSessionDetail(value: unknown): unknown {
@@ -342,6 +374,7 @@ export function createMcpServer(api: ApiClient): McpServer {
         const response = await api.sendMessage(input.task_id, {
           prompt: input.prompt,
           ...(input.model !== undefined ? { model: input.model } : {}),
+          ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
         });
         return success(pick(response, ["task_id", "attempt_id", "state"]));
       } catch (error) {
