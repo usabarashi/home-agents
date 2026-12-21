@@ -186,15 +186,37 @@ nspawnActions config = do
 
 freshStartBlocked :: NspawnConfig -> TaskId -> IO (Either String ())
 freshStartBlocked config tid = do
-  rootIsDirectory <- doesDirectoryExist (nspawnWorkspaceRoot config)
-  if not rootIsDirectory
-    then pure (Right ())
-    else do
-      result <- Retention.readRetentionRecord (nspawnWorkspaceRoot config) tid
-      pure $ case result of
-        Left _ -> Left "resume_state_unreadable"
-        Right Nothing -> Right ()
-        Right (Just _) -> Left "task_id_retained"
+  rootCheck <- validateWorkspaceRoot (nspawnWorkspaceRoot config)
+  case rootCheck of
+    Left code -> pure (Left code)
+    Right () -> do
+      rootIsDirectory <- doesDirectoryExist (nspawnWorkspaceRoot config)
+      if not rootIsDirectory
+        then pure (Right ())
+        else do
+          result <- Retention.readRetentionRecord (nspawnWorkspaceRoot config) tid
+          pure $ case result of
+            Left _ -> Left "resume_state_unreadable"
+            Right Nothing -> Right ()
+            Right (Just _) -> Left "task_id_retained"
+
+validateWorkspaceRoot :: FilePath -> IO (Either String ())
+validateWorkspaceRoot root = do
+  statusResult <- try (getSymbolicLinkStatus root) :: IO (Either IOException FileStatus)
+  case statusResult of
+    Left err
+      | isDoesNotExistError err -> pure (Right ())
+      | otherwise -> pure (Left "workspace_ownership_failed")
+    Right status
+      | isSymbolicLink status -> pure (Left "workspace_ownership_failed")
+      | not (isDirectory status) -> pure (Right ())
+      | otherwise -> do
+          uid <- getEffectiveUserID
+          if uid /= 0
+            then pure (Right ())
+            else do
+              checked <- try (requireRootOwnedParent (root </> ".root-check")) :: IO (Either WorkspaceOwnershipFailed ())
+              pure $ either (const (Left "workspace_ownership_failed")) (const (Right ())) checked
 
 reservedContainerId :: String -> Bool
 reservedContainerId value = value == "state" || value == "sessions"

@@ -1801,6 +1801,31 @@ runTests = hspec $ do
         removeFile record
         helperStart actions task "test-prompt" `shouldReturn` Right "task-2"
 
+    it "rejects a fresh start when the workspace root is a symlink" $
+      withSystemTempDirectory "home-agents-nspawn-symlink-root" $ \directory -> do
+        let workspace = directory </> "workspace"
+            target = directory </> "target"
+            script = directory </> "systemd-nspawn"
+            task = rightOrFail (mkTaskId "task-2")
+            config = NspawnConfig
+              { nspawnExecutable = script
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspace
+              , nspawnPiPath = "/sw/bin/fake-pi"
+              , nspawnModel = "test/model"
+              , nspawnPiSettings = Nothing
+              , nspawnAgentsMd = Nothing
+              , nspawnStore = "/nix/store"
+              , nspawnHooks = defaultNspawnHooks
+              }
+        createDirectoryIfMissing True target
+        createSymbolicLink target workspace
+        writeFile script "#!/bin/sh\nexit 0\n"
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions config
+        helperStart actions task "test-prompt" `shouldReturn` Left "workspace_ownership_failed"
+        doesDirectoryExist (target </> "task-2") `shouldReturn` False
+
     it "keeps a resume start retryable after a retention rejection" $
       withSystemTempDirectory "home-agents-nspawn-retention-start" $ \directory -> do
         let workspace = directory </> "workspace"
