@@ -9,7 +9,7 @@ import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.API (ApiConfig (..), AppEnv (..), GitHubAccess (..), apiApp, newAppEnvWithPersistence, shutdownApp)
-import HomeAgents.Attachment (AttachmentConfig (..), defaultAttachmentQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, verifyTaskAttachments)
+import HomeAgents.Attachment (AttachmentConfig (..), defaultAttachmentQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, refreshAttachmentUsage, verifyTaskAttachments)
 import HomeAgents.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import HomeAgents.Repository (RepositoryPolicy (..))
 import HomeAgents.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSessionAndAttachments, localStop, newRunnerWithPersistence, piArgumentsWithSession)
@@ -96,8 +96,9 @@ main = do
   forM_ persistence $ \_ -> loadStoredLogs logRoot store
   let attachmentConfig = AttachmentConfig attachmentsEnabled attachmentRoot defaultAttachmentQuotaBytes defaultAttachmentQuotaEntries attachmentImageModels (T.pack model)
   tasksForAttachments <- getTasks <$> readTVarIO store
-  reconcileAttachmentRoot attachmentConfig tasksForAttachments 3600
   attachmentStore <- newAttachmentStore attachmentConfig
+  reconcileAttachmentRoot attachmentConfig tasksForAttachments 3600
+  refreshAttachmentUsage attachmentStore
   nowForAttachments <- getCurrentTime
   forM_ tasksForAttachments $ \task -> do
     let attempt = currentAttempt task

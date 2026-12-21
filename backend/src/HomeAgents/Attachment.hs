@@ -11,6 +11,7 @@ module HomeAgents.Attachment
   , attachmentErrorText
   , defaultAttachmentConfig
   , newAttachmentStore
+  , refreshAttachmentUsage
   , attachmentStoreEnabled
   , attachmentStoreRoot
   , storeUploads
@@ -34,7 +35,7 @@ module HomeAgents.Attachment
   ) where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
 import Control.Exception (IOException, catch, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Aeson (FromJSON (..), Value, withObject, (.:), (.:?), (.=))
@@ -43,6 +44,7 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser)
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isControl)
 import Data.List (foldl')
@@ -53,6 +55,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word8)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (pokeByteOff)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Types
 import HomeAgents.Types.Attachment (Attachment (..))
@@ -234,6 +238,12 @@ newAttachmentStore config = do
               usage <- newTVarIO (maybe (Usage (attachmentQuotaBytes config + 1) (attachmentQuotaEntries config + 1)) id initial)
               lock <- newMVar ()
               pure (AttachmentStore config lock usage (Just lockFd))
+
+refreshAttachmentUsage :: AttachmentStore -> IO ()
+refreshAttachmentUsage store = do
+  scanned <- scanUsage (attachmentRoot (storeConfig store))
+  withMVar (storeLock store) $ \_ ->
+    atomically $ writeTVar (storeUsage store) (maybe (Usage (attachmentQuotaBytes (storeConfig store) + 1) (attachmentQuotaEntries (storeConfig store) + 1)) id scanned)
 
 scanUsage :: FilePath -> IO (Maybe Usage)
 scanUsage root = go root
@@ -560,44 +570,69 @@ decodeBase64Strict raw
   | BS.length raw `mod` 4 /= 0 = Left "attachment data is not valid Base64"
   | otherwise = do
       let (prefix, padding) = BS.span (/= 61) raw
-      when (BS.length padding > 2) $ Left "attachment data is not valid Base64"
+          paddingLength = BS.length padding
+          expectedLength = (BS.length raw * 3) `div` 4 - paddingLength
+      when (paddingLength > 2) $ Left "attachment data is not valid Base64"
       when (not (BS.all (== 61) padding)) $ Left "attachment data is not valid Base64"
       when (BS.length prefix `mod` 4 == 1) $ Left "attachment data is not valid Base64"
-      values <- traverse decodeChar (BS.unpack prefix)
-      let paddedValues = values ++ replicate (BS.length padding) 0
-          groups = chunksOf 4 paddedValues
-      decoded <- fmap BS.concat (traverse decodeGroup groups)
-      let expectedLength = (BS.length raw * 3) `div` 4 - BS.length padding
-          bytes = BS.take expectedLength decoded
       when (expectedLength < 0) $ Left "attachment data is not valid Base64"
-      when (BS.length padding > 0) $ do
-        let lastValue = last values
-            excess = case BS.length padding of
-              1 -> lastValue .&. 0x03
-              2 -> lastValue .&. 0x0F
-              _ -> 0
-        when (excess /= 0) $ Left "attachment data is not valid Base64"
-      pure bytes
+      validateBase64Prefix prefix paddingLength
+      pure (BSI.unsafeCreate expectedLength (fillBase64 prefix expectedLength))
+
+validateBase64Prefix :: BS.ByteString -> Int -> Either Text ()
+validateBase64Prefix prefix paddingLength = go 0 Nothing
   where
-    decodeChar :: Word8 -> Either Text Word8
-    decodeChar byte =
-      case lookup byte table of
-        Nothing -> Left "attachment data is not valid Base64"
-        Just value -> Right value
-    table = zip (BS.unpack "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") [0 .. 63]
+    lengthValue = BS.length prefix
+    go index lastValue
+      | index >= lengthValue =
+          case (paddingLength, lastValue) of
+            (0, _) -> Right ()
+            (1, Just value) | value .&. 0x03 == 0 -> Right ()
+            (2, Just value) | value .&. 0x0F == 0 -> Right ()
+            _ -> Left "attachment data is not valid Base64"
+      | otherwise =
+          case decodeBase64Value (BS.index prefix index) of
+            Nothing -> Left "attachment data is not valid Base64"
+            Just value -> go (index + 1) (Just value)
 
-chunksOf :: Int -> [a] -> [[a]]
-chunksOf _ [] = []
-chunksOf size values = take size values : chunksOf size (drop size values)
+fillBase64 :: BS.ByteString -> Int -> Ptr Word8 -> IO ()
+fillBase64 prefix expectedLength ptr = go 0 0
+  where
+    lengthValue = BS.length prefix
+    go inputOffset outputOffset
+      | outputOffset >= expectedLength = pure ()
+      | inputOffset + 4 <= lengthValue = do
+          let a = valueAt inputOffset
+              b = valueAt (inputOffset + 1)
+              c = valueAt (inputOffset + 2)
+              d = valueAt (inputOffset + 3)
+              combined =
+                (fromIntegral a `shiftL` 18)
+                  .|. (fromIntegral b `shiftL` 12)
+                  .|. (fromIntegral c `shiftL` 6)
+                  .|. fromIntegral d :: Word32
+          pokeByteOff ptr outputOffset (fromIntegral ((combined `shiftR` 16) .&. 0xFF) :: Word8)
+          pokeByteOff ptr (outputOffset + 1) (fromIntegral ((combined `shiftR` 8) .&. 0xFF) :: Word8)
+          pokeByteOff ptr (outputOffset + 2) (fromIntegral (combined .&. 0xFF) :: Word8)
+          go (inputOffset + 4) (outputOffset + 3)
+      | otherwise = do
+          let a = valueAt inputOffset
+              b = valueAt (inputOffset + 1)
+          pokeByteOff ptr outputOffset (fromIntegral ((a `shiftL` 2) .|. (b `shiftR` 4)) :: Word8)
+          when (inputOffset + 2 < lengthValue) $ do
+            let c = valueAt (inputOffset + 2)
+            pokeByteOff ptr (outputOffset + 1) (fromIntegral (((b .&. 0x0F) `shiftL` 4) .|. (c `shiftR` 2)) :: Word8)
+    valueAt index = maybe 0 id (decodeBase64Value (BS.index prefix index))
 
-decodeGroup :: [Word8] -> Either Text BS.ByteString
-decodeGroup [a, b, c, d] =
-  let combined = (fromIntegral a `shiftL` 18) .|. (fromIntegral b `shiftL` 12) .|. (fromIntegral c `shiftL` 6) .|. fromIntegral d :: Word32
-      byte1 = fromIntegral ((combined `shiftR` 16) .&. 0xFF)
-      byte2 = fromIntegral ((combined `shiftR` 8) .&. 0xFF)
-      byte3 = fromIntegral (combined .&. 0xFF)
-   in Right (BS.pack [byte1, byte2, byte3])
-decodeGroup _ = Left "attachment data is not valid Base64"
+decodeBase64Value :: Word8 -> Maybe Word8
+decodeBase64Value byte
+  | byte >= 65 && byte <= 90 = Just (byte - 65)
+  | byte >= 97 && byte <= 122 = Just (byte - 71)
+  | byte >= 48 && byte <= 57 = Just (byte + 4)
+  | byte == 43 = Just 62
+  | byte == 47 = Just 63
+  | otherwise = Nothing
+
 
 -- Image validation -----------------------------------------------------------
 
