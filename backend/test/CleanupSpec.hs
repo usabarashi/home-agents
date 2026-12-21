@@ -232,6 +232,9 @@ runSpec = hspec $ do
               taskDir = attachmentRoot </> rawTask
           createDirectoryIfMissing True taskDir
           writeFile (taskDir </> "att-1.png") "image"
+          let marker = attachmentRoot </> ".history" </> rawTask
+          createDirectoryIfMissing True (attachmentRoot </> ".history")
+          writeFile marker "1\n"
           setEnv "HOME_AGENTS_ATTACHMENT_ROOT" attachmentRoot
           (code, out, err) <-
             readProcessWithExitCode
@@ -243,6 +246,7 @@ runSpec = hspec $ do
           out `shouldContain` "deletion completed"
           err `shouldBe` ""
           doesDirectoryExist taskDir `shouldReturn` False
+          doesFileExist marker `shouldReturn` False
 
     it "rejects --apply without a confirmation" $
       withStoppedTask $ \root task -> do
