@@ -80,6 +80,7 @@ const allowedErrorCodes = new Set([
   "invalid_approval",
   "invalid_attachment",
   "invalid_json",
+  "payload_too_large",
   "invalid_authorization",
   "invalid_checkout_token",
   "invalid_commit_request",
