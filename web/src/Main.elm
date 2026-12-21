@@ -3641,8 +3641,8 @@ viewStatus model =
 
 viewSession : Model -> Api.SessionDetail -> Html Msg
 viewSession model detail =
-    section [ class "conversation-view" ]
-        [ div [ id "conversation-scroll", class "conversation-scroll" ]
+    section [ id "conversation-scroll", class "conversation-view" ]
+        [ div [ class "conversation-scroll" ]
             [ div [ class "content-column" ]
                 [ h2 [ id "task-detail-heading", class "sr-only", attribute "tabindex" "-1" ]
                     [ text "Task" ]
