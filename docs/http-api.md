@@ -1,6 +1,6 @@
 # HTTP API
 
-The canonical task API. MCP and the web UI are clients of this API. The local runner uses host authentication and is not a filesystem sandbox; use it only for trusted repositories.
+The canonical task API. MCP and the web UI are clients of this API. The local runner uses host authentication and is not a filesystem sandbox; use it only for trusted repositories. Local-runner task processes run as the API UID, so they share the API's trust boundary and can read or modify its home, authentication, database, logs, and workspaces, and can connect to the loopback API. The NixOS module forbids combining the local runner with the root container helper; use the nspawn runner when task isolation or helper access is required.
 
 The API does not authenticate requests. Any client that can reach it can submit tasks (code execution), read state/logs/files, cancel or resume tasks, edit workspace files, and request publication or merge/update operations. `X-Home-Agents-Client` is a self-declared label, not authentication. Host allowlisting (`HOME_AGENTS_ALLOWED_HOSTS`) only mitigates DNS rebinding; it is not authentication. Loopback Host headers are auto-accepted only when the API binds to a loopback address; on a non-loopback bind, every accepted Host value (including any loopback Host) must be listed explicitly. Keep the API on loopback or put it behind an authenticated ingress and network restrictions.
 

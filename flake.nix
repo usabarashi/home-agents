@@ -145,6 +145,7 @@
                 services.home-agents = {
                   enable = true;
                   package = pkgs.hello;
+                  runner = "nspawn";
                   piPath = "/bin/pi";
                   home = "/srv/home-agents-home";
                   workspaceRoot = "/srv/home-agents-workspace";
@@ -197,12 +198,27 @@
                 );
               safe = !(workspaceFailure { }) && !(mcpFailure { });
               defaultSystem = evalSystem { };
-              localSettingsSystem = evalSystem { services.home-agents.piSettings = { }; };
+              localDefaultSystem = evalSystem {
+                services.home-agents.runner = nixpkgs.lib.mkForce "local";
+                services.home-agents.containerHelper.enable = nixpkgs.lib.mkForce false;
+              };
+              localDefaultOk = builtins.all (entry: entry.assertion) localDefaultSystem.config.assertions;
+              mcpIsolationOk =
+                defaultSystem.config.systemd.services.home-agents-mcp.serviceConfig.DynamicUser
+                && !(defaultSystem.config.systemd.services.home-agents-mcp.serviceConfig ? User)
+                && !(defaultSystem.config.systemd.services.home-agents-mcp.serviceConfig ? Group);
+              localSettingsSystem = evalSystem {
+                services.home-agents.runner = nixpkgs.lib.mkForce "local";
+                services.home-agents.containerHelper.enable = nixpkgs.lib.mkForce false;
+                services.home-agents.piSettings = { };
+              };
               nspawnSettingsSystem = evalSystem {
                 services.home-agents.runner = "nspawn";
                 services.home-agents.piSettings = { };
               };
               localAgentsMdSystem = evalSystem {
+                services.home-agents.runner = nixpkgs.lib.mkForce "local";
+                services.home-agents.containerHelper.enable = nixpkgs.lib.mkForce false;
                 services.home-agents.agentsMd = "test instructions";
               };
               nspawnAgentsMdSystem = evalSystem {
@@ -290,6 +306,18 @@
               && assertionFailure "services.home-agents.group must not be root." {
                 services.home-agents.group = "root";
               }
+              &&
+                assertionFailure
+                  "services.home-agents.runner = \"local\" cannot be combined with services.home-agents.containerHelper.enable"
+                  {
+                    services.home-agents.runner = nixpkgs.lib.mkForce "local";
+                  }
+              && !(assertionFailure
+                "services.home-agents.runner = \"local\" cannot be combined with services.home-agents.containerHelper.enable"
+                {
+                  services.home-agents.runner = "nspawn";
+                }
+              )
               && assertionFailure "services.home-agents.containerHelper.workspaceRoot must not be /." {
                 services.home-agents.containerHelper.workspaceRoot = "/";
               }
@@ -380,6 +408,8 @@
               && agentsMdLocalOk
               && agentsMdNspawnOk
               && accessJwtEnvOk
+              && localDefaultOk
+              && mcpIsolationOk
             then
               pkgs.runCommand "home-agents-module-eval" { } "touch $out"
             else

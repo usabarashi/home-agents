@@ -69,6 +69,7 @@ pkgs.testers.nixosTest {
     services.home-agents = {
       enable = true;
       inherit package;
+      runner = "nspawn";
       piPath = "/bin/pi";
       model = "test/model";
       home = "/var/lib/home-agents-test-home";

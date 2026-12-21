@@ -51,6 +51,10 @@ pkgs.testers.nixosTest {
     machine.succeed("${pkgs.curl}/bin/curl -fsS http://127.0.0.1:8080/healthz")
     machine.succeed("${pkgs.curl}/bin/curl -fsS -H 'Host: home-agents.test' http://127.0.0.1:8090/healthz")
     machine.succeed("systemctl show home-agents-mcp.service -p Environment | grep -F HOME_AGENTS_MCP_ALLOWED_HOSTS=home-agents.test");
+    machine.succeed("systemctl show home-agents-mcp.service -p DynamicUser --value | grep -x yes");
+    api_uid = machine.succeed("stat -c %u /proc/$(systemctl show -p MainPID --value home-agents.service)").strip()
+    mcp_uid = machine.succeed("stat -c %u /proc/$(systemctl show -p MainPID --value home-agents-mcp.service)").strip()
+    assert api_uid and mcp_uid and api_uid != mcp_uid, (api_uid, mcp_uid)
     machine.succeed("${pkgs.curl}/bin/curl -sS -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8090/healthz | ${pkgs.gnugrep}/bin/grep -F 403");
     machine.succeed(
         "${pkgs.curl}/bin/curl -fsS -X POST http://127.0.0.1:8090/mcp "

@@ -227,13 +227,13 @@ in
         "nspawn"
       ];
       default = "local";
-      description = "Execution backend. The nspawn backend requires services.home-agents.containerHelper.";
+      description = "Execution backend. The nspawn backend requires services.home-agents.containerHelper.enable and cannot be used without it. The local runner executes Pi and task commands as services.home-agents.user (the same UID as the API), so every process running as that user shares one trust boundary and can read or modify the API home, Pi authentication, metadata database, logs, and all task workspaces, and can reach the loopback API. Use the local runner only with trusted repositories. The local runner cannot be combined with services.home-agents.containerHelper.enable.";
     };
 
     user = lib.mkOption {
       type = lib.types.str;
       default = "home-agents";
-      description = "Dedicated system user for the API and Pi processes.";
+      description = "Dedicated system user for the API and local-runner Pi/task processes. With the local runner, those task processes run as this user and are inside the same trust boundary as the API. The MCP adapter runs under a separate dynamic user.";
     };
 
     group = lib.mkOption {
@@ -359,6 +359,10 @@ in
       {
         assertion = cfg.runner == "local" || cfg.containerHelper.enable;
         message = "The nspawn runner requires services.home-agents.containerHelper.enable.";
+      }
+      {
+        assertion = !(cfg.runner == "local" && cfg.containerHelper.enable);
+        message = "services.home-agents.runner = \"local\" cannot be combined with services.home-agents.containerHelper.enable: local-runner task processes share the API UID and could reach the root container helper socket. Use runner = \"nspawn\" or disable the container helper.";
       }
       {
         assertion = loopbackHost || cfg.allowedHosts != [ ];
@@ -590,13 +594,13 @@ in
       wants = [ "home-agents.service" ];
       serviceConfig = {
         ExecStart = "${cfg.mcp.package}/bin/home-agents-mcp-adapter";
-        User = cfg.user;
-        Group = cfg.group;
+        DynamicUser = true;
         Restart = "on-failure";
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectHome = true;
         ProtectSystem = "strict";
+        RestrictSUIDSGID = true;
       };
       environment = {
         HOME_AGENTS_API_URL = cfg.mcp.apiUrl;
