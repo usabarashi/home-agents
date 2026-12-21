@@ -975,8 +975,6 @@ maxHostUid = 4294967295
 nspawnTasksMax :: Word64
 nspawnTasksMax = 512
 
--- The API enforces a maximum task timeout of 86400 seconds; keep a hard unit
--- deadline slightly beyond that so abandoned containers cannot run forever.
 nspawnRuntimeMaxSeconds :: Int
 nspawnRuntimeMaxSeconds = 86400 + 60
 
