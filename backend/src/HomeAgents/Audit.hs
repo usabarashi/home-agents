@@ -8,6 +8,7 @@ module HomeAgents.Audit
   , AuditPrune (..)
   , auditLogPath
   , pruneAuditEvents
+  , pruneAuditEventsConfirmed
   , readAuditEvents
   ) where
 
@@ -19,11 +20,13 @@ import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Bits ((.&.))
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
 import Foreign.C (CInt (..), CString, withCString)
 import Foreign.C.Error (Errno (..), eACCES, eAGAIN, throwErrnoIfMinus1_)
 import GHC.IO.Exception (ioe_errno)
 import GHC.Generics (Generic)
+import HomeAgents.GitHub.Sha256 (sha256Hex)
 import System.FilePath (isAbsolute, splitDirectories, (</>))
 import System.IO (Handle, SeekMode (AbsoluteSeek), hClose, hFlush, hSeek, hSetFileSize)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, isEOFError)
@@ -172,18 +175,36 @@ readAuditEvents root = mask $ \restore -> do
 data AuditPrune = AuditPrune
   { auditPrunedCount :: Int
   , auditRetainedCount :: Int
+  , auditPruneDigest :: Text
   }
   deriving (Eq, Show)
 
+emptyPruneDigest :: Text
+emptyPruneDigest = T.pack (sha256Hex BS.empty)
+
+emptyPruneResult :: Maybe (Int, Text) -> Either String AuditPrune
+emptyPruneResult expected =
+  case expected of
+    Just (expectedCount, expectedDigest)
+      | expectedCount /= 0 || expectedDigest /= emptyPruneDigest -> Left "plan_changed"
+    _ -> Right (AuditPrune 0 0 emptyPruneDigest)
+
 pruneAuditEvents :: FilePath -> UTCTime -> Bool -> IO (Either String AuditPrune)
-pruneAuditEvents root cutoff dryRun = mask $ \restore -> do
+pruneAuditEvents root cutoff dryRun = pruneAuditEventsWithConfirm root cutoff dryRun Nothing
+
+pruneAuditEventsConfirmed :: FilePath -> UTCTime -> Int -> Text -> IO (Either String AuditPrune)
+pruneAuditEventsConfirmed root cutoff expectedCount expectedDigest =
+  pruneAuditEventsWithConfirm root cutoff False (Just (expectedCount, expectedDigest))
+
+pruneAuditEventsWithConfirm :: FilePath -> UTCTime -> Bool -> Maybe (Int, Text) -> IO (Either String AuditPrune)
+pruneAuditEventsWithConfirm root cutoff dryRun expected = mask $ \restore -> do
   result <- withExistingAuditDir root $ \_ auditHandle -> do
     let mode = if dryRun then ReadOnly else ReadWrite
         flags = if dryRun then readFlags else readWriteFlags
     fileOpened <- try (openFdAt (Just auditHandle) "audit.jsonl" mode flags) :: IO (Either IOException Fd)
     case fileOpened of
       Left err
-        | isDoesNotExistError err -> pure (Right (AuditPrune 0 0))
+        | isDoesNotExistError err -> pure (emptyPruneResult expected)
         | otherwise -> pure (Left "state_unreadable")
       Right fd -> bracket (pure fd) closeQuietly $ \fileFd -> do
         valid <- validateFile fileFd
@@ -216,16 +237,22 @@ pruneAuditEvents root cutoff dryRun = mask $ \restore -> do
                                     Right events -> do
                                       let linesWithEvents = zip (BS8.lines bytes) events
                                           keptLines = [line | (line, event) <- linesWithEvents, auditTimestamp event >= cutoff]
-                                          pruned = length events - length keptLines
-                                          resultValue = AuditPrune pruned (length keptLines)
-                                      if dryRun || pruned == 0
-                                        then pure (Right resultValue)
-                                        else do
-                                          rewritten <- rewriteAuditFile auditHandle h fileFd bytes (BS8.unlines keptLines)
-                                          pure (resultValue <$ rewritten)
+                                          prunedLines = [line | (line, event) <- linesWithEvents, auditTimestamp event < cutoff]
+                                          pruned = length prunedLines
+                                          digest = T.pack (sha256Hex (BS.concat (map (<> "\n") prunedLines)))
+                                          resultValue = AuditPrune pruned (length keptLines) digest
+                                      case expected of
+                                        Just (expectedCount, expectedDigest)
+                                          | pruned /= expectedCount || digest /= expectedDigest -> pure (Left "plan_changed")
+                                        _ ->
+                                          if dryRun || pruned == 0
+                                            then pure (Right resultValue)
+                                            else do
+                                              rewritten <- rewriteAuditFile auditHandle h fileFd bytes (BS8.unlines keptLines)
+                                              pure (resultValue <$ rewritten)
   pure $ case result of
     Left reason -> Left reason
-    Right Nothing -> Right (AuditPrune 0 0)
+    Right Nothing -> emptyPruneResult expected
     Right (Just value) -> Right value
 
 rewriteAuditFile :: Fd -> Handle -> Fd -> BS.ByteString -> BS.ByteString -> IO (Either String ())

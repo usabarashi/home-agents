@@ -245,6 +245,7 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
           | (path, (executable, digest, _)) <- Map.toList allFiles
           ]
           deleted
+  mapM_ validateForbidden (Map.keys allFiles)
   pure
     Snapshot
       { snapshotFiles =

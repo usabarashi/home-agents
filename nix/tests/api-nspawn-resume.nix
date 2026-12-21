@@ -14,16 +14,21 @@ let
     set -eux
     session_dir=""
     session_id=""
+    prompt_file=""
     prompt=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --session-dir) session_dir="$2"; shift 2 ;;
         --session-id) session_id="$2"; shift 2 ;;
-        --) shift; prompt="$*"; break ;;
+        --) shift ;;
+        @*) prompt_file="''${1#@}"; shift ;;
         *) shift ;;
       esac
     done
     [ -n "$session_dir" ] && [ -n "$session_id" ] || exit 2
+    if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
+      prompt="$(cat "$prompt_file")"
+    fi
     session_file="$session_dir/session.jsonl"
     if [[ "$prompt" == *"Continue the previous task"* ]]; then
       [ -f "$session_file" ] || exit 6

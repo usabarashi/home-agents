@@ -89,15 +89,26 @@ nspawnStop socket _ target = do
         _ -> ioError (userError "unexpected stop response")
 
 waitFor :: FilePath -> TaskId -> IO ExitCode
-waitFor socket tid = go
+waitFor socket tid = go (0 :: Int)
   where
-    go = do
-      response <- sendContainerRequest socket (WaitContainer tid)
+    maxConsecutiveFailures = 30
+    go failures = do
+      response <- timeout 5000000 (sendContainerRequest socket (WaitContainer tid))
       case response of
-        Right (ContainerExited code signal) -> pure (exitFor code signal)
-        Right (ContainerFailed "not_found") -> pure (ExitFailure 125)
-        Right (ContainerFailed "exit_status_unavailable") -> pure (ExitFailure 125)
-        _ -> threadDelay 100000 >> go
+        Just (Right (ContainerExited code signal)) -> pure (exitFor code signal)
+        Just (Right (ContainerFailed "not_found")) -> pure (ExitFailure 125)
+        Just (Right (ContainerFailed "exit_status_unavailable")) -> pure (ExitFailure 125)
+        Just (Right (ContainerFailed "not_ready")) -> threadDelay 100000 >> go 0
+        Just (Right (ContainerFailed "timeout")) -> retry failures
+        Just (Right (ContainerFailed _)) -> retry failures
+        Just (Left _) -> retry failures
+        Just _ -> retry failures
+        Nothing -> retry failures
+    retry failures =
+      if failures + 1 >= maxConsecutiveFailures
+        then pure (ExitFailure 125)
+        else threadDelayOrRetry failures
+    threadDelayOrRetry failures = threadDelay 100000 >> go (failures + 1)
 
 exitFor :: Int -> Maybe Int -> ExitCode
 exitFor 0 Nothing = ExitSuccess

@@ -1,6 +1,7 @@
 module MainTest exposing (suite)
 
 import Api
+import Browser.Events
 import Dict
 import Expect
 import Html.Attributes as Attributes
@@ -244,6 +245,13 @@ modelWith detail =
     , sessionsRequest = 0
     , pollRequest = 0
     , pollInFlight = False
+    , pollFailures = 0
+    , pollSkip = 0
+    , detailPollFailures = 0
+    , detailPollSkip = 0
+    , logsPollFailures = 0
+    , logsPollSkip = 0
+    , pageVisible = True
     , logs = []
     , logCursor = ""
     , logsStatus = Main.LogsIdle
@@ -629,6 +637,132 @@ suite =
                         in
                         Expect.equal modelForPoll.sessions updated.sessions
                 ]
+        , describe "polling resilience"
+            [ test "backs off after a failed poll and resumes after success" <|
+                \_ ->
+                    let
+                        ( failed, _ ) =
+                            Main.update (Main.GotPollSessions 3 (Err Api.BackendUnavailable)) modelForPoll
+
+                        ( skipped, _ ) =
+                            Main.update Main.Poll failed
+
+                        page =
+                            { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
+                            , nextCursor = Nothing
+                            , unfinishedCount = 0
+                            }
+
+                        ( recovered, _ ) =
+                            Main.update (Main.GotPollSessions 4 (Ok page)) { failed | pollRequest = 4 }
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 1 failed.pollSkip
+                        , \_ -> Expect.equal 1 failed.pollFailures
+                        , \_ -> Expect.equal 0 skipped.pollSkip
+                        , \_ -> Expect.equal 3 skipped.pollRequest
+                        , \_ -> Expect.equal 0 recovered.pollSkip
+                        , \_ -> Expect.equal 0 recovered.pollFailures
+                        ]
+                        ()
+            , test "pauses polling while the page is hidden" <|
+                \_ ->
+                    let
+                        visible =
+                            { modelForPoll
+                                | refreshRequest = 2
+                                , logsRequest = 3
+                                , logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsReady
+                            }
+
+                        ( hidden, _ ) =
+                            Main.update (Main.VisibilityChanged Browser.Events.Hidden) visible
+
+                        ( hiddenPoll, _ ) =
+                            Main.update Main.Poll hidden
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal False hiddenPoll.pageVisible
+                        , \_ -> Expect.equal 3 hiddenPoll.pollRequest
+                        , \_ -> Expect.equal 2 hiddenPoll.refreshRequest
+                        , \_ -> Expect.equal 3 hiddenPoll.logsRequest
+                        , \_ -> Expect.equal False hiddenPoll.pollInFlight
+                        ]
+                        ()
+            , test "detail and log failures back off automatic polling" <|
+                \_ ->
+                    let
+                        ( detailFailed, _ ) =
+                            Main.update
+                                (Main.GotRefresh 1 "task-example" (Err Api.BackendUnavailable))
+                                { modelForPoll | refreshRequest = 1 }
+
+                        ( detailSkipped, _ ) =
+                            Main.update Main.Poll detailFailed
+
+                        ( logFailed, _ ) =
+                            Main.update
+                                (Main.GotLogs 1 "task-example" False (Err Api.BackendUnavailable))
+                                { modelForPoll | logsTaskId = Just "task-example", logsRequest = 1 }
+
+                        ( logSkipped, _ ) =
+                            Main.update Main.Poll logFailed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 1 detailFailed.detailPollSkip
+                        , \_ -> Expect.equal 1 detailSkipped.refreshRequest
+                        , \_ -> Expect.equal 1 logFailed.logsPollSkip
+                        , \_ -> Expect.equal 1 logSkipped.logsRequest
+                        ]
+                        ()
+            , test "preserves detail backoff across a successful list poll" <|
+                \_ ->
+                    let
+                        ( detailFailed, _ ) =
+                            Main.update
+                                (Main.GotRefresh 1 "task-example" (Err Api.BackendUnavailable))
+                                { modelForPoll | refreshRequest = 1 }
+
+                        page =
+                            { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
+                            , nextCursor = Nothing
+                            , unfinishedCount = 0
+                            }
+
+                        ( listSucceeded, _ ) =
+                            Main.update (Main.GotPollSessions 4 (Ok page)) { detailFailed | pollRequest = 4 }
+
+                        ( afterPoll, _ ) =
+                            Main.update Main.Poll listSucceeded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 1 listSucceeded.detailPollSkip
+                        , \_ -> Expect.equal 0 afterPoll.detailPollSkip
+                        , \_ -> Expect.equal 1 afterPoll.refreshRequest
+                        ]
+                        ()
+            , test "retains only the newest log entries" <|
+                \_ ->
+                    let
+                        entries =
+                            List.map (\index -> sampleLog index ("line " ++ String.fromInt index)) (List.range 1 5001)
+
+                        model =
+                            { modelForPoll | logsTaskId = Just "task-example", logsRequest = 1, logs = [] }
+
+                        page =
+                            sampleLogsPage entries "5001"
+
+                        ( updated, _ ) =
+                            Main.update (Main.GotLogs 1 "task-example" False (Ok page)) model
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 5000 (List.length updated.logs)
+                        , \_ -> Expect.equal (Just 2) (List.head updated.logs |> Maybe.map .seq)
+                        ]
+                        ()
+            ]
         , describe "request ordering"
             [ test "ignores an older same-ID error while a newer request is pending" <|
                 \_ ->

@@ -88,6 +88,7 @@ cloneInto policy root tid url = mask $ \restore -> do
                 , std_out = NoStream
                 , std_err = NoStream
                 , create_group = True
+                , close_fds = True
                 }
           ) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
       case spawned of

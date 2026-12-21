@@ -9,7 +9,7 @@ See [`web/README.md`](../web/README.md) for build, test, and development-proxy c
 - Full-width shell with a collapsible sidebar and centered conversation column. The topbar hides its repository/title label on Recent tasks and Task ID lookup, which rely on their own headings.
 - Sidebar shows a single-line Recent preview of loaded sessions with a colored state dot (state name exposed via tooltip/aria-label), truncated title, compact update time, and current-task highlight; New task, Recent tasks, and Task ID lookup remain available.
 - Desktop sidebar collapses completely and is restored from the top bar; narrow screens use an overlay drawer closed by Escape or the backdrop.
-- The session list comes from `GET /v1/sessions` (cursor pagination); the selected task comes from `GET /v1/sessions/{task_id}`. Tasks are ordered unfinished-first, then by most recent update. The response includes `unfinished_count`, which drives the number badge on the browser tab favicon. The list and selected task are refreshed by polling every five seconds.
+- The session list comes from `GET /v1/sessions` (cursor pagination); the selected task comes from `GET /v1/sessions/{task_id}`. Tasks are ordered unfinished-first, then by most recent update. The response includes `unfinished_count`, which drives the number badge on the browser tab favicon. The list and selected task are refreshed by polling every five seconds. Polling pauses while the browser tab is hidden and backs off after repeated failures; the client keeps at most the newest 5,000 log entries in memory.
 
 ## Task view and composer
 

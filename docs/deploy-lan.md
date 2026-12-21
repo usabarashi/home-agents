@@ -109,11 +109,13 @@ journalctl -u home-agents-api-lan -u home-agents-mcp-lan
 systemctl restart home-agents-api-lan home-agents-mcp-lan
 ```
 
-State is under `/var/lib/home-agents-lan` for the API unit. Re-running the installer rebuilds the units against the current store paths. Stop and remove the services with:
+State is under `/var/lib/home-agents-lan` for the API unit. Re-running the installer rebuilds the units against the current store paths without deleting retained state. Stop and remove the services with:
 
 ```sh
 bash scripts/install-lan-services.sh --cleanup
 ```
+
+Cleanup removes the installer-owned units and firewall chain but preserves retained state under `/var/lib/home-agents-lan`.
 
 ## 5. What this does not cover
 

@@ -1093,6 +1093,7 @@ gatewayRunGitProcessInner config workbookDirectory environment arguments discard
               , std_out = if discardOutput then NoStream else CreatePipe
               , std_err = NoStream
               , create_group = True
+              , close_fds = True
               }
         )
         (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
@@ -1166,6 +1167,7 @@ runGatewayCurlWithTimeout config timeoutSeconds endpoint payload = do
                   , std_out = CreatePipe
                   , std_err = NoStream
                   , create_group = True
+                  , close_fds = True
                   }
             )
             (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
@@ -1208,6 +1210,7 @@ runGatewayGit config directory environment arguments stdinBytes = do
                 , std_out = CreatePipe
                 , std_err = NoStream
                 , create_group = True
+                , close_fds = True
                 }
           )
           (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)

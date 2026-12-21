@@ -152,7 +152,7 @@ revalidateTaskRepository env task =
           response <- sendBrokerOrFailure socketPath (BrokerRevalidateRepository (taskId task))
           pure $ case response of
             Left err -> Left err
-            Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+            Right (BrokerFailure code _) -> Left (brokerFailureResult code)
             Right (BrokerSuccess _) -> Right ()
         GitHubAccessGateway gatewayConfig -> do
           case parseRepositoryUrl (taskBindingRepositoryUrl binding) of
@@ -247,7 +247,7 @@ ensurePublicationCaptureComplete env task =
       response <- sendBrokerOrFailure socketPath (BrokerGetLatestPublication (taskId task))
       pure $ case response of
         Left err -> Left err
-        Right (BrokerFailure code message) -> Left (brokerFailureStatus code, code, message)
+        Right (BrokerFailure code _) -> Left (brokerFailureResult code)
         Right (BrokerSuccess value) ->
           case parseEither (withObject "latest publication" (\objectValue -> objectValue .: "publication")) value :: Either String Value of
             Left _ -> Left (status502, "github_invalid_response", "GitHub broker returned an invalid publication")
@@ -292,7 +292,7 @@ insertTaskIfAccepting env task =
 
 decodeBrokerBinding :: TaskId -> BrokerResponse -> Either (Status, Text, Text) TaskRepositoryBinding
 decodeBrokerBinding tid response = case response of
-  BrokerFailure code message -> Left (brokerFailureStatus code, code, message)
+  BrokerFailure code _ -> Left (brokerFailureResult code)
   BrokerSuccess result ->
     case parseEither (withObject "binding response" (\objectValue -> objectValue .: "binding")) result
       >>= parseEither (withObject "binding" parseBindingFields) of
@@ -330,6 +330,10 @@ decodeBrokerBinding tid response = case response of
           , taskBindingPullRequest = pullRequest
           , taskBindingPublicationMode = Nothing
           }
+
+brokerFailureResult :: Text -> (Status, Text, Text)
+brokerFailureResult code =
+  (brokerFailureStatus code, code, "GitHub broker request failed: " <> code)
 
 brokerFailureStatus :: Text -> Status
 brokerFailureStatus code = case code of
@@ -459,7 +463,7 @@ prepareGitHubTaskRepository env access tid repositoryValue pullRequestValue =
                 checked <- sendBrokerOrFailure socketPath (BrokerCheckoutRepository tid)
                 case checked of
                   Left err -> pure (Left err)
-                  Right (BrokerFailure code message) -> pure (Left (brokerFailureStatus code, code, message))
+                  Right (BrokerFailure code _) -> pure (Left (brokerFailureResult code))
                   Right (BrokerSuccess _) -> done tid binding
           GitHubAccessGateway gatewayConfig -> do
             resolved <- gatewayResolveRepository gatewayConfig parsed
@@ -581,9 +585,9 @@ startPrepared env request client now tid aid = mask $ \restore -> do
                   cleanupCheckout
                   pure (Left (status503, "github_broker_unavailable", "GitHub broker is unavailable"))
                 Right (BrokerSuccess _) -> startWithBinding cwd repositoryBinding
-                Right (BrokerFailure code message) -> do
+                Right (BrokerFailure code _) -> do
                   cleanupCheckout
-                  pure (Left (brokerFailureStatus code, code, message))
+                  pure (Left (brokerFailureResult code))
             _ -> startWithBinding cwd repositoryBinding
         _ -> startWithBinding cwd repositoryBinding
   where
@@ -777,7 +781,7 @@ rejectActiveOperationsForTask env tid = case apiGitHubAccess (envApiConfig env) 
   where
     brokerSuccessValue response = case response of
       BrokerSuccess value -> Right value
-      BrokerFailure code message -> Left (brokerFailureStatus code, code, message)
+      BrokerFailure code _ -> Left (brokerFailureResult code)
 
 resumePromptText :: Text
 resumePromptText = "Continue the previous task from where it stopped."

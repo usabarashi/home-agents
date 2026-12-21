@@ -230,6 +230,7 @@ executable home-agents-cleanup
   main-is: CleanupMain.hs
   build-depends:
       base
+    , bytestring
     , directory
     , filepath
     , home-agents-api

@@ -10,7 +10,7 @@ import Data.Aeson (eitherDecodeStrict', encode)
 import Data.Bits ((.&.))
 import Data.Char (toLower)
 import Data.Either (isLeft)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (isNothing)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -1212,8 +1212,12 @@ runSpec = hspec $ do
         code `shouldBe` ExitSuccess
         err `shouldBe` ""
         out `shouldContain` "mode=dry-run pruned=2 retained=2"
+        let confirmToken = case [drop (length ("audit prune confirm=" :: String)) line | line <- lines out, "audit prune confirm=" `isPrefixOf` line] of
+              token : _ -> token
+              [] -> ""
+        confirmToken `shouldSatisfy` (not . null)
         BS.readFile (Audit.auditLogPath root) `shouldReturn` before
-        (applyCode, applyOut, applyErr) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--reason", "90-day retention", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
+        (applyCode, applyOut, applyErr) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--reason", "90-day retention", "--operator", "audit-operator", "--confirm", confirmToken] ""
         applyCode `shouldBe` ExitSuccess
         applyErr `shouldBe` ""
         applyOut `shouldContain` "mode=applied pruned=2 retained=3"
@@ -1241,7 +1245,11 @@ runSpec = hspec $ do
         setFileMode backup 0o600
         auditBefore <- BS.readFile (Audit.auditLogPath root)
         backupBefore <- BS.readFile backup
-        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--operator", "audit-operator", "--confirm", "2025-06-01T00:00:00Z"] ""
+        (_, dryOut, _) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z"] ""
+        let confirmToken = case [drop (length ("audit prune confirm=" :: String)) line | line <- lines dryOut, "audit prune confirm=" `isPrefixOf` line] of
+              token : _ -> token
+              [] -> ""
+        (code, _, err) <- readProcessWithExitCode "home-agents-cleanup" ["audit-prune", "--workspace-root", root, "--before", "2025-06-01T00:00:00Z", "--apply", "--operator", "audit-operator", "--confirm", confirmToken] ""
         code `shouldBe` ExitFailure 1
         err `shouldContain` "backup_exists"
         BS.readFile (Audit.auditLogPath root) `shouldReturn` auditBefore

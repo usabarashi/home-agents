@@ -1414,7 +1414,7 @@ runTests = hspec $ do
           , "--model"
           , "test/model"
           , "--"
-          , "test-prompt"
+          , "@/sessions/.prompt-1.md"
           ]
         helperStop actions "task-2" `shouldReturn` Right ()
         stopped <- timeout 3000000 (helperWait actions "task-2")
@@ -1482,7 +1482,7 @@ runTests = hspec $ do
           , "--model"
           , "test/model"
           , "--"
-          , "test-prompt"
+          , "@/sessions/.prompt-1.md"
           ]
         helperStop actions "task-2" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
@@ -1533,7 +1533,7 @@ runTests = hspec $ do
           , "--model"
           , "test/model"
           , "--"
-          , "test-prompt"
+          , "@/sessions/.prompt-1.md"
           ]
         "/bin/sh" `notElem` args `shouldBe` True
         any (isInfixOf "PI_CODING_AGENT_DIR") args `shouldBe` False
@@ -1592,7 +1592,7 @@ runTests = hspec $ do
           , "--model"
           , "test/model"
           , "--"
-          , "test-prompt"
+          , "@/sessions/.prompt-1.md"
           ]
         helperStop actions "task-2" `shouldReturn` Right ()
         helperDestroy actions "task-2" `shouldReturn` Right ()
@@ -1950,7 +1950,7 @@ runTests = hspec $ do
             second `shouldSatisfy` isInfixOf ("--session-dir /sessions")
             second `shouldSatisfy` isInfixOf "--session-id task-2"
             second `shouldSatisfy` isInfixOf ("sessions" </> "task-2" <> ":/sessions")
-            second `shouldSatisfy` isInfixOf "resume prompt"
+            second `shouldSatisfy` isInfixOf "@/sessions/.prompt-2.md"
           _ -> expectationFailure (show invocations)
 
     it "starts a claimed resume from a recovered DestroyFailed slot" $
@@ -4689,8 +4689,6 @@ runTests = hspec $ do
                    , "task-1"
                    , "--model"
                    , "default/model"
-                   , "--"
-                   , "fix the tests"
                    ]
 
     it "reuses the task Pi session across a resumed attempt" $
@@ -4698,7 +4696,10 @@ runTests = hspec $ do
         let sessionRoot = directory </> "sessions"
             argsPath = directory </> "args"
         fake <- writeFakePi directory $ unlines
-          [ "printf '%s\\n' \"$*\" >> " <> shellQuote argsPath
+          [ "all_args=\"$*\""
+          , "for arg in \"$@\"; do case \"$arg\" in @*) prompt_file=\"${arg#@}\";; esac; done"
+          , "if [ -n \"${prompt_file:-}\" ] && [ -f \"$prompt_file\" ]; then all_args=\"$all_args $(cat \"$prompt_file\")\"; fi"
+          , "printf '%s\\n' \"$all_args\" >> " <> shellQuote argsPath
           , "session=''"
           , "while [ \"$#\" -gt 0 ]; do"
           , "  case \"$1\" in"

@@ -432,7 +432,17 @@ serveConnection config containers connection = do
             Nothing -> pure (ContainerFailed "invalid_request")
             Just value -> do
               handled <- timeout (helperRequestTimeoutMicros config) (handleContainerRequest containers (helperActions config) value)
-              pure (maybe (ContainerFailed "timeout") id handled)
+              case handled of
+                Just responseValue -> pure responseValue
+                Nothing -> do
+                  case value of
+                    StartContainer timedOutTask _ ->
+                      modifyMVar_ containers $ \current ->
+                        pure $ case Map.lookup timedOutTask current of
+                          Just Starting -> Map.delete timedOutTask current
+                          _ -> current
+                    _ -> pure ()
+                  pure (ContainerFailed "timeout")
           void $ timeout (helperRequestTimeoutMicros config) (NSB.sendAll connection (encodeResponseLine response))
     _ -> pure ()
 

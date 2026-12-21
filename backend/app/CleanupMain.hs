@@ -2,9 +2,10 @@
 
 module Main (main) where
 
-import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, fromException, throwIO, try)
 import Control.Monad (forM_)
 import Data.List (isPrefixOf)
+import qualified Data.ByteString as BS
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, getCurrentTime)
@@ -16,10 +17,11 @@ import qualified HomeAgents.Retention as Retention
 import HomeAgents.Types (TaskId, mkTaskId, taskIdText)
 import System.Environment (getArgs, lookupEnv)
 import System.Posix.Process (getProcessID)
+import System.Posix.Types (CPid)
 import System.Posix.User (getEffectiveUserID)
 import System.Exit (ExitCode (ExitFailure), exitSuccess, exitWith)
 import System.FilePath (isAbsolute)
-import System.IO (hPutStrLn, stderr)
+import System.IO (IOMode (ReadMode), hClose, hPutStrLn, openBinaryFile, stderr)
 import Text.Read (readMaybe)
 
 data Command = DryRun Options | Delete DeleteOptions | Retention RetentionOptions | Recover RecoverOptions | Audit AuditOptions | Prune PruneOptions
@@ -51,8 +53,10 @@ data AuditOptions = AuditOptions
 data PruneOptions = PruneOptions
   { pruneWorkspaceRoot :: FilePath
   , pruneBefore :: UTCTime
+  , pruneBeforeText :: String
   , pruneOperator :: Maybe Text
   , pruneReason :: Maybe Text
+  , pruneConfirm :: Maybe String
   , pruneApply :: Bool
   }
 
@@ -260,14 +264,14 @@ parsePrune envRoot = go envRoot False Nothing Nothing Nothing Nothing Nothing Fa
         (_, Nothing, _) -> Left "--before is required"
         (Just value, Just cutoff, Just rawCutoff)
           | not (isAbsolute value) -> Left "--workspace-root must be an absolute path"
-          | not apply -> Right (PruneOptions value cutoff operator reason apply)
+          | not apply -> Right (PruneOptions value cutoff rawCutoff operator reason confirm apply)
           | otherwise -> case operator of
               Nothing -> Left "--operator is required with --apply"
               Just label
                 | T.null (T.strip label) -> Left "--operator must not be empty"
                 | otherwise -> case confirm of
-                    Just value' | value' == rawCutoff -> Right (PruneOptions value cutoff operator reason apply)
-                    _ -> Left "--confirm must equal --before with --apply"
+                    Just value' -> Right (PruneOptions value cutoff rawCutoff operator reason (Just value') apply)
+                    Nothing -> Left "--confirm is required with --apply"
         _ -> Left pruneUsage
     go _ rootSet before beforeText operator reason confirm apply ("--workspace-root" : value : rest)
       | rootSet = Left "--workspace-root specified more than once"
@@ -336,6 +340,23 @@ runDelete options = do
     then applyDeletion options now
     else planDeletion options now
 
+newAuditEventId :: UTCTime -> CPid -> IO Text
+newAuditEventId startedAt pid = do
+  randomResult <- (try $ do
+    handle <- openBinaryFile "/dev/urandom" ReadMode
+    bytes <- BS.hGet handle 16
+    hClose handle
+    pure bytes) :: IO (Either IOException BS.ByteString)
+  let suffix = case randomResult of
+        Right bytes | BS.length bytes == 16 -> T.pack (concatMap hexByte (BS.unpack bytes))
+        _ -> T.pack (show startedAt <> "-" <> show pid)
+  pure ("evt-" <> suffix)
+  where
+    hexByte byte =
+      let value = fromIntegral byte :: Int
+          digits = "0123456789abcdef"
+       in [digits !! (value `div` 16), digits !! (value `mod` 16)]
+
 planDeletion :: DeleteOptions -> UTCTime -> IO ()
 planDeletion options now = do
   result <- preflightDeletionAt (deleteWorkspaceRoot options) (deleteTtlDays options) now (deleteTask options)
@@ -375,12 +396,12 @@ planDeletion options now = do
       exitWith (ExitFailure 1)
 
 applyDeletion :: DeleteOptions -> UTCTime -> IO ()
-applyDeletion options now = do
+applyDeletion options _now = do
   uid <- fromIntegral <$> getEffectiveUserID
   pid <- getProcessID
   startedAt <- getCurrentTime
+  eventId <- newAuditEventId startedAt pid
   let root = deleteWorkspaceRoot options
-      eventId = T.pack (show startedAt <> "-" <> show pid)
       event result timestamp reason =
         AuditEvent
           { auditEventId = eventId
@@ -397,21 +418,20 @@ applyDeletion options now = do
         finishedAt <- getCurrentTime
         written <- appendAuditEvent root (event result finishedAt reason)
         case written of
-          Left message -> do
-            hPutStrLn stderr ("audit result unavailable: " <> message)
-            exitWith (ExitFailure 1)
+          Left message -> hPutStrLn stderr ("audit result unavailable: " <> message)
           Right () -> pure ()
   started <- appendAuditEvent root (event AuditStarted startedAt Nothing)
   case started of
     Left message -> failWith ("audit unavailable: " <> message)
     Right () -> do
+      deleteNow <- getCurrentTime
       attempted <-
         try
           ( deleteRetainedTaskAt
               root
               (deleteTtlDays options)
               (Just (deleteGeneration options))
-              now
+              deleteNow
               (deleteTask options)
               (maybe "" id (deleteOperator options))
           ) :: IO (Either SomeException (Either String DeletionOutcome))
@@ -491,8 +511,8 @@ applyRecovery options = do
   uid <- fromIntegral <$> getEffectiveUserID
   pid <- getProcessID
   startedAt <- getCurrentTime
+  eventId <- newAuditEventId startedAt pid
   let root = recoverWorkspaceRoot options
-      eventId = T.pack (show startedAt <> "-" <> show pid)
       event result timestamp reason =
         AuditEvent
           { auditEventId = eventId
@@ -509,9 +529,7 @@ applyRecovery options = do
         finishedAt <- getCurrentTime
         written <- appendAuditEvent root (event result finishedAt reason)
         case written of
-          Left message -> do
-            hPutStrLn stderr ("audit result unavailable: " <> message)
-            exitWith (ExitFailure 1)
+          Left message -> hPutStrLn stderr ("audit result unavailable: " <> message)
           Right () -> pure ()
   started <- appendAuditEvent root (event AuditStarted startedAt Nothing)
   case started of
@@ -562,17 +580,30 @@ runPrune options = do
   case planned of
     Left message -> failWith ("audit prune failed: " <> message)
     Right plan
-      | not (pruneApply options) -> renderPrune "dry-run" plan >> exitSuccess
+      | not (pruneApply options) -> do
+          renderPrune "dry-run" plan
+          putStrLn ("audit prune confirm=" <> expectedPruneConfirm options plan)
+          exitSuccess
       | Audit.auditPrunedCount plan == 0 -> renderPrune "noop" plan >> exitSuccess
-      | otherwise -> applyPrune options
+      | pruneConfirm options /= Just (expectedPruneConfirm options plan) ->
+          failWith "--confirm must match the current prune plan; run without --apply and use the printed confirm value"
+      | otherwise -> applyPrune options plan
 
-applyPrune :: PruneOptions -> IO ()
-applyPrune options = do
+expectedPruneConfirm :: PruneOptions -> Audit.AuditPrune -> String
+expectedPruneConfirm options plan =
+  pruneBeforeText options
+    <> ":"
+    <> show (Audit.auditPrunedCount plan)
+    <> ":"
+    <> T.unpack (Audit.auditPruneDigest plan)
+
+applyPrune :: PruneOptions -> Audit.AuditPrune -> IO ()
+applyPrune options plan = do
   uid <- fromIntegral <$> getEffectiveUserID
   pid <- getProcessID
   startedAt <- getCurrentTime
+  eventId <- newAuditEventId startedAt pid
   let root = pruneWorkspaceRoot options
-      eventId = T.pack (show startedAt <> "-" <> show pid)
       event result timestamp reason =
         AuditEvent
           { auditEventId = eventId
@@ -589,15 +620,13 @@ applyPrune options = do
         finishedAt <- getCurrentTime
         written <- appendAuditEvent root (event result finishedAt reason)
         case written of
-          Left message -> do
-            hPutStrLn stderr ("audit result unavailable: " <> message)
-            exitWith (ExitFailure 1)
+          Left message -> hPutStrLn stderr ("audit result unavailable: " <> message)
           Right () -> pure ()
   started <- appendAuditEvent root (event AuditStarted startedAt (pruneReason options))
   case started of
     Left message -> failWith ("audit unavailable: " <> message)
     Right () -> do
-      applied <- Audit.pruneAuditEvents root (pruneBefore options) False
+      applied <- Audit.pruneAuditEventsConfirmed root (pruneBefore options) (Audit.auditPrunedCount plan) (Audit.auditPruneDigest plan)
       case applied of
         Left message -> do
           hPutStrLn stderr ("audit prune failed: " <> message)

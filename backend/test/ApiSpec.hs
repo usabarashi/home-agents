@@ -1401,7 +1401,16 @@ withApiWithConfigHook bindHost allowedHosts beforeLaunch action =
     let piPath = directory </> "pi"
         workspace = directory </> "workspace"
     createDirectoryIfMissing True workspace
-    writeFile piPath "#!/bin/sh\ncat >/dev/null\ncase \"$*\" in\n  *slow*) touch .ready; while [ ! -f .release ]; do sleep 0.1; done ;;\n  *) exit 0 ;;\nesac\n"
+    writeFile piPath $ unlines
+      [ "#!/bin/sh"
+      , "prompt=''"
+      , "for arg in \"$@\"; do case \"$arg\" in @*) f=\"${arg#@}\"; [ -f \"$f\" ] && prompt=\"$(cat \"$f\")\";; esac; done"
+      , "printf '%s\\n' '{\"type\":\"fake\",\"ok\":true}'"
+      , "case \"$prompt\" in"
+      , "  *slow*) touch .ready; while [ ! -f .release ]; do sleep 0.1; done ;;"
+      , "  *) exit 0 ;;"
+      , "esac"
+      ]
     setFileMode piPath 0o755
     store <- newTVarIO emptyStore
     runner <- newRunner ((defaultRunnerConfig piPath workspace) {runnerLogRoot = directory </> "logs", runnerMaxConcurrency = 1}) store
@@ -1619,7 +1628,9 @@ withNspawnResumeSlotApi action =
     createDirectoryIfMissing True workspace
     writeFile piPath $ unlines
       [ "#!/bin/sh"
-      , "case \"$*\" in"
+      , "prompt=''"
+      , "for arg in \"$@\"; do case \"$arg\" in @*) f=\"${arg#@}\"; [ -f \"$f\" ] && prompt=\"$(cat \"$f\")\";; esac; done"
+      , "case \"$prompt\" in"
       , "  *block*) touch " <> readyPath <> "; while :; do sleep 1; done ;;"
       , "esac"
       , "exit 0"
@@ -1798,8 +1809,10 @@ withResumeApi action =
     createDirectoryIfMissing True workspace
     writeFile piPath $ unlines
       [ "#!/bin/sh"
-      , "printf '%s\\n' \"$*\" >> " <> argsPath
       , "all_args=\"$*\""
+      , "for arg in \"$@\"; do case \"$arg\" in @*) prompt_file=\"${arg#@}\";; esac; done"
+      , "if [ -n \"${prompt_file:-}\" ] && [ -f \"$prompt_file\" ]; then all_args=\"$all_args $(cat \"$prompt_file\")\"; fi"
+      , "printf '%s\\n' \"$all_args\" >> " <> argsPath
       , "session=''"
       , "session_file=''"
       , "session_id=''"

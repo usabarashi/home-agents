@@ -2,4 +2,4 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p dist
-elm make src/Main.elm --output=dist/main.js
+elm make src/Main.elm --optimize --output=dist/main.js

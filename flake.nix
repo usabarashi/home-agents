@@ -110,6 +110,7 @@
             nodejs_22
             nixfmt
             prefetch-npm-deps
+            shellcheck
             sqlite
             tlaplus
             zlib

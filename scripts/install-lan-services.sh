@@ -122,7 +122,27 @@ setup_firewall() {
   fi
 }
 
+validate_state_path() {
+  if [ -L "$state" ]; then
+    local target
+    target="$(readlink "$state")"
+    if [ "$target" != "/var/lib/private/home-agents-lan" ] \
+      || [ ! -d "/var/lib/private/home-agents-lan" ] \
+      || [ -L "/var/lib/private/home-agents-lan" ]; then
+      echo "refusing to use unexpected symlinked state directory: $state -> $target" >&2
+      return 1
+    fi
+  elif [ -e "$state" ] && [ ! -d "$state" ]; then
+    echo "refusing to use non-directory state path: $state" >&2
+    return 1
+  fi
+  return 0
+}
+
 if [ "$cleanup" -eq 1 ]; then
+  if ! validate_state_path; then
+    exit 1
+  fi
   if ! check_direct_rules; then
     exit 1
   fi
@@ -131,9 +151,7 @@ if [ "$cleanup" -eq 1 ]; then
     exit 1
   fi
   clear_firewall
-  rm -rf "$state"
-  rm -rf "/var/lib/private/home-agents-lan"
-  echo "Stopped LAN services and removed the installer-owned firewall chain."
+  echo "Stopped LAN services and removed the installer-owned firewall chain; retained state at $state."
   exit 0
 fi
 
@@ -163,8 +181,9 @@ case "$client_cidr" in
     ;;
 esac
 
-api="$(nix eval --raw .#packages.x86_64-linux.default.outPath)"
-mcp="$(nix eval --raw .#packages.x86_64-linux.mcp-adapter.outPath)"
+system="$(nix eval --impure --raw --expr 'builtins.currentSystem')"
+api="$(nix build --no-link --print-out-paths ".#packages.${system}.default")"
+mcp="$(nix build --no-link --print-out-paths ".#packages.${system}.mcp-adapter")"
 pi_path="${PI_PATH:-/opt/home-agents/bin/pi}"
 
 if [ ! -x "$pi_path" ]; then
@@ -194,6 +213,10 @@ for raw_host in "${host_values[@]}"; do
   fi
 done
 
+if ! validate_state_path; then
+  exit 1
+fi
+
 if ! check_direct_rules; then
   exit 1
 fi
@@ -201,10 +224,6 @@ fi
 if ! stop_services; then
   echo "refusing to change firewall rules while an home-agents LAN unit is not confirmed stopped" >&2
   exit 1
-fi
-
-if [ -d "$state" ] && [ ! -L "$state" ]; then
-  rm -rf "$state"
 fi
 
 if ! setup_firewall; then
@@ -220,6 +239,16 @@ start_services() {
     --property=Restart=on-failure \
     --property=DynamicUser=yes \
     --property=StateDirectory=home-agents-lan \
+    --property=NoNewPrivileges=yes \
+    --property=PrivateTmp=yes \
+    --property=ProtectHome=yes \
+    --property=ProtectSystem=strict \
+    --property=ReadWritePaths=/var/lib/private/home-agents-lan \
+    --property=ProtectKernelTunables=yes \
+    --property=ProtectKernelModules=yes \
+    --property=ProtectControlGroups=yes \
+    --property=RestrictSUIDSGID=yes \
+    "--property=RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" \
     --property=WorkingDirectory="$state" \
     --property=ExecStartPre="$(command -v mkdir) -p $state/workspace $state/logs" \
     --setenv=HOME="$state" \
@@ -237,6 +266,15 @@ start_services() {
   systemd-run --unit=home-agents-mcp-lan \
     --property=Restart=on-failure \
     --property=DynamicUser=yes \
+    --property=NoNewPrivileges=yes \
+    --property=PrivateTmp=yes \
+    --property=ProtectHome=yes \
+    --property=ProtectSystem=strict \
+    --property=ProtectKernelTunables=yes \
+    --property=ProtectKernelModules=yes \
+    --property=ProtectControlGroups=yes \
+    --property=RestrictSUIDSGID=yes \
+    "--property=RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" \
     --property=After=home-agents-api-lan.service \
     --setenv=HOME_AGENTS_API_URL="http://127.0.0.1:$api_port" \
     --setenv=HOME_AGENTS_MCP_HOST=0.0.0.0 \
@@ -247,6 +285,7 @@ start_services() {
 
   local attempt
   for attempt in {1..20}; do
+    : "$attempt"
     if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:$api_port/healthz" >/dev/null 2>&1 \
       && curl -fsS --connect-timeout 1 --max-time 2 -H "Host: $first_host" "http://127.0.0.1:$mcp_port/healthz" >/dev/null 2>&1; then
       return 0

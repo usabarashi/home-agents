@@ -32,7 +32,7 @@ const securityHeaders = {
   "x-content-type-options": "nosniff",
 };
 
-export function createInspectorServer({ apiBase, root = webRoot, createTimeoutMillis = 190000 }) {
+export function createInspectorServer({ apiBase, root = webRoot, createTimeoutMillis = 190000, upstreamTimeoutMillis = 30000 }) {
   return http.createServer((request, response) => {
     for (const [name, value] of Object.entries(securityHeaders)) {
       response.setHeader(name, value);
@@ -42,7 +42,7 @@ export function createInspectorServer({ apiBase, root = webRoot, createTimeoutMi
       return;
     }
     if (request.url?.startsWith("/api/")) {
-      proxyApi(request, response, apiBase, createTimeoutMillis);
+      proxyApi(request, response, apiBase, createTimeoutMillis, upstreamTimeoutMillis);
     } else {
       serveStatic(request, response, root);
     }
@@ -124,7 +124,7 @@ function serveFile(filePath, request, response) {
   }
 }
 
-function proxyApi(request, response, apiBase, createTimeoutMillis) {
+function proxyApi(request, response, apiBase, createTimeoutMillis, upstreamTimeoutMillis) {
   if (request.method === "PUT") {
     const fileMatch = taskFileRoute.exec(request.url);
     if (fileMatch === null) {
@@ -161,9 +161,9 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
       return;
     }
     if (cancelMatch !== null) {
-      proxyTaskAction(request, response, apiBase, cancelMatch[1], "cancel");
+      proxyTaskAction(request, response, apiBase, cancelMatch[1], "cancel", {}, upstreamTimeoutMillis);
     } else {
-      proxyTaskAction(request, response, apiBase, resumeMatch[1], "resume", { "x-home-agents-client": "web-dev" });
+      proxyTaskAction(request, response, apiBase, resumeMatch[1], "resume", { "x-home-agents-client": "web-dev" }, upstreamTimeoutMillis);
     }
     return;
   }
@@ -205,17 +205,25 @@ function proxyApi(request, response, apiBase, createTimeoutMillis) {
     (upstreamResponse) => {
       writeProxyResponseHead(response, upstreamResponse);
       upstreamResponse.pipe(response);
+      upstreamResponse.on("end", () => clearTimeout(deadline));
       upstreamResponse.on("close", () => {
+        clearTimeout(deadline);
         if (!upstreamResponse.complete) response.destroy();
       });
     },
   );
+  const deadline = setTimeout(() => {
+    upstream.destroy(new Error("upstream deadline exceeded"));
+  }, upstreamTimeoutMillis);
 
   upstream.on("error", () => {
+    clearTimeout(deadline);
     if (!response.headersSent) {
       response.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
+    } else {
+      response.destroy();
     }
-    response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
   });
 
   request.pipe(upstream);
@@ -371,7 +379,7 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
   });
 }
 
-function proxyTaskAction(request, response, apiBase, taskId, action, extraHeaders = {}) {
+function proxyTaskAction(request, response, apiBase, taskId, action, extraHeaders = {}, upstreamTimeoutMillis = 30000) {
   const upstream = http.request(
     {
       protocol: apiBase.protocol,
@@ -389,17 +397,25 @@ function proxyTaskAction(request, response, apiBase, taskId, action, extraHeader
     (upstreamResponse) => {
       writeProxyResponseHead(response, upstreamResponse);
       upstreamResponse.pipe(response);
+      upstreamResponse.on("end", () => clearTimeout(deadline));
       upstreamResponse.on("close", () => {
+        clearTimeout(deadline);
         if (!upstreamResponse.complete) response.destroy();
       });
     },
   );
+  const deadline = setTimeout(() => {
+    upstream.destroy(new Error("upstream deadline exceeded"));
+  }, upstreamTimeoutMillis);
 
   upstream.on("error", () => {
+    clearTimeout(deadline);
     if (!response.headersSent) {
       response.writeHead(502, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
+    } else {
+      response.destroy();
     }
-    response.end(JSON.stringify({ error: { code: "backend_unavailable", message: "the API is unavailable" } }));
   });
 
   request.resume();

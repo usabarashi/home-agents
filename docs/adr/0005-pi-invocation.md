@@ -23,7 +23,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 
 ## Proposal
 
-- Invoke Pi once per task with `--mode json`, an explicit `--model` (task override or the default), `--`, and the prompt.
+- Invoke Pi once per task with `--mode json`, an explicit `--model` (task override or the default), and `-- @<prompt-file>` so the prompt content is not exposed in the process command line. The prompt file is created with mode 0600 for local tasks or in the private session directory for nspawn tasks and removed after the run.
 - Do not pass `--no-session`. The local runner passes `--session-dir <logRoot>/pi-sessions/<task_id>` and `--session-id <task_id>`. The session directory survives the process and is reused by a resumed attempt. The nspawn runner does not mount a session directory yet.
 - Resume sends a fixed continuation message to the existing session; it does not replay the original task prompt. The API opens candidates with no-follow and nonblocking flags, checks the opened descriptor for a regular file, and reads at most 4 KiB of header line; a FIFO or symlink cannot block or redirect the header read. For resume, the selected task directory is made read-only before Pi starts, so Pi cannot create a fresh transcript if the selected file disappears. Resume is refused when the API runs as root, because root can bypass that directory permission; this protects only the launch window and relies on Pi opening the selected path. The header session ID must match the task ID and its canonical cwd must match the task workspace.
 - Store stdout and stderr as raw JSONL log lines. Parsing Pi events into steps and structured results is deferred until the real event contract is observed in M1-0.
@@ -50,7 +50,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 ## Known limitations
 
 - Process-group cleanup uses the PGID captured at spawn. If the group exits and the PGID is reused before cleanup, a late signal could target an unrelated group; cleanup is immediate but this is not fully eliminated.
-- A process that calls `setsid` and leaves the captured process group cannot be reached by group signals.
+- A process that calls `setsid` and leaves the captured process group is not reliably reachable by group signals. On Linux the local runner additionally signals currently discoverable descendants, but a double-forked daemon that is reparented before cleanup can still survive.
 - After a runner restart, a surviving process may no longer have a live runner slot. Cancellation reconciles the task state to `cancelled` but cannot kill a detached survivor; durable process ownership and cleanup are deferred.
 - Workspace path components must be trusted during launch. Canonicalization followed by spawn leaves a TOCTOU window if a component is replaced concurrently; directory-handle-based binding is deferred.
 - A `LogWriter` is per runner. Two live runners sharing one log path are unsupported; sequential restart is the only supported handoff.
@@ -63,7 +63,7 @@ Phase (a) needs a local runner that starts Pi per task, streams output, observes
 1. Is `--mode json` or `--mode rpc` the right integration for cancellation and terminal-state detection?
 2. Local per-task session storage is implemented under the log root. Where should nspawn store sessions, and when should they be loaded, exported, or deleted?
 3. What exact output proves success for the target Pi version?
-4. Should prompts be passed as arguments, stdin, or a session message?
+4. Resolved for now: prompts are passed through a private `@file` argument so they are not visible in `/proc/<pid>/cmdline`. Whether a future Pi version should accept prompts over stdin or RPC remains open.
 5. What are the supported Pi versions and their breaking-change policy?
 
 ## References

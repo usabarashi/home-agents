@@ -34,5 +34,6 @@ The proxy validates requests before contacting the API:
 - Every mutating request (POST/PUT) requires an `Origin` matching the validated loopback Host. `Origin` is not forwarded; the proxy adds `X-Home-Agents-Client: web-dev`.
 - Unsupported paths, methods, and query strings are rejected. Requests with a non-loopback `Host` (`127.0.0.1`, `localhost`, `[::1]` on the listener port) are rejected.
 - A task-creation timeout is shown as `Task acceptance unknown` and is not retried automatically.
+- Every proxied API request has an upstream deadline (30 seconds by default; task creation uses a longer deadline), so an unresponsive API cannot leave polling stuck forever.
 
 The API must accept the Host header used by the proxy (default proxy sends `Host: 127.0.0.1:8080`). The dev server has no authentication; do not expose it through ingress.

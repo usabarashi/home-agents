@@ -48,11 +48,29 @@ type alias ChatBuild =
     }
 
 
+maxChatLogEntries : Int
+maxChatLogEntries =
+    5000
+
+
+recentLogs : List Api.LogEntry -> List Api.LogEntry
+recentLogs logs =
+    let
+        count =
+            List.length logs
+    in
+    if count <= maxChatLogEntries then
+        logs
+
+    else
+        List.drop (count - maxChatLogEntries) logs
+
+
 chatEntries : List Api.LogEntry -> List ChatItem
 chatEntries logs =
     let
         built =
-            List.foldl addChatEntry { items = [], toolResults = Dict.empty } logs
+            List.foldl addChatEntry { items = [], toolResults = Dict.empty } (recentLogs logs)
     in
     List.map (applyToolResults built.toolResults) (List.reverse built.items)
 
