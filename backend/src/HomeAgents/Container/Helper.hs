@@ -341,7 +341,7 @@ serveContainerHelper config = do
   case helperListeningFd config of
     Just fd ->
       bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener -> do
-        targetFd <- fdSocket listener
+        targetFd <- unsafeFdSocket listener
         let target = Fd targetFd
         when (target /= Fd (fromIntegral fd)) $ do
           _ <- dupTo (Fd (fromIntegral fd)) target

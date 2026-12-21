@@ -7,7 +7,6 @@ module HomeAgents.GitHub.SnapshotProvider
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
-import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -18,7 +17,7 @@ import HomeAgents.GitHub.Publication (SnapshotPreparation (..))
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.GitHub.Snapshot (BaseFile (..), Snapshot (..), SnapshotFile (..), collectSnapshot, loadMaterializedSnapshot, materializeSnapshot, snapshotErrorText)
 import HomeAgents.GitHub.WorkspaceState (BaseManifest (..), loadBaseManifest)
-import HomeAgents.Types (TaskId, taskIdText)
+import HomeAgents.Types (taskIdText)
 import System.FilePath ((</>))
 
 prepareSnapshotProvider ::

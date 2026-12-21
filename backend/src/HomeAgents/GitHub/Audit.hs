@@ -25,7 +25,7 @@ import System.IO (Handle, IOMode (ReadWriteMode), hClose, hFileSize, hSeek, Seek
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, fileSize, getFdStatus, getFileStatus, getSymbolicLinkStatus, isRegularFile, isSymbolicLink, setFdSize, setFileMode, setFileSize)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (WriteOnly, ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd)
-import System.Posix.Types (Fd)
+import System.Posix.Types (Fd, FileOffset)
 import System.Posix.IO.ByteString (fdWrite)
 import System.Posix.Unistd (fileSynchronise)
 import System.Posix.User (getEffectiveUserID)
@@ -97,20 +97,23 @@ recoverIncompleteAuditTail path = do
     if size <= 0
       then pure ()
       else do
-        lastByte <- readAt handle (size - 1) 1
+        let sizeOffset = fromIntegral size :: FileOffset
+        lastByte <- readAt handle (sizeOffset - 1) 1
         if lastByte == BS.singleton 10
           then pure ()
           else do
-            keep <- findLastNewline handle size
+            keep <- findLastNewline handle sizeOffset
             _ <- hClose handle
             setFileSize path keep
   pure $ case result of
     Left (_ :: IOException) -> Left "audit_write_failed"
     Right () -> Right ()
   where
+    readAt :: Handle -> FileOffset -> Int -> IO BS.ByteString
     readAt handle offset count = do
-      hSeek handle AbsoluteSeek offset
-      BS.hGet handle (fromIntegral count)
+      hSeek handle AbsoluteSeek (fromIntegral offset)
+      BS.hGet handle count
+    findLastNewline :: Handle -> FileOffset -> IO FileOffset
     findLastNewline handle size = go size
       where
         go offset
@@ -118,9 +121,9 @@ recoverIncompleteAuditTail path = do
           | otherwise = do
               let chunkSize = min 4096 offset
                   start = offset - chunkSize
-              bytes <- readAt handle start chunkSize
+              bytes <- readAt handle start (fromIntegral chunkSize)
               case BS.elemIndexEnd 10 bytes of
-                Just index -> pure (fromIntegral (start + fromIntegral index + 1))
+                Just index -> pure (start + fromIntegral index + 1)
                 Nothing -> go start
 
 writeAll :: Fd -> BS.ByteString -> IO Bool
@@ -140,7 +143,7 @@ validateAuditPath path = do
   case dirInfo of
     Left _ -> pure (Left "audit_directory_unavailable")
     Right info
-      | fromIntegral (fileOwner info) /= fromIntegral uid ->
+      | fileOwner info /= uid ->
           pure (Left "audit_directory_unsafe")
       | fileMode info .&. 0o066 /= 0 ->
           pure (Left "audit_directory_unsafe")

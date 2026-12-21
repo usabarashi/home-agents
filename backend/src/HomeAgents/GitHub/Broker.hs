@@ -1566,7 +1566,7 @@ probeSocket path = go (20 :: Int)
 checkProtectedDirectory :: FilePath -> IO (Either String ())
 checkProtectedDirectory socketPath = do
   statusResult <- try (getFileStatus (takeDirectory socketPath)) :: IO (Either IOException System.Posix.Files.FileStatus)
-  effectiveUid <- fromIntegral <$> getEffectiveUserID
+  effectiveUid <- (fromIntegral <$> getEffectiveUserID) :: IO CUid
   pure $ case statusResult of
     Left err -> Left ("cannot inspect broker socket directory: " ++ show err)
     Right status

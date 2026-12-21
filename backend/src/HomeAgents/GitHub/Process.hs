@@ -10,7 +10,7 @@ module HomeAgents.GitHub.Process
 
 import Control.Exception (IOException, bracket, finally, mask, try)
 import Control.Monad (unless)
-import Data.Aeson (Value, encode)
+import Data.Aeson (encode)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL

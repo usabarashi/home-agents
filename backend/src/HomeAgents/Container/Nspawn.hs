@@ -16,7 +16,7 @@ module HomeAgents.Container.Nspawn
   , cleanupWaiterOnSuccess
   ) where
 
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (forM_, void, when)
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, putMVar, readMVar, tryReadMVar, modifyMVar_, newMVar)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -39,7 +39,7 @@ import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, 
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
-import System.IO (Handle, hPutStrLn, stderr)
+import System.IO (Handle)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
 import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
@@ -507,6 +507,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
             , currentGeneration == expected -> pure (Map.insert containerId (Reserved generation) current, Right ())
           Just (DestroyFailed _ _) -> pure (current, Left (Left "not_ready"))
           Just _ -> pure (current, Left (Right Nothing))
+          Nothing -> pure (current, Left (Left "not_ready"))
       case reserved of
         Left (Left code) -> pure (Left code)
         Left (Right (Just (pendingGeneration, _pendingContainer))) -> do
@@ -618,7 +619,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 Nothing -> Nothing
                 Just exe -> Just [exe, "--record-exit", nspawnWorkspaceRoot config, T.unpack (taskIdText tid), show generation]
               process =
-                (proc (head command) (tail command))
+                (proc (nspawnExecutable config) args)
                   { cwd = Just directory
                   , std_in = NoStream
                   , std_out = NoStream
@@ -685,7 +686,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                     if reaped
                       then do
                         waited <- case container of
-                          LiveContainer _ wait _ _ _ _ -> isJust <$> timeout 2000000 wait
+                          LiveContainer _ waitAction _ _ _ _ -> isJust <$> timeout 2000000 waitAction
                           RecoveredContainer _ _ -> pure True
                           FinishedContainer -> pure True
                         if waited
@@ -994,7 +995,7 @@ stopContainer config containers containerId = do
             Right () -> do
               maybe (pure ()) id (hookAfterStop (nspawnHooks config))
               finishStop config containerId generation
-    Just (Active generation (LiveContainer _ _ (Just unit) exitVar _ waiter)) -> do
+    Just (Active generation (LiveContainer _ _ (Just unit) exitVar _ _)) -> do
       prepared <- prepareStop config containerId generation
       case prepared of
         Left _ -> pure (Left "stop_preflight_failed")
@@ -1014,7 +1015,7 @@ stopContainer config containers containerId = do
         Right () -> do
           maybe (pure ()) id (hookAfterStop (nspawnHooks config))
           finishStop config containerId generation
-    Just (Active generation (LiveContainer (Just process) _ Nothing _ groupId waiter)) -> do
+    Just (Active generation (LiveContainer (Just process) _ Nothing _ groupId _)) -> do
       prepared <- prepareStop config containerId generation
       case prepared of
         Left _ -> pure (Left "stop_preflight_failed")
@@ -1200,7 +1201,7 @@ terminateGroup handle groupId = do
     Just value -> do
       sent <- try (signalProcess sigTERM (negate value)) :: IO (Either IOException ())
       case sent of
-        Left err -> do
+        Left _ -> do
           reaped <- timeout 2000000 (waitForProcess handle)
           alive <- groupAlive value
           pure (maybe False (const (alive == Just False)) reaped)
@@ -1216,7 +1217,7 @@ terminateGroup handle groupId = do
             Nothing -> do
               killed <- try (signalProcess sigKILL (negate value)) :: IO (Either IOException ())
               case killed of
-                Left err -> do
+                Left _ -> do
                   reaped <- timeout 2000000 (waitForProcess handle)
                   alive <- groupAlive value
                   pure (maybe False (const (alive == Just False)) reaped)

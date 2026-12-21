@@ -259,6 +259,26 @@ export class ApiError extends Error {
 
 type FetchLike = typeof fetch;
 
+function requireTaskId(taskId: string, field = "task_id"): void {
+  if (!isValidTaskId(taskId)) {
+    throw new ApiError("invalid_request", `invalid ${field}`);
+  }
+}
+
+function requireTaskAttemptResponse(body: unknown, taskId: string): ResumeTaskResponse {
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    typeof (body as ResumeTaskResponse).task_id !== "string" ||
+    typeof (body as ResumeTaskResponse).attempt_id !== "string" ||
+    typeof (body as ResumeTaskResponse).state !== "string" ||
+    (body as ResumeTaskResponse).task_id !== taskId
+  ) {
+    throw new ApiError("invalid_response", "home-agents API returned an invalid response");
+  }
+  return body as ResumeTaskResponse;
+}
+
 export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fetch): ApiClient {
   async function request(path: string, init: RequestInit, timeoutMessage: string, timeoutMs = config.apiTimeoutMs): Promise<unknown> {
     const controller = new AbortController();
@@ -308,36 +328,20 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return body as StartTaskResponse;
     },
     async getStatus(taskId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
+      requireTaskId(taskId);
       return request(`/v1/tasks/${encodeURIComponent(taskId)}`, { method: "GET" }, "home-agents API request timed out");
     },
     async resumeTask(taskId) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
+      requireTaskId(taskId);
       const body = await request(
         `/v1/tasks/${encodeURIComponent(taskId)}/resume`,
         { method: "POST" },
         "home-agents API request timed out; resume may have succeeded",
       );
-      if (
-        typeof body !== "object" ||
-        body === null ||
-        typeof (body as ResumeTaskResponse).task_id !== "string" ||
-        typeof (body as ResumeTaskResponse).attempt_id !== "string" ||
-        typeof (body as ResumeTaskResponse).state !== "string" ||
-        (body as ResumeTaskResponse).task_id !== taskId
-      ) {
-        throw new ApiError("invalid_response", "home-agents API returned an invalid response");
-      }
-      return body as ResumeTaskResponse;
+      return requireTaskAttemptResponse(body, taskId);
     },
     async sendMessage(taskId, input) {
-      if (!isValidTaskId(taskId)) {
-        throw new ApiError("invalid_request", "invalid task_id");
-      }
+      requireTaskId(taskId);
       const body = await request(
         `/v1/tasks/${encodeURIComponent(taskId)}/messages`,
         {
@@ -349,22 +353,10 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
         },
         "home-agents API request timed out; message may have succeeded",
       );
-      if (
-        typeof body !== "object" ||
-        body === null ||
-        typeof (body as SendMessageResponse).task_id !== "string" ||
-        typeof (body as SendMessageResponse).attempt_id !== "string" ||
-        typeof (body as SendMessageResponse).state !== "string" ||
-        (body as SendMessageResponse).task_id !== taskId
-      ) {
-        throw new ApiError("invalid_response", "home-agents API returned an invalid response");
-      }
-      return body as SendMessageResponse;
+      return requireTaskAttemptResponse(body, taskId);
     },
     async listSessions(input) {
-      if (input.cursor !== undefined && !isValidTaskId(input.cursor)) {
-        throw new ApiError("invalid_request", "invalid cursor");
-      }
+      if (input.cursor !== undefined) requireTaskId(input.cursor, "cursor");
       const query = new URLSearchParams();
       if (input.limit !== undefined) query.set("limit", String(input.limit));
       if (input.cursor !== undefined) query.set("cursor", input.cursor);
@@ -372,9 +364,7 @@ export function createApiClient(config: AdapterConfig, fetchImpl: FetchLike = fe
       return request(`/v1/sessions${suffix}`, { method: "GET" }, "home-agents API request timed out");
     },
     async getSession(sessionId) {
-      if (!isValidTaskId(sessionId)) {
-        throw new ApiError("invalid_request", "invalid session_id");
-      }
+      requireTaskId(sessionId, "session_id");
       return request(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" }, "home-agents API request timed out");
     },
   };

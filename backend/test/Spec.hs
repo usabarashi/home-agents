@@ -38,6 +38,7 @@ import HomeAgents.Persistence (PendingResumeDisposition (..), closePersistence, 
 import HomeAgents.Runner
 import HomeAgents.StateMachine
 import HomeAgents.Store
+import HomeAgents.Store.Log
 import HomeAgents.Types
 import HomeAgents.Workspace
 import qualified BrokerSpec

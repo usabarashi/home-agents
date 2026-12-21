@@ -9,6 +9,9 @@ library
   c-sources: cbits/workspace.c
   exposed-modules:
       HomeAgents.Types
+      HomeAgents.Types.Core
+      HomeAgents.Types.GitHub
+      HomeAgents.Types.Session
       HomeAgents.Audit
       HomeAgents.Config
       HomeAgents.GitHub
@@ -38,15 +41,21 @@ library
       HomeAgents.Container.Unit
       HomeAgents.StateMachine
       HomeAgents.Store
+      HomeAgents.Store.Log
       HomeAgents.Repository
       HomeAgents.MountId
       HomeAgents.Retention
       HomeAgents.SafeDelete
       HomeAgents.Persistence
+      HomeAgents.Persistence.Codec
+      HomeAgents.Persistence.Schema
       HomeAgents.Reconcile
       HomeAgents.Workspace
       HomeAgents.Runner
       HomeAgents.API
+      HomeAgents.API.Types
+      HomeAgents.API.Middleware
+      HomeAgents.API.Workspace
       HomeAgents.Cleanup
   build-depends:
       base >=4.18 && <5

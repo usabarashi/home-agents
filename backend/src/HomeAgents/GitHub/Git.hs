@@ -11,10 +11,8 @@ module HomeAgents.GitHub.Git
   ) where
 
 import Control.Exception (IOException, bracket, try)
-import Control.Monad (unless, when)
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isControl, isSpace)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -94,7 +92,7 @@ buildSnapshotCommitAt gitExecutable repoDirectory parentSha snapshot message dat
                                 then pure (Left "commit_tree_mismatch")
                                 else pure (Right (CommitResult commit treeSha))
   where
-    writeBlobs git dir env [] = pure (Right [])
+    writeBlobs _ _ _ [] = pure (Right [])
     writeBlobs git dir env (file : rest) = do
       blob <- runGit git dir env ["hash-object", "-w", "--stdin"] (Just (snapshotContent file))
       case blob of

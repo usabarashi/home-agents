@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Express, Response } from "express";
+import type { Express, Request, Response } from "express";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -128,7 +128,7 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
     }
   });
 
-  app.get("/mcp", async (request, response) => {
+  const handleExistingSession = async (request: Request, response: Response): Promise<void> => {
     cleanupExpiredSessions();
     const sessionId = sessionIdOf(request);
     const session = sessionId === undefined ? undefined : sessions.get(sessionId);
@@ -137,18 +137,10 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
       return;
     }
     await runSessionRequest(session, response, () => session.transport.handleRequest(request, response));
-  });
+  };
 
-  app.delete("/mcp", async (request, response) => {
-    cleanupExpiredSessions();
-    const sessionId = sessionIdOf(request);
-    const session = sessionId === undefined ? undefined : sessions.get(sessionId);
-    if (session === undefined) {
-      response.status(400).json({ error: "invalid_mcp_session" });
-      return;
-    }
-    await runSessionRequest(session, response, () => session.transport.handleRequest(request, response));
-  });
+  app.get("/mcp", handleExistingSession);
+  app.delete("/mcp", handleExistingSession);
 
   return app;
 }

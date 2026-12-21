@@ -51,7 +51,6 @@ data AuditOptions = AuditOptions
 data PruneOptions = PruneOptions
   { pruneWorkspaceRoot :: FilePath
   , pruneBefore :: UTCTime
-  , pruneBeforeText :: String
   , pruneOperator :: Maybe Text
   , pruneReason :: Maybe Text
   , pruneApply :: Bool
@@ -62,7 +61,6 @@ data RecoverOptions = RecoverOptions
   , recoverTask :: TaskId
   , recoverGeneration :: Integer
   , recoverOperator :: Maybe Text
-  , recoverConfirm :: Maybe Text
   , recoverApply :: Bool
   }
 
@@ -198,7 +196,7 @@ parseRecover envRoot = go envRoot False Nothing Nothing Nothing Nothing False
                 (_, Nothing) -> Left "--generation is required"
                 (Just taskId, Just generationValue) ->
                   if not apply
-                    then Right (RecoverOptions value taskId generationValue operator confirm apply)
+                    then Right (RecoverOptions value taskId generationValue operator apply)
                     else case operator of
                       Nothing -> Left "--operator is required with --apply"
                       Just label
@@ -207,7 +205,7 @@ parseRecover envRoot = go envRoot False Nothing Nothing Nothing Nothing False
                             Nothing -> Left "--confirm is required with --apply"
                             Just value' -> case compareConfirmation taskId value' of
                               Just message -> Left message
-                              Nothing -> Right (RecoverOptions value taskId generationValue operator confirm apply)
+                              Nothing -> Right (RecoverOptions value taskId generationValue operator apply)
     go _ rootSet task generation operator confirm apply ("--workspace-root" : value : rest)
       | rootSet = Left "--workspace-root specified more than once"
       | otherwise = go (Just value) True task generation operator confirm apply rest
@@ -256,21 +254,22 @@ parseAudit envRoot = go envRoot Nothing False
 parsePrune :: Maybe FilePath -> [String] -> Either String PruneOptions
 parsePrune envRoot = go envRoot False Nothing Nothing Nothing Nothing Nothing False
   where
-    go root rootSet before beforeText operator reason confirm apply [] =
+    go root _ before beforeText operator reason confirm apply [] =
       case (root, before, beforeText) of
         (Nothing, _, _) -> Left pruneUsage
         (_, Nothing, _) -> Left "--before is required"
         (Just value, Just cutoff, Just rawCutoff)
           | not (isAbsolute value) -> Left "--workspace-root must be an absolute path"
-          | not apply -> Right (PruneOptions value cutoff rawCutoff operator reason apply)
+          | not apply -> Right (PruneOptions value cutoff operator reason apply)
           | otherwise -> case operator of
               Nothing -> Left "--operator is required with --apply"
               Just label
                 | T.null (T.strip label) -> Left "--operator must not be empty"
                 | otherwise -> case confirm of
-                    Just value' | value' == rawCutoff -> Right (PruneOptions value cutoff rawCutoff operator reason apply)
+                    Just value' | value' == rawCutoff -> Right (PruneOptions value cutoff operator reason apply)
                     _ -> Left "--confirm must equal --before with --apply"
-    go root rootSet before beforeText operator reason confirm apply ("--workspace-root" : value : rest)
+        _ -> Left pruneUsage
+    go _ rootSet before beforeText operator reason confirm apply ("--workspace-root" : value : rest)
       | rootSet = Left "--workspace-root specified more than once"
       | otherwise = go (Just value) True before beforeText operator reason confirm apply rest
     go root rootSet before _ operator reason confirm apply ("--before" : value : rest)

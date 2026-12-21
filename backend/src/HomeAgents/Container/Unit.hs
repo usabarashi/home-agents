@@ -29,7 +29,7 @@ import Data.Maybe (mapMaybe)
 import Text.Read (readMaybe)
 import System.Exit (ExitCode (..))
 import Control.Concurrent (threadDelay)
-import Control.Exception (SomeAsyncException, SomeException, bracket, catch, fromException, throwIO, try)
+import Control.Exception (SomeAsyncException, bracket, catch, fromException, throwIO)
 import System.Directory (findExecutable)
 import HomeAgents.Container.State (UnitSnapshot (..))
 
@@ -58,7 +58,7 @@ unitPresenceSafeWith :: IO r -> (r -> IO ()) -> (r -> String -> IO Probe) -> Str
 unitPresenceSafeWith acquire release probe unit = runSync (unitPresenceWith acquire release probe unit)
 
 unitPresenceWith :: IO r -> (r -> IO ()) -> (r -> String -> IO Probe) -> String -> IO UnitPresence
-unitPresenceWith acquire release probe unit = bracket acquire release $ \resource ->
+unitPresenceWith acquire release probe _unit = bracket acquire release $ \resource ->
   presenceFromProbes <$> probes resource ["", ".service"]
   where
     probes _ [] = pure []
@@ -294,7 +294,7 @@ waitInactive client path remaining = do
 
 parseUnitShow :: String -> Either String UnitSnapshot
 parseUnitShow output = do
-  generation <- maybe (Left "missing HOME_AGENTS_GENERATION") Right (generationValue fields)
+  generation <- maybe (Left "missing HOME_AGENTS_GENERATION") Right (parseGenerationValue fields)
   invocation <- maybe (Left "missing InvocationID") Right (lookup "InvocationID" fields)
   activeState <- maybe (Left "missing ActiveState") Right (lookup "ActiveState" fields)
   pure
@@ -313,14 +313,15 @@ parseUnitShow output = do
       case break (== '=') line of
         (key, '=' : value) -> Just (key, value)
         _ -> Nothing
-    generationValue values = do
+    parseGenerationValue values = do
       environment <- lookup "Environment" values
       generation <- findGeneration (words environment)
-      either (const Nothing) (Just . read) (parseInteger generation)
+      either (const Nothing) (Just . (read :: String -> Integer)) (parseInteger generation)
     findGeneration entries = do
       entry <- find ("HOME_AGENTS_GENERATION=" `prefixOf`) entries
       stripPrefix "HOME_AGENTS_GENERATION=" entry
     prefixOf prefix value = prefix == take (length prefix) value
+    parseInteger :: String -> Either String String
     parseInteger value
       | not (null value) && all (`elem` ['0' .. '9']) value = Right value
       | otherwise = Left "invalid generation"

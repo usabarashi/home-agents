@@ -24,7 +24,7 @@ module HomeAgents.GitHub.Snapshot
 
 import Control.Exception (IOException, bracket, mask, try)
 import Control.Monad (forM, void)
-import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (parseEither)
 import Data.Bits ((.&.))
 import Data.Char (isControl)
@@ -82,6 +82,13 @@ data BaseFile = BaseFile
   , baseDigest :: Text
   }
   deriving stock (Eq, Show)
+
+instance ToJSON BaseFile where
+  toJSON file = object ["executable" .= baseExecutable file, "digest" .= baseDigest file]
+
+instance FromJSON BaseFile where
+  parseJSON = withObject "BaseFile" $ \objectValue ->
+    BaseFile <$> objectValue .: "executable" <*> objectValue .: "digest"
 
 data SnapshotFile = SnapshotFile
   { snapshotPath :: Text

@@ -12,6 +12,7 @@ import Data.Time.Clock (getCurrentTime)
 import HomeAgents.Persistence (Persistence, withMetadata)
 import HomeAgents.StateMachine (TaskEvent (Fail))
 import HomeAgents.Store
+import HomeAgents.Store.Log (appendLogMessageToFile, loadTaskLogsInto, newLogWriter, taskLogPath)
 import HomeAgents.Types
 
 reconcilePreflight :: TaskId -> AttemptId -> Store -> Either StoreError ()

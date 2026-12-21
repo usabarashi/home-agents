@@ -315,7 +315,7 @@ tryWithResumeTaskWriteLockAt :: Fd -> FilePath -> Text -> IO a -> IO (Either Str
 tryWithResumeTaskWriteLockAt = tryWithResumeTaskLockAt ReadWrite WriteLock
 
 tryWithResumeTaskLockAt :: OpenMode -> LockRequest -> Fd -> FilePath -> Text -> IO a -> IO (Either String a)
-tryWithResumeTaskLockAt mode request stateFd key taskId action = mask $ \restore -> do
+tryWithResumeTaskLockAt mode request stateFd key _taskId action = mask $ \restore -> do
   identityResult <- try (getFdStatus stateFd) :: IO (Either IOException FileStatus)
   case identityResult of
     Left _ -> pure (Left "lock_error")
