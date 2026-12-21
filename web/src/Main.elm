@@ -1203,7 +1203,7 @@ updateMessage msg model =
         CancelTask ->
             case model.status of
                 Loaded detail ->
-                    if cancellable detail.session.state && cancellableAction model.cancelStatus then
+                    if cancellable detail.session.state && cancellableAction model.cancelStatus && not (instructionBlocking model detail.session.taskId) then
                         ( { model | cancelStatus = CancelConfirming }, Cmd.none )
 
                     else
@@ -1215,7 +1215,7 @@ updateMessage msg model =
         ConfirmCancel ->
             case model.status of
                 Loaded detail ->
-                    if cancellable detail.session.state && model.cancelStatus == CancelConfirming then
+                    if cancellable detail.session.state && model.cancelStatus == CancelConfirming && not (instructionBlocking model detail.session.taskId) then
                         let
                             requestId =
                                 model.cancelRequest + 1
@@ -3836,7 +3836,11 @@ viewCancel model detail =
     else
         case model.cancelStatus of
             CancelIdle ->
-                button [ class "link-button cancel-button", onClick CancelTask ] [ text "Cancel task" ]
+                if instructionBlocking model detail.session.taskId then
+                    text ""
+
+                else
+                    button [ class "link-button cancel-button", onClick CancelTask ] [ text "Cancel task" ]
 
             CancelConfirming ->
                 span [ class "cancel-confirm" ]

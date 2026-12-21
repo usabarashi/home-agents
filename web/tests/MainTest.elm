@@ -949,6 +949,34 @@ suite =
                         , \_ -> Expect.equal (Main.InstructionPending "attempt-one") pending.instructionStatus
                         ]
                         ()
+            , test "blocks cancel actions while an interrupt instruction is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+                                |> (\baseModel ->
+                                        { baseModel
+                                            | instructionDraft = "stop and adjust"
+                                            , instructionStatus = Main.InstructionPending "attempt-one"
+                                            , instructionTaskId = Just "task-example"
+                                        }
+                                   )
+
+                        page =
+                            Query.fromHtml (Main.view base)
+
+                        ( afterCancel, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( afterConfirm, _ ) =
+                            Main.update Main.ConfirmCancel { base | cancelStatus = Main.CancelConfirming }
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.hasNot [ Selector.text "Cancel task" ]
+                        , \_ -> Expect.equal Main.CancelIdle afterCancel.cancelStatus
+                        , \_ -> Expect.equal Main.CancelConfirming afterConfirm.cancelStatus
+                        ]
+                        ()
             , test "records a pending instruction against the current attempt" <|
                 \_ ->
                     let

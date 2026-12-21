@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Monad (forM_, void, when)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
@@ -609,6 +609,33 @@ spec = describe "HTTP API" $ do
         attemptState (head attempts) `shouldBe` Cancelled
         attemptPrompt (currentAttempt task) `shouldBe` Just "Interrupt now"
         findAttempt sentAttempt task `shouldSatisfy` maybe False (\attempt -> attemptPrompt attempt == Just "Interrupt now")
+
+  it "does not let a concurrent instruction cancel the newly started attempt" $ withResumeApi $ \env _ _ releasePath -> do
+    started <- startTask env (object ["prompt" .= ("Continue original" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    waitForFile (envWorkspaceRoot env </> ".resume-ready")
+    arrived <- newIORef (0 :: Int)
+    gate <- newEmptyMVar
+    let barrier _ = do
+          count <- atomicModifyIORef' arrived (\value -> let next = value + 1 in (next, next))
+          when (count == 2) (putMVar gate ())
+          readMVar gate
+        env' = env { envBeforeMessageLock = barrier }
+    first <- newEmptyMVar
+    second <- newEmptyMVar
+    _ <- forkIO (postPath env' ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Continue interrupt one" :: Text)]) >>= putMVar first)
+    _ <- forkIO (postPath env' ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Continue interrupt two" :: Text)]) >>= putMVar second)
+    firstResponse <- timeout 5000000 (takeMVar first)
+    secondResponse <- timeout 5000000 (takeMVar second)
+    writeFile releasePath ""
+    case (firstResponse, secondResponse) of
+      (Just one, Just two) -> sort (map simpleStatus [one, two]) `shouldBe` [accepted202, conflict409]
+      _ -> expectationFailure "the concurrent interrupts did not both complete"
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 2
 
   it "uses the selected model for an additional instruction" $ withResumeApi $ \env _ argsPath releasePath -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])

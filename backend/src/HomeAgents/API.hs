@@ -819,39 +819,62 @@ messageHandler env rawTaskId request clientHeader = do
     throwApiError status501 "resume_unavailable" "additional instructions are not supported by this runner"
   now <- liftIO getCurrentTime
   aid <- liftIO (newAttemptId env)
-  result <- liftIO $ do
-    stopResult <- stopActiveAttemptForMessage env tid
+  expectedAttempt <- liftIO $ do
+    store <- readTVarIO (envStore env)
+    pure $ case getTask tid store of
+      Right task -> Just (attemptId (currentAttempt task))
+      Left _ -> Nothing
+  liftIO (envBeforeMessageLock env tid)
+  result <- liftIO $ withCheckout env tid $ withTaskWorkspaceLock env tid $ do
+    stopResult <- stopActiveAttemptForMessage env tid expectedAttempt
     case stopResult of
-      Left err -> pure (Just (Left err))
-      Right () -> withCheckout env tid (resumePrepared env tid aid client now prompt (messageModel request))
+      Left err -> pure (Left err)
+      Right () -> resumePreparedUnlocked env tid aid client now prompt (messageModel request)
   case result of
     Nothing -> throwApiError status503 "unavailable" "server is shutting down"
     Just (Left (status, code, message)) -> throwApiError status code message
     Just (Right response) -> pure response
 
-stopActiveAttemptForMessage :: AppEnv -> TaskId -> IO (Either (Status, Text, Text) ())
-stopActiveAttemptForMessage env tid = do
+stopActiveAttemptForMessage :: AppEnv -> TaskId -> Maybe AttemptId -> IO (Either (Status, Text, Text) ())
+stopActiveAttemptForMessage env tid expectedAttempt = do
   store <- readTVarIO (envStore env)
   case getTask tid store of
     Left (StoreTaskNotFound _) -> pure (Right ())
     Left _ -> pure (Left (status500, "internal_error", "internal server error"))
     Right task ->
-      let state = attemptState (currentAttempt task)
-       in if isTerminal state
-            then pure (Right ())
-            else if state /= Running
-              then pure (Left (status409, "task_not_resumable", "task is not resumable"))
-              else do
-                cancelResult <- cancelTask (envRunner env) tid
-                case cancelResult of
-                  Left (RunnerTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
-                  Left (RunnerStoreFailure (StoreTaskNotFound _)) -> pure (Left (status404, "task_not_found", "task not found"))
-                  Left (RunnerTaskNotCancellable _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
-                  Left (RunnerCancelConflict _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
-                  Left (RunnerAttemptMismatch _) -> pure (Left (status409, "attempt_not_current", "attempt is no longer current"))
-                  Left _ -> pure (Left (status500, "internal_error", "internal server error"))
-                  Right () -> waitForStopped 400
+      let current = currentAttempt task
+          state = attemptState current
+       in if expectedAttempt /= Nothing && Just (attemptId current) /= expectedAttempt
+            then pure (Left (status409, "attempt_not_current", "attempt is no longer current"))
+            else if isTerminal state
+              then pure (Right ())
+              else if state == Running
+                then do
+                  cancelResult <- cancelTask (envRunner env) tid
+                  case cancelResult of
+                    Left (RunnerTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+                    Left (RunnerStoreFailure (StoreTaskNotFound _)) -> pure (Left (status404, "task_not_found", "task not found"))
+                    Left (RunnerTaskNotCancellable _ _) -> recoverTerminal
+                    Left (RunnerCancelConflict _ _) -> recoverTerminal
+                    Left (RunnerAttemptMismatch _) -> pure (Left (status409, "attempt_not_current", "attempt is no longer current"))
+                    Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+                    Right () -> waitForStopped 400
+                else pure (Left (status409, "task_not_resumable", "task is not resumable"))
   where
+    recoverTerminal = do
+      store <- readTVarIO (envStore env)
+      live <- runnerHasLiveTask (envRunner env) tid
+      case getTask tid store of
+        Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
+        Left _ -> pure (Left (status500, "internal_error", "internal server error"))
+        Right task ->
+          let current = currentAttempt task
+           in if expectedAttempt /= Nothing && Just (attemptId current) /= expectedAttempt
+                then pure (Left (status409, "attempt_not_current", "attempt is no longer current"))
+                else if isTerminal (attemptState current)
+                  then if live then waitForStopped 400 else pure (Right ())
+                  else pure (Left (status409, "task_not_resumable", "task is not resumable"))
+
     waitForStopped remaining = do
       store <- readTVarIO (envStore env)
       live <- runnerHasLiveTask (envRunner env) tid
