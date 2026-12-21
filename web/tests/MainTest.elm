@@ -920,27 +920,70 @@ suite =
                         ]
                         ()
 
-            , test "keeps the composer visible but disabled while the task runs" <|
+            , test "allows interrupting a running task with an instruction" <|
                 \_ ->
                     let
+                        base =
+                            modelWith runningDetail
+                                |> (\baseModel -> { baseModel | instructionDraft = "stop and adjust" })
+
                         page =
-                            Query.fromHtml (Main.view (modelWith runningDetail))
+                            Query.fromHtml (Main.view base)
+
+                        ( pending, _ ) =
+                            Main.update Main.SendInstruction base
                     in
                     Expect.all
                         [ \_ ->
                             page
                                 |> Query.find [ Selector.id "additional-instruction" ]
-                                |> Query.has [ Selector.disabled True ]
+                                |> Query.has [ Selector.disabled False ]
+                        , \_ ->
+                            page
+                                |> Query.find [ Selector.id "additional-instruction" ]
+                                |> Query.has [ Selector.attribute (Attributes.attribute "placeholder" "Interrupt with instruction") ]
                         , \_ ->
                             page
                                 |> Query.find [ Selector.class "send-button" ]
-                                |> Query.has [ Selector.disabled True ]
-                        , \_ ->
-                            page
-                                |> Query.has
-                                    [ Selector.text
-                                        "Additional instructions are available after the task finishes."
-                                    ]
+                                |> Query.has [ Selector.disabled False ]
+                        , \_ -> Expect.equal (Main.InstructionPending "attempt-one") pending.instructionStatus
+                        ]
+                        ()
+            , test "blocks cancel actions while an interrupt instruction is pending" <|
+                \_ ->
+                    let
+                        base =
+                            modelWith runningDetail
+                                |> (\baseModel ->
+                                        { baseModel
+                                            | instructionDraft = "stop and adjust"
+                                            , instructionStatus = Main.InstructionPending "attempt-one"
+                                            , instructionTaskId = Just "task-example"
+                                        }
+                                   )
+
+                        page =
+                            Query.fromHtml (Main.view base)
+
+                        confirmingPage =
+                            Query.fromHtml (Main.view { base | cancelStatus = Main.CancelConfirming })
+
+                        failedPage =
+                            Query.fromHtml (Main.view { base | cancelStatus = Main.CancelFailed Api.BackendUnavailable })
+
+                        ( afterCancel, _ ) =
+                            Main.update Main.CancelTask base
+
+                        ( afterConfirm, _ ) =
+                            Main.update Main.ConfirmCancel { base | cancelStatus = Main.CancelConfirming }
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.hasNot [ Selector.text "Cancel task" ]
+                        , \_ -> confirmingPage |> Query.hasNot [ Selector.text "Confirm cancel" ]
+                        , \_ -> confirmingPage |> Query.hasNot [ Selector.text "Keep running" ]
+                        , \_ -> failedPage |> Query.hasNot [ Selector.text "Try again" ]
+                        , \_ -> Expect.equal Main.CancelIdle afterCancel.cancelStatus
+                        , \_ -> Expect.equal Main.CancelConfirming afterConfirm.cancelStatus
                         ]
                         ()
             , test "records a pending instruction against the current attempt" <|
@@ -3093,7 +3136,7 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal Main.CreateIdle editing.createStatus
                         , \_ -> Expect.equal "new work" editing.createPrompt
-                        , \_ -> Query.fromHtml (Main.view editing) |> Query.has [ Selector.text "Review task" ]
+                        , \_ -> Query.fromHtml (Main.view editing) |> Query.has [ Selector.text "Start task" ]
                         ]
                         ()
             , test "only a reviewed form produces a creation request" <|
@@ -3195,6 +3238,21 @@ suite =
                         , \_ -> Query.fromHtml (Main.view accepted) |> Query.has [ Selector.text "Task accepted: task-new" ]
                         ]
                         ()
+            , test "hides the accepted notice after the task detail loads" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        accepted =
+                            { base
+                                | status = Main.Loaded sampleDetail
+                                , createStatus = Main.CreateAccepted "task-new"
+                                , createOpen = False
+                            }
+                    in
+                    Query.fromHtml (Main.view accepted)
+                        |> Query.hasNot [ Selector.text "Task accepted: task-new" ]
             , test "keeps the accepted task when its detail load fails" <|
                 \_ ->
                     let
@@ -3287,7 +3345,41 @@ suite =
                         [ \_ -> Expect.equal (Main.CreateFailed Api.InvalidTaskRequest) failed.createStatus
                         , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot create task" ]
                         , \_ -> Expect.equal Main.CreateIdle editing.createStatus
-                        , \_ -> Query.fromHtml (Main.view editing) |> Query.has [ Selector.text "Review task" ]
+                        , \_ -> Query.fromHtml (Main.view editing) |> Query.has [ Selector.text "Start task" ]
+                        ]
+                        ()
+            , test "starts a task directly from the single-screen create form" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate "do work"
+
+                        page =
+                            Query.fromHtml (Main.view base)
+
+                        ( pending, _ ) =
+                            Main.update Main.SubmitCreate base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal Main.CreatePending pending.createStatus
+                        , \_ -> Expect.equal (base.createRequest + 1) pending.createRequest
+                        , \_ -> page |> Query.find [ Selector.id "create-prompt" ] |> Event.simulate (Event.input "do work") |> Event.expect (Main.CreatePromptChanged "do work")
+                        , \_ -> page |> Query.find [ Selector.class "create-submit" ] |> Event.simulate Event.click |> Event.expect Main.SubmitCreate
+                        , \_ -> page |> Query.has [ Selector.tag "details" ]
+                        ]
+                        ()
+            , test "rejects an empty prompt from the single-screen create form" <|
+                \_ ->
+                    let
+                        base =
+                            modelForCreate ""
+
+                        ( failed, _ ) =
+                            Main.update Main.SubmitCreate base
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal (Main.CreateFailed Api.InvalidTaskRequest) failed.createStatus
+                        , \_ -> Query.fromHtml (Main.view failed) |> Query.has [ Selector.text "Cannot create task" ]
                         ]
                         ()
             ]
@@ -4059,7 +4151,7 @@ suite =
                         , \_ -> Expect.equal (Main.CancelFailed Api.BackendUnavailable) failed.cancelStatus
                         , \_ ->
                             stateRow
-                                |> Query.find [ Selector.tag "button" ]
+                                |> Query.find [ Selector.class "refresh-button" ]
                                 |> Query.has [ Selector.disabled False ]
                         ]
                         ()

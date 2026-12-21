@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, putMVar, readMVar, takeMVar)
 import Control.Monad (forM_, void, when)
 import Control.Exception (IOException, bracket, finally, try)
 import Control.Concurrent.STM (atomically, modifyTVar', newTVarIO, readTVar, readTVarIO)
@@ -591,6 +591,52 @@ spec = describe "HTTP API" $ do
         findAttempt sentAttempt task `shouldSatisfy` maybe False (\attempt -> attemptPrompt attempt == Just "Improve the tests")
 
 
+  it "interrupts a running task with an additional instruction" $ withResumeApi $ \env _ _ _ -> do
+    started <- startTask env (object ["prompt" .= ("Continue original" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    waitForFile (envWorkspaceRoot env </> ".resume-ready")
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Interrupt now" :: Text)])
+    simpleStatus sent `shouldBe` accepted202
+    ResumeTaskResponse _ sentAttempt state <- decodeBody sent
+    state `shouldBe` Queued
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        let attempts = NE.toList (taskAttempts task)
+        length attempts `shouldBe` 2
+        attemptState (head attempts) `shouldBe` Cancelled
+        attemptPrompt (currentAttempt task) `shouldBe` Just "Interrupt now"
+        findAttempt sentAttempt task `shouldSatisfy` maybe False (\attempt -> attemptPrompt attempt == Just "Interrupt now")
+
+  it "does not let a concurrent instruction cancel the newly started attempt" $ withResumeApi $ \env _ _ releasePath -> do
+    started <- startTask env (object ["prompt" .= ("Continue original" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    waitForFile (envWorkspaceRoot env </> ".resume-ready")
+    arrived <- newIORef (0 :: Int)
+    gate <- newEmptyMVar
+    let barrier _ = do
+          count <- atomicModifyIORef' arrived (\value -> let next = value + 1 in (next, next))
+          when (count == 2) (putMVar gate ())
+          readMVar gate
+        env' = env { envBeforeMessageLock = barrier }
+    first <- newEmptyMVar
+    second <- newEmptyMVar
+    _ <- forkIO (postPath env' ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Continue interrupt one" :: Text)]) >>= putMVar first)
+    _ <- forkIO (postPath env' ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Continue interrupt two" :: Text)]) >>= putMVar second)
+    firstResponse <- timeout 5000000 (takeMVar first)
+    secondResponse <- timeout 5000000 (takeMVar second)
+    writeFile releasePath ""
+    case (firstResponse, secondResponse) of
+      (Just one, Just two) -> sort (map simpleStatus [one, two]) `shouldBe` [accepted202, conflict409]
+      _ -> expectationFailure "the concurrent interrupts did not both complete"
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> length (NE.toList (taskAttempts task)) `shouldBe` 2
+
   it "uses the selected model for an additional instruction" $ withResumeApi $ \env _ argsPath releasePath -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
@@ -696,6 +742,27 @@ spec = describe "HTTP API" $ do
     resumed <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/resume") (object [])
     simpleStatus resumed `shouldBe` accepted202
     waitForTerminal env tid `shouldReturn` "succeeded"
+
+  it "rejects an oversized nspawn interrupt before cancelling the running task" $ withNspawnMessageApi $ \env _ -> do
+    now <- getCurrentTime
+    let tid = either (error . show) id (mkTaskId "task-nspawn-large")
+        aid = either (error . show) id (mkAttemptId "attempt-nspawn-large")
+        client = either (error . show) id (mkClientLabel "test")
+        spec = TaskSpec "fix" Nothing Nothing Nothing Nothing
+        task = newTask tid aid client now spec
+    atomically $ modifyTVar' (envStore env) $ \store ->
+      let inserted = either (error . show) id (insertTask task store)
+          dispatched = either (error . show) id (applyTaskEvent now tid Dispatch inserted)
+       in either (error . show) id (applyTaskEvent now tid AgentReady dispatched)
+    let tooLarge = T.replicate 70000 "x"
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= tooLarge])
+    simpleStatus sent `shouldBe` badRequest400
+    errorBody <- decodeBody sent
+    errorCode errorBody `shouldBe` "prompt_too_large"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right storedTask -> attemptState (currentAttempt storedTask) `shouldBe` Running
 
   it "passes an additional instruction to an nspawn resume" $ withNspawnMessageApi $ \env startedPrompt -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])

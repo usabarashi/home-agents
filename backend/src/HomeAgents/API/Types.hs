@@ -350,6 +350,7 @@ data AppEnv = AppEnv
   , envCheckouts :: TVar (Map (TaskId, Int) (ThreadId, MVar ()))
   , envWorkspaceLocks :: MVar (Map TaskId (MVar ()))
   , envBeforeLaunch :: TaskId -> IO ()
+  , envBeforeMessageLock :: TaskId -> IO ()
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
@@ -369,4 +370,4 @@ newAppEnvWithPersistence persistence store runner workspaceRoot config = do
   repositorySlots <- newTVarIO True
   checkouts <- newTVarIO Map.empty
   workspaceLocks <- newMVar Map.empty
-  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()))
+  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()) (\_ -> pure ()))

@@ -198,6 +198,7 @@ type Msg
     | NoOp
     | ReviewCreate
     | EditCreate
+    | SubmitCreate
     | ConfirmCreate
     | GotCreate Int (Result Api.Error Api.AcceptedTask)
     | Load
@@ -699,6 +700,18 @@ updateMessage msg model =
                 _ ->
                     ( model, Cmd.none )
 
+        SubmitCreate ->
+            let
+                ( updated, request ) =
+                    submitCreate model
+            in
+            case request of
+                Nothing ->
+                    ( updated, Cmd.none )
+
+                Just taskRequest ->
+                    ( updated, Api.startTask taskRequest (GotCreate updated.createRequest) )
+
         ConfirmCreate ->
             let
                 ( updated, request ) =
@@ -1190,7 +1203,7 @@ updateMessage msg model =
         CancelTask ->
             case model.status of
                 Loaded detail ->
-                    if cancellable detail.session.state && cancellableAction model.cancelStatus then
+                    if cancellable detail.session.state && cancellableAction model.cancelStatus && not (instructionBlocking model detail.session.taskId) then
                         ( { model | cancelStatus = CancelConfirming }, Cmd.none )
 
                     else
@@ -1202,7 +1215,7 @@ updateMessage msg model =
         ConfirmCancel ->
             case model.status of
                 Loaded detail ->
-                    if cancellable detail.session.state && model.cancelStatus == CancelConfirming then
+                    if cancellable detail.session.state && model.cancelStatus == CancelConfirming && not (instructionBlocking model detail.session.taskId) then
                         let
                             requestId =
                                 model.cancelRequest + 1
@@ -1450,7 +1463,7 @@ updateMessage msg model =
                             String.trim model.instructionDraft
                     in
                     if
-                        resumable detail.session.state
+                        instructionAllowedState detail.session.state
                             && prompt /= ""
                             && String.length prompt <= 131072
                             && not (instructionBlocking model taskId)
@@ -2047,6 +2060,11 @@ currentAttemptId detail =
 resumable : String -> Bool
 resumable state =
     state == "succeeded" || state == "failed" || state == "cancelled"
+
+
+instructionAllowedState : String -> Bool
+instructionAllowedState state =
+    resumable state || state == "running"
 
 
 unfinishedTaskCount : List Api.SessionSummary -> Int
@@ -3138,36 +3156,50 @@ viewLookup model =
             ]
         ]
 
+submitCreate : Model -> ( Model, Maybe Api.TaskRequest )
+submitCreate model =
+    if model.createStatus == CreatePending || not model.createOpen then
+        ( model, Nothing )
+
+    else
+        prepareCreate model
+
+
 confirmCreate : Model -> ( Model, Maybe Api.TaskRequest )
 confirmCreate model =
     case model.createStatus of
         CreateReview ->
-            let
-                prompt =
-                    String.trim model.createPrompt
-            in
-            if not (createRequestValid model) then
-                ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Nothing )
-
-            else
-                let
-                    requestId =
-                        model.createRequest + 1
-                in
-                ( { model
-                    | createStatus = CreatePending
-                    , createRequest = requestId
-                  }
-                , Just
-                    { prompt = prompt
-                    , repository = optionalText model.createRepository
-                    , model = optionalText model.createModel
-                    , resources = createResources model
-                    }
-                )
+            prepareCreate model
 
         _ ->
             ( model, Nothing )
+
+
+prepareCreate : Model -> ( Model, Maybe Api.TaskRequest )
+prepareCreate model =
+    let
+        prompt =
+            String.trim model.createPrompt
+    in
+    if not (createRequestValid model) then
+        ( { model | createStatus = CreateFailed Api.InvalidTaskRequest }, Nothing )
+
+    else
+        let
+            requestId =
+                model.createRequest + 1
+        in
+        ( { model
+            | createStatus = CreatePending
+            , createRequest = requestId
+          }
+        , Just
+            { prompt = prompt
+            , repository = optionalText model.createRepository
+            , model = optionalText model.createModel
+            , resources = createResources model
+            }
+        )
 
 
 updateCreateField : Model -> ( Model, Cmd Msg )
@@ -3274,27 +3306,32 @@ optionalText value =
 
 viewAcceptedNotice : Model -> List (Html Msg)
 viewAcceptedNotice model =
-    if model.createOpen then
-        []
-
-    else
-        case model.createStatus of
-        CreateAccepted taskId ->
-            [ div [ class "notice" ]
-                [ text ("Task accepted: " ++ taskId)
-                , button [ class "secondary", onClick (SelectSession taskId) ] [ text "Load task" ]
-                ]
-            ]
+    case model.status of
+        Loaded _ ->
+            []
 
         _ ->
-            []
+            if model.createOpen then
+                []
+
+            else
+                case model.createStatus of
+                    CreateAccepted taskId ->
+                        [ div [ class "notice" ]
+                            [ text ("Task accepted: " ++ taskId)
+                            , button [ class "secondary", onClick (SelectSession taskId) ] [ text "Load task" ]
+                            ]
+                        ]
+
+                    _ ->
+                        []
 
 
 viewCreate : Model -> Html Msg
 viewCreate model =
-    section [ class "create" ]
+    section [ class "create create-chat" ]
         [ div [ class "section-heading" ]
-            [ h2 [] [ text "Create task" ]
+            [ h2 [] [ text "New task" ]
             , button [ class "secondary", type_ "button", onClick CloseCreate, disabled (model.createStatus == CreatePending) ] [ text "Cancel" ]
             ]
         , case model.createStatus of
@@ -3330,47 +3367,18 @@ viewCreate model =
 
 viewCreateForm : Model -> Html Msg
 viewCreateForm model =
-    div []
-        [ label [ for "create-prompt" ] [ text "Prompt" ]
+    div [ class "create-chat-form" ]
+        [ label [ for "create-prompt", class "sr-only" ] [ text "Prompt" ]
         , textarea
             [ id "create-prompt"
+            , class "create-prompt"
             , autofocus True
-            , rows 5
+            , rows 4
             , value model.createPrompt
             , onInput CreatePromptChanged
             , placeholder "Describe the task"
             ]
             []
-        , label [ for "create-repository" ] [ text "Repository (allowlist ID; optional)" ]
-        , input
-            [ id "create-repository"
-            , type_ "text"
-            , value model.createRepository
-            , onInput CreateRepositoryChanged
-            , placeholder "server default"
-            ]
-            []
-        , label [ for "create-model" ] [ text "Model (optional)" ]
-        , input
-            [ id "create-model"
-            , type_ "text"
-            , value model.createModel
-            , onInput CreateModelChanged
-            , placeholder "server default"
-            ]
-            []
-        , label [ for "create-timeout" ] [ text "Timeout (seconds; optional)" ]
-        , input
-            [ id "create-timeout"
-            , type_ "text"
-            , attribute "inputmode" "numeric"
-            , value model.createTimeout
-            , onInput CreateTimeoutChanged
-            , placeholder "server default"
-            ]
-            []
-        , p [ class "hint" ] [ text ("Enter 1-" ++ String.fromInt maxResourceValue ++ " seconds, or leave blank for the server default.") ]
-        , p [ class "hint" ] [ text "CPU and memory overrides are not applied by the runner." ]
         , case model.createStatus of
             CreateFailed error ->
                 div [ class "error", attributeRole "alert" ]
@@ -3380,14 +3388,41 @@ viewCreateForm model =
 
             _ ->
                 text ""
-        , div [ class "actions" ]
-            [ button [ onClick ReviewCreate ] [ text "Review task" ]
-            , case model.createStatus of
-                CreateFailed _ ->
-                    button [ class "secondary", onClick EditCreate ] [ text "Edit task" ]
-
-                _ ->
-                    text ""
+        , details [ class "create-options" ]
+            [ summary [] [ text "Options" ]
+            , label [ for "create-repository" ] [ text "Repository (allowlist ID; optional)" ]
+            , input
+                [ id "create-repository"
+                , type_ "text"
+                , value model.createRepository
+                , onInput CreateRepositoryChanged
+                , placeholder "server default"
+                ]
+                []
+            , label [ for "create-model" ] [ text "Model (optional)" ]
+            , input
+                [ id "create-model"
+                , type_ "text"
+                , value model.createModel
+                , onInput CreateModelChanged
+                , placeholder "server default"
+                ]
+                []
+            , label [ for "create-timeout" ] [ text "Timeout (seconds; optional)" ]
+            , input
+                [ id "create-timeout"
+                , type_ "text"
+                , attribute "inputmode" "numeric"
+                , value model.createTimeout
+                , onInput CreateTimeoutChanged
+                , placeholder "server default"
+                ]
+                []
+            , p [ class "hint" ] [ text ("Enter 1-" ++ String.fromInt maxResourceValue ++ " seconds, or leave blank for the server default.") ]
+            , p [ class "hint" ] [ text "CPU and memory overrides are not applied by the runner." ]
+            ]
+        , div [ class "actions create-actions" ]
+            [ button [ class "create-submit", onClick SubmitCreate ] [ text "Start task" ]
             ]
         ]
 
@@ -3625,7 +3660,6 @@ viewSession model detail =
                         _ ->
                             text ""
                     ]
-                , viewCancel model detail
                 , details [ class "task-details" ]
                     [ summary [] [ text "Task details" ]
                     , Html.node "dl" []
@@ -3750,7 +3784,7 @@ viewComposer model detail =
                 , span [] [ text detail.session.taskId ]
                 , span [] [ text ("client: " ++ detail.session.client.label) ]
                 , button
-                    [ class "link-button"
+                    [ class "link-button refresh-button"
                     , onClick RefreshSession
                     , disabled
                         (model.refreshing
@@ -3768,6 +3802,7 @@ viewComposer model detail =
                             "Refresh"
                         )
                     ]
+                , viewCancel model detail
                 ]
             , case model.refreshError of
                 Just error ->
@@ -3789,13 +3824,11 @@ viewCancel model detail =
     if not (cancellable detail.session.state) then
         case model.cancelStatus of
             CancelRequested ->
-                p [ class "notice" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
+                span [ class "cancel-status" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
 
             CancelFailed error ->
-                div [ class "error", attributeRole "alert" ]
-                    [ strong [] [ text "Cannot cancel task" ]
-                    , p [] [ text (Api.errorMessage error) ]
-                    ]
+                span [ class "cancel-error", attributeRole "alert" ]
+                    [ text ("Cannot cancel task: " ++ Api.errorMessage error) ]
 
             _ ->
                 text ""
@@ -3803,29 +3836,38 @@ viewCancel model detail =
     else
         case model.cancelStatus of
             CancelIdle ->
-                div [ class "actions" ]
-                    [ button [ class "danger", onClick CancelTask ] [ text "Cancel task" ]
-                    ]
+                if instructionBlocking model detail.session.taskId then
+                    text ""
+
+                else
+                    button [ class "link-button cancel-button", onClick CancelTask ] [ text "Cancel task" ]
 
             CancelConfirming ->
-                div [ class "actions" ]
-                    [ span [] [ text "Cancel this task?" ]
-                    , button [ class "danger", onClick ConfirmCancel ] [ text "Confirm cancel" ]
-                    , button [ class "secondary", onClick DismissCancel ] [ text "Keep running" ]
-                    ]
+                if instructionBlocking model detail.session.taskId then
+                    text ""
+
+                else
+                    span [ class "cancel-confirm" ]
+                        [ span [] [ text "Cancel this task?" ]
+                        , button [ class "link-button cancel-confirm-button", onClick ConfirmCancel ] [ text "Confirm cancel" ]
+                        , button [ class "link-button", onClick DismissCancel ] [ text "Keep running" ]
+                        ]
 
             CancelPending ->
-                p [ class "hint" ] [ text "Requesting cancellation..." ]
+                span [ class "cancel-status" ] [ text "Requesting cancellation..." ]
 
             CancelFailed error ->
-                div [ class "error", attributeRole "alert" ]
-                    [ strong [] [ text "Cannot cancel task" ]
-                    , p [] [ text (Api.errorMessage error) ]
-                    , button [ class "secondary", onClick CancelTask ] [ text "Try again" ]
+                span [ class "cancel-error", attributeRole "alert" ]
+                    [ text ("Cannot cancel task: " ++ Api.errorMessage error)
+                    , if instructionBlocking model detail.session.taskId then
+                        text ""
+
+                      else
+                        button [ class "link-button", onClick CancelTask ] [ text "Try again" ]
                     ]
 
             CancelRequested ->
-                p [ class "notice" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
+                span [ class "cancel-status" ] [ text ("Cancellation accepted. Current state: " ++ detail.session.state) ]
 
 
 viewResume : Model -> Api.SessionDetail -> Html Msg
@@ -4184,8 +4226,11 @@ viewInstructions model detail =
         pending =
             instructionPending model taskId
 
+        instructable =
+            instructionAllowedState detail.session.state
+
         sendable =
-            resumable detail.session.state
+            instructable
                 && prompt /= ""
                 && String.length prompt <= 131072
                 && not (instructionBlocking model taskId)
@@ -4203,13 +4248,16 @@ viewInstructions model detail =
                 , value model.instructionDraft
                 , onInput InstructionChanged
                 , preventDefaultOn "keydown" promptShortcut
-                , disabled (pending || not (resumable detail.session.state))
+                , disabled (pending || not instructable)
                 , placeholder
-                    (if resumable detail.session.state then
+                    (if detail.session.state == "running" then
+                        "Interrupt with instruction"
+
+                     else if instructable then
                         "Send follow-up"
 
                      else
-                        "Task is still running"
+                        "Task is not ready for instructions"
                     )
                 ]
                 []
@@ -4226,8 +4274,8 @@ viewInstructions model detail =
             ]
          , p [ id "additional-instruction-reason", class "hint" ]
             [ text
-                (if not (resumable detail.session.state) then
-                    "Additional instructions are available after the task finishes."
+                (if not instructable then
+                    "Additional instructions are available while a run is active or after the task finishes."
 
                  else if fileDirty model then
                     "Save or reload the edited file before sending an instruction."
@@ -4253,7 +4301,7 @@ viewModelPicker model detail pending =
             , class "model-trigger"
             , type_ "button"
             , onClick ToggleModelMenu
-            , disabled (pending || not (resumable detail.session.state))
+            , disabled (pending || not (instructionAllowedState detail.session.state))
             , attribute "aria-expanded"
                 (if model.modelMenuOpen then
                     "true"
