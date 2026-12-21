@@ -5,6 +5,11 @@
 - Source: User request for Cursor Agent-like iteration in the web UI
 - Deciders: User
 
+> **Update:** `POST /v1/tasks/{task_id}/messages` now also accepts a running task by
+> cancelling the current attempt, waiting for it to stop, and starting a new
+> attempt with the supplied prompt. The running Pi process is still not steered
+> in place. The historical decision text below is retained for context.
+>
 > This ADR accepts a terminal-task follow-up path. It does not add steering of a
 > running Pi process, production authentication, or a general file editor.
 

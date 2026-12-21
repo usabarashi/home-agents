@@ -1,4 +1,4 @@
-# home-agents
+# Home Agents
 
 A self-hosted inner loop for coding agents. Personal AI agents send work over MCP; the nspawn runner executes Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
 

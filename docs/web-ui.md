@@ -17,14 +17,14 @@ See [`web/README.md`](../web/README.md) for build, test, and development-proxy c
 - The timeline is an instruction/run history, not an assistant transcript; the client does not fabricate assistant prose. The fixed resume prompt is shown as a resume event.
 - Conversation items interleave user prompts, assistant `message_end` text, tool execution cards, and stderr events by timestamp; run completion markers separate attempts. Raw logs remain available in Task details.
 - Logs load automatically when a task is selected: one initial page plus up to 19 follow-up pages of 1,000 entries (20 pages total). While logs remain ready, the five-second poll continues fetching entries after the current cursor. Selecting a task forces scroll to newest content for the initial log page; automatically loaded follow-up pages and running updates scroll only when the view is near the bottom, and transition to a terminal state forces the bottom.
-- A sticky bottom composer sends `POST /v1/tasks/{task_id}/messages`; Command/Ctrl+Enter sends. It is visible while running but disabled with an explanation, and keeps its draft until acceptance while staying on the same task; selecting another task clears an unaccepted draft and returning to the original task does not restore it. It does not steer a running attempt.
+- A sticky bottom composer sends `POST /v1/tasks/{task_id}/messages`; Command/Ctrl+Enter sends. It is usable while a task runs: sending an instruction interrupts the running attempt and starts a new attempt with that instruction. It keeps its draft until acceptance while staying on the same task; selecting another task clears an unaccepted draft and returning to the original task does not restore it.
 - The task state, task ID, client, and Refresh control sit directly above the composer so they remain visible while the conversation is scrolled to the newest content; refresh errors appear in the same status area.
 - The composer accepts an optional model for the next local attempt. Terminal tasks can also Resume from Task details for a fixed continuation without an instruction.
 - Creating, cancelling, resuming, sending follow-ups, and saving files are the only mutating operations. Resume and follow-ups support local and nspawn runners.
 
 ## Task creation
 
-- Create from a prompt with optional repository (legacy allowlist ID or, with a GitHub broker/gateway, canonical GitHub URL), model, and timeout override.
+- Start from a single chat-like prompt form; optional repository (legacy allowlist ID or, with a GitHub broker/gateway, canonical GitHub URL), model, and timeout overrides live under Options.
 - A blank timeout uses the server default; a value must be a positive integer ≤ 86400 (24 hours). This is a UI guardrail: the HTTP API accepts larger values and the runner clamps the effective timeout to 86400.
 - CPU and memory overrides are not shown because the runner does not apply them.
 - A blank repository uses the shared workspace. Creation is development-only and bounded by the dev proxy's request rules.

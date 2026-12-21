@@ -533,10 +533,6 @@ dd {
   }
 }
 
-.sessions {
-  margin: 2rem 0;
-}
-
 .section-heading {
   display: flex;
   flex-wrap: wrap;
@@ -1529,12 +1525,15 @@ dd {
 }
 
 .detail-body.conversation-body {
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   padding: 0;
 }
 
 .conversation-body .conversation-view {
-  height: 100%;
+  flex: 1;
+  height: auto;
   min-height: 0;
 }
 
@@ -2022,6 +2021,10 @@ details summary::marker {
 }
 
 .sessions-title h2:focus {
+  outline: none;
+}
+
+.sessions:focus {
   outline: none;
 }
 
@@ -2523,4 +2526,85 @@ details summary::marker {
   .preview-time {
     display: none;
   }
+}
+
+.create-chat .section-heading {
+  align-items: center;
+}
+
+.create-chat-form {
+  max-width: 46rem;
+}
+
+.create .create-prompt {
+  width: 100%;
+  min-height: 8rem;
+  box-sizing: border-box;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.create .create-prompt:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.create-options {
+  margin-top: 0.75rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.create-options summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.create-options label {
+  margin-top: 0.75rem;
+  color: var(--text);
+  font-size: 0.82rem;
+}
+
+.create-options input {
+  margin-top: 0.3rem;
+}
+
+.create-options .hint {
+  margin: 0.4rem 0 0;
+}
+
+.create-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.75rem;
+}
+
+.create-submit {
+  padding: 0.5rem 1rem;
+  border-radius: 999px;
+}
+
+.cancel-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  color: var(--muted);
+}
+
+.cancel-confirm-button,
+.cancel-error {
+  color: var(--accent);
+}
+
+.cancel-status {
+  color: var(--muted);
 }

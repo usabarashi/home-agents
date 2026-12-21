@@ -591,6 +591,25 @@ spec = describe "HTTP API" $ do
         findAttempt sentAttempt task `shouldSatisfy` maybe False (\attempt -> attemptPrompt attempt == Just "Improve the tests")
 
 
+  it "interrupts a running task with an additional instruction" $ withResumeApi $ \env _ _ _ -> do
+    started <- startTask env (object ["prompt" .= ("Continue original" :: Text)])
+    StartTaskResponse tid <- decodeBody started
+    waitForFile (envWorkspaceRoot env </> ".resume-ready")
+    sent <- postPath env ("/v1/tasks/" <> taskIdText tid <> "/messages") (object ["prompt" .= ("Interrupt now" :: Text)])
+    simpleStatus sent `shouldBe` accepted202
+    ResumeTaskResponse _ sentAttempt state <- decodeBody sent
+    state `shouldBe` Queued
+    waitForTerminal env tid `shouldReturn` "succeeded"
+    stored <- readTVarIO (envStore env)
+    case getTask tid stored of
+      Left err -> expectationFailure (show err)
+      Right task -> do
+        let attempts = NE.toList (taskAttempts task)
+        length attempts `shouldBe` 2
+        attemptState (head attempts) `shouldBe` Cancelled
+        attemptPrompt (currentAttempt task) `shouldBe` Just "Interrupt now"
+        findAttempt sentAttempt task `shouldSatisfy` maybe False (\attempt -> attemptPrompt attempt == Just "Interrupt now")
+
   it "uses the selected model for an additional instruction" $ withResumeApi $ \env _ argsPath releasePath -> do
     response <- startTask env (object ["prompt" .= ("fix" :: Text)])
     StartTaskResponse tid <- decodeBody response
