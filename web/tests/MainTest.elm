@@ -247,6 +247,10 @@ modelWith detail =
     , pollInFlight = False
     , pollFailures = 0
     , pollSkip = 0
+    , detailPollFailures = 0
+    , detailPollSkip = 0
+    , logsPollFailures = 0
+    , logsPollSkip = 0
     , pageVisible = True
     , logs = []
     , logCursor = ""
@@ -706,10 +710,36 @@ suite =
                             Main.update Main.Poll logFailed
                     in
                     Expect.all
-                        [ \_ -> Expect.equal 1 detailFailed.pollSkip
+                        [ \_ -> Expect.equal 1 detailFailed.detailPollSkip
                         , \_ -> Expect.equal 1 detailSkipped.refreshRequest
-                        , \_ -> Expect.equal 1 logFailed.pollSkip
+                        , \_ -> Expect.equal 1 logFailed.logsPollSkip
                         , \_ -> Expect.equal 1 logSkipped.logsRequest
+                        ]
+                        ()
+            , test "preserves detail backoff across a successful list poll" <|
+                \_ ->
+                    let
+                        ( detailFailed, _ ) =
+                            Main.update
+                                (Main.GotRefresh 1 "task-example" (Err Api.BackendUnavailable))
+                                { modelForPoll | refreshRequest = 1 }
+
+                        page =
+                            { items = [ pollSummary "task-a" "2026-01-01T00:02:00Z" "running" ]
+                            , nextCursor = Nothing
+                            , unfinishedCount = 0
+                            }
+
+                        ( listSucceeded, _ ) =
+                            Main.update (Main.GotPollSessions 4 (Ok page)) { detailFailed | pollRequest = 4 }
+
+                        ( afterPoll, _ ) =
+                            Main.update Main.Poll listSucceeded
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 1 listSucceeded.detailPollSkip
+                        , \_ -> Expect.equal 0 afterPoll.detailPollSkip
+                        , \_ -> Expect.equal 1 afterPoll.refreshRequest
                         ]
                         ()
             , test "retains only the newest log entries" <|
