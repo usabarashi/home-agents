@@ -61,6 +61,7 @@ cloneRepositoryCheckout gitExecutable checkoutRoot tid repositoryUrl token =
                             , std_out = NoStream
                             , std_err = NoStream
                             , create_group = True
+                            , close_fds = True
                             }
                       )
                       (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)
@@ -97,6 +98,7 @@ checkoutHeadSha gitExecutable checkoutRoot tid = do
                 , std_out = CreatePipe
                 , std_err = NoStream
                 , create_group = True
+                , close_fds = True
                 }
           )
           (\(_, _, _, processHandle) -> terminateProcessGroup processHandle)

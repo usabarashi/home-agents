@@ -405,6 +405,31 @@ test("does not hide missing static files with the SPA shell", async () => {
 });
 
 
+test("bounds an unresponsive GET and task action with an upstream deadline", async () => {
+  const silent = http.createServer((request) => {
+    request.resume();
+  });
+  await new Promise((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const isolated = createInspectorServer({
+    apiBase: new URL(`http://127.0.0.1:${silent.address().port}`),
+    upstreamTimeoutMillis: 25,
+  });
+  await new Promise((resolve) => isolated.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${isolated.address().port}`;
+  try {
+    const getResponse = await fetch(`${base}/api/v1/sessions/task-ok`);
+    assert.equal(getResponse.status, 502);
+    const actionResponse = await fetch(`${base}/api/v1/tasks/task-ok/cancel`, {
+      method: "POST",
+      headers: { origin: base },
+    });
+    assert.equal(actionResponse.status, 502);
+  } finally {
+    await new Promise((resolve) => isolated.close(resolve));
+    await new Promise((resolve) => silent.close(resolve));
+  }
+});
+
 test("rejects a non-loopback development listener", () => {
   assert.throws(
     () => readConfig({ HOME_AGENTS_WEB_HOST: "0.0.0.0" }),

@@ -2,7 +2,11 @@
 
 A self-hosted inner loop for coding agents. Personal AI agents send work over MCP; the nspawn runner executes Pi Coding Agent in a disposable, isolated environment per task on NixOS. The web UI is another client of the same HTTP API.
 
-## Architecture
+## Status
+
+This repository is not approved for production use. Production web hosting and a production deployment policy are not adopted; the web UI is development-only, the local runner is for trusted repositories only, and the nspawn runner is the isolation path for untrusted repositories. Do not expose the API, MCP adapter, or web development server directly to untrusted networks.
+
+## Architecture (current implementation)
 
 ```mermaid
 flowchart LR
@@ -21,7 +25,8 @@ flowchart LR
   API --> Env
 ```
 
-- There is one canonical HTTP API. MCP and the web UI are clients; task operations are not implemented twice.
+- Implemented: one canonical HTTP API, MCP and development web clients, local and nspawn runners, session persistence, workspace editing, and the optional GitHub credential gateway.
+- Planned or not implemented: public ingress, container egress isolation, automatic retention deletion, and production web hosting.
 - Starting a task returns immediately. Completion is observed by polling `get_status`.
 - Containers are disposable. Conversations, logs, and artifacts are persisted outside.
 - Model credentials stay outside the agent in a credential-injecting loopback proxy; tasks receive only a placeholder key and a local proxy base URL. Container egress control is not yet implemented.

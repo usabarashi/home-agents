@@ -256,7 +256,9 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
       , snapshotDigestValue = digestText
       }
   where
-    validateManifestPath path = mapM_ validateComponent (T.splitOn "/" path)
+    validateManifestPath path = do
+      mapM_ validateComponent (T.splitOn "/" path)
+      validateForbidden path
     validateIncluded path =
       case Map.lookup path workspaceFiles of
         Nothing -> Left (SnapshotMissingIncludedFile path)

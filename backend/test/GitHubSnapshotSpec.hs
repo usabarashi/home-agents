@@ -157,6 +157,11 @@ spec = describe "GitHub publication snapshot" $ do
         baseExecutable (files Map.! "src/Main.hs") `shouldBe` False
         baseDigest (files Map.! "src/Main.hs") `shouldBe` T.pack (sha256Hex "main")
 
+  it "rejects forbidden tracked files even when they are not newly included" $ withSystemTempDirectory "home-agents-snapshot-tracked-secret" $ \root -> do
+    writeFile (root </> ".env") "SECRET=1"
+    let base = Map.singleton ".env" (baseFile False "OLD=1")
+    collectSnapshot root base Set.empty `shouldReturn` Left (SnapshotForbiddenFile ".env")
+
   it "rejects secret-looking explicit new files" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
     writeFile (root </> ".env") "SECRET=1"
     collectSnapshot root Map.empty (Set.singleton ".env") `shouldReturn` Left (SnapshotForbiddenFile ".env")

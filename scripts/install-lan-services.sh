@@ -163,8 +163,9 @@ case "$client_cidr" in
     ;;
 esac
 
-api="$(nix eval --raw .#packages.x86_64-linux.default.outPath)"
-mcp="$(nix eval --raw .#packages.x86_64-linux.mcp-adapter.outPath)"
+system="$(nix eval --impure --raw --expr 'builtins.currentSystem')"
+api="$(nix build --no-link --print-out-paths ".#packages.${system}.default")"
+mcp="$(nix build --no-link --print-out-paths ".#packages.${system}.mcp-adapter")"
 pi_path="${PI_PATH:-/opt/home-agents/bin/pi}"
 
 if [ ! -x "$pi_path" ]; then
@@ -203,7 +204,11 @@ if ! stop_services; then
   exit 1
 fi
 
-if [ -d "$state" ] && [ ! -L "$state" ]; then
+if [ -L "$state" ]; then
+  echo "refusing to use symlinked state directory: $state" >&2
+  exit 1
+fi
+if [ -d "$state" ]; then
   rm -rf "$state"
 fi
 
@@ -220,6 +225,16 @@ start_services() {
     --property=Restart=on-failure \
     --property=DynamicUser=yes \
     --property=StateDirectory=home-agents-lan \
+    --property=NoNewPrivileges=yes \
+    --property=PrivateTmp=yes \
+    --property=ProtectHome=yes \
+    --property=ProtectSystem=strict \
+    --property=ReadWritePaths=/var/lib/private/home-agents-lan \
+    --property=ProtectKernelTunables=yes \
+    --property=ProtectKernelModules=yes \
+    --property=ProtectControlGroups=yes \
+    --property=RestrictSUIDSGID=yes \
+    "--property=RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" \
     --property=WorkingDirectory="$state" \
     --property=ExecStartPre="$(command -v mkdir) -p $state/workspace $state/logs" \
     --setenv=HOME="$state" \
@@ -237,6 +252,15 @@ start_services() {
   systemd-run --unit=home-agents-mcp-lan \
     --property=Restart=on-failure \
     --property=DynamicUser=yes \
+    --property=NoNewPrivileges=yes \
+    --property=PrivateTmp=yes \
+    --property=ProtectHome=yes \
+    --property=ProtectSystem=strict \
+    --property=ProtectKernelTunables=yes \
+    --property=ProtectKernelModules=yes \
+    --property=ProtectControlGroups=yes \
+    --property=RestrictSUIDSGID=yes \
+    "--property=RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" \
     --property=After=home-agents-api-lan.service \
     --setenv=HOME_AGENTS_API_URL="http://127.0.0.1:$api_port" \
     --setenv=HOME_AGENTS_MCP_HOST=0.0.0.0 \
@@ -247,6 +271,7 @@ start_services() {
 
   local attempt
   for attempt in {1..20}; do
+    : "$attempt"
     if curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:$api_port/healthz" >/dev/null 2>&1 \
       && curl -fsS --connect-timeout 1 --max-time 2 -H "Host: $first_host" "http://127.0.0.1:$mcp_port/healthz" >/dev/null 2>&1; then
       return 0

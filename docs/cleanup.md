@@ -7,8 +7,8 @@ confirmation, and `--apply`.
 
 > Production deletion and recovery remain prohibited until the local audit path
 > is verified in the deployment. Both write an audit start record before
-> destructive work, refuse to continue if it cannot be persisted, and exit
-> non-zero if the result record fails.
+> destructive work, refuse to continue if it cannot be persisted, and warn if
+> the result record fails after the destructive action has already completed.
 
 ## Dry-run report
 
@@ -157,8 +157,9 @@ home-agents-cleanup audit-prune \
 ```
 
 This is a dry run: it reports how many events are older than `--before` and
-leaves the log unchanged. Applying the rewrite requires an operator and a
-confirmation equal to the timestamp:
+leaves the log unchanged. Applying the rewrite requires an operator and the confirmation token printed by
+the dry run. The token binds the cutoff, the number of pruned events, and a
+digest of the pruned event lines:
 
 ```sh
 home-agents-cleanup audit-prune \
@@ -166,12 +167,13 @@ home-agents-cleanup audit-prune \
   --before 2026-09-01T00:00:00Z \
   --apply \
   --operator alice \
-  --confirm 2026-09-01T00:00:00Z \
+  --confirm '2026-09-01T00:00:00Z:2:<digest>' \
   --reason "90-day retention"
 ```
 
-The command takes the exclusive audit lock, appends a start event, rewrites the
-log in place, and appends a completed or failed event. Events at or after the
+The command takes the exclusive audit lock, rechecks the confirmation against the
+current pruned count and digest, appends a start event, rewrites the log in
+place, and appends a completed or failed event. Events at or after the
 cutoff are kept without re-encoding. The original bytes are copied to
 `state/audit/audit.jsonl.pruned-backup` with mode `0600` before the rewrite.
 After a successful rewrite or restoration, the backup is unlinked and the
@@ -255,7 +257,8 @@ the failure is detected. It is not the eligibility timestamp.
 
 Audit events are appended to `state/audit/audit.jsonl` with mode `0600`. The
 start event must be durable before deletion or recovery begins. A result event
-failure is reported as an error even when the destructive action completed.
+failure is reported as a warning; the command exit status reflects whether the
+destructive action itself completed or failed.
 
 The report also recognizes a durable retention record at
 `<workspace-root>/state/retention/<task-id>.json`. A valid record excludes the

@@ -117,7 +117,7 @@ ensureStateDirectory root = do
   setFileMode directory 0o700
 
 exitPath :: FilePath -> Text -> FilePath
-exitPath root taskId = root </> "state" </> show taskId <> ".exit"
+exitPath root taskId = root </> "state" </> unpack taskId <> ".exit"
 
 writeExitRecord :: FilePath -> String -> String -> String -> String -> IO ()
 writeExitRecord path result code status invocation = do

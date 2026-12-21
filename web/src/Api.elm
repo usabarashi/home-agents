@@ -229,11 +229,21 @@ type Error
     | WorkspaceUnavailable
 
 
+requestTimeout : Float
+requestTimeout =
+    30000
+
+
 fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
 fetchSession taskId toMsg =
-    Http.get
-        { url = sessionUrl taskId
+    Http.request
+        { method = "GET"
+        , headers = []
+        , url = sessionUrl taskId
+        , body = Http.emptyBody
         , expect = Http.expectStringResponse toMsg handleResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
@@ -244,9 +254,14 @@ sessionUrl taskId =
 
 fetchSessions : Maybe String -> (Result Error SessionsPage -> msg) -> Cmd msg
 fetchSessions cursor toMsg =
-    Http.get
-        { url = sessionsUrl cursor
+    Http.request
+        { method = "GET"
+        , headers = []
+        , url = sessionsUrl cursor
+        , body = Http.emptyBody
         , expect = Http.expectStringResponse toMsg handleSessionsResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
@@ -265,9 +280,14 @@ sessionsUrl cursor =
 
 fetchLogs : String -> Maybe String -> (Result Error LogsPage -> msg) -> Cmd msg
 fetchLogs taskId since toMsg =
-    Http.get
-        { url = logsUrl taskId since
+    Http.request
+        { method = "GET"
+        , headers = []
+        , url = logsUrl taskId since
+        , body = Http.emptyBody
         , expect = Http.expectStringResponse toMsg handleLogsResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
@@ -286,10 +306,14 @@ logsUrl taskId since =
 
 cancelTask : String -> (Result Error CancelTask -> msg) -> Cmd msg
 cancelTask taskId toMsg =
-    Http.post
-        { url = cancelUrl taskId
+    Http.request
+        { method = "POST"
+        , headers = []
+        , url = cancelUrl taskId
         , body = Http.emptyBody
         , expect = Http.expectStringResponse toMsg handleCancelResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
@@ -300,10 +324,14 @@ cancelUrl taskId =
 
 resumeTask : String -> (Result Error ResumeTask -> msg) -> Cmd msg
 resumeTask taskId toMsg =
-    Http.post
-        { url = resumeUrl taskId
+    Http.request
+        { method = "POST"
+        , headers = []
+        , url = resumeUrl taskId
         , body = Http.emptyBody
         , expect = Http.expectStringResponse toMsg handleResumeResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
@@ -314,8 +342,10 @@ resumeUrl taskId =
 
 sendInstruction : String -> String -> Maybe String -> (Result Error ResumeTask -> msg) -> Cmd msg
 sendInstruction taskId prompt model toMsg =
-    Http.post
-        { url = instructionUrl taskId
+    Http.request
+        { method = "POST"
+        , headers = []
+        , url = instructionUrl taskId
         , body =
             Http.jsonBody
                 (Encode.object
@@ -324,6 +354,8 @@ sendInstruction taskId prompt model toMsg =
                     )
                 )
         , expect = Http.expectStringResponse toMsg handleInstructionResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
@@ -334,17 +366,27 @@ instructionUrl taskId =
 
 fetchWorkspace : String -> String -> (Result Error WorkspaceListing -> msg) -> Cmd msg
 fetchWorkspace taskId path toMsg =
-    Http.get
-        { url = workspaceFilesUrl taskId path
+    Http.request
+        { method = "GET"
+        , headers = []
+        , url = workspaceFilesUrl taskId path
+        , body = Http.emptyBody
         , expect = Http.expectStringResponse toMsg handleWorkspaceResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
 fetchWorkspaceFile : String -> String -> (Result Error WorkspaceFile -> msg) -> Cmd msg
 fetchWorkspaceFile taskId path toMsg =
-    Http.get
-        { url = workspaceFileUrl taskId path
+    Http.request
+        { method = "GET"
+        , headers = []
+        , url = workspaceFileUrl taskId path
+        , body = Http.emptyBody
         , expect = Http.expectStringResponse toMsg handleWorkspaceFileResponse
+        , timeout = Just requestTimeout
+        , tracker = Nothing
         }
 
 
@@ -363,7 +405,7 @@ saveWorkspaceFile taskId request toMsg =
                     ]
                 )
         , expect = Http.expectStringResponse toMsg handleSaveFileResponse
-        , timeout = Just 30000
+        , timeout = Just requestTimeout
         , tracker = Nothing
         }
 

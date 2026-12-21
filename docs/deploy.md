@@ -1,6 +1,6 @@
 # Deployment contract
 
-- Status: Draft contract; host and ingress values are environment-specific
+- Status: Application contract; host and ingress values are environment-specific. Production deployment policy is not adopted.
 - Date: 2026-12-07
 - Scope: Application deployment, MCP ingress requirements, and a public-agent example
 

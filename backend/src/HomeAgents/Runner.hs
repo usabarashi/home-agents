@@ -48,13 +48,14 @@ import Control.Exception (IOException, SomeException, bracketOnError, bracket_, 
 import Control.Monad (foldM, void, when)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Char (isDigit)
 import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Text.Encoding (decodeUtf8With)
+import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import HomeAgents.Config (filterGitConfigEnvironment)
@@ -64,17 +65,19 @@ import HomeAgents.StateMachine (TaskEvent (..))
 import HomeAgents.Store
 import HomeAgents.Store.Log (LogWriter, appendLogMessageToFile, loadTaskLogsInto, newLogWriter, taskLogPath)
 import HomeAgents.Types
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, listDirectory, removeFile)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, makeRelative, splitDirectories, (</>))
-import System.IO (Handle, IOMode (ReadMode), hClose, hSetBinaryMode, openFile)
+import System.IO (Handle, IOMode (ReadMode), hClose, hSetBinaryMode, openBinaryTempFile, openFile)
 import System.IO.Error (isDoesNotExistError, isEOFError)
+import System.Info (os)
 import System.Posix.Files (setFileMode)
-import System.Posix.Signals (sigKILL, sigTERM, signalProcess)
+import System.Posix.Signals (Signal, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CPid)
 import System.Process
 import System.Timeout (timeout)
+import Text.Read (readMaybe)
 
 data RunnerTargetBackend
   = LocalProcess ProcessHandle (Maybe CPid)
@@ -195,7 +198,7 @@ piArgumentsWithSession defaultModel sessionRoot tid spec =
 piArgumentsFor :: String -> [String] -> TaskSpec -> [String]
 piArgumentsFor defaultModel sessionArguments spec =
   let model = maybe defaultModel T.unpack (taskModel spec)
-   in ["--mode", "json"] <> sessionArguments <> ["--model", model, "--", T.unpack (taskPrompt spec)]
+   in ["--mode", "json"] <> sessionArguments <> ["--model", model]
 
 sessionDirectory :: FilePath -> TaskId -> FilePath
 sessionDirectory root tid = root </> T.unpack (taskIdText tid)
@@ -260,36 +263,57 @@ defaultRunnerConfig executable workspaceRoot =
 localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
 localSpawn executable arguments tid cwd spec = do
   environment <- safeEnvironment
-  let processSpec =
-        (proc executable (arguments spec))
-          { cwd = Just cwd
-          , std_in = NoStream
-          , std_out = CreatePipe
-          , std_err = CreatePipe
-          , create_group = True
-          , env = Just environment
-          }
-  mask $ \_ -> do
-    spawned <- try (createProcess processSpec) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
-    case spawned of
-      Left exception -> pure (Left (show exception))
-      Right (_stdinHandle, Just outHandle, Just errHandle, processHandle) -> do
-        let cleanupOnError = cleanupLocalSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle]
-        (do
-           groupId <- getPid processHandle
-           wait <- memoizeWait (waitForProcess processHandle)
-           pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
-          )
-          `onException` cleanupOnError
-      Right (stdinHandle, outHandle, errHandle, processHandle) -> do
-        let cleanupOnError = cleanupLocalSpawn tid processHandle [stdinHandle, outHandle, errHandle]
-        (do
-           mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
-           groupId <- getPid processHandle
-           wait <- memoizeWait (waitForProcess processHandle)
-           pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
-          )
-          `onException` cleanupOnError
+  promptResult <- try (writePromptFile tid spec) :: IO (Either IOException FilePath)
+  case promptResult of
+    Left exception -> pure (Left ("cannot prepare prompt file: " <> show exception))
+    Right promptFile -> do
+      let cleanupPrompt = ignoreIOException (removeFile promptFile)
+          processSpec =
+            (proc executable (arguments spec ++ ["--", "@" <> promptFile]))
+              { cwd = Just cwd
+              , std_in = NoStream
+              , std_out = CreatePipe
+              , std_err = CreatePipe
+              , create_group = True
+              , close_fds = True
+              , env = Just environment
+              }
+      mask $ \_ -> do
+        spawned <- try (createProcess processSpec) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
+        case spawned of
+          Left exception -> cleanupPrompt >> pure (Left (show exception))
+          Right (_stdinHandle, Just outHandle, Just errHandle, processHandle) -> do
+            let cleanupOnError = cleanupLocalSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle] >> cleanupPrompt
+            (do
+               groupId <- getPid processHandle
+               wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
+               pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
+              )
+              `onException` cleanupOnError
+          Right (stdinHandle, outHandle, errHandle, processHandle) -> do
+            let cleanupOnError = cleanupLocalSpawn tid processHandle [stdinHandle, outHandle, errHandle] >> cleanupPrompt
+            (do
+               mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
+               groupId <- getPid processHandle
+               wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
+               pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
+              )
+              `onException` cleanupOnError
+
+writePromptFile :: TaskId -> TaskSpec -> IO FilePath
+writePromptFile tid spec = do
+  directory <- getTemporaryDirectory
+  (path, handle) <- openBinaryTempFile directory ("home-agents-prompt-" <> T.unpack (taskIdText tid) <> "-")
+  let cleanup = do
+        ignoreIOException (hClose handle)
+        ignoreIOException (removeFile path)
+  (do
+     BS.hPut handle (encodeUtf8 (taskPrompt spec))
+     hClose handle
+     setFileMode path 0o600
+     pure path
+    )
+    `onException` cleanup
 
 localSpawnWithSession :: FilePath -> FilePath -> (TaskId -> TaskSpec -> [String]) -> RunnerSpawn
 localSpawnWithSession executable sessionRoot arguments tid cwd spec = do
@@ -964,12 +988,46 @@ localStop graceSeconds target =
     LocalProcess processHandle groupId -> case groupId of
       Nothing -> ignoreException (terminateProcess processHandle)
       Just pid -> do
+        signalDescendants pid sigTERM
         sent <- try (signalProcess sigTERM (negate pid)) :: IO (Either IOError ())
         case sent of
           Left err | isDoesNotExistError err -> pure ()
           _ -> do
             threadDelay (max 0 graceSeconds * 1000000)
+            signalDescendants pid sigKILL
             ignoreException (signalProcess sigKILL (negate pid))
+
+signalDescendants :: CPid -> Signal -> IO ()
+signalDescendants pid signal = do
+  descendants <- linuxDescendantPids pid
+  mapM_ (\child -> ignoreException (signalProcess signal child)) descendants
+
+linuxDescendantPids :: CPid -> IO [CPid]
+linuxDescendantPids rootPid
+  | os /= "linux" = pure []
+  | otherwise = do
+      entries <- listDirectory "/proc" `catch` \(_ :: IOException) -> pure []
+      pairs <- concat <$> mapM readParent entries
+      let childrenOf parent = [child | (child, currentParent) <- pairs, currentParent == parent]
+          collect seen [] = seen
+          collect seen (current : rest) =
+            let children = filter (`notElem` seen) (childrenOf current)
+             in collect (seen ++ children) (rest ++ children)
+      pure (filter (/= rootPid) (collect [] [rootPid]))
+  where
+    readParent entry
+      | not (null entry) && all isDigit entry = do
+          content <- readFile ("/proc/" <> entry <> "/stat") `catch` \(_ :: IOException) -> pure ""
+          let afterComm = reverse (drop 1 (dropWhile (/= ')') (reverse content)))
+          pure $ case words afterComm of
+            _state : parentText : _
+              | Just child <- readMaybePid entry
+              , Just parent <- readMaybe parentText -> [(child, parent)]
+            _ -> []
+      | otherwise = pure []
+    readMaybePid text = case readMaybe text :: Maybe Integer of
+      Just value -> Just (fromInteger value)
+      Nothing -> Nothing
 
 
 ignoreException :: IO () -> IO ()

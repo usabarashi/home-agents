@@ -116,6 +116,9 @@ type alias Model =
     , sessionsRequest : Int
     , pollRequest : Int
     , pollInFlight : Bool
+    , pollFailures : Int
+    , pollSkip : Int
+    , pageVisible : Bool
     , logs : List Api.LogEntry
     , logCursor : String
     , logsStatus : LogsStatus
@@ -201,6 +204,7 @@ type Msg
     | GotPollSessions Int (Result Api.Error Api.SessionsPage)
     | GotPolledSummary String (Result Api.Error Api.SessionDetail)
     | Poll
+    | VisibilityChanged Browser.Events.Visibility
     | LoadLogs
     | LoadNewerLogs
     | GotLogs Int String Bool (Result Api.Error Api.LogsPage)
@@ -255,6 +259,9 @@ init _ =
       , sessionsRequest = 1
       , pollRequest = 0
       , pollInFlight = False
+      , pollFailures = 0
+      , pollSkip = 0
+      , pageVisible = True
       , logs = []
       , logCursor = ""
       , logsStatus = LogsIdle
@@ -814,6 +821,8 @@ updateMessage msg model =
                 , sessionsRequest = requestId
                 , pollRequest = model.pollRequest + 1
                 , pollInFlight = False
+                , pollFailures = 0
+                , pollSkip = 0
               }
             , Api.fetchSessions Nothing (GotSessions requestId False)
             )
@@ -837,6 +846,8 @@ updateMessage msg model =
                             , sessionsRequest = requestId
                             , pollRequest = model.pollRequest + 1
                             , pollInFlight = False
+                            , pollFailures = 0
+                            , pollSkip = 0
                           }
                         , Api.fetchSessions (Just cursor) (GotSessions requestId True)
                         )
@@ -919,6 +930,8 @@ updateMessage msg model =
                                 else
                                     model.nextCursor
                             , pollInFlight = False
+                            , pollFailures = 0
+                            , pollSkip = 0
                           }
                         , Cmd.batch
                             (List.map
@@ -928,12 +941,36 @@ updateMessage msg model =
                         )
 
                     Err _ ->
-                        ( { model | pollInFlight = False }, Cmd.none )
+                        let
+                            nextFailures =
+                                min 4 (model.pollFailures + 1)
+                        in
+                        ( { model
+                            | pollInFlight = False
+                            , pollFailures = nextFailures
+                            , pollSkip = pollBackoffTicks nextFailures
+                          }
+                        , Cmd.none
+                        )
+
+        VisibilityChanged visibility ->
+            case visibility of
+                Browser.Events.Visible ->
+                    update Poll { model | pageVisible = True, pollSkip = 0, pollFailures = 0 }
+
+                Browser.Events.Hidden ->
+                    ( { model | pageVisible = False }, Cmd.none )
 
         Poll ->
             let
                 ( withSessions, sessionsCommand ) =
-                    if sessionsLoading model.sessionsStatus || model.pollInFlight then
+                    if not model.pageVisible then
+                        ( model, Cmd.none )
+
+                    else if model.pollSkip > 0 then
+                        ( { model | pollSkip = model.pollSkip - 1 }, Cmd.none )
+
+                    else if sessionsLoading model.sessionsStatus || model.pollInFlight then
                         ( model, Cmd.none )
 
                     else
@@ -1019,7 +1056,7 @@ updateMessage msg model =
                                             model.logs
 
                                         else
-                                            page.entries
+                                            trimLogs page.entries
                                     , logCursor = page.nextCursor
                                     , logsStatus = LogsReady
                                     , logsAutoRemaining =
@@ -2465,16 +2502,40 @@ loadLogs model taskId since append =
     )
 
 
+maxLogEntries : Int
+maxLogEntries =
+    5000
+
+
+pollBackoffTicks : Int -> Int
+pollBackoffTicks failures =
+    min 12 ((2 ^ min 4 (max 1 failures)) - 1)
+
+
+trimLogs : List Api.LogEntry -> List Api.LogEntry
+trimLogs entries =
+    let
+        count =
+            List.length entries
+    in
+    if count <= maxLogEntries then
+        entries
+
+    else
+        List.drop (count - maxLogEntries) entries
+
+
 mergeLogs : List Api.LogEntry -> List Api.LogEntry -> List Api.LogEntry
 mergeLogs existing incoming =
     if List.isEmpty incoming then
-        existing
+        trimLogs existing
 
     else
         let
             merged =
                 List.foldl (\entry index -> Dict.insert entry.seq entry index) Dict.empty (existing ++ incoming)
                     |> Dict.values
+                    |> trimLogs
         in
         if merged == existing then
             existing
@@ -4559,6 +4620,7 @@ subscriptions : Model -> Sub Msg
 subscriptions _ =
     Sub.batch
         [ Time.every 5000 (\_ -> Poll)
+        , Browser.Events.onVisibilityChange VisibilityChanged
         , Browser.Events.onResize (\width _ -> GotViewport width)
         , Browser.Events.onKeyDown (Decode.map KeyDown (Decode.field "key" Decode.string))
         , conversationScrolled (\_ -> ConversationScrolled)

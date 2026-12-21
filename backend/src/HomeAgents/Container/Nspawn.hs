@@ -581,7 +581,11 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
               `onException` do
                 _ <- try (removeWorkspace config directory) :: IO (Either IOException ())
                 removeIfGeneration containers containerId generation
-          let cleanupSpawnFailure = do
+          let promptFileName = ".prompt-" <> show generation <> ".md"
+              promptHostPath = sessionDirectory config containerId </> promptFileName
+              removePromptFile = void (try (removeFile promptHostPath) :: IO (Either IOException ()))
+              cleanupSpawnFailure = do
+                removePromptFile
                 removed <- try (removeTaskStateOrLaunchArtifacts mode config containerId generation) :: IO (Either IOException ())
                 case removed of
                   Left err | not (isDoesNotExistError err) ->
@@ -599,201 +603,213 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                env <- minimalEnvironment
                pure (found, env))
               `onException` cleanupSpawnFailure
-          let piCommand =
-                case (nspawnPiSettings config, nspawnAgentsMd config) of
-                  (Nothing, Nothing) -> [nspawnPiPath config]
-                  (Just settingsPath, Nothing) ->
-                    [ "/bin/sh"
-                    , "-c"
-                    , "/bin/mkdir -p /tmp/pi-agent && /bin/chmod 700 /tmp/pi-agent && /bin/cp \"$1\" /tmp/pi-agent/settings.json && /bin/chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
-                    , "home-agents-pi"
-                    , settingsPath
-                    , nspawnPiPath config
-                    ]
-                  (Nothing, Just agentsMdPath) ->
-                    [ nspawnPiPath config
-                    , "--append-system-prompt"
-                    , agentsMdPath
-                    ]
-                  (Just settingsPath, Just agentsMdPath) ->
-                    [ "/bin/sh"
-                    , "-c"
-                    , "/bin/mkdir -p /tmp/pi-agent && /bin/chmod 700 /tmp/pi-agent && /bin/cp \"$1\" /tmp/pi-agent/settings.json && /bin/chmod 600 /tmp/pi-agent/settings.json && /bin/cp \"$2\" /tmp/pi-agent/AGENTS.md && /bin/chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift 2 && exec \"$@\""
-                    , "home-agents-pi"
-                    , settingsPath
-                    , agentsMdPath
-                    , nspawnPiPath config
-                    ]
-              args =
-                [ "--quiet"
-                , "--settings=no"
-                , "--directory"
-                , nspawnRootfs config
-                , "--volatile=overlay"
-                , "--as-pid2"
-                , "--private-network"
-                , "--private-users=" <> show uidShift
-                , "--private-users-ownership=off"
-                , "--drop-capability=" <> nspawnDroppedCapabilities
-                , "--tmpfs"
-                , "/tmp:mode=1777"
-                , "--bind-ro"
-                , nspawnStore config <> ":/nix/store"
-                , "--bind"
-                , directory <> ":/workspace"
-                , "--bind"
-                , sessionDirectory config containerId <> ":/sessions"
-                , "--chdir"
-                , "/workspace"
-                , "--"
-                , "/bin/setpriv"
-                , "--reuid=1000"
-                , "--regid=1000"
-                , "--clear-groups"
-                , "--inh-caps=-all"
-                , "--bounding-set=-all"
-                , "--no-new-privs"
-                ]
-                <> piCommand
-                <> [ "--mode"
-                   , "json"
-                   , "--session-dir"
-                   , "/sessions"
-                   , "--session-id"
-                   , T.unpack (taskIdText tid)
-                   , "--model"
-                   , nspawnModel config
-                   , "--"
-                   , T.unpack prompt
-                   ]
-              unitNameMaybe = State.launchUnitName (taskIdText tid) generation
-              command = nspawnExecutable config : args
-              stopPost = case recorder of
-                Nothing -> Nothing
-                Just exe -> Just [exe, "--record-exit", nspawnWorkspaceRoot config, T.unpack (taskIdText tid), show generation]
-              process =
-                (proc (nspawnExecutable config) args)
-                  { cwd = Just directory
-                  , std_in = NoStream
-                  , std_out = NoStream
-                  , std_err = if hookSystemd (nspawnHooks config) then Inherit else NoStream
-                  , create_group = True
-                  , env = Just environment
-                  }
-          (when (hookSystemd (nspawnHooks config)) $ do
-             State.ensureStateDirectory (nspawnWorkspaceRoot config)
-             case unitNameMaybe of
-               Nothing -> pure ()
-               Just unit ->
-                 State.writeLaunchRecord
-                   (State.statePath (nspawnWorkspaceRoot config) (taskIdText tid))
-                   (State.LaunchRecord (taskIdText tid) (T.pack containerId) generation State.Creating unit Nothing Nothing))
-            `onException` cleanupSpawnFailure
-          launched <-
-            if hookSystemd (nspawnHooks config)
-              then case unitNameMaybe of
-                Nothing -> pure (Right Nothing)
-                Just unit -> do
-                  let limits = UnitLimits (nspawnCpuCores config) (nspawnMemoryMiB config) nspawnTasksMax nspawnRuntimeMaxSeconds
-                  result <- maybe (startUnit unit generation limits command stopPost) ($ unit) (hookStartUnit (nspawnHooks config))
-                  case result of
-                    Left err -> do
-                      presence <- maybe (unitPresence unit) ($ unit) (hookUnitPresence (nspawnHooks config))
-                      case presence of
-                        UnitAbsent -> cleanupSpawnFailure
-                        _ -> pure ()
-                      pure (Left err)
-                    Right () -> do
-                      marker <- runSync (State.writeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation))))
-                      case marker of
-                        Left err -> do
-                          stopped <- stopUnit unit
-                          case stopped of
-                            Right () -> cleanupSpawnFailure >> pure (Left err)
-                            Left _ -> pure (Left "start_failed")
-                        Right () -> pure (Right Nothing)
-              else do
-                spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
-                  `onException` cleanupSpawnFailure
-                pure $ case spawned of
-                  Left err -> Left (show err)
-                  Right (_, _, _, handle) -> Right (Just handle)
-          case launched of
-            Left err -> pure (Left err)
-            Right handle -> do
-              groupId <- maybe (pure Nothing) getPid handle
-              let liveUnit = if hookSystemd (nspawnHooks config) then unitNameMaybe else Nothing
-              let wait = case liveUnit of
-                    Just unit | hookSystemd (nspawnHooks config) ->
-                      case recorder of
-                        Just _ -> waitRecordedExit (State.exitPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation)))
-                        Nothing -> waitUnitExit unit
-                    _ -> maybe (pure Nothing) (fmap Just . waitForProcess) handle
-              exitVar <- newEmptyMVar
-              waiter <- forkIO $ do
-                observed <- (wait `catch` \(_ :: SomeException) -> pure Nothing)
-                putMVar exitVar (maybe ExitObservationFailed ExitObserved observed)
-              let container = LiveContainer handle wait liveUnit exitVar groupId waiter
-                  cleanupStart = do
-                    setCleaning containers containerId generation container
-                    reaped <- runCleanup config containers containerId generation container
-                    if reaped
-                      then do
-                        waited <- case container of
-                          LiveContainer _ waitAction _ _ _ _ -> isJust <$> timeout 2000000 waitAction
-                          RecoveredContainer _ _ -> pure True
-                          FinishedContainer -> pure True
-                        if waited
-                          then
-                            (removeTaskStateOrLaunchArtifacts mode config containerId generation >> removeIfGeneration containers containerId generation)
-                              `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
-                          else setCleanupPending containers containerId generation container
-                      else pure ()
-              (do
-                 when (hookSystemd (nspawnHooks config)) $
+          promptWritten <-
+            (try (do
+               writeFile promptHostPath (T.unpack prompt)
+               setFileMode promptHostPath 0o644
+             ) :: IO (Either IOException ()))
+              `onException` cleanupSpawnFailure
+          let startPrepared = do
+                let piCommand =
+                      case (nspawnPiSettings config, nspawnAgentsMd config) of
+                        (Nothing, Nothing) -> [nspawnPiPath config]
+                        (Just settingsPath, Nothing) ->
+                          [ "/bin/sh"
+                          , "-c"
+                          , "/bin/mkdir -p /tmp/pi-agent && /bin/chmod 700 /tmp/pi-agent && /bin/cp \"$1\" /tmp/pi-agent/settings.json && /bin/chmod 600 /tmp/pi-agent/settings.json && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift && exec \"$@\""
+                          , "home-agents-pi"
+                          , settingsPath
+                          , nspawnPiPath config
+                          ]
+                        (Nothing, Just agentsMdPath) ->
+                          [ nspawnPiPath config
+                          , "--append-system-prompt"
+                          , agentsMdPath
+                          ]
+                        (Just settingsPath, Just agentsMdPath) ->
+                          [ "/bin/sh"
+                          , "-c"
+                          , "/bin/mkdir -p /tmp/pi-agent && /bin/chmod 700 /tmp/pi-agent && /bin/cp \"$1\" /tmp/pi-agent/settings.json && /bin/chmod 600 /tmp/pi-agent/settings.json && /bin/cp \"$2\" /tmp/pi-agent/AGENTS.md && /bin/chmod 600 /tmp/pi-agent/AGENTS.md && export PI_CODING_AGENT_DIR=/tmp/pi-agent && shift 2 && exec \"$@\""
+                          , "home-agents-pi"
+                          , settingsPath
+                          , agentsMdPath
+                          , nspawnPiPath config
+                          ]
+                    args =
+                      [ "--quiet"
+                      , "--settings=no"
+                      , "--directory"
+                      , nspawnRootfs config
+                      , "--volatile=overlay"
+                      , "--as-pid2"
+                      , "--private-network"
+                      , "--private-users=" <> show uidShift
+                      , "--private-users-ownership=off"
+                      , "--drop-capability=" <> nspawnDroppedCapabilities
+                      , "--tmpfs"
+                      , "/tmp:mode=1777"
+                      , "--bind-ro"
+                      , nspawnStore config <> ":/nix/store"
+                      , "--bind"
+                      , directory <> ":/workspace"
+                      , "--bind"
+                      , sessionDirectory config containerId <> ":/sessions"
+                      , "--chdir"
+                      , "/workspace"
+                      , "--"
+                      , "/bin/setpriv"
+                      , "--reuid=1000"
+                      , "--regid=1000"
+                      , "--clear-groups"
+                      , "--inh-caps=-all"
+                      , "--bounding-set=-all"
+                      , "--no-new-privs"
+                      ]
+                      <> piCommand
+                      <> [ "--mode"
+                         , "json"
+                         , "--session-dir"
+                         , "/sessions"
+                         , "--session-id"
+                         , T.unpack (taskIdText tid)
+                         , "--model"
+                         , nspawnModel config
+                         , "--"
+                         , "@/sessions/" <> promptFileName
+                         ]
+                    unitNameMaybe = State.launchUnitName (taskIdText tid) generation
+                    command = nspawnExecutable config : args
+                    stopPost = case recorder of
+                      Nothing -> Nothing
+                      Just exe -> Just [exe, "--record-exit", nspawnWorkspaceRoot config, T.unpack (taskIdText tid), show generation]
+                    process =
+                      (proc (nspawnExecutable config) args)
+                        { cwd = Just directory
+                        , std_in = NoStream
+                        , std_out = NoStream
+                        , std_err = if hookSystemd (nspawnHooks config) then Inherit else NoStream
+                        , create_group = True
+                        , close_fds = True
+                        , env = Just environment
+                        }
+                (when (hookSystemd (nspawnHooks config)) $ do
+                   State.ensureStateDirectory (nspawnWorkspaceRoot config)
                    case unitNameMaybe of
                      Nothing -> pure ()
-                     Just unit -> do
-                       snapshot <- waitUnitSnapshot unit
-                       case snapshot of
-                         Left _ ->
-                           State.writeLaunchRecord
-                             (State.statePath (nspawnWorkspaceRoot config) (taskIdText tid))
-                             (State.LaunchRecord (taskIdText tid) (T.pack containerId) generation State.Running unit Nothing Nothing)
-                         Right value ->
-                           State.writeLaunchRecord
-                             (State.statePath (nspawnWorkspaceRoot config) (taskIdText tid))
-                             (State.LaunchRecord (taskIdText tid) (T.pack containerId) generation State.Running unit (Just (State.unitInvocation value)) (State.unitExitStatus value))
-                 maybe (pure ()) (\hook -> maybe (pure ()) hook handle) (hookAfterSpawn (nspawnHooks config))
-                 published <- modifyMVar containers $ \current ->
-                   case Map.lookup containerId current of
-                     Just (Reserved currentGeneration) | currentGeneration == generation ->
-                       pure (Map.insert containerId (Active generation (LiveContainer handle wait liveUnit exitVar groupId waiter)) current, True)
-                     _ -> pure (current, False)
-                 if published
-                   then case mode of
-                     FreshLaunch -> pure (Right containerId)
-                     ResumeLaunch aid _ -> do
-                       marked <- try (Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (retentionBlocked config tid) $ \state ->
-                         pure $ case Resume.markStarted (attemptIdText aid) generation state of
-                           Left err -> Left (resumeErrorCode err)
-                           Right next -> Right ((), next)) :: IO (Either IOException (Either String ()))
-                       case marked of
-                         Right (Right ()) -> pure (Right containerId)
-                         _ -> do
-                           cleanupStart
-                           pure (Left "claim_failed")
-                   else do
-                     let cleanedContainer = LiveContainer handle wait liveUnit exitVar groupId waiter
-                     claimCleanup containers containerId generation cleanedContainer
-                     reaped <- runCleanup config containers containerId generation cleanedContainer
-                     if reaped
-                       then do
-                         removeDirectoryRecursive directory `finally` removeIfGeneration containers containerId generation
-                         pure (Left "already_started")
-                       else pure (Left "start_failed")
-                )
-                `onException` cleanupStart
+                     Just unit ->
+                       State.writeLaunchRecord
+                         (State.statePath (nspawnWorkspaceRoot config) (taskIdText tid))
+                         (State.LaunchRecord (taskIdText tid) (T.pack containerId) generation State.Creating unit Nothing Nothing))
+                  `onException` cleanupSpawnFailure
+                launched <-
+                  if hookSystemd (nspawnHooks config)
+                    then case unitNameMaybe of
+                      Nothing -> pure (Right Nothing)
+                      Just unit -> do
+                        let limits = UnitLimits (nspawnCpuCores config) (nspawnMemoryMiB config) nspawnTasksMax nspawnRuntimeMaxSeconds
+                        result <- maybe (startUnit unit generation limits command stopPost) ($ unit) (hookStartUnit (nspawnHooks config))
+                        case result of
+                          Left err -> do
+                            presence <- maybe (unitPresence unit) ($ unit) (hookUnitPresence (nspawnHooks config))
+                            case presence of
+                              UnitAbsent -> cleanupSpawnFailure
+                              _ -> pure ()
+                            pure (Left err)
+                          Right () -> do
+                            marker <- runSync (State.writeAcceptedRecord (State.acceptedPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation))))
+                            case marker of
+                              Left err -> do
+                                stopped <- stopUnit unit
+                                case stopped of
+                                  Right () -> cleanupSpawnFailure >> pure (Left err)
+                                  Left _ -> pure (Left "start_failed")
+                              Right () -> pure (Right Nothing)
+                    else do
+                      spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
+                        `onException` cleanupSpawnFailure
+                      pure $ case spawned of
+                        Left err -> Left (show err)
+                        Right (_, _, _, handle) -> Right (Just handle)
+                case launched of
+                  Left err -> pure (Left err)
+                  Right handle -> do
+                    groupId <- maybe (pure Nothing) getPid handle
+                    let liveUnit = if hookSystemd (nspawnHooks config) then unitNameMaybe else Nothing
+                    let baseWait = case liveUnit of
+                          Just unit | hookSystemd (nspawnHooks config) ->
+                            case recorder of
+                              Just _ -> waitRecordedExit (State.exitPath (nspawnWorkspaceRoot config) (taskIdText tid <> "-" <> T.pack (show generation)))
+                              Nothing -> waitUnitExit unit
+                          _ -> maybe (pure Nothing) (fmap Just . waitForProcess) handle
+                        wait = baseWait `finally` removePromptFile
+                    exitVar <- newEmptyMVar
+                    waiter <- forkIO $ do
+                      observed <- (wait `catch` \(_ :: SomeException) -> pure Nothing)
+                      putMVar exitVar (maybe ExitObservationFailed ExitObserved observed)
+                    let container = LiveContainer handle wait liveUnit exitVar groupId waiter
+                        cleanupStart = do
+                          setCleaning containers containerId generation container
+                          reaped <- runCleanup config containers containerId generation container
+                          if reaped
+                            then do
+                              waited <- case container of
+                                LiveContainer _ waitAction _ _ _ _ -> isJust <$> timeout 2000000 waitAction
+                                RecoveredContainer _ _ -> pure True
+                                FinishedContainer -> pure True
+                              if waited
+                                then
+                                  (removeTaskStateOrLaunchArtifacts mode config containerId generation >> removeIfGeneration containers containerId generation)
+                                    `catch` \(_ :: IOException) -> setDestroyFailed containers containerId generation container
+                                else setCleanupPending containers containerId generation container
+                            else pure ()
+                    (do
+                       when (hookSystemd (nspawnHooks config)) $
+                         case unitNameMaybe of
+                           Nothing -> pure ()
+                           Just unit -> do
+                             snapshot <- waitUnitSnapshot unit
+                             case snapshot of
+                               Left _ ->
+                                 State.writeLaunchRecord
+                                   (State.statePath (nspawnWorkspaceRoot config) (taskIdText tid))
+                                   (State.LaunchRecord (taskIdText tid) (T.pack containerId) generation State.Running unit Nothing Nothing)
+                               Right value ->
+                                 State.writeLaunchRecord
+                                   (State.statePath (nspawnWorkspaceRoot config) (taskIdText tid))
+                                   (State.LaunchRecord (taskIdText tid) (T.pack containerId) generation State.Running unit (Just (State.unitInvocation value)) (State.unitExitStatus value))
+                       maybe (pure ()) (\hook -> maybe (pure ()) hook handle) (hookAfterSpawn (nspawnHooks config))
+                       published <- modifyMVar containers $ \current ->
+                         case Map.lookup containerId current of
+                           Just (Reserved currentGeneration) | currentGeneration == generation ->
+                             pure (Map.insert containerId (Active generation (LiveContainer handle wait liveUnit exitVar groupId waiter)) current, True)
+                           _ -> pure (current, False)
+                       if published
+                         then case mode of
+                           FreshLaunch -> pure (Right containerId)
+                           ResumeLaunch aid _ -> do
+                             marked <- try (Resume.transitionResumeStateIOGuarded (nspawnWorkspaceRoot config) (taskIdText tid) (retentionBlocked config tid) $ \state ->
+                               pure $ case Resume.markStarted (attemptIdText aid) generation state of
+                                 Left err -> Left (resumeErrorCode err)
+                                 Right next -> Right ((), next)) :: IO (Either IOException (Either String ()))
+                             case marked of
+                               Right (Right ()) -> pure (Right containerId)
+                               _ -> do
+                                 cleanupStart
+                                 pure (Left "claim_failed")
+                         else do
+                           let cleanedContainer = LiveContainer handle wait liveUnit exitVar groupId waiter
+                           claimCleanup containers containerId generation cleanedContainer
+                           reaped <- runCleanup config containers containerId generation cleanedContainer
+                           if reaped
+                             then do
+                               removeDirectoryRecursive directory `finally` removeIfGeneration containers containerId generation
+                               pure (Left "already_started")
+                             else pure (Left "start_failed")
+                      )
+                      `onException` cleanupStart
+          case promptWritten of
+            Left _ -> cleanupSpawnFailure >> pure (Left "start_failed")
+            Right () -> startPrepared
   where
     containerId = T.unpack (taskIdText tid)
     workspacePath tid' = do

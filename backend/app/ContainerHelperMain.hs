@@ -4,6 +4,7 @@ module Main (main) where
 
 import Control.Exception (IOException, catch)
 import Control.Monad (unless, when)
+import Data.Char (isDigit)
 import Foreign.C.Types (CUInt)
 import HomeAgents.Config (parsePositiveIntBounded)
 import HomeAgents.Container.Helper
@@ -11,11 +12,13 @@ import HomeAgents.Container.Nspawn
 import System.Environment (getArgs, getEnv, lookupEnv)
 import System.Exit (exitFailure)
 import qualified Data.Text as T
-import HomeAgents.Container.State (exitPath, writeExitRecord)
+import HomeAgents.Container.State (ensureStateDirectory, exitPath, writeExitRecord)
+import HomeAgents.Types (mkTaskId, taskIdText)
 import System.Posix.Files (getFdStatus, isSocket)
 import System.Posix.Process (getProcessID)
 import System.Posix.Types (Fd (..))
 import System.IO (hPutStrLn, stderr)
+import Text.Read (readMaybe)
 
 main :: IO ()
 main = do
@@ -26,11 +29,26 @@ main = do
 
 recordExit :: FilePath -> String -> String -> IO ()
 recordExit root task generation = do
+  rootPath <- either (\message -> die ("--record-exit root: " <> message)) pure (parsePath root)
+  tid <- either (\_ -> die "--record-exit task: invalid task id") pure (mkTaskId (T.pack task))
+  when (T.toLower (taskIdText tid) `elem` ["state", "sessions"]) $
+    die "--record-exit task: invalid task id"
+  gen <- case parseGeneration generation of
+    Nothing -> die "--record-exit generation: must be a positive integer"
+    Just value -> pure value
   result <- maybe "" id <$> lookupEnv "SERVICE_RESULT"
   code <- maybe "" id <$> lookupEnv "EXIT_CODE"
   status <- maybe "" id <$> lookupEnv "EXIT_STATUS"
   invocation <- maybe "" id <$> lookupEnv "INVOCATION_ID"
-  writeExitRecord (exitPath root (T.pack (task <> "-" <> generation))) result code status invocation
+  ensureStateDirectory rootPath
+  writeExitRecord (exitPath rootPath (taskIdText tid <> "-" <> T.pack (show gen))) result code status invocation
+
+parseGeneration :: String -> Maybe Integer
+parseGeneration raw
+  | null raw || not (all isDigit raw) = Nothing
+  | otherwise = case readMaybe raw of
+      Just value | value >= 1 -> Just value
+      _ -> Nothing
 
 runHelper :: IO ()
 runHelper = do

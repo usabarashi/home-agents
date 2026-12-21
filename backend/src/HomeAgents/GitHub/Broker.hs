@@ -60,7 +60,7 @@ import qualified Network.Socket.ByteString as NSB
 import System.Directory (removeFile)
 import System.FilePath (takeDirectory)
 import System.IO.Error (isDoesNotExistError, isResourceVanishedError)
-import System.Posix.Files (FileStatus, fileMode, fileOwner, getFileStatus, setFileCreationMask, setFileMode, setOwnerAndGroup)
+import System.Posix.Files (FileStatus, fileMode, fileOwner, getFileStatus, getSymbolicLinkStatus, isSymbolicLink, setFileCreationMask, setFileMode, setOwnerAndGroup)
 import System.Posix.Types (CGid, CUid)
 import System.Posix.User (getEffectiveUserID)
 import System.Timeout (timeout)
@@ -1466,10 +1466,14 @@ capabilityText capability = case capability of
   RepositoryEditable -> "editable"
   RepositoryReadOnly -> "read_only"
 
+data ListenerKind = RequestListener | OperatorListener
+  deriving stock (Eq, Show)
+
 data ListenerSpec = ListenerSpec
   { listenerPath :: FilePath
   , listenerAllowedUid :: CUInt
   , listenerOwner :: Maybe (CUid, CGid)
+  , listenerKind :: ListenerKind
   }
 
 prepareListeners :: BrokerConfig -> IO (Either String [(Socket, ListenerSpec)])
@@ -1477,19 +1481,22 @@ prepareListeners config = do
   if brokerHasOperatorSocket (brokerMode config) && brokerRequestSocketPath config == brokerOperatorSocketPath config
     then pure (Left "request and operator sockets must be distinct")
     else do
+      let socketPaths =
+            brokerRequestSocketPath config
+              : [brokerOperatorSocketPath config | brokerHasOperatorSocket (brokerMode config)]
       if brokerRequireProtectedDirectory config
         then do
-          checked <- checkProtectedDirectory (brokerRequestSocketPath config)
-          case checked of
+          checked <- mapM checkProtectedDirectory socketPaths
+          case sequence checked of
             Left err -> pure (Left err)
-            Right () -> bindAll config
+            Right _ -> bindAll config
         else bindAll config
   where
     bindAll cfg = do
       let requestListener =
-            ListenerSpec (brokerRequestSocketPath cfg) (brokerRequestAllowedUid cfg) (brokerRequestSocketOwner cfg)
+            ListenerSpec (brokerRequestSocketPath cfg) (brokerRequestAllowedUid cfg) (brokerRequestSocketOwner cfg) RequestListener
           operatorListener =
-            ListenerSpec (brokerOperatorSocketPath cfg) (brokerOperatorAllowedUid cfg) (brokerOperatorSocketOwner cfg)
+            ListenerSpec (brokerOperatorSocketPath cfg) (brokerOperatorAllowedUid cfg) (brokerOperatorSocketOwner cfg) OperatorListener
           specs =
             requestListener
               : [operatorListener | brokerHasOperatorSocket (brokerMode cfg)]
@@ -1543,12 +1550,13 @@ bindListener spec = do
 
 prepareSocketPath :: ListenerSpec -> IO (Either String ())
 prepareSocketPath spec = do
-  existing <- try (getFileStatus (listenerPath spec)) :: IO (Either IOException FileStatus)
+  existing <- try (getSymbolicLinkStatus (listenerPath spec)) :: IO (Either IOException FileStatus)
   case existing of
     Left err
       | isDoesNotExistError err -> pure (Right ())
       | otherwise -> pure (Left ("cannot inspect broker socket: " ++ show err))
     Right status
+      | isSymbolicLink status -> pure (Left "broker socket path is a symlink")
       | fileMode status .&. 0o170000 /= 0o140000 -> pure (Left "broker socket path is not a socket")
       | otherwise -> probeSocket (listenerPath spec) >> pure (Right ())
 
@@ -1561,7 +1569,18 @@ probeSocket path = go (20 :: Int)
         connected <- try (connect probe (SockAddrUnix path)) :: IO (Either IOException ())
         case connected of
           Right () -> threadDelay 50000 >> go (remaining - 1)
-          Left _ -> removeSocketPath path
+          Left _ -> removeStaleSocketPath path
+
+removeStaleSocketPath :: FilePath -> IO ()
+removeStaleSocketPath path = do
+  status <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
+  case status of
+    Left err
+      | isDoesNotExistError err -> pure ()
+      | otherwise -> ioError err
+    Right current
+      | fileMode current .&. 0o170000 == 0o140000 && not (isSymbolicLink current) -> removeSocketPath path
+      | otherwise -> ioError (userError "broker socket path changed while probing")
 
 checkProtectedDirectory :: FilePath -> IO (Either String ())
 checkProtectedDirectory socketPath = do
@@ -1737,9 +1756,9 @@ serveConnectionMux config spec connection = do
         Nothing -> pure ()
         Just Nothing -> pure ()
         Just (Just bytes) ->
-          case listenerPath spec == brokerRequestSocketPath config of
-            True -> serveRequestBytes config connection bytes
-            False -> serveOperatorBytes config (fromIntegral uid) connection bytes
+          case listenerKind spec of
+            RequestListener -> serveRequestBytes config connection bytes
+            OperatorListener -> serveOperatorBytes config (fromIntegral uid) connection bytes
     _ -> pure ()
 
 serveRequestBytes :: BrokerConfig -> Socket -> BS.ByteString -> IO ()
@@ -1747,7 +1766,10 @@ serveRequestBytes config connection bytes =
   case eitherDecodeStrict' bytes of
     Left _ -> sendResponse connection (failure "invalid_request" "request is not valid JSON")
     Right request -> do
-      response <- timeout (brokerRequestTimeoutMicros config) (handleBrokerRequest config request)
+      let requestTimeoutMicros = case request of
+            BrokerCheckoutRepository _ -> max (brokerRequestTimeoutMicros config) (130 * 1000000)
+            _ -> brokerRequestTimeoutMicros config
+      response <- timeout requestTimeoutMicros (handleBrokerRequest config request)
       sendResponse connection (maybe (failure "timeout" "broker request timed out") id response)
 
 serveOperatorBytes :: BrokerConfig -> Integer -> Socket -> BS.ByteString -> IO ()

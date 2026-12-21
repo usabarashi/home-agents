@@ -161,6 +161,7 @@ runGit executable directory extraEnvironment arguments stdinBytes = do
                 , std_out = CreatePipe
                 , std_err = NoStream
                 , create_group = True
+                , close_fds = True
                 }
           )
           (\(_, _, _, processHandle) -> do
