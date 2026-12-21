@@ -8,6 +8,8 @@ module HomeAgents.Container.Unit
   , unitPresence
   , unitPresenceWith
   , unitPresenceSafeWith
+  , UnitLimits (..)
+  , unitResourceProperties
   , startUnit
   , buildSnapshot
   , parseUnitShow
@@ -23,7 +25,7 @@ import DBus.Client
 import Data.List (find, stripPrefix)
 import Data.Map.Strict qualified as Map
 import Data.Int (Int32)
-import Data.Word (Word8)
+import Data.Word (Word8, Word64)
 import Text.Printf (printf)
 import Data.Maybe (mapMaybe)
 import Text.Read (readMaybe)
@@ -36,6 +38,22 @@ import HomeAgents.Container.State (UnitSnapshot (..))
 data UnitPresence = UnitPresent | UnitAbsent | UnitUnknown deriving (Eq, Show)
 
 data UnitStopResult = UnitStopped | UnitStopAbsent | UnitStopError String deriving (Eq, Show)
+
+data UnitLimits = UnitLimits
+  { unitCpuCores :: Int
+  , unitMemoryMiB :: Int
+  , unitTasksMax :: Word64
+  , unitRuntimeMaxSeconds :: Int
+  }
+  deriving (Eq, Show)
+
+unitResourceProperties :: UnitLimits -> [(String, Word64)]
+unitResourceProperties limits =
+  [ ("CPUQuotaPerSecUSec", fromIntegral (max 1 (unitCpuCores limits)) * 1000000)
+  , ("MemoryMax", fromIntegral (max 1 (unitMemoryMiB limits)) * 1024 * 1024)
+  , ("TasksMax", max 1 (unitTasksMax limits))
+  , ("RuntimeMaxUSec", fromIntegral (max 1 (unitRuntimeMaxSeconds limits)) * 1000000)
+  ]
 
 data Probe = ProbeFound | ProbeMissing | ProbeError deriving (Eq, Show)
 
@@ -79,8 +97,8 @@ probeUnit client unit suffix = do
       | methodErrorName err == "org.freedesktop.systemd1.NoSuchUnit" -> ProbeMissing
       | otherwise -> ProbeError
 
-startUnit :: String -> Integer -> [String] -> Maybe [String] -> IO (Either String ())
-startUnit unit generation command stopPost = do
+startUnit :: String -> Integer -> UnitLimits -> [String] -> Maybe [String] -> IO (Either String ())
+startUnit unit generation limits command stopPost = do
   resolved <- resolveCommand command
   case resolved of
     Left err -> pure (Left err)
@@ -93,6 +111,7 @@ startUnit unit generation command stopPost = do
             , ("Environment", toVariant ["HOME_AGENTS_GENERATION=" <> show generation])
             , ("ExecStart", toVariant [execCommand argv])
             ]
+              ++ map (\(name, value) -> (name, toVariant value)) (unitResourceProperties limits)
       case stopPost of
         Nothing -> launch properties
         Just stop -> do

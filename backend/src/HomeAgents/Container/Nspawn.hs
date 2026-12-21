@@ -14,6 +14,8 @@ module HomeAgents.Container.Nspawn
   , completeStop
   , completeStopWith
   , cleanupWaiterOnSuccess
+  , migrateOwnership
+  , migrateOwnershipWith
   ) where
 
 import Control.Monad (forM_, void, when)
@@ -22,20 +24,22 @@ import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, putMVar, readMVa
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, catch, finally, fromException, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.Bits ((.&.))
-import Data.List (isPrefixOf)
+import Data.List (intercalate, isPrefixOf)
 import Data.Maybe (isJust, isNothing)
 import Data.Time.Clock (getCurrentTime)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as T
+import Data.Word (Word64)
 import HomeAgents.Container.Helper (HelperActions (..))
 import qualified HomeAgents.Container.Resume as Resume
 import qualified HomeAgents.Container.State as State
 import qualified HomeAgents.Retention as Retention
 import qualified HomeAgents.PiSession as PiSession
-import HomeAgents.Container.Unit (UnitPresence (..), UnitStopResult (..), readUnitSnapshot, runSync, startUnit, stopUnit, stopUnitDetailed, unitPresence, waitUnitExit)
+import HomeAgents.Container.Unit (UnitLimits (..), UnitPresence (..), UnitStopResult (..), readUnitSnapshot, runSync, startUnit, stopUnit, stopUnitDetailed, unitPresence, waitUnitExit)
 import HomeAgents.Types (AttemptId, TaskId, attemptIdText, taskIdText)
-import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, removeDirectory, removeDirectoryRecursive, removeFile)
+import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
@@ -49,8 +53,9 @@ import System.Posix.IO (OpenFileFlags (directory, nofollow), OpenMode (ReadOnly)
 import Control.Exception (bracket)
 import Foreign.C (CString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
-import Foreign.C.Types (CInt (..))
-import Foreign.C.String (withCString)
+import Foreign.C.Types (CInt (..), CUInt (..))
+import Foreign.C.String (peekCString, withCString)
+import Foreign.Ptr (FunPtr, freeHaskellFunPtr)
 import System.Process
 import System.Timeout (timeout)
 
@@ -63,6 +68,8 @@ data NspawnConfig = NspawnConfig
   , nspawnStore :: FilePath
   , nspawnPiSettings :: Maybe FilePath
   , nspawnAgentsMd :: Maybe FilePath
+  , nspawnCpuCores :: Int
+  , nspawnMemoryMiB :: Int
   , nspawnHooks :: NspawnHooks
   }
 
@@ -82,6 +89,17 @@ defaultNspawnHooks :: NspawnHooks
 defaultNspawnHooks = NspawnHooks Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing False
 
 foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
+
+type ChownHook = CString -> IO ()
+
+foreign import ccall unsafe "home_agents_chown_tree_fd"
+  c_chown_tree_fd :: CInt -> CUInt -> CUInt -> IO CInt
+
+foreign import ccall safe "home_agents_chown_tree_fd_hook"
+  c_chown_tree_fd_hook :: CInt -> CUInt -> CUInt -> FunPtr ChownHook -> IO CInt
+
+foreign import ccall "wrapper"
+  mkChownHook :: ChownHook -> IO (FunPtr ChownHook)
 
 data InvalidTaskId = InvalidTaskId deriving (Show)
 instance Exception InvalidTaskId
@@ -494,12 +512,13 @@ startResumeContainerNotDeleted config containers generations tid aid expected pr
     Left code -> pure (Left code)
     Right () -> do
       result <- startContainerWith (ResumeLaunch aid expected) config containers generations tid prompt
+        `catch` \(_ :: WorkspaceOwnershipFailed) -> pure (Left "workspace_ownership_failed")
       case result of
         Right containerId -> do
           _ <- try (Resume.removeLaunchMarker root task) :: IO (Either IOException ())
           pure (Right containerId)
         Left code
-          | code `elem` ["not_ready", "invalid_workspace", "workspace_missing", "cleanup_pending", "invalid_task_id"] -> do
+          | code `elem` ["not_ready", "invalid_workspace", "workspace_missing", "cleanup_pending", "invalid_task_id", "workspace_ownership_failed"] -> do
               _ <- try (Resume.removeLaunchMarker root task) :: IO (Either IOException ())
               pure (Left code)
           | otherwise -> pure (Left code)
@@ -549,10 +568,16 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 else pure (Left "cleanup_pending")
         Left (Right Nothing) -> pure (Left "already_started")
         Right () -> do
-          when (isFreshLaunch mode) $ do
-            prepareWorkspace config directory
+          uidShift <-
+            (withUidShiftLock config $ case mode of
+              FreshLaunch -> do
+                shift <- allocateUidShift config generation
+                prepareWorkspace config shift directory
+                pure shift
+              ResumeLaunch _ _ -> resolveResumeUidShift config generation containerId directory)
               `onException` removeIfGeneration containers containerId generation
-            prepareSessionDirectory config containerId
+          when (isFreshLaunch mode) $
+            prepareSessionDirectory config uidShift containerId
               `onException` do
                 _ <- try (removeWorkspace config directory) :: IO (Either IOException ())
                 removeIfGeneration containers containerId generation
@@ -607,6 +632,9 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 , "--volatile=overlay"
                 , "--as-pid2"
                 , "--private-network"
+                , "--private-users=" <> show uidShift
+                , "--private-users-ownership=off"
+                , "--drop-capability=" <> nspawnDroppedCapabilities
                 , "--tmpfs"
                 , "/tmp:mode=1777"
                 , "--bind-ro"
@@ -622,6 +650,9 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                 , "--reuid=1000"
                 , "--regid=1000"
                 , "--clear-groups"
+                , "--inh-caps=-all"
+                , "--bounding-set=-all"
+                , "--no-new-privs"
                 ]
                 <> piCommand
                 <> [ "--mode"
@@ -663,7 +694,8 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
               then case unitNameMaybe of
                 Nothing -> pure (Right Nothing)
                 Just unit -> do
-                  result <- maybe (startUnit unit generation command stopPost) ($ unit) (hookStartUnit (nspawnHooks config))
+                  let limits = UnitLimits (nspawnCpuCores config) (nspawnMemoryMiB config) nspawnTasksMax nspawnRuntimeMaxSeconds
+                  result <- maybe (startUnit unit generation limits command stopPost) ($ unit) (hookStartUnit (nspawnHooks config))
                   case result of
                     Left err -> do
                       presence <- maybe (unitPresence unit) ($ unit) (hookUnitPresence (nspawnHooks config))
@@ -806,8 +838,8 @@ createWorkspaceDirectory path = do
         closeFd
         (\next -> walk next rest)
 
-prepareWorkspace :: NspawnConfig -> FilePath -> IO ()
-prepareWorkspace config path = do
+prepareWorkspace :: NspawnConfig -> Integer -> FilePath -> IO ()
+prepareWorkspace config uidShift path = do
   uid <- getEffectiveUserID
   when (uid == 0) (requireRootOwnedParent path)
   created <- try (createWorkspaceDirectory path) :: IO (Either IOException ())
@@ -816,18 +848,18 @@ prepareWorkspace config path = do
       | isAlreadyExistsError err -> throwIO WorkspaceExists
       | otherwise -> throwIO WorkspaceCreateFailed
     Right () -> pure ()
-  owned <- try (applyOwnership config uid path) :: IO (Either IOException ())
+  owned <- try (applyOwnership config uid uidShift path) :: IO (Either IOException ())
   case owned of
     Left _ -> do
       _ <- try (removeDirectory path) :: IO (Either IOException ())
       throwIO WorkspaceOwnershipFailed
     Right () -> pure ()
 
-applyOwnership :: NspawnConfig -> CUid -> FilePath -> IO ()
-applyOwnership config uid path =
+applyOwnership :: NspawnConfig -> CUid -> Integer -> FilePath -> IO ()
+applyOwnership config uid uidShift path =
   case hookSetOwner (nspawnHooks config) of
     Just setOwner -> setOwner path
-    Nothing | uid == 0 -> setOwnerAndGroup path workspaceUid workspaceGid
+    Nothing | uid == 0 -> setOwnerAndGroup path (hostTaskId uidShift) (hostTaskGid uidShift)
     Nothing -> pure ()
 
 prepareSessionRoot :: NspawnConfig -> IO FilePath
@@ -860,8 +892,8 @@ prepareSessionRoot config = do
       | otherwise -> throwIO WorkspaceCreateFailed
   pure path
 
-prepareSessionDirectory :: NspawnConfig -> String -> IO ()
-prepareSessionDirectory config containerId = do
+prepareSessionDirectory :: NspawnConfig -> Integer -> String -> IO ()
+prepareSessionDirectory config uidShift containerId = do
   uid <- getEffectiveUserID
   root <- prepareSessionRoot config
   let path = root </> containerId
@@ -873,7 +905,7 @@ prepareSessionDirectory config containerId = do
     Right () -> do
       configured <- try (do
         setFileMode path 0o700
-        applyOwnership config uid path) :: IO (Either IOException ())
+        applyOwnership config uid uidShift path) :: IO (Either IOException ())
       case configured of
         Left _ -> do
           _ <- try (removeDirectoryRecursive path) :: IO (Either IOException ())
@@ -948,11 +980,177 @@ sessionRootPath config = nspawnWorkspaceRoot config </> "sessions"
 sessionDirectory :: NspawnConfig -> String -> FilePath
 sessionDirectory config containerId = sessionRootPath config </> containerId
 
-workspaceUid :: CUid
-workspaceUid = 1000
+containerTaskUid :: Integer
+containerTaskUid = 1000
 
-workspaceGid :: CGid
-workspaceGid = 1000
+uidRangeSize :: Integer
+uidRangeSize = 65536
+
+uidShiftBase :: Integer
+uidShiftBase = 524288
+
+maxUidShift :: Integer
+maxUidShift = 1878982656
+
+nspawnTasksMax :: Word64
+nspawnTasksMax = 512
+
+nspawnRuntimeMaxSeconds :: Int
+nspawnRuntimeMaxSeconds = 86400 + 60
+
+nspawnDroppedCapabilities :: String
+nspawnDroppedCapabilities = intercalate ","
+  [ "CAP_AUDIT_CONTROL"
+  , "CAP_AUDIT_WRITE"
+  , "CAP_FSETID"
+  , "CAP_IPC_OWNER"
+  , "CAP_LEASE"
+  , "CAP_LINUX_IMMUTABLE"
+  , "CAP_NET_BIND_SERVICE"
+  , "CAP_NET_BROADCAST"
+  , "CAP_NET_RAW"
+  , "CAP_SETFCAP"
+  , "CAP_SYS_BOOT"
+  , "CAP_SYS_NICE"
+  , "CAP_SYS_PTRACE"
+  , "CAP_SYS_RESOURCE"
+  , "CAP_SYS_TTY_CONFIG"
+  ]
+
+validUidShift :: Integer -> Bool
+validUidShift shift =
+  shift >= uidShiftBase
+    && shift `mod` uidRangeSize == 0
+    && shift <= maxUidShift
+
+uidShiftCount :: Integer
+uidShiftCount = (maxUidShift - uidShiftBase) `div` uidRangeSize + 1
+
+shiftForGeneration :: Integer -> Maybe Integer
+shiftForGeneration generation
+  | generation < 1 = Nothing
+  | validUidShift shift = Just shift
+  | otherwise = Nothing
+  where
+    shift = uidShiftBase + generation * uidRangeSize
+
+hostTaskId :: Integer -> CUid
+hostTaskId shift = fromInteger (shift + containerTaskUid)
+
+hostTaskGid :: Integer -> CGid
+hostTaskGid shift = fromInteger (shift + containerTaskUid)
+
+withUidShiftLock :: NspawnConfig -> IO a -> IO a
+withUidShiftLock config = Resume.withResumeTaskLock (nspawnWorkspaceRoot config) "uid-shift"
+
+usedUidShifts :: NspawnConfig -> IO (Set.Set Integer)
+usedUidShifts config = do
+  workspaceShifts <- shiftsIn (nspawnWorkspaceRoot config)
+  sessionShifts <- shiftsIn (sessionRootPath config)
+  pure (Set.union workspaceShifts sessionShifts)
+  where
+    shiftsIn root = do
+      exists <- doesDirectoryExist root
+      if not exists
+        then pure Set.empty
+        else do
+          entriesResult <- try (listDirectory root) :: IO (Either IOException [FilePath])
+          entries <- either (const (throwIO WorkspaceOwnershipFailed)) pure entriesResult
+          shifts <- mapM (shiftAt root) entries
+          pure (Set.fromList [shift | Just shift <- shifts])
+    shiftAt root name = do
+      statusResult <- try (getSymbolicLinkStatus (root </> name)) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left err
+          | isDoesNotExistError err -> pure Nothing
+          | otherwise -> throwIO WorkspaceOwnershipFailed
+        Right status
+          | not (isDirectory status) || isSymbolicLink status -> pure Nothing
+          | otherwise ->
+              let candidate = toInteger (fileOwner status) - containerTaskUid
+               in pure (if validUidShift candidate then Just candidate else Nothing)
+
+allocateUidShift :: NspawnConfig -> Integer -> IO Integer
+allocateUidShift config generation = do
+  used <- usedUidShifts config
+  let start = fromInteger (generation `mod` uidShiftCount)
+      indices = [start .. uidShiftCount - 1] ++ [0 .. start - 1]
+      shifts = map (\index -> uidShiftBase + index * uidRangeSize) indices
+  case filter (\shift -> not (Set.member shift used)) shifts of
+    shift : _ -> pure shift
+    [] -> throwIO WorkspaceOwnershipFailed
+
+migrateOwnership :: FilePath -> CUid -> CGid -> IO ()
+migrateOwnership = migrateOwnershipWith Nothing
+
+migrateOwnershipWith :: Maybe (String -> IO ()) -> FilePath -> CUid -> CGid -> IO ()
+migrateOwnershipWith hook path uid gid = do
+  opened <- try (openFd path ReadOnly readOnlyDirectoryFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left _ -> throwIO WorkspaceOwnershipFailed
+    Right fd -> do
+      result <- (try (runChown fd) :: IO (Either IOException ())) `finally` closeFd fd
+      either (const (throwIO WorkspaceOwnershipFailed)) pure result
+  where
+    readOnlyDirectoryFlags = defaultFileFlags { directory = True, nofollow = True }
+    runChown fd =
+      case hook of
+        Nothing ->
+          throwErrnoIfMinus1_
+            "chown tree"
+            (c_chown_tree_fd (fromIntegral fd) (fromIntegral uid) (fromIntegral gid))
+        Just hookAction -> do
+          wrapped <-
+            mkChownHook $ \cname ->
+              (peekCString cname >>= hookAction) `catch` \(_ :: SomeException) -> pure ()
+          let chown =
+                throwErrnoIfMinus1_
+                  "chown tree"
+                  (c_chown_tree_fd_hook (fromIntegral fd) (fromIntegral uid) (fromIntegral gid) wrapped)
+          chown `finally` freeHaskellFunPtr wrapped
+
+migrateSessionOwnership :: NspawnConfig -> String -> Integer -> IO ()
+migrateSessionOwnership config containerId shift = do
+  let path = sessionDirectory config containerId
+      expectedOwner = toInteger (hostTaskId shift)
+  statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
+  status <- either (const (throwIO WorkspaceOwnershipFailed)) pure statusResult
+  if not (isDirectory status) || isSymbolicLink status
+    then throwIO WorkspaceOwnershipFailed
+    else do
+      let owner = toInteger (fileOwner status)
+      if owner == expectedOwner
+        then pure ()
+        else
+          if owner == containerTaskUid
+            then migrateOwnership path (hostTaskId shift) (hostTaskGid shift)
+            else throwIO WorkspaceOwnershipFailed
+
+resolveResumeUidShift :: NspawnConfig -> Integer -> String -> FilePath -> IO Integer
+resolveResumeUidShift config generation containerId workspace = do
+  uid <- getEffectiveUserID
+  if uid /= 0
+    then maybe (throwIO WorkspaceOwnershipFailed) pure (shiftForGeneration generation)
+    else do
+      statusResult <- try (getSymbolicLinkStatus workspace) :: IO (Either IOException FileStatus)
+      status <- either (const (throwIO WorkspaceOwnershipFailed)) pure statusResult
+      if not (isDirectory status) || isSymbolicLink status
+        then throwIO WorkspaceOwnershipFailed
+        else do
+          let owner = toInteger (fileOwner status)
+          if owner == containerTaskUid
+            then do
+              shift <- allocateUidShift config generation
+              migrateOwnership workspace (hostTaskId shift) (hostTaskGid shift)
+              migrateSessionOwnership config containerId shift
+              pure shift
+            else do
+              let candidate = owner - containerTaskUid
+              if validUidShift candidate
+                then do
+                  migrateSessionOwnership config containerId candidate
+                  pure candidate
+                else throwIO WorkspaceOwnershipFailed
 
 waitContainer :: MVar (Map String ContainerSlot) -> String -> IO (Either String (Int, Maybe Int))
 waitContainer containers containerId = do
