@@ -2311,6 +2311,38 @@ runTests = hspec $ do
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "stale-1")) 1 `shouldReturn` Left "generation_mismatch"
         helperClaimResume actions runnerTaskId (rightOrFail (mkAttemptId "current-2")) 2 `shouldReturn` Right Claimed
 
+    it "reuses free UID ranges after the generation counter exceeds the range count" $
+      withSystemTempDirectory "home-agents-nspawn-uid-range-wrap" $ \directory -> do
+        let workspace = directory </> "workspace"
+            taskDirectory = workspace </> "task-2"
+            argsFile = directory </> "args"
+            script = directory </> "systemd-nspawn"
+        createDirectoryIfMissing True (workspace </> "state")
+        State.writeGenerationRecord (State.globalGenerationPath workspace) 65528
+        writeFile script ("#!/bin/sh\nprintf '%s\\n' \"$@\" > " <> argsFile <> "\ntrap '' TERM\ntouch .ready\nwhile :; do sleep 1; done\n")
+        callProcess "chmod" ["755", script]
+        actions <- nspawnActions NspawnConfig
+          { nspawnExecutable = script
+          , nspawnRootfs = directory </> "rootfs"
+          , nspawnWorkspaceRoot = workspace
+          , nspawnPiPath = "/sw/bin/fake-pi"
+          , nspawnModel = "test/model"
+          , nspawnPiSettings = Nothing
+          , nspawnAgentsMd = Nothing
+          , nspawnStore = "/nix/store"
+          , nspawnCpuCores = 2
+          , nspawnMemoryMiB = 4096
+          , nspawnHooks = defaultNspawnHooks
+          }
+        helperStart actions runnerTaskId "test-prompt" `shouldReturn` Right "task-2"
+        waitForFile (taskDirectory </> ".ready")
+        waitForFile argsFile
+        args <- lines <$> readFile argsFile
+        args `shouldSatisfy` isInfixOf ["--private-users=589824"]
+        State.readGenerationRecord (State.globalGenerationPath workspace) `shouldReturn` Right (Just 65529)
+        helperStop actions "task-2" `shouldReturn` Right ()
+        helperDestroy actions "task-2" `shouldReturn` Right ()
+
     it "keeps generation high-water under concurrent starts" $
       withSystemTempDirectory "home-agents-nspawn-generation-race" $ \directory -> do
         let workspace = directory </> "workspace"

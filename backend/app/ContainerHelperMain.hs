@@ -37,8 +37,8 @@ runHelper = do
   socketPath <- readPathEnv "HOME_AGENTS_HELPER_SOCKET"
   allowedUid <- readIdEnv "HOME_AGENTS_HELPER_UID"
   allowedGid <- readIdEnv "HOME_AGENTS_HELPER_GID"
-  when (allowedUid == 1000 || allowedGid == 1000) $
-    die "HOME_AGENTS_HELPER_UID and HOME_AGENTS_HELPER_GID must not be 1000"
+  when (allowedUid `elem` [0, 1000] || allowedGid `elem` [0, 1000]) $
+    die "HOME_AGENTS_HELPER_UID and HOME_AGENTS_HELPER_GID must not be 0 or 1000"
   workspaceRoot <- readPathEnv "HOME_AGENTS_HELPER_WORKSPACE_ROOT"
   rootfs <- readPathEnv "HOME_AGENTS_HELPER_ROOTFS"
   piPath <- readPathEnv "HOME_AGENTS_HELPER_PI"

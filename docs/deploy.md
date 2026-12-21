@@ -152,4 +152,6 @@ API metadata migrations are forward-only (current schema v3). Before upgrading, 
 
 Before switching from a deployment that ran the broker group on shared workspace checkouts, migrate retained workspace directory ownership to the API user and group (or otherwise confirm those directories are accessible). Database migration alone does not change workspace ownership, and resume or cleanup will fail on directories the API user cannot access.
 
+For nspawn tasks, stopped workspaces and session directories that still use the legacy host UID/GID 1000 are migrated to a private UID/GID range when the task is next resumed. The helper performs this migration only after the task is confirmed stopped; identity mapping remains rejected.
+
 To roll back: stop the new binary, restore the pre-upgrade backup and journal over the upgraded files, then start the previous binary. Task metadata created or modified after the upgrade is not in the restored backup; preserve needed records before restoring. Do not start the previous binary against an upgraded schema without restoring first.

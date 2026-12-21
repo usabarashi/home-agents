@@ -8,8 +8,8 @@ trap 'rm -rf "$tmp"' EXIT
 
 base=(
   "HOME_AGENTS_HELPER_SOCKET=$tmp/helper.sock"
-  HOME_AGENTS_HELPER_UID=0
-  HOME_AGENTS_HELPER_GID=0
+  HOME_AGENTS_HELPER_UID=1001
+  HOME_AGENTS_HELPER_GID=1001
   HOME_AGENTS_HELPER_WORKSPACE_ROOT=/var/lib/home-agents/workspace
   HOME_AGENTS_HELPER_ROOTFS=/nix/store/rootfs
   HOME_AGENTS_HELPER_PI=/sw/bin/fake-pi
@@ -40,10 +40,12 @@ timeout -k 1s 5s env "${base[@]}" HOME_AGENTS_HELPER_SOCKET=/var/lib/../helper.s
 [ "$status" -eq 1 ]
 grep -F "HOME_AGENTS_HELPER_SOCKET: path must not contain .." "$tmp/err" >/dev/null
 
-status=0
-timeout -k 1s 5s env "${base[@]}" HOME_AGENTS_HELPER_UID=1000 "$helper" 2>"$tmp/err" || status=$?
-[ "$status" -eq 1 ]
-grep -F "HOME_AGENTS_HELPER_UID and HOME_AGENTS_HELPER_GID must not be 1000" "$tmp/err" >/dev/null
+for invalid_uid in 0 1000; do
+  status=0
+  timeout -k 1s 5s env "${base[@]}" HOME_AGENTS_HELPER_UID="$invalid_uid" "$helper" 2>"$tmp/err" || status=$?
+  [ "$status" -eq 1 ]
+  grep -F "HOME_AGENTS_HELPER_UID and HOME_AGENTS_HELPER_GID must not be 0 or 1000" "$tmp/err" >/dev/null
+done
 
 status=0
 timeout -k 1s 5s env "${base[@]}" HOME_AGENTS_HELPER_CPU=0 "$helper" 2>"$tmp/err" || status=$?

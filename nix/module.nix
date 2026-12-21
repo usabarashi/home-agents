@@ -198,13 +198,13 @@ in
     };
 
     cpu = lib.mkOption {
-      type = lib.types.ints.positive;
+      type = lib.types.ints.between 1 65536;
       default = 2;
       description = "CPU quota applied to each nspawn task unit; ignored by the local runner.";
     };
 
     memory = lib.mkOption {
-      type = lib.types.ints.positive;
+      type = lib.types.ints.between 1 1048576;
       default = 4096;
       description = "Memory limit in MiB applied to each nspawn task unit; ignored by the local runner.";
     };
