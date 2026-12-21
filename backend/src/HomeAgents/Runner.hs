@@ -47,6 +47,7 @@ import Control.Concurrent.STM
 import Control.Exception (IOException, SomeException, bracketOnError, bracket_, catch, finally, mask, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (foldM, void, when)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Char (isDigit)
 import Data.List (isPrefixOf)
@@ -1017,7 +1018,7 @@ linuxDescendantPids rootPid
   where
     readParent entry
       | not (null entry) && all isDigit entry = do
-          content <- readFile ("/proc/" <> entry <> "/stat") `catch` \(_ :: IOException) -> pure ""
+          content <- (BS8.unpack <$> BS.readFile ("/proc/" <> entry <> "/stat")) `catch` \(_ :: IOException) -> pure ""
           let afterComm = reverse (drop 1 (dropWhile (/= ')') (reverse content)))
           pure $ case words afterComm of
             _state : parentText : _
