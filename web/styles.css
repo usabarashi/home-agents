@@ -1688,6 +1688,8 @@ dd {
   min-height: 0;
   overflow-y: auto;
   padding: 0;
+  /* Keep centered cards aligned with the composer when the scrollbar appears. */
+  scrollbar-gutter: stable both-edges;
 }
 
 
