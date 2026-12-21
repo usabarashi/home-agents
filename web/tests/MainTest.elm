@@ -2269,7 +2269,7 @@ suite =
                         [ \_ -> page |> Query.find [ Selector.class "page" ] |> Query.has [ Selector.class "sidebar-collapsed" ]
                         , \_ -> page |> Query.has [ Selector.id "new-task" ]
                         , \_ -> page |> Query.has [ Selector.id "recent-tasks" ]
-                        , \_ -> page |> Query.has [ Selector.id "task-lookup" ]
+                        , \_ -> page |> Query.hasNot [ Selector.id "task-lookup" ]
                         ]
                         ()
             , test "collapsed rail switches content without expanding" <|
@@ -2347,7 +2347,7 @@ suite =
                     in
                     page
                         |> Query.find [ Selector.id "recent-tasks" ]
-                        |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Recent tasks") ]
+                        |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Tasks") ]
             , test "Escape and the backdrop close the mobile drawer" <|
                 \_ ->
                     let
@@ -2418,7 +2418,6 @@ suite =
                     Expect.all
                         [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Event.simulate Event.click |> Event.expect Main.OpenCreate
                         , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Event.simulate Event.click |> Event.expect Main.ShowRecentTasks
-                        , \_ -> page |> Query.find [ Selector.id "task-lookup" ] |> Event.simulate Event.click |> Event.expect Main.ShowLookup
                         ]
                         ()
             , test "Task ID lookup is ignored while a create request is pending" <|
@@ -2576,7 +2575,7 @@ suite =
                     in
                     Expect.all
                         [ \_ -> page |> Query.find [ Selector.id "new-task" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "New task") ]
-                        , \_ -> page |> Query.find [ Selector.id "task-lookup" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Task ID lookup") ]
+                        , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Tasks") ]
                         , \_ -> page |> Query.find [ Selector.id "sidebar-toggle" ] |> Query.has [ Selector.attribute (Attributes.attribute "aria-label" "Expand sidebar") ]
                         ]
                         ()
@@ -2596,6 +2595,23 @@ suite =
                         |> Query.find [ Selector.class "sidebar-preview" ]
                         |> Query.findAll [ Selector.class "preview-item" ]
                         |> Query.count (Expect.equal 4)
+            , test "topbar search button opens the task search pane" <|
+                \_ ->
+                    let
+                        page =
+                            Query.fromHtml (Main.view (modelWith sampleDetail))
+
+                        ( opened, _ ) =
+                            Main.update Main.ShowLookup (modelWith sampleDetail)
+
+                        openedPage =
+                            Query.fromHtml (Main.view opened)
+                    in
+                    Expect.all
+                        [ \_ -> page |> Query.find [ Selector.id "topbar-lookup" ] |> Event.simulate Event.click |> Event.expect Main.ShowLookup
+                        , \_ -> openedPage |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "task-id" ]
+                        ]
+                        ()
             , test "Task ID lookup opens in the detail pane" <|
                 \_ ->
                     let
@@ -2692,10 +2708,10 @@ suite =
                         , \_ -> page |> Query.find [ Selector.id "recent-tasks" ] |> Query.hasNot [ Selector.class "active" ]
                         , \_ -> page |> Query.find [ Selector.class "sidebar" ] |> Query.hasNot [ Selector.class "session-list" ]
                         , \_ -> page |> Query.find [ Selector.class "detail" ] |> Query.has [ Selector.id "create-prompt" ]
-                        , \_ -> page |> Query.find [ Selector.class "topbar-title" ] |> Query.has [ Selector.text "General" ]
+                        , \_ -> page |> Query.hasNot [ Selector.class "topbar-title" ]
                         ]
                         ()
-            , test "task view shows the repository title in the topbar" <|
+            , test "task view does not show a repository group title in the topbar" <|
                 \_ ->
                     let
                         detail =
@@ -2707,8 +2723,7 @@ suite =
                             Query.fromHtml (Main.view (modelWith detail))
                     in
                     page
-                        |> Query.find [ Selector.class "topbar-title" ]
-                        |> Query.has [ Selector.text "demo" ]
+                        |> Query.hasNot [ Selector.class "topbar-title" ]
             ]
         , describe "new task layout"
             [ test "shows a New task button instead of the form by default" <|
