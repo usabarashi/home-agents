@@ -245,6 +245,7 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
           | (path, (executable, digest, _)) <- Map.toList allFiles
           ]
           deleted
+  mapM_ validateForbidden (Map.keys allFiles)
   pure
     Snapshot
       { snapshotFiles =
@@ -256,9 +257,7 @@ buildSnapshot baseFiles inclusionManifest workspaceFiles = do
       , snapshotDigestValue = digestText
       }
   where
-    validateManifestPath path = do
-      mapM_ validateComponent (T.splitOn "/" path)
-      validateForbidden path
+    validateManifestPath path = mapM_ validateComponent (T.splitOn "/" path)
     validateIncluded path =
       case Map.lookup path workspaceFiles of
         Nothing -> Left (SnapshotMissingIncludedFile path)

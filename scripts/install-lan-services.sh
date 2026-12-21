@@ -122,7 +122,27 @@ setup_firewall() {
   fi
 }
 
+validate_state_path() {
+  if [ -L "$state" ]; then
+    local target
+    target="$(readlink "$state")"
+    if [ "$target" != "/var/lib/private/home-agents-lan" ] \
+      || [ ! -d "/var/lib/private/home-agents-lan" ] \
+      || [ -L "/var/lib/private/home-agents-lan" ]; then
+      echo "refusing to use unexpected symlinked state directory: $state -> $target" >&2
+      return 1
+    fi
+  elif [ -e "$state" ] && [ ! -d "$state" ]; then
+    echo "refusing to use non-directory state path: $state" >&2
+    return 1
+  fi
+  return 0
+}
+
 if [ "$cleanup" -eq 1 ]; then
+  if ! validate_state_path; then
+    exit 1
+  fi
   if ! check_direct_rules; then
     exit 1
   fi
@@ -131,9 +151,7 @@ if [ "$cleanup" -eq 1 ]; then
     exit 1
   fi
   clear_firewall
-  rm -rf "$state"
-  rm -rf "/var/lib/private/home-agents-lan"
-  echo "Stopped LAN services and removed the installer-owned firewall chain."
+  echo "Stopped LAN services and removed the installer-owned firewall chain; retained state at $state."
   exit 0
 fi
 
@@ -195,6 +213,10 @@ for raw_host in "${host_values[@]}"; do
   fi
 done
 
+if ! validate_state_path; then
+  exit 1
+fi
+
 if ! check_direct_rules; then
   exit 1
 fi
@@ -202,14 +224,6 @@ fi
 if ! stop_services; then
   echo "refusing to change firewall rules while an home-agents LAN unit is not confirmed stopped" >&2
   exit 1
-fi
-
-if [ -L "$state" ]; then
-  echo "refusing to use symlinked state directory: $state" >&2
-  exit 1
-fi
-if [ -d "$state" ]; then
-  rm -rf "$state"
 fi
 
 if ! setup_firewall; then

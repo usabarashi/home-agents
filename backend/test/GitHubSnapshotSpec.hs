@@ -166,6 +166,15 @@ spec = describe "GitHub publication snapshot" $ do
     writeFile (root </> ".env") "SECRET=1"
     collectSnapshot root Map.empty (Set.singleton ".env") `shouldReturn` Left (SnapshotForbiddenFile ".env")
 
+  it "allows publishing deletion of a forbidden tracked file" $ withSystemTempDirectory "home-agents-snapshot" $ \root -> do
+    let base = Map.singleton ".env" (baseFile False "OLD=1")
+    result <- collectSnapshot root base Set.empty
+    case result of
+      Left err -> expectationFailure (T.unpack (snapshotErrorText err))
+      Right snapshot -> do
+        snapshotDeletions snapshot `shouldBe` [".env"]
+        map snapshotPath (snapshotFiles snapshot) `shouldBe` []
+
 baseFile :: Bool -> Text -> BaseFile
 baseFile executable content = BaseFile executable (T.pack (sha256Hex (TE.encodeUtf8 content)))
 

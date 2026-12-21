@@ -43,13 +43,13 @@ import System.Directory (canonicalizePath, createDirectory, doesDirectoryExist, 
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>), isAbsolute, makeRelative, splitDirectories, takeDirectory, takeFileName)
-import System.IO (Handle)
+import System.IO (Handle, hClose, hPutStr, hSetEncoding, utf8)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFileMode, setOwnerAndGroup)
+import System.Posix.Files (FileStatus, fileMode, fileOwner, getSymbolicLinkStatus, isDirectory, isSymbolicLink, setFdMode, setFileMode, setOwnerAndGroup)
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CMode (..), CPid, CUid, Fd (..))
 import System.Posix.User (getEffectiveUserID)
-import System.Posix.IO (OpenFileFlags (directory, nofollow), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd, openFdAt)
+import System.Posix.IO (OpenFileFlags (creat, directory, exclusive, nofollow, trunc), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
 import Control.Exception (bracket)
 import Foreign.C (CString)
 import Foreign.C.Error (throwErrnoIfMinus1_)
@@ -159,6 +159,25 @@ waitUnitSnapshot unit = go (2 :: Int)
       case result of
         Right value -> pure (Right value)
         Left _ -> threadDelay 100000 >> go (remaining - 1)
+
+writePromptFileExclusive :: FilePath -> String -> IO ()
+writePromptFileExclusive path content = do
+  removeFile path `catch` \(err :: IOException) ->
+    if isDoesNotExistError err then pure () else ioError err
+  fd <-
+    openFd
+      path
+      WriteOnly
+      defaultFileFlags
+        { creat = Just 0o644
+        , exclusive = True
+        , nofollow = True
+        , trunc = True
+        }
+  setFdMode fd 0o644 `onException` closeFd fd
+  handle <- fdToHandle fd `onException` closeFd fd
+  (hSetEncoding handle utf8 >> hPutStr handle content) `finally` hClose handle
+
 
 slotGeneration :: ContainerSlot -> Integer
 slotGeneration slot = case slot of
@@ -604,10 +623,7 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                pure (found, env))
               `onException` cleanupSpawnFailure
           promptWritten <-
-            (try (do
-               writeFile promptHostPath (T.unpack prompt)
-               setFileMode promptHostPath 0o644
-             ) :: IO (Either IOException ()))
+            (try (writePromptFileExclusive promptHostPath (T.unpack prompt)) :: IO (Either IOException ()))
               `onException` cleanupSpawnFailure
           let startPrepared = do
                 let piCommand =
@@ -727,9 +743,9 @@ startContainerWith mode config containers generations tid prompt = mask $ \resto
                     else do
                       spawned <- (try (uninterruptibleMask_ (createProcess process)) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)))
                         `onException` cleanupSpawnFailure
-                      pure $ case spawned of
-                        Left err -> Left (show err)
-                        Right (_, _, _, handle) -> Right (Just handle)
+                      case spawned of
+                        Left err -> cleanupSpawnFailure >> pure (Left (show err))
+                        Right (_, _, _, handle) -> pure (Right (Just handle))
                 case launched of
                   Left err -> pure (Left err)
                   Right handle -> do

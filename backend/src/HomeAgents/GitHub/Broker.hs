@@ -1802,16 +1802,25 @@ readBrokerLine maxBytes connection = go BS.empty
                     else pure (Just line)
 
 sendBrokerRequest :: FilePath -> BrokerRequest -> IO (Either String BrokerResponse)
-sendBrokerRequest path request = sendLine path (encode request)
+sendBrokerRequest path request =
+  sendLineWithTimeout (brokerRequestClientTimeoutMicros request) path (encode request)
+
+brokerRequestClientTimeoutMicros :: BrokerRequest -> Int
+brokerRequestClientTimeoutMicros request = case request of
+  BrokerCheckoutRepository _ -> 135 * 1000000
+  _ -> 65 * 1000000
 
 sendOperatorRequest :: FilePath -> BrokerOperatorRequest -> IO (Either String BrokerResponse)
 sendOperatorRequest path request = sendLine path (encode request)
 
 sendLine :: FilePath -> BL.ByteString -> IO (Either String BrokerResponse)
-sendLine path body = do
+sendLine = sendLineWithTimeout (65 * 1000000)
+
+sendLineWithTimeout :: Int -> FilePath -> BL.ByteString -> IO (Either String BrokerResponse)
+sendLineWithTimeout timeoutMicros path body = do
   result <-
     try
-      ( timeout (65 * 1000000)
+      ( timeout timeoutMicros
           ( bracket (socket AF_UNIX Stream defaultProtocol) close $ \connection -> do
               connect connection (SockAddrUnix path)
               NSB.sendAll connection (BL.toStrict body <> "\n")

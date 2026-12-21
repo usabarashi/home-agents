@@ -664,8 +664,16 @@ suite =
             , test "pauses polling while the page is hidden" <|
                 \_ ->
                     let
+                        visible =
+                            { modelForPoll
+                                | refreshRequest = 2
+                                , logsRequest = 3
+                                , logsTaskId = Just "task-example"
+                                , logsStatus = Main.LogsReady
+                            }
+
                         ( hidden, _ ) =
-                            Main.update (Main.VisibilityChanged Browser.Events.Hidden) modelForPoll
+                            Main.update (Main.VisibilityChanged Browser.Events.Hidden) visible
 
                         ( hiddenPoll, _ ) =
                             Main.update Main.Poll hidden
@@ -673,7 +681,35 @@ suite =
                     Expect.all
                         [ \_ -> Expect.equal False hiddenPoll.pageVisible
                         , \_ -> Expect.equal 3 hiddenPoll.pollRequest
+                        , \_ -> Expect.equal 2 hiddenPoll.refreshRequest
+                        , \_ -> Expect.equal 3 hiddenPoll.logsRequest
                         , \_ -> Expect.equal False hiddenPoll.pollInFlight
+                        ]
+                        ()
+            , test "detail and log failures back off automatic polling" <|
+                \_ ->
+                    let
+                        ( detailFailed, _ ) =
+                            Main.update
+                                (Main.GotRefresh 1 "task-example" (Err Api.BackendUnavailable))
+                                { modelForPoll | refreshRequest = 1 }
+
+                        ( detailSkipped, _ ) =
+                            Main.update Main.Poll detailFailed
+
+                        ( logFailed, _ ) =
+                            Main.update
+                                (Main.GotLogs 1 "task-example" False (Err Api.BackendUnavailable))
+                                { modelForPoll | logsTaskId = Just "task-example", logsRequest = 1 }
+
+                        ( logSkipped, _ ) =
+                            Main.update Main.Poll logFailed
+                    in
+                    Expect.all
+                        [ \_ -> Expect.equal 1 detailFailed.pollSkip
+                        , \_ -> Expect.equal 1 detailSkipped.refreshRequest
+                        , \_ -> Expect.equal 1 logFailed.pollSkip
+                        , \_ -> Expect.equal 1 logSkipped.logsRequest
                         ]
                         ()
             , test "retains only the newest log entries" <|

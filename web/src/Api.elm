@@ -234,6 +234,11 @@ requestTimeout =
     30000
 
 
+longRequestTimeout : Float
+longRequestTimeout =
+    200000
+
+
 fetchSession : String -> (Result Error SessionDetail -> msg) -> Cmd msg
 fetchSession taskId toMsg =
     Http.request
@@ -354,7 +359,7 @@ sendInstruction taskId prompt model toMsg =
                     )
                 )
         , expect = Http.expectStringResponse toMsg handleInstructionResponse
-        , timeout = Just requestTimeout
+        , timeout = Just longRequestTimeout
         , tracker = Nothing
         }
 
@@ -438,7 +443,7 @@ startTask request toMsg =
         , url = "/api/v1/tasks"
         , body = Http.jsonBody (encodeTaskRequest request)
         , expect = Http.expectStringResponse toMsg handleStartTaskResponse
-        , timeout = Just 200000
+        , timeout = Just longRequestTimeout
         , tracker = Nothing
         }
 

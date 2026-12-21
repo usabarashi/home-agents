@@ -182,6 +182,13 @@ data AuditPrune = AuditPrune
 emptyPruneDigest :: Text
 emptyPruneDigest = T.pack (sha256Hex BS.empty)
 
+emptyPruneResult :: Maybe (Int, Text) -> Either String AuditPrune
+emptyPruneResult expected =
+  case expected of
+    Just (expectedCount, expectedDigest)
+      | expectedCount /= 0 || expectedDigest /= emptyPruneDigest -> Left "plan_changed"
+    _ -> Right (AuditPrune 0 0 emptyPruneDigest)
+
 pruneAuditEvents :: FilePath -> UTCTime -> Bool -> IO (Either String AuditPrune)
 pruneAuditEvents root cutoff dryRun = pruneAuditEventsWithConfirm root cutoff dryRun Nothing
 
@@ -197,7 +204,7 @@ pruneAuditEventsWithConfirm root cutoff dryRun expected = mask $ \restore -> do
     fileOpened <- try (openFdAt (Just auditHandle) "audit.jsonl" mode flags) :: IO (Either IOException Fd)
     case fileOpened of
       Left err
-        | isDoesNotExistError err -> pure (Right (AuditPrune 0 0 emptyPruneDigest))
+        | isDoesNotExistError err -> pure (emptyPruneResult expected)
         | otherwise -> pure (Left "state_unreadable")
       Right fd -> bracket (pure fd) closeQuietly $ \fileFd -> do
         valid <- validateFile fileFd
@@ -245,7 +252,7 @@ pruneAuditEventsWithConfirm root cutoff dryRun expected = mask $ \restore -> do
                                               pure (resultValue <$ rewritten)
   pure $ case result of
     Left reason -> Left reason
-    Right Nothing -> Right (AuditPrune 0 0 emptyPruneDigest)
+    Right Nothing -> emptyPruneResult expected
     Right (Just value) -> Right value
 
 rewriteAuditFile :: Fd -> Handle -> Fd -> BS.ByteString -> BS.ByteString -> IO (Either String ())

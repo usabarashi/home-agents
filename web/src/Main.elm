@@ -941,17 +941,7 @@ updateMessage msg model =
                         )
 
                     Err _ ->
-                        let
-                            nextFailures =
-                                min 4 (model.pollFailures + 1)
-                        in
-                        ( { model
-                            | pollInFlight = False
-                            , pollFailures = nextFailures
-                            , pollSkip = pollBackoffTicks nextFailures
-                          }
-                        , Cmd.none
-                        )
+                        ( recordPollFailure { model | pollInFlight = False }, Cmd.none )
 
         VisibilityChanged visibility ->
             case visibility of
@@ -962,57 +952,58 @@ updateMessage msg model =
                     ( { model | pageVisible = False }, Cmd.none )
 
         Poll ->
-            let
-                ( withSessions, sessionsCommand ) =
-                    if not model.pageVisible then
-                        ( model, Cmd.none )
+            if not model.pageVisible then
+                ( model, Cmd.none )
 
-                    else if model.pollSkip > 0 then
-                        ( { model | pollSkip = model.pollSkip - 1 }, Cmd.none )
+            else if model.pollSkip > 0 then
+                ( { model | pollSkip = model.pollSkip - 1 }, Cmd.none )
 
-                    else if sessionsLoading model.sessionsStatus || model.pollInFlight then
-                        ( model, Cmd.none )
+            else
+                let
+                    ( withSessions, sessionsCommand ) =
+                        if sessionsLoading model.sessionsStatus || model.pollInFlight then
+                            ( model, Cmd.none )
 
-                    else
-                        let
-                            requestId =
-                                model.pollRequest + 1
-                        in
-                        ( { model | pollRequest = requestId, pollInFlight = True }
-                        , Api.fetchSessions Nothing (GotPollSessions requestId)
-                        )
+                        else
+                            let
+                                requestId =
+                                    model.pollRequest + 1
+                            in
+                            ( { model | pollRequest = requestId, pollInFlight = True }
+                            , Api.fetchSessions Nothing (GotPollSessions requestId)
+                            )
 
-                ( withDetail, detailCommand ) =
-                    case withSessions.status of
-                        Loaded detail ->
-                            if withSessions.refreshing || withSessions.cancelStatus == CancelPending || resumePending withSessions detail.session.taskId || instructionPending withSessions detail.session.taskId then
+                    ( withDetail, detailCommand ) =
+                        case withSessions.status of
+                            Loaded detail ->
+                                if withSessions.refreshing || withSessions.cancelStatus == CancelPending || resumePending withSessions detail.session.taskId || instructionPending withSessions detail.session.taskId then
+                                    ( withSessions, Cmd.none )
+
+                                else
+                                    startRefresh withSessions detail.session.taskId
+
+                            _ ->
                                 ( withSessions, Cmd.none )
 
-                            else
-                                startRefresh withSessions detail.session.taskId
+                    ( withLogs, logsCommand ) =
+                        case withDetail.status of
+                            Loaded detail ->
+                                if
+                                    withDetail.logsTaskId
+                                        == Just detail.session.taskId
+                                        && logsPollable withDetail.logsStatus
+                                        && withDetail.logsAutoRemaining
+                                        == 0
+                                then
+                                    loadLogs withDetail detail.session.taskId (Just withDetail.logCursor) True
 
-                        _ ->
-                            ( withSessions, Cmd.none )
+                                else
+                                    ( withDetail, Cmd.none )
 
-                ( withLogs, logsCommand ) =
-                    case withDetail.status of
-                        Loaded detail ->
-                            if
-                                withDetail.logsTaskId
-                                    == Just detail.session.taskId
-                                    && logsPollable withDetail.logsStatus
-                                    && withDetail.logsAutoRemaining
-                                    == 0
-                            then
-                                loadLogs withDetail detail.session.taskId (Just withDetail.logCursor) True
-
-                            else
+                            _ ->
                                 ( withDetail, Cmd.none )
-
-                        _ ->
-                            ( withDetail, Cmd.none )
-            in
-            ( withLogs, Cmd.batch [ sessionsCommand, detailCommand, logsCommand ] )
+                in
+                ( withLogs, Cmd.batch [ sessionsCommand, detailCommand, logsCommand ] )
 
         GotPolledSummary taskId result ->
             case result of
@@ -1059,6 +1050,8 @@ updateMessage msg model =
                                             trimLogs page.entries
                                     , logCursor = page.nextCursor
                                     , logsStatus = LogsReady
+                                    , pollFailures = 0
+                                    , pollSkip = 0
                                     , logsAutoRemaining =
                                         if page.entries == [] || page.nextCursor == model.logCursor then
                                             0
@@ -1091,7 +1084,10 @@ updateMessage msg model =
                         ( scrolledModel, scrollCommand )
 
                     Err error ->
-                        ( { model | logsStatus = LogsFailed error, logsAutoRemaining = 0 }, Cmd.none )
+                        ( recordPollFailure
+                            { model | logsStatus = LogsFailed error, logsAutoRemaining = 0 }
+                        , Cmd.none
+                        )
 
         GotConversationScroll request result ->
             if request.requestId /= model.conversationScrollRequest || request.taskId /= model.logsTaskId then
@@ -1900,6 +1896,8 @@ updateMessage msg model =
                                                     reconcileInstruction retainedDetail model.instructionStatus
                                                 , refreshing = False
                                                 , refreshError = Nothing
+                                                , pollFailures = 0
+                                                , pollSkip = 0
                                                 , sessions = syncSummary retainedDetail model.sessions
                                             }
 
@@ -1927,10 +1925,11 @@ updateMessage msg model =
                                     ( nextModel, scrollCommand )
 
                                 Err error ->
-                                    ( { model
-                                        | refreshing = False
-                                        , refreshError = Just error
-                                      }
+                                    ( recordPollFailure
+                                        { model
+                                            | refreshing = False
+                                            , refreshError = Just error
+                                        }
                                     , Cmd.none
                                     )
 
@@ -2510,6 +2509,18 @@ maxLogEntries =
 pollBackoffTicks : Int -> Int
 pollBackoffTicks failures =
     min 12 ((2 ^ min 4 (max 1 failures)) - 1)
+
+
+recordPollFailure : Model -> Model
+recordPollFailure model =
+    let
+        nextFailures =
+            min 4 (model.pollFailures + 1)
+    in
+    { model
+        | pollFailures = nextFailures
+        , pollSkip = pollBackoffTicks nextFailures
+    }
 
 
 trimLogs : List Api.LogEntry -> List Api.LogEntry
