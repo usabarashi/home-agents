@@ -14,6 +14,8 @@ let
       pkgs.writeText "home-agents-pi-settings.json" (builtins.toJSON cfg.piSettings);
   agentsMdFile =
     if cfg.agentsMd == null then null else pkgs.writeText "home-agents-AGENTS.md" cfg.agentsMd;
+  attachmentRoot =
+    if cfg.attachments.root == null then "${cfg.logRoot}/attachments" else toString cfg.attachments.root;
   installAgentFiles = pkgs.writeShellScript "home-agents-install-agent-files" (
     ''
       set -eu
@@ -152,6 +154,20 @@ in
       type = lib.types.externalPath;
       default = "/var/lib/home-agents/logs";
       description = "Root for per-task JSONL logs and local-runner Pi session data. Must be an absolute host path outside the Nix store.";
+    };
+
+    attachments = {
+      enable = lib.mkEnableOption "attachment uploads and image input support";
+      imageModels = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Models allowed to receive image attachments; use \"*\" to allow every model. Empty rejects image-bearing requests.";
+      };
+      root = lib.mkOption {
+        type = lib.types.nullOr lib.types.externalPath;
+        default = null;
+        description = "Attachment storage root. Defaults to <logRoot>/attachments.";
+      };
     };
 
     databasePath = lib.mkOption {
@@ -365,6 +381,18 @@ in
         message = "services.home-agents.runner = \"local\" cannot be combined with services.home-agents.containerHelper.enable: local-runner task processes share the API UID and could reach the root container helper socket. Use runner = \"nspawn\" or disable the container helper.";
       }
       {
+        assertion = cfg.attachments.root == null || (
+          let
+            value = toString cfg.attachments.root;
+          in
+          lib.hasPrefix "/" value
+          && !(builtins.any (part: part == "..") (lib.splitString "/" value))
+          && value != builtins.storeDir
+          && !(lib.hasPrefix "${builtins.storeDir}/" value)
+        );
+        message = "services.home-agents.attachments.root must be an absolute path outside the Nix store without .. components.";
+      }
+      {
         assertion = loopbackHost || cfg.allowedHosts != [ ];
         message = "A non-loopback API address requires services.home-agents.allowedHosts.";
       }
@@ -549,6 +577,7 @@ in
       "d ${cfg.workspaceRoot} 0750 ${cfg.user} ${cfg.group} -"
       "d ${cfg.logRoot} 0750 ${cfg.user} ${cfg.group} -"
     ]
+    ++ lib.optional (cfg.attachments.root != null) "d ${attachmentRoot} 0700 ${cfg.user} ${cfg.group} -"
     ++ lib.optional cfg.containerHelper.enable "d /run/home-agents 0750 root ${cfg.group} -"
     ++ lib.optional cfg.containerHelper.enable "d ${cfg.containerHelper.workspaceRoot} 0700 root root -";
 
@@ -618,7 +647,7 @@ in
         HOME_AGENTS_HELPER_TIMEOUT_SECONDS = toString cfg.containerHelper.timeoutSeconds;
         HOME_AGENTS_HELPER_CPU = toString cfg.cpu;
         HOME_AGENTS_HELPER_MEMORY_MIB = toString cfg.memory;
-        HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT = "${cfg.logRoot}/attachments";
+        HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT = attachmentRoot;
       }
       // lib.optionalAttrs (cfg.piSettings != null) {
         HOME_AGENTS_HELPER_PI_SETTINGS = toString piSettingsFile;
@@ -686,6 +715,7 @@ in
           cfg.logRoot
           cfg.home
         ]
+        ++ lib.optional (cfg.attachments.root != null) attachmentRoot
         ++ lib.optional (databaseDirectory != null) databaseDirectory;
       }
       // lib.optionalAttrs ((cfg.piSettings != null || cfg.agentsMd != null) && cfg.runner == "local") {
@@ -711,6 +741,11 @@ in
         HOME_AGENTS_ALLOWED_HOSTS = lib.concatStringsSep "," cfg.allowedHosts;
         HOME_AGENTS_WRITE_REPOSITORIES = builtins.toJSON cfg.writeRepositories;
         HOME_AGENTS_REPOSITORY_CLONE = if cfg.runner == "local" then "1" else "0";
+        HOME_AGENTS_ATTACHMENTS_ENABLED = if cfg.attachments.enable then "1" else "0";
+        HOME_AGENTS_ATTACHMENT_IMAGE_MODELS = lib.concatStringsSep "," cfg.attachments.imageModels;
+      }
+      // lib.optionalAttrs (cfg.attachments.root != null) {
+        HOME_AGENTS_ATTACHMENT_ROOT = attachmentRoot;
       }
       // lib.optionalAttrs (cfg.runner == "nspawn" && cfg.containerHelper.enable) {
         HOME_AGENTS_HELPER_SOCKET = cfg.containerHelper.socketPath;

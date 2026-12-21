@@ -3433,7 +3433,7 @@ viewAttachmentChips removeMsg attachments =
 
 viewAttachmentThumbnail : String -> Api.Attachment -> Html Msg
 viewAttachmentThumbnail taskId attachment =
-    a [ href (Api.attachmentUrl taskId attachment.id), attribute "target" "_blank", class "attachment-thumbnail" ]
+    a [ href (Api.attachmentUrl taskId attachment.id), attribute "target" "_blank", attribute "rel" "noopener noreferrer", class "attachment-thumbnail" ]
         [ img [ src (Api.attachmentUrl taskId attachment.id), alt (Maybe.withDefault "attachment" attachment.name), attribute "loading" "lazy", attribute "decoding" "async" ] [] ]
 
 

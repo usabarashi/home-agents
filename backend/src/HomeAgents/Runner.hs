@@ -60,7 +60,7 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
-import HomeAgents.Attachment (attachmentAttemptIdText, attachmentExtension)
+import HomeAgents.Attachment (attachmentAttemptIdText, attachmentExtension, validAttachmentComponent)
 import HomeAgents.Config (filterGitConfigEnvironment)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Container.Resume (ClaimPhase)
@@ -319,21 +319,24 @@ verifyLocalAttachments Nothing _ spec =
 verifyLocalAttachments (Just root) tid spec = go (taskAttachments spec)
   where
     go [] = pure (Right ())
-    go (attachment : rest) = do
-      let path = attachmentPath root tid attachment
-      statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
-      case statusResult of
-        Left _ -> pure (Left ("attachment file is missing: " <> path))
-        Right status
-          | not (isRegularFile status) -> pure (Left ("attachment is not a regular file: " <> path))
-          | fileSize status /= fromIntegral (attachmentSize attachment) -> pure (Left ("attachment size mismatch: " <> path))
-          | otherwise -> do
-              bytesResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-              case bytesResult of
-                Left exception -> pure (Left ("cannot read attachment: " <> show exception))
-                Right bytes
-                  | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left ("attachment integrity check failed: " <> path))
-                  | otherwise -> go rest
+    go (attachment : rest)
+      | not (validAttachmentComponent (attachmentId attachment)) || not (validAttachmentComponent (attachmentAttemptIdText attachment)) =
+          pure (Left "invalid attachment id")
+      | otherwise = do
+          let path = attachmentPath root tid attachment
+          statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
+          case statusResult of
+            Left _ -> pure (Left ("attachment file is missing: " <> path))
+            Right status
+              | not (isRegularFile status) -> pure (Left ("attachment is not a regular file: " <> path))
+              | fileSize status /= fromIntegral (attachmentSize attachment) -> pure (Left ("attachment size mismatch: " <> path))
+              | otherwise -> do
+                  bytesResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
+                  case bytesResult of
+                    Left exception -> pure (Left ("cannot read attachment: " <> show exception))
+                    Right bytes
+                      | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left ("attachment integrity check failed: " <> path))
+                      | otherwise -> go rest
 
 attachmentArguments :: Maybe FilePath -> TaskId -> TaskSpec -> [String]
 attachmentArguments Nothing _ _ = []

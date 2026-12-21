@@ -18,6 +18,7 @@ module HomeAgents.Attachment
   , loadAttachment
   , deleteAttachments
   , attachmentAttemptIdText
+  , validAttachmentComponent
   , attachmentExtension
   , reconcileAttachmentRoot
   , verifyTaskAttachments
@@ -36,7 +37,7 @@ module HomeAgents.Attachment
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
-import Control.Exception (IOException, catch, try)
+import Control.Exception (IOException, catch, finally, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Aeson (FromJSON (..), Value, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Key (toText)
@@ -61,13 +62,15 @@ import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Types
 import HomeAgents.Types.Attachment (Attachment (..))
 import Network.HTTP.Types (Status, mkStatus, status400, status404, status409, status413, status415, status500)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeDirectory, removeFile, renameFile)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeDirectory, removeFile)
 import System.FilePath ((</>), takeBaseName)
-import System.Posix.Files (FileStatus, fileSize, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes, setFileMode)
+import System.Posix.Files (FileStatus, createLink, fileSize, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes, setFileMode)
 import System.IO (SeekMode (AbsoluteSeek))
+import System.IO.Error (isDoesNotExistError)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat, nofollow), OpenMode (ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
+import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat, directory, nofollow), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
 import System.Posix.Types (Fd)
+import System.Posix.Unistd (fileSynchronise)
 
 maxAttachmentsPerRequest :: Int
 maxAttachmentsPerRequest = 4
@@ -338,6 +341,14 @@ supportedMediaTypes = ["image/png", "image/jpeg", "image/webp"]
 attachmentExtension :: Attachment -> String
 attachmentExtension attachment = extensionFor (attachmentMediaType attachment)
 
+validAttachmentComponent :: Text -> Bool
+validAttachmentComponent value =
+  not (T.null value)
+    && T.length value <= 255
+    && value /= "."
+    && value /= ".."
+    && T.all (\c -> c /= '/' && c /= '\\' && c /= '\0') value
+
 attachmentAttemptIdText :: Attachment -> Text
 attachmentAttemptIdText attachment =
   let raw = T.drop 4 (attachmentId attachment)
@@ -368,6 +379,8 @@ storeValidated store tid aid validated = withMVar (storeLock store) $ \_ -> do
     then pure (Left InsufficientStorage)
     else do
       created <- try $ do
+        attemptExists <- pathExists attemptDirectory
+        when attemptExists (ioError (userError "attachment attempt directory already exists"))
         ensureSafeDirectory root
         ensureSafeDirectory taskDirectory
         ensureSafeDirectory attemptDirectory
@@ -377,7 +390,7 @@ storeValidated store tid aid validated = withMVar (storeLock store) $ \_ -> do
               temporaryPath = finalPath <> ".tmp"
           BS.writeFile temporaryPath (validatedBytes item)
           setFileMode temporaryPath 0o600
-          renameFileSafe temporaryPath finalPath
+          publishTempFile temporaryPath finalPath
           pure
             Attachment
               { attachmentId = T.pack attachmentId
@@ -386,6 +399,7 @@ storeValidated store tid aid validated = withMVar (storeLock store) $ \_ -> do
               , attachmentSize = BS.length (validatedBytes item)
               , attachmentSha256 = validatedSha256 item
               }
+        mapM_ fsyncDirectory [attemptDirectory, taskDirectory, root]
         pure attachments
       case created of
         Left exception -> do
@@ -394,6 +408,13 @@ storeValidated store tid aid validated = withMVar (storeLock store) $ \_ -> do
         Right attachments -> do
           atomically $ modifyTVar' (storeUsage store) (\current -> current {usageBytes = usageBytes current + newBytes, usageEntries = usageEntries current + newEntries})
           pure (Right attachments)
+
+pathExists :: FilePath -> IO Bool
+pathExists path = do
+  result <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
+  pure $ case result of
+    Left err -> not (isDoesNotExistError err)
+    Right _ -> True
 
 ensureSafeDirectory :: FilePath -> IO ()
 ensureSafeDirectory path = do
@@ -408,11 +429,17 @@ ensureSafeDirectory path = do
       unless (isDirectory status) (ioError (userError "attachment directory is not a directory"))
       setFileMode path 0o700
 
-renameFileSafe :: FilePath -> FilePath -> IO ()
-renameFileSafe oldPath newPath = do
-  exists <- doesDirectoryExist newPath
-  when exists (ioError (userError "attachment destination is a directory"))
-  renameFile oldPath newPath
+fsyncDirectory :: FilePath -> IO ()
+fsyncDirectory path = do
+  fd <- openFd path ReadOnly defaultFileFlags {directory = True, nofollow = True}
+  fileSynchronise fd `finally` closeFd fd
+
+publishTempFile :: FilePath -> FilePath -> IO ()
+publishTempFile temporaryPath finalPath = do
+  fd <- openFd temporaryPath ReadOnly defaultFileFlags {nofollow = True}
+  fileSynchronise fd `finally` closeFd fd
+  createLink temporaryPath finalPath
+  removeFile temporaryPath
 
 cleanupAttemptDirectory :: FilePath -> IO ()
 cleanupAttemptDirectory directory = do
@@ -435,6 +462,10 @@ ignore action = do
 
 loadAttachment :: AttachmentStore -> TaskId -> AttemptId -> Attachment -> IO (Either AttachmentError (Text, BS.ByteString))
 loadAttachment store tid aid attachment
+  | not (validAttachmentComponent (attachmentId attachment)) =
+      pure (Left (AttachmentStorageError "attachment metadata id is invalid"))
+  | attachmentAttemptIdText attachment /= attemptIdText aid =
+      pure (Left (AttachmentStorageError "attachment metadata attempt id is invalid"))
   | attachmentMediaType attachment `notElem` supportedMediaTypes =
       pure (Left (AttachmentStorageError "attachment metadata media type is invalid"))
   | attachmentSize attachment <= 0 || attachmentSize attachment > maxAttachmentBytes =
@@ -460,17 +491,19 @@ deleteAttachments :: AttachmentStore -> TaskId -> AttemptId -> [Attachment] -> I
 deleteAttachments store tid aid attachments
   | null attachments = pure ()
   | otherwise = do
-      let directory = attachmentRoot (storeConfig store) </> T.unpack (taskIdText tid) </> T.unpack (attemptIdText aid)
-          removedBytes = sum (map attachmentSize attachments)
-          removedEntries = length attachments + 1
-      forM_ attachments $ \attachment -> ignore (removeFile (attachmentPath store tid aid attachment))
-      ignore (removeDirectory directory)
-      withMVar (storeLock store) $ \_ ->
-        atomically $ modifyTVar' (storeUsage store) $ \current ->
-          current
-            { usageBytes = max 0 (usageBytes current - removedBytes)
-            , usageEntries = max 0 (usageEntries current - removedEntries)
-            }
+      let removable = filter (validAttachmentComponent . attachmentId) attachments
+          directory = attachmentRoot (storeConfig store) </> T.unpack (taskIdText tid) </> T.unpack (attemptIdText aid)
+          removedBytes = sum (map attachmentSize removable)
+          removedEntries = length removable + 1
+      unless (null removable) $ do
+        forM_ removable $ \attachment -> ignore (removeFile (attachmentPath store tid aid attachment))
+        ignore (removeDirectory directory)
+        withMVar (storeLock store) $ \_ ->
+          atomically $ modifyTVar' (storeUsage store) $ \current ->
+            current
+              { usageBytes = max 0 (usageBytes current - removedBytes)
+              , usageEntries = max 0 (usageEntries current - removedEntries)
+              }
 
 attachmentModelSupportsImages :: AttachmentStore -> Maybe Text -> Bool
 attachmentModelSupportsImages store modelOverride =

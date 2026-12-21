@@ -39,7 +39,7 @@ import qualified HomeAgents.Container.State as State
 import qualified HomeAgents.Retention as Retention
 import qualified HomeAgents.PiSession as PiSession
 import HomeAgents.Container.Unit (UnitLimits (..), UnitPresence (..), UnitStopResult (..), readUnitSnapshot, runSync, startUnit, stopUnit, stopUnitDetailed, unitPresence, waitUnitExit)
-import HomeAgents.Attachment (attachmentAttemptIdText, attachmentExtension, maxAttachmentBytes)
+import HomeAgents.Attachment (attachmentAttemptIdText, attachmentExtension, maxAttachmentBytes, validAttachmentComponent)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Types (Attachment (..), AttemptId, TaskId, attemptIdText, taskIdText)
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
@@ -620,7 +620,8 @@ prepareAttachmentMount config tid mode attachments = do
           attemptText = case mode of
             FreshLaunch -> attachmentAttemptIdText (head attachments)
             ResumeLaunch aid _ -> attemptIdText aid
-      if any ((/= attemptText) . attachmentAttemptIdText) attachments
+      if not (validAttachmentComponent attemptText)
+        || any (\attachment -> not (validAttachmentComponent (attachmentId attachment)) || attachmentAttemptIdText attachment /= attemptText) attachments
         then pure (Left "invalid_attachment")
         else do
           openedRoot <- try (openFd sourceRoot ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}) :: IO (Either IOException Fd)

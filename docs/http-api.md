@@ -33,11 +33,12 @@ GitHub access is optional.
 ## Routes
 
 - `GET /healthz`
-- `POST /v1/tasks` with `prompt`, optional `repository`, `pull_request`, `publication`, `model`, and `resources`
+- `POST /v1/tasks` with `prompt`, optional `repository`, `pull_request`, `publication`, `model`, `resources`, and `attachments`
 - `GET /v1/tasks/{task_id}`
 - `POST /v1/tasks/{task_id}/cancel`
 - `POST /v1/tasks/{task_id}/resume`
-- `POST /v1/tasks/{task_id}/messages` with `prompt` and optional `model`
+- `POST /v1/tasks/{task_id}/messages` with `prompt` and optional `model` and `attachments`
+- `GET /v1/tasks/{task_id}/attachments/{attachment_id}`
 - `GET /v1/tasks/{task_id}/files?path=<relative>`
 - `GET /v1/tasks/{task_id}/file?path=<relative>`
 - `PUT /v1/tasks/{task_id}/file` with `path`, `content`, `expected_content`
@@ -49,7 +50,7 @@ GitHub access is optional.
 
 ## Tasks, sessions, and persistence
 
-- Task creation returns `202 Accepted` with a task ID. Prompts are limited to 128 KiB and must not be blank. Request bodies are limited to 256 KiB except file saves (2 MiB); logs `limit` is 1-1000; session `limit` is 1-100.
+- Task creation returns `202 Accepted` with a task ID. Prompts are limited to 128 KiB and must not be blank. Request bodies are limited to 256 KiB except task creation and messages (16 MiB, to carry Base64 attachments) and file saves (2 MiB); logs `limit` is 1-1000; session `limit` is 1-100.
 - `resources.cpu` and `resources.memory_mib` are rejected with `400 invalid_request` because neither runner enforces them. `resources.timeout_seconds` must be positive; the runner clamps the effective timeout to 86400 seconds. The UI's 1-86400 limit is a UI guardrail only.
 - Cancelling a queued task returns `200` with `cancelled`; cancelling a live task returns `202` with `cancelling`. A terminal task returns `409 task_not_cancellable`.
 - A session is one task across all attempts (`session_id == task_id`, ADR-0012). `list_sessions` returns summaries newest first with a task-ID cursor (null at the end); `get_session` returns the task specification, attempt summaries, changed files, and log cursor. The summary `repository` is the canonical repository URL or configured repository ID.
@@ -67,7 +68,16 @@ GitHub access is optional.
 
 Workspace editing is available for a terminal, non-interrupted, editable repository task with no live runner; the shared workspace and read-only bindings reject saves. The workspace path is derived from the task; clients supply relative paths only. `.git`, traversal, symlinks, hardlinks, FIFOs, devices, and non-UTF-8 content are rejected, and files are limited to 96 KiB. Saves require the exact content loaded as `expected_content`; a mismatch returns `409 file_conflict` without changes. Saves preserve file mode via a temporary file and rename in the verified parent directory and use the same per-task workspace lock as follow-ups. A `409 publication_preparing` is returned while publication snapshot capture (`snapshot_pending`) is in progress.
 
-Logs are returned with a string `next_cursor`; the memory store keeps the newest 10,000 entries per task, status includes up to 50 recent logs, and log responses are capped at 1 MiB. SIGINT/SIGTERM cancel all tasks before shutdown. Application errors use JSON `ErrorResponse`; malformed JSON and invalid query/header values rejected by Servant use Servant's default error body.
+Logs are returned with a string `next_cursor`; the memory store keeps the newest 10,000 entries per task, status includes up to 50 recent logs, and log responses are capped at 1 MiB. SIGINT/SIGTERM cancel all tasks before shutdown. Application errors use JSON `ErrorResponse`; malformed or duplicate-key JSON, non-UTF-8 bodies, unsupported `Content-Encoding`, and invalid `Transfer-Encoding` return JSON `ErrorResponse` (`invalid_json`, `unsupported_content_encoding`, or `invalid_request`).
+
+## Attachments
+
+Attachments are disabled by default. Set `HOME_AGENTS_ATTACHMENTS_ENABLED=1` and list image-capable models in `HOME_AGENTS_ATTACHMENT_IMAGE_MODELS` (`*` allows all models); the storage root is `HOME_AGENTS_ATTACHMENT_ROOT` (default `<HOME_AGENTS_LOG_ROOT>/attachments`).
+
+- `POST /v1/tasks` and `POST /v1/tasks/{task_id}/messages` accept `attachments`: an array of up to 4 objects with `media_type` (`image/png`, `image/jpeg`, or `image/webp`), Base64 `data`, and optional `name`. Each decoded image is limited to 4 MiB and the total to 8 MiB; dimensions are limited to 8192 px per side and 33 MP, and animated/MPO images are rejected. Each attachment belongs to the attempt that uploaded it; `task.spec.attachments` holds the initial attempt attachments.
+- `GET /v1/tasks/{task_id}/attachments/{attachment_id}` returns the stored bytes with the validated `Content-Type`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`. Attempt metadata in task and session responses includes `id`, `name`, `media_type`, `size`, and `sha256`.
+- Failures use `409 attachments_unavailable`, `409 attachments_model_unsupported`, `400 invalid_attachment`, `415 unsupported_attachment_type`, `413 attachment_too_large`, `400 too_many_attachments`, `507 insufficient_storage`, `404 attachment_not_found`, or `500 attachment_storage_error`. Malformed JSON, duplicate keys, non-UTF-8 bodies, unsupported `Content-Encoding`, and oversized bodies return `400 invalid_json` or `413 payload_too_large`.
+- With the nspawn runner, the helper copies verified files read-only into the container at `/attachments`; `HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT` must point at the API attachment root.
 
 ## Pull request creation
 

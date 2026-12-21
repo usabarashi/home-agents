@@ -566,7 +566,7 @@ startErrorForStatus status body =
 
 isAttachmentError : Int -> String -> Bool
 isAttachmentError status code =
-    (status == 409 && (code == "attachments_model_unsupported" || code == "attachments_unavailable"))
+    (status == 409 && (code == "attachments_model_unsupported" || code == "attachments_unavailable" || String.startsWith "attachment" code))
         || (status == 400 && (code == "invalid_attachment" || code == "too_many_attachments"))
         || status == 413
         || status == 415

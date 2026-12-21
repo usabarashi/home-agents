@@ -35,7 +35,9 @@ export function isValidOperationId(value: string): boolean {
 
 const allowedErrorCodes = new Set([
   "api_timeout",
+  "attachment_copy_failed",
   "attachment_not_found",
+  "attachment_storage_full",
   "attachment_storage_error",
   "attachment_too_large",
   "attachments_model_unsupported",
