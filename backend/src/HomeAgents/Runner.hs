@@ -69,6 +69,8 @@ import HomeAgents.Attachment (AttachmentError, attachmentAttemptIdText, attachme
 import HomeAgents.Config (filterGitConfigEnvironment)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Container.Resume (ClaimPhase)
+import HomeAgents.Runner.Local
+import HomeAgents.Runner.Types
 import HomeAgents.Persistence
 import HomeAgents.StateMachine (TaskEvent (..))
 import HomeAgents.Store
@@ -90,57 +92,11 @@ import System.Process
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
-data RunnerTargetBackend
-  = LocalProcess ProcessHandle (Maybe CPid)
-  | ContainerProcess String -- ^ Identifier assigned by the container backend.
-
-data RunnerTarget = RunnerTarget
-  { runnerTargetId :: String
-  , runnerTargetWait :: IO ExitCode
-  , runnerTargetBackend :: RunnerTargetBackend
-  }
-
-type RunnerSpawn = TaskId -> FilePath -> TaskSpec -> IO (Either String (Maybe Handle, Maybe Handle, RunnerTarget))
-
-type RunnerStop = Int -> RunnerTarget -> IO ()
-
-type RunnerResumeStatus = TaskId -> IO (Either String (Maybe Integer))
-
-type RunnerResumeClaim = TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)
-
-type RunnerResumeStart = TaskId -> AttemptId -> Integer -> Text -> [Attachment] -> IO (Either String RunnerTarget)
-
 helperResumeConfigured :: RunnerConfig -> Bool
 helperResumeConfigured config =
   isJust (runnerResumeStatus config)
     && isJust (runnerResumeClaim config)
     && isJust (runnerResumeStart config)
-
-memoizeWait :: IO ExitCode -> IO (IO ExitCode)
-memoizeWait action = do
-  cached <- newMVar Nothing
-  pure $
-    modifyMVar cached $ \value -> case value of
-      Just exitCode -> pure (value, exitCode)
-      Nothing -> do
-        exitCode <- action
-        pure (Just exitCode, exitCode)
-
-data RunnerConfig = RunnerConfig
-  { runnerSpawn :: RunnerSpawn
-  , runnerStop :: RunnerStop
-  , runnerMaxConcurrency :: Int
-  , runnerDefaultTimeoutSeconds :: Int
-  , runnerTermGraceSeconds :: Int
-  , runnerLogRoot :: FilePath
-  , runnerWorkspaceRoot :: FilePath
-  , runnerSessionRoot :: Maybe FilePath
-  , runnerResumeSupported :: Bool
-  , runnerResumeStatus :: Maybe RunnerResumeStatus
-  , runnerResumeClaim :: Maybe RunnerResumeClaim
-  , runnerResumeStart :: Maybe RunnerResumeStart
-  , runnerSlotWaitHook :: Maybe (IO ())
-  }
 
 data Runner = Runner
   { runnerConfig :: RunnerConfig
@@ -184,215 +140,6 @@ runnerErrorText err = case err of
   RunnerSpawnFailure tid message -> "cannot spawn " <> taskIdText tid <> ": " <> T.pack message
   RunnerUnsupportedResources tid message -> "unsupported resources for " <> taskIdText tid <> ": " <> message
   RunnerAdoptionStopped message -> "adoption failed after teardown: " <> T.pack message
-
-defaultPiModel :: String
-defaultPiModel = "opencode-go/deepseek-v4.1-flash"
-
-piArguments :: String -> TaskSpec -> [String]
-piArguments defaultModel spec =
-  piArgumentsFor defaultModel [] spec
-
-piArgumentsWithSession :: String -> FilePath -> TaskId -> TaskSpec -> [String]
-piArgumentsWithSession defaultModel sessionRoot tid spec =
-  piArgumentsFor
-    defaultModel
-    (case taskSessionFile spec of
-       Just path -> ["--session", path]
-       Nothing ->
-         [ "--session-dir"
-         , sessionDirectory sessionRoot tid
-         , "--session-id"
-         , T.unpack (taskIdText tid)
-         ])
-    spec
-
-piArgumentsFor :: String -> [String] -> TaskSpec -> [String]
-piArgumentsFor defaultModel sessionArguments spec =
-  let model = maybe defaultModel T.unpack (taskModel spec)
-   in ["--mode", "json"] <> sessionArguments <> ["--model", model]
-
-sessionDirectory :: FilePath -> TaskId -> FilePath
-sessionDirectory root tid = root </> T.unpack (taskIdText tid)
-
-allowedEnvironmentKeys :: [String]
-allowedEnvironmentKeys =
-  [ "PATH"
-  , "AGENT_GH_OP_REF"
-  , "HOME"
-  , "LANG"
-  , "LC_ALL"
-  , "LC_CTYPE"
-  , "TZ"
-  , "TMPDIR"
-  , "XDG_CONFIG_HOME"
-  , "XDG_CACHE_HOME"
-  , "XDG_DATA_HOME"
-  , "XDG_STATE_HOME"
-  , "SSL_CERT_FILE"
-  , "SSL_CERT_DIR"
-  , "NIX_SSL_CERT_FILE"
-  , "GITHUB_PROXY_URL"
-  , "HTTP_PROXY"
-  , "HTTPS_PROXY"
-  , "http_proxy"
-  , "https_proxy"
-  , "NO_PROXY"
-  , "no_proxy"
-  , "NODE_USE_ENV_PROXY"
-  , "GIT_CONFIG_NOSYSTEM"
-  , "GIT_CONFIG_GLOBAL"
-  , "GIT_TERMINAL_PROMPT"
-  ]
-
-safeEnvironment :: IO [(String, String)]
-safeEnvironment = do
-  environment <- getEnvironment
-  pure (filter safe environment ++ filterGitConfigEnvironment environment)
-  where
-    safe (key, value) =
-      key `elem` allowedEnvironmentKeys
-        && (key /= "AGENT_GH_OP_REF" || "op://" `isPrefixOf` value)
-
-defaultRunnerConfig :: FilePath -> FilePath -> RunnerConfig
-defaultRunnerConfig executable workspaceRoot =
-  RunnerConfig
-    { runnerSpawn = localSpawn executable (piArguments defaultPiModel)
-    , runnerStop = localStop
-    , runnerMaxConcurrency = 2
-    , runnerDefaultTimeoutSeconds = 1800
-    , runnerTermGraceSeconds = 2
-    , runnerLogRoot = "var/home-agents"
-    , runnerWorkspaceRoot = workspaceRoot
-    , runnerSessionRoot = Nothing
-    , runnerResumeSupported = False
-    , runnerResumeStatus = Nothing
-    , runnerResumeClaim = Nothing
-    , runnerResumeStart = Nothing
-    , runnerSlotWaitHook = Nothing
-    }
-
-localSpawn :: FilePath -> (TaskSpec -> [String]) -> RunnerSpawn
-localSpawn executable arguments = localSpawnWithAttachmentRoot executable arguments Nothing
-
-localSpawnWithAttachmentRoot :: FilePath -> (TaskSpec -> [String]) -> Maybe FilePath -> RunnerSpawn
-localSpawnWithAttachmentRoot executable arguments attachmentRoot tid cwd spec = do
-  environment <- safeEnvironment
-  attachmentCheck <- verifyLocalAttachments attachmentRoot tid spec
-  case attachmentCheck of
-    Left message -> pure (Left message)
-    Right () -> do
-      promptResult <- try (writePromptFile tid spec) :: IO (Either IOException FilePath)
-      case promptResult of
-        Left exception -> pure (Left ("cannot prepare prompt file: " <> show exception))
-        Right promptFile -> do
-          let cleanupPrompt = ignoreIOException (removeFile promptFile)
-              processSpec =
-                (proc executable (arguments spec ++ ["--", "@" <> promptFile] ++ attachmentArguments attachmentRoot tid spec))
-                  { cwd = Just cwd
-                  , std_in = NoStream
-                  , std_out = CreatePipe
-                  , std_err = CreatePipe
-                  , create_group = True
-                  , close_fds = True
-                  , env = Just environment
-                  }
-          mask $ \_ -> do
-            spawned <- try (createProcess processSpec) :: IO (Either IOException (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle))
-            case spawned of
-              Left exception -> cleanupPrompt >> pure (Left (show exception))
-              Right (_stdinHandle, Just outHandle, Just errHandle, processHandle) -> do
-                let cleanupOnError = cleanupLocalSpawn tid processHandle [_stdinHandle, Just outHandle, Just errHandle] >> cleanupPrompt
-                (do
-                   groupId <- getPid processHandle
-                   wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
-                   pure (Right (Just outHandle, Just errHandle, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
-                  )
-                  `onException` cleanupOnError
-              Right (stdinHandle, outHandle, errHandle, processHandle) -> do
-                let cleanupOnError = cleanupLocalSpawn tid processHandle [stdinHandle, outHandle, errHandle] >> cleanupPrompt
-                (do
-                   mapM_ (maybe (pure ()) (ignoreIOException . hClose)) [stdinHandle, outHandle, errHandle]
-                   groupId <- getPid processHandle
-                   wait <- memoizeWait (waitForProcess processHandle `finally` cleanupPrompt)
-                   pure (Right (Nothing, Nothing, RunnerTarget (T.unpack (taskIdText tid)) wait (LocalProcess processHandle groupId)))
-                  )
-                  `onException` cleanupOnError
-
-verifyLocalAttachments :: Maybe FilePath -> TaskId -> TaskSpec -> IO (Either String ())
-verifyLocalAttachments Nothing _ spec =
-  if null (taskAttachments spec)
-    then pure (Right ())
-    else pure (Left "attachments_unavailable")
-verifyLocalAttachments (Just root) tid spec = go (taskAttachments spec)
-  where
-    go [] = pure (Right ())
-    go (attachment : rest) = do
-      let path = attachmentPath root tid attachment
-      result <- readAttachmentAtRoot root tid attachment
-      case result of
-        Left err -> pure (Left (attachmentErrorTextForLocal err <> ": " <> path))
-        Right _ -> go rest
-
-attachmentErrorTextForLocal :: AttachmentError -> String
-attachmentErrorTextForLocal err = T.unpack (attachmentErrorText err)
-
-attachmentArguments :: Maybe FilePath -> TaskId -> TaskSpec -> [String]
-attachmentArguments Nothing _ _ = []
-attachmentArguments (Just root) tid spec =
-  [ "@" <> attachmentPath root tid attachment
-  | attachment <- taskAttachments spec
-  ]
-
-attachmentPath :: FilePath -> TaskId -> Attachment -> FilePath
-attachmentPath root tid attachment =
-  root
-    </> T.unpack (taskIdText tid)
-    </> T.unpack (attachmentAttemptIdText attachment)
-    </> T.unpack (attachmentId attachment)
-    <> "."
-    <> attachmentExtension attachment
-
-writePromptFile :: TaskId -> TaskSpec -> IO FilePath
-writePromptFile tid spec = do
-  directory <- getTemporaryDirectory
-  (path, handle) <- openBinaryTempFile directory ("home-agents-prompt-" <> T.unpack (taskIdText tid) <> "-")
-  let cleanup = do
-        ignoreIOException (hClose handle)
-        ignoreIOException (removeFile path)
-  (do
-     BS.hPut handle (encodeUtf8 (taskPrompt spec))
-     hClose handle
-     setFileMode path 0o600
-     pure path
-    )
-    `onException` cleanup
-
-localSpawnWithSession :: FilePath -> FilePath -> (TaskId -> TaskSpec -> [String]) -> RunnerSpawn
-localSpawnWithSession executable sessionRoot arguments = localSpawnWithSessionAndAttachments executable sessionRoot Nothing arguments
-
-localSpawnWithSessionAndAttachments :: FilePath -> FilePath -> Maybe FilePath -> (TaskId -> TaskSpec -> [String]) -> RunnerSpawn
-localSpawnWithSessionAndAttachments executable sessionRoot attachmentRoot arguments tid cwd spec = do
-  prepared <- try $ do
-    createDirectoryIfMissing True sessionRoot
-    let directory = sessionDirectory sessionRoot tid
-    createDirectoryIfMissing True directory
-    -- A resume transcript must not be recreated by Pi if it disappears before launch.
-    setFileMode directory (if isJust (taskSessionFile spec) then 0o555 else 0o700)
-  case prepared of
-    Left exception -> pure (Left ("cannot prepare Pi session directory: " <> show (exception :: IOException)))
-    Right () -> localSpawnWithAttachmentRoot executable (arguments tid) attachmentRoot tid cwd spec
-
-cleanupLocalSpawn :: TaskId -> ProcessHandle -> [Maybe Handle] -> IO ()
-cleanupLocalSpawn tid processHandle handles =
-  uninterruptibleMask_ $
-    ( do
-        mapM_ (maybe (pure ()) (ignoreIOException . hClose)) handles
-        groupIdResult <- try (getPid processHandle) :: IO (Either SomeException (Maybe CPid))
-        let groupId = either (const Nothing) id groupIdResult
-            target = RunnerTarget (T.unpack (taskIdText tid)) (waitForProcess processHandle) (LocalProcess processHandle groupId)
-        localStop 0 target
-      )
-      `finally` void (waitForProcess processHandle)
 
 newRunner :: RunnerConfig -> TVar Store -> IO Runner
 newRunner = newRunnerWithPersistence Nothing
@@ -445,23 +192,7 @@ launchTaskWithSpawnModeUnchecked reserved runner spawn prestarted tid aid cwd sp
                 Left err -> pure (Left (RunnerStoreFailure err))
                 Right () -> do
                   cancelVar <- newEmptyTMVarIO
-                  registration <-
-                    atomically $ do
-                      store <- readTVar (runnerStore runner)
-                      cancels <- readTVar (runnerCancels runner)
-                      case getTask tid store of
-                        Left _ -> pure (Left (RunnerTaskNotFound tid))
-                        Right task ->
-                          let queuedAttempt = currentAttempt task
-                           in if attemptId queuedAttempt /= aid
-                                then pure (Left (RunnerAttemptMismatch tid))
-                                else if attemptState queuedAttempt /= Queued
-                                  then pure (Left (RunnerTaskNotQueued (attemptState queuedAttempt)))
-                                  else if Map.member tid cancels
-                                    then pure (Left (RunnerAlreadyLaunched tid))
-                                    else do
-                                      writeTVar (runnerCancels runner) (Map.insert tid (aid, cancelVar) cancels)
-                                      pure (Right ())
+                  registration <- registerCancel runner tid aid cancelVar
                   case registration of
                     Left err -> pure (Left err)
                     Right () -> do
@@ -476,6 +207,27 @@ launchTaskWithSpawnModeUnchecked reserved runner spawn prestarted tid aid cwd sp
                           atomically $ modifyTVar' (runnerCancels runner) (Map.delete tid)
                           throwIO exception
                         Right _ -> pure (Right ())
+
+registerCancel :: Runner -> TaskId -> AttemptId -> TMVar () -> IO (Either RunnerError ())
+registerCancel runner tid aid cancelVar =
+  atomically $ do
+    store <- readTVar (runnerStore runner)
+    cancels <- readTVar (runnerCancels runner)
+    case getTask tid store of
+      Left _ -> pure (Left (RunnerTaskNotFound tid))
+      Right task ->
+        case validateQueuedAttempt tid aid (currentAttempt task) (Map.member tid cancels) of
+          Left err -> pure (Left err)
+          Right () -> do
+            writeTVar (runnerCancels runner) (Map.insert tid (aid, cancelVar) cancels)
+            pure (Right ())
+
+validateQueuedAttempt :: TaskId -> AttemptId -> Attempt -> Bool -> Either RunnerError ()
+validateQueuedAttempt tid aid queuedAttempt alreadyRegistered
+  | attemptId queuedAttempt /= aid = Left (RunnerAttemptMismatch tid)
+  | attemptState queuedAttempt /= Queued = Left (RunnerTaskNotQueued (attemptState queuedAttempt))
+  | alreadyRegistered = Left (RunnerAlreadyLaunched tid)
+  | otherwise = Right ()
 
 adoptTask :: Runner -> TaskId -> AttemptId -> FilePath -> TaskSpec -> RunnerTarget -> IO (Either RunnerError ())
 adoptTask runner tid aid cwd spec target = mask $ \_ -> do
@@ -887,13 +639,7 @@ readAttempt runner tid =
 applyQueuedCancellation :: Runner -> UTCTime -> TaskId -> AttemptId -> IO (Either RunnerError ())
 applyQueuedCancellation runner now tid aid = do
   let transition store = (, tid) <$> cancelQueuedTask now tid aid store
-  result <- case runnerPersistence runner of
-    Nothing -> atomically $ do
-      store <- readTVar (runnerStore runner)
-      case transition store of
-        Left err -> pure (Left err)
-        Right (updated, _) -> writeTVar (runnerStore runner) updated >> pure (Right ())
-    Just persistence -> retryMetadata 3 (withMetadata persistence (runnerStore runner) transition)
+  result <- runMetadataTransitionRetrying runner transition
   pure $ case result of
     Right () -> Right ()
     Left (StoreAttemptNotCurrent _ _) -> Left (RunnerAttemptMismatch tid)
@@ -1002,18 +748,19 @@ decodeUnicodeEscapes = BS.concat . go
           let (before, after) = BS.breakSubstring "\\u" bytes
            in if BS.null after
                 then [before]
-                else
-                  let rest = BS.drop 2 after
-                   in if BS.length rest >= 4
-                        then
-                          let hex = BS.take 4 rest
-                              value = hexValue hex
-                           in case value of
-                                Just codepoint
-                                  | codepoint >= 0x20 && codepoint <= 0x7e ->
-                                      before : BS.singleton (fromIntegral codepoint) : go (BS.drop 4 rest)
-                                _ -> before : BS.take 6 after : go (BS.drop 6 after)
-                        else [before, after]
+                else before : decodeUnicodeEscape after
+
+    decodeUnicodeEscape after =
+      let rest = BS.drop 2 after
+       in if BS.length rest >= 4
+            then
+              case hexValue (BS.take 4 rest) of
+                Just codepoint
+                  | codepoint >= 0x20 && codepoint <= 0x7e ->
+                      BS.singleton (fromIntegral codepoint) : go (BS.drop 4 rest)
+                _ -> BS.take 6 after : go (BS.drop 6 after)
+            else [after]
+
     hexValue hex =
       case traverse hexDigit (BS.unpack hex) of
         Just [a, b, c, d] -> Just (a * 4096 + b * 256 + c * 16 + d)
@@ -1131,61 +878,6 @@ cleanup :: Runner -> TaskId -> IO ()
 cleanup runner tid =
   atomically $ do
     modifyTVar' (runnerCancels runner) (Map.delete tid)
-
-localStop :: RunnerStop
-localStop graceSeconds target =
-  case runnerTargetBackend target of
-    ContainerProcess _ -> ioError (userError "localStop cannot stop a container target")
-    LocalProcess processHandle groupId -> case groupId of
-      Nothing -> ignoreException (terminateProcess processHandle)
-      Just pid -> do
-        signalDescendants pid sigTERM
-        sent <- try (signalProcess sigTERM (negate pid)) :: IO (Either IOError ())
-        case sent of
-          Left err | isDoesNotExistError err -> pure ()
-          _ -> do
-            threadDelay (max 0 graceSeconds * 1000000)
-            signalDescendants pid sigKILL
-            ignoreException (signalProcess sigKILL (negate pid))
-
-signalDescendants :: CPid -> Signal -> IO ()
-signalDescendants pid signal = do
-  descendants <- linuxDescendantPids pid
-  mapM_ (\child -> ignoreException (signalProcess signal child)) descendants
-
-linuxDescendantPids :: CPid -> IO [CPid]
-linuxDescendantPids rootPid
-  | os /= "linux" = pure []
-  | otherwise = do
-      entries <- listDirectory "/proc" `catch` \(_ :: IOException) -> pure []
-      pairs <- concat <$> mapM readParent entries
-      let childrenOf parent = [child | (child, currentParent) <- pairs, currentParent == parent]
-          collect seen [] = seen
-          collect seen (current : rest) =
-            let children = filter (`notElem` seen) (childrenOf current)
-             in collect (seen ++ children) (rest ++ children)
-      pure (filter (/= rootPid) (collect [] [rootPid]))
-  where
-    readParent entry
-      | not (null entry) && all isDigit entry = do
-          content <- (BS8.unpack <$> BS.readFile ("/proc/" <> entry <> "/stat")) `catch` \(_ :: IOException) -> pure ""
-          let afterComm = reverse (drop 1 (dropWhile (/= ')') (reverse content)))
-          pure $ case words afterComm of
-            _state : parentText : _
-              | Just child <- readMaybePid entry
-              , Just parent <- readMaybe parentText -> [(child, parent)]
-            _ -> []
-      | otherwise = pure []
-    readMaybePid text = case readMaybe text :: Maybe Integer of
-      Just value -> Just (fromInteger value)
-      Nothing -> Nothing
-
-
-ignoreException :: IO () -> IO ()
-ignoreException action = action `catch` \(_ :: SomeException) -> pure ()
-
-ignoreIOException :: IO () -> IO ()
-ignoreIOException action = action `catch` \(_ :: IOException) -> pure ()
 
 notifyReader :: TMVar String -> MVar (Either String ()) -> Either SomeException (Either String ()) -> IO ()
 notifyReader failureVar done result = do

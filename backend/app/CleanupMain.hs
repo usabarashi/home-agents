@@ -2,6 +2,7 @@
 
 module Main (main) where
 
+import Data.Char (intToDigit)
 import Control.Exception (IOException, SomeAsyncException, SomeException, fromException, throwIO, try)
 import Control.Monad (forM_)
 import Data.List (isPrefixOf)
@@ -354,8 +355,7 @@ newAuditEventId startedAt pid = do
   where
     hexByte byte =
       let value = fromIntegral byte :: Int
-          digits = "0123456789abcdef"
-       in [digits !! (value `div` 16), digits !! (value `mod` 16)]
+       in [intToDigit (value `div` 16), intToDigit (value `mod` 16)]
 
 planDeletion :: DeleteOptions -> UTCTime -> IO ()
 planDeletion options now = do

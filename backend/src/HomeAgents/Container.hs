@@ -16,6 +16,7 @@ import Data.Aeson.Key (toText)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Control.Monad (unless)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import HomeAgents.Types (AttemptId, Attachment, TaskId)
 
@@ -68,7 +69,7 @@ decodeContainerRequest = parseEither parse
         "start" -> do
           onlyKeys "request" ["op", "task_id", "prompt", "attachments"] value
           prompt <- value .: "prompt"
-          attachments <- maybe [] id <$> value .:? "attachments"
+          attachments <- fromMaybe [] <$> value .:? "attachments"
           pure (StartContainer tid prompt attachments)
         "wait" -> onlyKeys "request" ["op", "task_id"] value >> pure (WaitContainer tid)
         "stop" -> onlyKeys "request" ["op", "task_id"] value >> pure (StopContainer tid)
@@ -84,7 +85,7 @@ decodeContainerRequest = parseEither parse
           aid <- value .: "attempt_id"
           expected <- value .: "expected_generation"
           prompt <- value .: "prompt"
-          attachments <- maybe [] id <$> value .:? "attachments"
+          attachments <- fromMaybe [] <$> value .:? "attachments"
           unless (expected >= 1) (fail "invalid expected generation")
           pure (StartResume tid aid expected prompt attachments)
         "resume_status" -> onlyKeys "request" ["op", "task_id"] value >> pure (ResumeStatus tid)

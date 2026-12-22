@@ -64,7 +64,7 @@ mergePolledSessions current pageItems =
                 pageItems
 
         rest =
-            List.filter (\row -> Dict.get row.taskId pageIds == Nothing) current
+            List.filter (\row -> not (Dict.member row.taskId pageIds)) current
     in
     mergedPage ++ rest
 
@@ -77,7 +77,7 @@ staleUnfinishedTaskIds current pageItems =
     in
     List.filterMap
         (\row ->
-            if unfinishedState row.state && Dict.get row.taskId pageIds == Nothing then
+            if unfinishedState row.state && not (Dict.member row.taskId pageIds) then
                 Just row.taskId
 
             else

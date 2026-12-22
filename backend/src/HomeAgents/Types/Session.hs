@@ -17,6 +17,7 @@ module HomeAgents.Types.Session
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser)
+import Data.Maybe (fromMaybe)
 import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -135,7 +136,7 @@ instance FromJSON SessionAttempt where
       <*> objectValue .:? "prompt"
       <*> objectValue .:? "started_at"
       <*> objectValue .:? "finished_at"
-      <*> (maybe [] id <$> objectValue .:? "attachments")
+      <*> (fromMaybe [] <$> objectValue .:? "attachments")
 
 instance ToJSON SessionSummary where
   toJSON summary =

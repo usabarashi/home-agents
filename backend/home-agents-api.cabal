@@ -13,16 +13,29 @@ library
       HomeAgents.Types.Attachment
       HomeAgents.Types.GitHub
       HomeAgents.Attachment
+      HomeAgents.Attachment.Types
+      HomeAgents.Attachment.Validation
       HomeAgents.Types.Session
       HomeAgents.Audit
+      HomeAgents.Base64
       HomeAgents.Config
       HomeAgents.GitHub
       HomeAgents.GitHub.Audit
       HomeAgents.GitHub.Broker
+      HomeAgents.GitHub.Broker.Codec
+      HomeAgents.GitHub.Broker.Types
       HomeAgents.GitHub.Checkout
       HomeAgents.GitHub.BrokerStore
+      HomeAgents.GitHub.BrokerStore.Core
+      HomeAgents.GitHub.BrokerStore.Merge
+      HomeAgents.GitHub.BrokerStore.Rows
+      HomeAgents.GitHub.BrokerStore.Schema
+      HomeAgents.GitHub.BrokerStore.Types
+      HomeAgents.GitHub.BrokerStore.Update
       HomeAgents.GitHub.Client
       HomeAgents.GitHub.Gateway
+      HomeAgents.GitHub.Gateway.Config
+      HomeAgents.GitHub.Gateway.Transport
       HomeAgents.GitHub.GatewayPublication
       HomeAgents.GitHub.GatewayPullRequestUpdate
       HomeAgents.GitHub.Git
@@ -36,6 +49,10 @@ library
       HomeAgents.Container
       HomeAgents.Container.Helper
       HomeAgents.Container.Nspawn
+      HomeAgents.Container.Nspawn.Attachments
+      HomeAgents.Container.Nspawn.Lifecycle
+      HomeAgents.Container.Nspawn.Types
+      HomeAgents.Container.Nspawn.Workspace
       HomeAgents.Container.Client
       HomeAgents.Container.Resume
       HomeAgents.Container.Runner
@@ -54,7 +71,13 @@ library
       HomeAgents.Reconcile
       HomeAgents.Workspace
       HomeAgents.Runner
+      HomeAgents.Runner.Local
+      HomeAgents.Runner.Types
       HomeAgents.API
+      HomeAgents.API.Attachment
+      HomeAgents.API.Common
+      HomeAgents.API.Publication
+      HomeAgents.API.Resume
       HomeAgents.API.Types
       HomeAgents.API.Middleware
       HomeAgents.API.JSON

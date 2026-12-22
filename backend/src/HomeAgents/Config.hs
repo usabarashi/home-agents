@@ -11,6 +11,7 @@ module HomeAgents.Config
 
 import Data.Aeson (eitherDecodeStrict')
 import Data.Char (isDigit, isSpace)
+import Data.Maybe (fromMaybe)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
@@ -45,26 +46,52 @@ parseWriteRepositories (Just raw) =
     Right repositories -> Map.traverseWithKey validate repositories
   where
     validate key url
-      | not (validId key) = Left ("invalid repository id: " <> T.unpack key)
-      | not (validUrl url) = Left ("invalid repository URL for " <> T.unpack key)
+      | not (validRepositoryId key) = Left ("invalid repository id: " <> T.unpack key)
+      | not (validRepositoryUrl url) = Left ("invalid repository URL for " <> T.unpack key)
       | otherwise = Right url
-    validId value = value /= "." && value /= ".." && not (T.null value) && T.all (\c -> isAsciiAlphaNum c || c `elem` ("-_." :: String)) value
-    validUrl value =
-      "https://" `T.isPrefixOf` value
-        && let authority = T.takeWhile (\c -> c /= '/' && c /= '?' && c /= '#') (T.drop 8 value)
-               (host, rest) = T.breakOn ":" authority
-               portPart = T.drop 1 rest
-               validPort = T.null rest || (not (T.null portPart) && T.all isDigit portPart && maybe False (\n -> n > 0 && n <= 65535) (readMaybe (T.unpack portPart) :: Maybe Integer))
-            in not (T.null host)
-              && host /= "."
-              && host /= ".."
-              && validPort
-              && not (T.any invalidChar value)
-    invalidChar c = isSpace c || c == '@' || c < ' ' || c == '\DEL'
-    isAsciiAlphaNum c =
-      (c >= 'a' && c <= 'z')
-        || (c >= 'A' && c <= 'Z')
-        || (c >= '0' && c <= '9')
+
+validRepositoryId :: Text -> Bool
+validRepositoryId value =
+  value /= "."
+    && value /= ".."
+    && not (T.null value)
+    && T.all (\c -> isAsciiAlphaNum c || c `elem` ("-_." :: String)) value
+
+validRepositoryUrl :: Text -> Bool
+validRepositoryUrl value =
+  "https://" `T.isPrefixOf` value
+    && validAuthority authority
+    && not (T.any invalidChar value)
+  where
+    authority = T.takeWhile (\c -> c /= '/' && c /= '?' && c /= '#') (T.drop 8 value)
+
+validAuthority :: Text -> Bool
+validAuthority authority =
+  let (host, rest) = T.breakOn ":" authority
+   in not (T.null host)
+        && host /= "."
+        && host /= ".."
+        && validPort rest
+
+validPort :: Text -> Bool
+validPort rest
+  | T.null rest = True
+  | otherwise =
+      let portPart = T.drop 1 rest
+       in not (T.null portPart)
+            && T.all isDigit portPart
+            && case readMaybe (T.unpack portPart) :: Maybe Integer of
+              Just port -> port > 0 && port <= 65535
+              Nothing -> False
+
+invalidChar :: Char -> Bool
+invalidChar c = isSpace c || c == '@' || c < ' ' || c == '\DEL'
+
+isAsciiAlphaNum :: Char -> Bool
+isAsciiAlphaNum c =
+  (c >= 'a' && c <= 'z')
+    || (c >= 'A' && c <= 'Z')
+    || (c >= '0' && c <= '9')
 
 filterGitConfigEnvironment :: [(String, String)] -> [(String, String)]
 filterGitConfigEnvironment environment =
@@ -82,8 +109,8 @@ filterGitConfigEnvironment environment =
         (Just _, Just _) -> True
         _ -> False
     entry index =
-      [ (keyName index, maybe "" id (lookup (keyName index) environment))
-      , (valueName index, maybe "" id (lookup (valueName index) environment))
+      [ (keyName index, fromMaybe "" (lookup (keyName index) environment))
+      , (valueName index, fromMaybe "" (lookup (valueName index) environment))
       ]
     keyName index = "GIT_CONFIG_KEY_" <> show index
     valueName index = "GIT_CONFIG_VALUE_" <> show index

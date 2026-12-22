@@ -8,7 +8,6 @@ module HomeAgents.GitHub.GatewayPullRequestUpdate
   ) where
 
 import Control.Exception (IOException, bracket, try)
-import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.List (sort, sortOn)
@@ -17,6 +16,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time (defaultTimeLocale, formatTime)
+import HomeAgents.Base64 (base64Encode)
 import HomeAgents.GitHub (RepositoryUrl, parseRepositoryUrl)
 import HomeAgents.GitHub.BrokerStore
 import HomeAgents.GitHub.Gateway
@@ -224,7 +224,7 @@ buildDelta snapshot manifest =
         else
           Right
             ( [ ( snapshotPath file
-                , base64EncodeBytes (snapshotContent file)
+                , base64Encode (snapshotContent file)
                 , if snapshotExecutable file then "100755" else "100644"
                 )
               | file <- changed
@@ -236,28 +236,3 @@ parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of
   Left _ -> Left "invalid_repository_url"
   Right value -> Right value
-
-base64EncodeBytes :: BS.ByteString -> Text
-base64EncodeBytes bytes = T.pack (encodeBytes (map fromIntegral (BS.unpack bytes)))
-  where
-    alphabet index = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" !! index
-    encodeBytes [] = []
-    encodeBytes [a] =
-      [ alphabet (a `shiftR` 2)
-      , alphabet ((a .&. 3) `shiftL` 4)
-      , '='
-      , '='
-      ]
-    encodeBytes [a, b] =
-      [ alphabet (a `shiftR` 2)
-      , alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-      , alphabet ((b .&. 15) `shiftL` 2)
-      , '='
-      ]
-    encodeBytes (a : b : c : rest) =
-      [ alphabet (a `shiftR` 2)
-      , alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-      , alphabet (((b .&. 15) `shiftL` 2) .|. (c `shiftR` 6))
-      , alphabet (c .&. 63)
-      ]
-        <> encodeBytes rest

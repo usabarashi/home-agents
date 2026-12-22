@@ -11,12 +11,12 @@ module HomeAgents.GitHub.Git
   ) where
 
 import Control.Exception (IOException, bracket, try)
-import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
 import Data.Char (isControl, isSpace)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import HomeAgents.Base64 (base64Encode)
 import HomeAgents.GitHub.Snapshot (Snapshot (..), SnapshotFile (..))
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -209,22 +209,3 @@ gitEnvironment directory extra = do
   pure (base ++ extra)
   where
     allowedInherited = ["PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"]
-
-base64Encode :: BS.ByteString -> Text
-base64Encode bytes = T.pack (encodeBytes (map fromIntegral (BS.unpack bytes)))
-  where
-    alphabet index = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" !! index
-    encodeBytes [] = []
-    encodeBytes [a] = [alphabet (a `shiftR` 2), alphabet ((a .&. 3) `shiftL` 4), '=', '=']
-    encodeBytes [a, b] =
-      [ alphabet (a `shiftR` 2)
-      , alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-      , alphabet ((b .&. 15) `shiftL` 2)
-      , '='
-      ]
-    encodeBytes (a : b : c : rest) =
-      alphabet (a `shiftR` 2)
-        : alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-        : alphabet (((b .&. 15) `shiftL` 2) .|. (c `shiftR` 6))
-        : alphabet (c .&. 63)
-        : encodeBytes rest

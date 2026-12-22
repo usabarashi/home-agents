@@ -6,6 +6,7 @@ module HomeAgents.GitHub.Sha256
   ) where
 
 import Data.Bits (Bits (complement, rotateR, shiftL, shiftR, xor), (.&.), (.|.))
+import Data.Char (intToDigit)
 import qualified Data.ByteString as BS
 import Data.Word (Word32, Word64, Word8)
 
@@ -13,8 +14,9 @@ sha256Hex :: BS.ByteString -> String
 sha256Hex = concatMap hexByte . BS.unpack . sha256Bytes
   where
     hexByte byte =
-      let digits = "0123456789abcdef"
-       in [digits !! fromIntegral (byte `shiftR` 4), digits !! fromIntegral (byte .&. 15)]
+      [ intToDigit (fromIntegral (byte `shiftR` 4))
+      , intToDigit (fromIntegral (byte .&. 15))
+      ]
 
 sha256Bytes :: BS.ByteString -> BS.ByteString
 sha256Bytes input =
@@ -49,7 +51,7 @@ compress ::
 compress state block =
   let words0 = map (beWord32 . BS.unpack) (chunksOf 4 block)
       schedule = take 64 (words0 ++ drop 16 (expand 64 words0))
-      (a, b, c, d, e, f, g, h) = foldl roundStep state (zip [0 .. 63] schedule)
+      (a, b, c, d, e, f, g, h) = foldl roundStep state (zip roundConstants schedule)
       (s0, s1, s2, s3, s4, s5, s6, s7) = state
    in (s0 + a, s1 + b, s2 + c, s3 + d, s4 + e, s5 + f, s6 + g, s7 + h)
   where
@@ -65,10 +67,10 @@ compress state block =
                     w7 = w !! (i - 7)
                  in smallSigma1 w2 + w7 + smallSigma0 w15 + w16
            in expand count (w ++ [value])
-    roundStep (a, b, c, d, e, f, g, h) (index, w) =
+    roundStep (a, b, c, d, e, f, g, h) (constant, w) =
       let s1 = bigSigma1 e
           ch = (e .&. f) `xor` (complement e .&. g)
-          temp1 = h + s1 + ch + roundConstants !! index + w
+          temp1 = h + s1 + ch + constant + w
           s0 = bigSigma0 a
           maj = (a .&. b) `xor` (a .&. c) `xor` (b .&. c)
           temp2 = s0 + maj

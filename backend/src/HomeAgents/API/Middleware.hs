@@ -3,6 +3,7 @@
 module HomeAgents.API.Middleware
   ( hostGuard
   , bodyLimitGuard
+  , withAdmissionSlot
   , readRequestBody
   ) where
 
@@ -20,9 +21,8 @@ import Data.Text.Encoding.Error (lenientDecode)
 import HomeAgents.API.JSON (validateJsonDocument)
 import HomeAgents.API.Types (ApiConfig (..), ErrorResponse (..), maxAttachmentRequestBodyBytes, maxRequestBodyBytes, maxWorkspaceRequestBodyBytes)
 import HomeAgents.Config (isLoopbackHost)
-import Network.HTTP.Types (hContentLength, hContentType, hHost, status400, status408, status413, status415, status503)
-import Network.Wai (Application, Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestHeaders, requestMethod, responseLBS, setRequestBodyChunks)
-import System.IO.Unsafe (unsafePerformIO)
+import Network.HTTP.Types (Status, hContentLength, hContentType, hHost, status400, status408, status413, status415, status503)
+import Network.Wai (Application, Request (..), RequestBodyLength (KnownLength), Response, getRequestBodyChunk, requestHeaders, requestMethod, responseLBS, setRequestBodyChunks)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
@@ -30,11 +30,11 @@ hostGuard :: ApiConfig -> Application -> Application
 hostGuard config app requestValue sendResponse
   | allowedHost config (lookup hHost (requestHeaders requestValue)) = app requestValue sendResponse
   | otherwise =
-      sendResponse $
-        responseLBS
-          status400
-          [(hContentType, "application/json")]
-          (encode (ErrorResponse "invalid_host" "invalid Host header" (object [])))
+      sendResponse (jsonErrorResponse status400 "invalid_host" "invalid Host header")
+
+jsonErrorResponse :: Status -> Text -> Text -> Response
+jsonErrorResponse status code message =
+  responseLBS status [(hContentType, "application/json")] (encode (ErrorResponse code message (object [])))
 
 allowedHost :: ApiConfig -> Maybe BS.ByteString -> Bool
 allowedHost config host =
@@ -60,47 +60,62 @@ allowedHost config host =
 bodyLimitGuardInner :: Application -> Application
 bodyLimitGuardInner app requestValue sendResponse
   | badContentEncoding requestValue =
-      sendResponse (errorResponse status415 "unsupported_content_encoding" "unsupported Content-Encoding")
+      sendResponse (jsonErrorResponse status415 "unsupported_content_encoding" "unsupported Content-Encoding")
   | badTransferEncoding requestValue =
-      sendResponse (errorResponse status400 "invalid_request" "invalid Transfer-Encoding")
-  | otherwise = case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode of
-    Just lengthValue
-      | lengthValue > limit -> reject
-    _ -> do
+      sendResponse (jsonErrorResponse status400 "invalid_request" "invalid Transfer-Encoding")
+  | contentLengthExceedsLimit requestValue =
+      reject
+  | otherwise = do
       bodyResult <- timeout maxBodyReadMicros (readRequestBody limit requestValue)
       case bodyResult of
-        Nothing -> sendResponse (errorResponse status408 "request_timeout" "request body read timed out")
+        Nothing -> sendResponse (jsonErrorResponse status408 "request_timeout" "request body read timed out")
         Just (Left ()) -> reject
-        Just (Right bytes) ->
-          if BS.null bytes
-            then app requestValue sendResponse
-            else case validateJsonDocument bytes of
-              Left message -> sendResponse (errorResponse status400 "invalid_json" message)
-              Right () ->
-                if isAttachmentRoute (pathInfo requestValue) && BS.length bytes > maxRequestBodyBytes && not (attachmentBodyWithinLimit bytes)
-                  then reject
-                  else do
-                    bodyRef <- newIORef (Just bytes)
-                    let nextChunk =
-                          atomicModifyIORef' bodyRef $ \value ->
-                            case value of
-                              Nothing -> (Nothing, BS.empty)
-                              Just chunk -> (Nothing, chunk)
-                        requestWithBody =
-                          (setRequestBodyChunks nextChunk requestValue)
-                            { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
-                            }
-                    app requestWithBody sendResponse
+        Just (Right bytes) -> dispatchBody bytes
   where
-    limit =
-      if requestMethod requestValue == "PUT" && isWorkspaceSavePath (pathInfo requestValue)
-        then maxWorkspaceRequestBodyBytes
-        else if requestMethod requestValue == "POST" && isAttachmentRoute (pathInfo requestValue)
-          then maxAttachmentRequestBodyBytes
-          else maxRequestBodyBytes
-    reject = sendResponse (errorResponse status413 "payload_too_large" "request body is too large")
-    errorResponse status code message =
-      responseLBS status [(hContentType, "application/json")] (encode (ErrorResponse code message (object [])))
+    limit = requestBodyLimit requestValue
+    reject = sendResponse (jsonErrorResponse status413 "payload_too_large" "request body is too large")
+    dispatchBody bytes
+      | BS.null bytes = app requestValue sendResponse
+      | otherwise =
+          case validateJsonDocument bytes of
+            Left message -> sendResponse (jsonErrorResponse status400 "invalid_json" message)
+            Right ()
+              | isOversizedAttachmentBody requestValue bytes -> reject
+              | otherwise -> do
+                  requestWithBody <- cacheRequestBody bytes requestValue
+                  app requestWithBody sendResponse
+
+requestBodyLimit :: Request -> Int
+requestBodyLimit requestValue
+  | requestMethod requestValue == "PUT" && isWorkspaceSavePath (pathInfo requestValue) = maxWorkspaceRequestBodyBytes
+  | requestMethod requestValue == "POST" && isAttachmentRoute (pathInfo requestValue) = maxAttachmentRequestBodyBytes
+  | otherwise = maxRequestBodyBytes
+
+contentLengthExceedsLimit :: Request -> Bool
+contentLengthExceedsLimit requestValue =
+  case lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode of
+    Just lengthValue -> lengthValue > requestBodyLimit requestValue
+    Nothing -> False
+
+isOversizedAttachmentBody :: Request -> BS.ByteString -> Bool
+isOversizedAttachmentBody requestValue bytes =
+  isAttachmentRoute (pathInfo requestValue)
+    && BS.length bytes > maxRequestBodyBytes
+    && not (attachmentBodyWithinLimit bytes)
+
+cacheRequestBody :: BS.ByteString -> Request -> IO Request
+cacheRequestBody bytes requestValue = do
+  bodyRef <- newIORef (Just bytes)
+  let nextChunk =
+        atomicModifyIORef' bodyRef $ \value ->
+          case value of
+            Nothing -> (Nothing, BS.empty)
+            Just chunk -> (Nothing, chunk)
+  pure
+    ( (setRequestBodyChunks nextChunk requestValue)
+        { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
+        }
+    )
 
 maxBodyReadMicros :: Int
 maxBodyReadMicros = 30000000
@@ -108,20 +123,27 @@ maxBodyReadMicros = 30000000
 maxConcurrentLargeBodies :: Int
 maxConcurrentLargeBodies = 4
 
-largeBodySlots :: MVar Int
-largeBodySlots = unsafePerformIO (newMVar 0)
-{-# NOINLINE largeBodySlots #-}
+withAdmissionSlot :: MVar Int -> Int -> IO a -> IO a -> IO a
+withAdmissionSlot slots limit onRejected action =
+  mask $ \restore -> do
+    acquired <- modifyMVar slots $ \count ->
+      if count >= limit
+        then pure (count, False)
+        else pure (count + 1, True)
+    if acquired
+      then restore action `finally` modifyMVar_ slots (\count -> pure (max 0 (count - 1)))
+      else restore onRejected
 
-bodyLimitGuard :: Application -> Application
-bodyLimitGuard app requestValue sendResponse
-  | needsLargeBodyAdmission requestValue = mask $ \restore -> do
-      acquired <- modifyMVar largeBodySlots $ \count ->
-        if count >= maxConcurrentLargeBodies
-          then pure (count, False)
-          else pure (count + 1, True)
-      if not acquired
-        then sendResponse (responseLBS status503 [(hContentType, "application/json")] (encode (ErrorResponse "overloaded" "server is busy" (object []))))
-        else restore (bodyLimitGuardInner app requestValue sendResponse) `finally` modifyMVar_ largeBodySlots (\count -> pure (max 0 (count - 1)))
+bodyLimitGuard :: MVar Int -> Application -> Application
+bodyLimitGuard slots app requestValue sendResponse
+  | needsLargeBodyAdmission requestValue =
+      withAdmissionSlot
+        slots
+        maxConcurrentLargeBodies
+        ( sendResponse
+            (responseLBS status503 [(hContentType, "application/json")] (encode (ErrorResponse "overloaded" "server is busy" (object []))))
+        )
+        (bodyLimitGuardInner app requestValue sendResponse)
   | otherwise = bodyLimitGuardInner app requestValue sendResponse
 
 needsLargeBodyAdmission :: Request -> Bool

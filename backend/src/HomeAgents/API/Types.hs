@@ -382,6 +382,8 @@ data AppEnv = AppEnv
   , envBeforeLaunch :: TaskId -> IO ()
   , envBeforeMessageLock :: TaskId -> IO ()
   , envAttachmentStore :: AttachmentStore
+  , envAttachmentDownloadSlots :: MVar Int
+  , envLargeBodySlots :: MVar Int
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
@@ -406,4 +408,6 @@ newAppEnvWithPersistenceAndAttachmentStore persistence store runner workspaceRoo
   repositorySlots <- newTVarIO True
   checkouts <- newTVarIO Map.empty
   workspaceLocks <- newMVar Map.empty
-  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()) (\_ -> pure ()) attachmentStore)
+  attachmentDownloadSlots <- newMVar 0
+  largeBodySlots <- newMVar 0
+  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()) (\_ -> pure ()) attachmentStore attachmentDownloadSlots largeBodySlots)

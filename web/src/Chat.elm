@@ -121,28 +121,37 @@ applyToolResults : Dict.Dict String ( String, Bool, String ) -> ChatItem -> Chat
 applyToolResults results item =
     case item.chatEntry of
         ChatTool tool ->
-            case Dict.get tool.toolId results of
-                Just ( toolName, isError, result ) ->
-                    { item
-                        | chatEntry =
-                            ChatTool
-                                { tool
-                                    | toolName =
-                                        if tool.toolName == "" then
-                                            toolName
-
-                                        else
-                                            tool.toolName
-                                    , toolResult = Just result
-                                    , toolIsError = isError
-                                }
-                    }
-
-                Nothing ->
-                    item
+            applyToolResult results tool item
 
         _ ->
             item
+
+
+applyToolResult : Dict.Dict String ( String, Bool, String ) -> ChatToolEntry -> ChatItem -> ChatItem
+applyToolResult results tool item =
+    case Dict.get tool.toolId results of
+        Just ( toolName, isError, result ) ->
+            { item
+                | chatEntry =
+                    ChatTool
+                        { tool
+                            | toolName = chooseToolName tool.toolName toolName
+                            , toolResult = Just result
+                            , toolIsError = isError
+                        }
+            }
+
+        Nothing ->
+            item
+
+
+chooseToolName : String -> String -> String
+chooseToolName current discovered =
+    if current == "" then
+        discovered
+
+    else
+        current
 
 
 decodeChatLogEvent : String -> Maybe ChatLogEvent
@@ -166,27 +175,34 @@ assistantMessageDecoder =
         |> Decode.andThen
             (\kind ->
                 if kind == "message_end" then
-                    Decode.field "message"
-                        (Decode.map2 Tuple.pair
-                            (Decode.field "role" Decode.string)
-                            (Decode.field "content" (Decode.list (Decode.maybe chatTextPartDecoder)))
-                        )
-                        |> Decode.andThen
-                            (\( role, parts ) ->
-                                let
-                                    text =
-                                        String.join "\n" (List.filterMap identity parts)
-                                in
-                                if role == "assistant" && text /= "" then
-                                    Decode.succeed (ChatLogAssistant text)
-
-                                else
-                                    Decode.fail "not an assistant text message"
-                            )
+                    decodeMessageEnd
 
                 else
                     Decode.fail "not a message end"
             )
+
+
+decodeMessageEnd : Decode.Decoder ChatLogEvent
+decodeMessageEnd =
+    Decode.field "message"
+        (Decode.map2 Tuple.pair
+            (Decode.field "role" Decode.string)
+            (Decode.field "content" (Decode.list (Decode.maybe chatTextPartDecoder)))
+        )
+        |> Decode.andThen decodeAssistantMessage
+
+
+decodeAssistantMessage : ( String, List (Maybe String) ) -> Decode.Decoder ChatLogEvent
+decodeAssistantMessage ( role, parts ) =
+    let
+        text =
+            String.join "\n" (List.filterMap identity parts)
+    in
+    if role == "assistant" && text /= "" then
+        Decode.succeed (ChatLogAssistant text)
+
+    else
+        Decode.fail "not an assistant text message"
 
 
 chatTextPartDecoder : Decode.Decoder String
@@ -363,20 +379,27 @@ attemptStartTimestamp detail index attempt =
                 timestamp
 
             Nothing ->
-                detail.attempts
-                    |> List.take index
-                    |> List.reverse
-                    |> List.filterMap
-                        (\previous ->
-                            case previous.finishedAt of
-                                Just timestamp ->
-                                    Just timestamp
-
-                                Nothing ->
-                                    previous.startedAt
-                        )
-                    |> List.head
+                previousAttemptEndTimestamp detail index
                     |> Maybe.withDefault detail.session.createdAt
+
+
+previousAttemptEndTimestamp : Api.SessionDetail -> Int -> Maybe String
+previousAttemptEndTimestamp detail index =
+    detail.attempts
+        |> List.take index
+        |> List.reverse
+        |> List.filterMap previousAttemptEnd
+        |> List.head
+
+
+previousAttemptEnd : Api.Attempt -> Maybe String
+previousAttemptEnd attempt =
+    case attempt.finishedAt of
+        Just timestamp ->
+            Just timestamp
+
+        Nothing ->
+            attempt.startedAt
 
 
 conversationAttempt : Api.SessionDetail -> List ( Int, String ) -> Int -> Api.Attempt -> List ConversationItem
