@@ -558,7 +558,7 @@ startErrorForStatus status body =
             errorFieldFromBody "message" body
     in
     if isAttachmentError status code then
-        AttachmentRejected (attachmentErrorText detail)
+        AttachmentRejected (attachmentErrorText detail code status)
 
     else
         errorForStartTaskStatus status
@@ -573,10 +573,18 @@ isAttachmentError status code =
         || status == 507
 
 
-attachmentErrorText : String -> String
-attachmentErrorText detail =
+attachmentErrorText : String -> String -> Int -> String
+attachmentErrorText detail code status =
     if String.isEmpty detail then
-        "The attachment was rejected."
+        "The attachment was rejected (HTTP "
+            ++ String.fromInt status
+            ++ (if String.isEmpty code then
+                    ""
+
+                else
+                    " " ++ code
+               )
+            ++ ")."
 
     else
         "The attachment was rejected: " ++ detail
@@ -645,7 +653,7 @@ instructionErrorForStatus status body =
             )
 
     else if isAttachmentError status code then
-        AttachmentRejected (attachmentErrorText detail)
+        AttachmentRejected (attachmentErrorText detail code status)
 
     else if status == 400 && code == "prompt_too_large" then
         InstructionRejected

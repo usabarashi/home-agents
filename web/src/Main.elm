@@ -3527,7 +3527,13 @@ viewAttachmentChips removeMsg attachments =
             (List.indexedMap
                 (\index attachment ->
                     li [ class "attachment-chip" ]
-                        [ span [] [ text (attachmentDisplayName attachment) ]
+                        [ img
+                            [ src ("data:" ++ attachment.mediaType ++ ";base64," ++ attachment.data)
+                            , alt (Maybe.withDefault "attachment preview" attachment.name)
+                            , class "attachment-chip-preview"
+                            ]
+                            []
+                        , span [] [ text (attachmentDisplayName attachment) ]
                         , button [ type_ "button", class "secondary", onClick (removeMsg index), attribute "aria-label" "Remove attachment" ] [ text "×" ]
                         ]
                 )
@@ -3661,6 +3667,11 @@ viewCreateForm model =
 
             _ ->
                 text ""
+        , div [ class "attachment-picker" ]
+            [ label [ for "create-attachments", class "secondary" ] [ text "Add images" ]
+            , input [ id "create-attachments", type_ "file", class "sr-only", disabled model.createAttachmentsPending, attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
+            , viewAttachmentChips RemoveCreateAttachment model.createAttachments
+            ]
         , details [ class "create-options" ]
             [ summary [] [ text "Options" ]
             , label [ for "create-repository" ] [ text "Repository (allowlist ID; optional)" ]
@@ -3693,11 +3704,6 @@ viewCreateForm model =
                 []
             , p [ class "hint" ] [ text ("Enter 1-" ++ String.fromInt maxResourceValue ++ " seconds, or leave blank for the server default.") ]
             , p [ class "hint" ] [ text "CPU and memory overrides are not applied by the runner." ]
-            ]
-        , div [ class "attachment-picker" ]
-            [ label [ for "create-attachments", class "secondary" ] [ text "Add images" ]
-            , input [ id "create-attachments", type_ "file", class "sr-only", disabled model.createAttachmentsPending, attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
-            , viewAttachmentChips RemoveCreateAttachment model.createAttachments
             ]
         , div [ class "actions create-actions" ]
             [ button [ class "create-submit", onClick SubmitCreate ] [ text "Start task" ]
@@ -4522,60 +4528,62 @@ viewInstructions model detail =
                 && model.cancelStatus /= CancelPending
                 && not (fileDirty model)
     in
-    div [ class "composer" ]
-        ([ div [ class "composer-row additional-instructions" ]
-            [ span [ class "composer-plus", attribute "aria-hidden" "true" ] [ text "+" ]
-            , input
-                [ id "additional-instruction"
-                , type_ "text"
-                , attribute "aria-describedby" "additional-instruction-reason"
-                , value model.instructionDraft
-                , onInput InstructionChanged
-                , preventDefaultOn "keydown" promptShortcut
-                , disabled (pending || not instructable)
-                , placeholder
-                    (if detail.session.state == "running" then
-                        "Interrupt with instruction"
+    div [ class "composer-wrap" ]
+        [ div [ class "composer" ]
+            ([ div [ class "composer-row additional-instructions" ]
+                [ span [ class "composer-plus", attribute "aria-hidden" "true" ] [ text "+" ]
+                , input
+                    [ id "additional-instruction"
+                    , type_ "text"
+                    , attribute "aria-describedby" "additional-instruction-reason"
+                    , value model.instructionDraft
+                    , onInput InstructionChanged
+                    , preventDefaultOn "keydown" promptShortcut
+                    , disabled (pending || not instructable)
+                    , placeholder
+                        (if detail.session.state == "running" then
+                            "Interrupt with instruction"
 
-                     else if instructable then
-                        "Send follow-up"
+                         else if instructable then
+                            "Send follow-up"
+
+                         else
+                            "Task is not ready for instructions"
+                        )
+                    ]
+                    []
+                , viewModelPicker model detail pending
+                , button
+                    [ class "send-button"
+                    , type_ "button"
+                    , onClick SendInstruction
+                    , disabled (not sendable)
+                    , attribute "aria-label" "Send follow-up"
+                    , Html.Attributes.title "Send (⌘Enter)"
+                    ]
+                    [ text "↑" ]
+                ]
+             , p [ id "additional-instruction-reason", class "hint" ]
+                [ text
+                    (if not instructable then
+                        "Additional instructions are available while a run is active or after the task finishes."
+
+                     else if fileDirty model then
+                        "Save or reload the edited file before sending an instruction."
 
                      else
-                        "Task is not ready for instructions"
+                        ""
                     )
                 ]
-                []
-            , viewModelPicker model detail pending
-            , button
-                [ class "send-button"
-                , type_ "button"
-                , onClick SendInstruction
-                , disabled (not sendable)
-                , attribute "aria-label" "Send follow-up"
-                , Html.Attributes.title "Send (⌘Enter)"
-                ]
-                [ text "↑" ]
-            ]
-         , div [ class "attachment-picker" ]
+             ]
+                ++ statusMessages model taskId
+            )
+        , div [ class "attachment-picker composer-attachment-picker" ]
             [ label [ for "instruction-attachments", class "secondary" ] [ text "Add images" ]
             , input [ id "instruction-attachments", type_ "file", class "sr-only", disabled model.instructionAttachmentsPending, attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
             , viewAttachmentChips RemoveInstructionAttachment model.instructionAttachments
             ]
-         , p [ id "additional-instruction-reason", class "hint" ]
-            [ text
-                (if not instructable then
-                    "Additional instructions are available while a run is active or after the task finishes."
-
-                 else if fileDirty model then
-                    "Save or reload the edited file before sending an instruction."
-
-                 else
-                    ""
-                )
-            ]
-         ]
-            ++ statusMessages model taskId
-        )
+        ]
 
 
 viewModelPicker : Model -> Api.SessionDetail -> Bool -> Html Msg
