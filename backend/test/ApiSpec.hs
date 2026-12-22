@@ -26,7 +26,7 @@ import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.API
-import HomeAgents.Attachment (AttachmentConfig (..), AttachmentStore, defaultAttachmentQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, verifyTaskAttachments)
+import HomeAgents.Attachment (AttachmentConfig (..), AttachmentStore, defaultAttachmentQuotaBytes, defaultAttachmentTaskQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, verifyTaskAttachments)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..))
 import HomeAgents.GitHub.Gateway (GitHubGatewayConfig (..))
 import HomeAgents.Container.Resume (ClaimPhase (..))
@@ -103,7 +103,7 @@ spec = describe "HTTP API" $ do
           orphan = root </> "task-orphan" </> "attempt-orphan" </> "att_attempt-orphan_0.png"
       createDirectoryIfMissing True (takeDirectory orphan)
       BS.writeFile orphan "orphan"
-      reconcileAttachmentRoot (AttachmentConfig True root defaultAttachmentQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model") [] 0
+      reconcileAttachmentRoot (AttachmentConfig True root defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model") [] 0
       doesFileExist orphan `shouldReturn` False
       doesDirectoryExist (root </> "task-orphan") `shouldReturn` False
 
@@ -114,7 +114,7 @@ spec = describe "HTTP API" $ do
           attachment = Attachment "att_attempt-missing-att_0" (Just "shot.png") "image/png" 4 "deadbeef"
           spec = TaskSpec "prompt" Nothing Nothing Nothing Nothing [attachment]
           task = newTask (rightOrFail (mkTaskId "task-missing-att")) (rightOrFail (mkAttemptId "attempt-missing-att")) (rightOrFail (mkClientLabel "test")) now spec
-      store <- newAttachmentStore (AttachmentConfig True root defaultAttachmentQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model")
+      store <- newAttachmentStore (AttachmentConfig True root defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model")
       result <- verifyTaskAttachments store task
       case result of
         Left message -> T.unpack message `shouldContain` "not found"
@@ -122,7 +122,7 @@ spec = describe "HTTP API" $ do
 
   it "keeps attachment root single-writer" $
     withSystemTempDirectory "home-agents-attachment-lock" $ \directory -> do
-      let config = AttachmentConfig True (directory </> "attachments") defaultAttachmentQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model"
+      let config = AttachmentConfig True (directory </> "attachments") defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model"
       _ <- newAttachmentStore config
       second <- try (newAttachmentStore config) :: IO (Either IOException AttachmentStore)
       case second of
@@ -1581,7 +1581,7 @@ withAttachmentApi action =
             , runnerMaxConcurrency = 1
             }
     runner <- newRunner runnerConfig store
-    attachmentStore <- newAttachmentStore (AttachmentConfig True attachmentRoot defaultAttachmentQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model")
+    attachmentStore <- newAttachmentStore (AttachmentConfig True attachmentRoot defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model")
     env <- newAppEnv store runner workspace (ApiConfig testPort "127.0.0.1" [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
     action env {envAttachmentStore = attachmentStore}
 

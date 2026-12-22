@@ -27,6 +27,7 @@
       var maxAttachmentCount = 4;
       var maxAttachmentBytes = 4 * 1024 * 1024;
       var maxAttachmentTotalBytes = 8 * 1024 * 1024;
+      var attachmentRequestSeq = 0;
       var readAttachment = function (file) {
         return new Promise(function (resolve, reject) {
           var reader = new FileReader();
@@ -53,6 +54,10 @@
         var files = Array.prototype.slice.call(input.files || []);
         input.value = "";
         if (files.length === 0) return;
+        var taskId = target === "instruction" && window.location.pathname.indexOf("/tasks/") === 0
+          ? decodeURIComponent(window.location.pathname.slice(7))
+          : null;
+        var requestId = ++attachmentRequestSeq;
         var totalBytes = files.reduce(function (sum, file) { return sum + file.size; }, 0);
         var invalid = files.length > maxAttachmentCount
           ? "Too many attachments (maximum 4)."
@@ -63,16 +68,20 @@
               : totalBytes > maxAttachmentTotalBytes
                 ? "Attachments are too large in total (maximum 8 MiB)."
                 : null;
+        app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: true });
         if (invalid !== null) {
-          app.ports.attachmentsSelected.send({ target: target, attachments: [], error: invalid });
+          app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: false });
+          app.ports.attachmentsSelected.send({ target: target, taskId: taskId, requestId: requestId, attachments: [], error: invalid });
           return;
         }
         Promise.all(files.map(readAttachment)).then(
           function (attachments) {
-            app.ports.attachmentsSelected.send({ target: target, attachments: attachments, error: null });
+            app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: false });
+            app.ports.attachmentsSelected.send({ target: target, taskId: taskId, requestId: requestId, attachments: attachments, error: null });
           },
           function () {
-            app.ports.attachmentsSelected.send({ target: target, attachments: [], error: "Cannot read the selected attachment." });
+            app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: false });
+            app.ports.attachmentsSelected.send({ target: target, taskId: taskId, requestId: requestId, attachments: [], error: "Cannot read the selected attachment." });
           }
         );
       };

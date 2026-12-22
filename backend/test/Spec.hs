@@ -5031,6 +5031,36 @@ runTests = hspec $ do
             messages `shouldSatisfy` any (T.isInfixOf "image_payload")
             messages `shouldSatisfy` all (not . T.isInfixOf "QUJDREVGRw==")
 
+    it "redacts prefixed and nested unicode-escaped image payloads" $
+      withSystemTempDirectory "home-agents-runner-redact-nested" $ \directory -> do
+        fake <- writeFakePi directory $ unlines
+          [ "cat <<'EOF'"
+          , "ERROR: {\"data\":\"UFJFRklY\",\"mimeType\":\"image/png\"}"
+          , "EOF"
+          , "cat <<'EOF'"
+          , "{\"message\":\"ERROR: {\\\"d\\\\u0061ta\\\":\\\"TkVTVEVE\\\",\\\"mimeType\\\":\\\"image/png\\\"} request_id=123\"}"
+          , "EOF"
+          , "cat <<'EOF'"
+          , "{\"prompt\":\"\\u3053\\u3093\"}"
+          , "EOF"
+          , "exit 0"
+          ]
+        store <- newTaskStore
+        runner <- newRunner (testRunnerConfig directory fake 5) store
+        launchTask runner sampleTaskId sampleAttemptId directory sampleSpec
+          `shouldReturn` Right ()
+        state <- waitForTerminal store sampleTaskId
+        state `shouldBe` Succeeded
+        stored <- readTVarIO store
+        case logsFor sampleTaskId stored of
+          Left err -> expectationFailure (show err)
+          Right entries -> do
+            let messages = map logMessage entries
+            messages `shouldSatisfy` any (T.isInfixOf "image_payload")
+            messages `shouldSatisfy` all (not . T.isInfixOf "UFJFRklY")
+            messages `shouldSatisfy` all (not . T.isInfixOf "TkVTVEVE")
+            messages `shouldSatisfy` any (T.isInfixOf "\\u3053")
+
     it "continues the persisted log sequence across a new runner" $
       withSystemTempDirectory "home-agents-runner" $ \directory -> do
         let logPath = taskLogPath (directory </> "logs") sampleTaskId

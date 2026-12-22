@@ -45,16 +45,22 @@ isWhitespace :: Word8 -> Bool
 isWhitespace byte = byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d
 
 parseValue :: BS.ByteString -> Int -> Int -> Int -> Int -> Either Text (Int, Int)
-parseValue bytes limit depth tokens offset = do
+parseValue = parseValueWith False Normal
+
+data JsonContext = Normal | Attachments | Attachment
+  deriving (Eq)
+
+parseValueWith :: Bool -> JsonContext -> BS.ByteString -> Int -> Int -> Int -> Int -> Either Text (Int, Int)
+parseValueWith rejectUnicode context bytes limit depth tokens offset = do
   whenTooDeep depth
   whenTooMany tokens
   if offset >= limit
     then Left "unexpected end of JSON document"
     else case BS.index bytes offset of
-      0x7b -> parseObject bytes limit depth (tokens + 1) offset
-      0x5b -> parseArray bytes limit depth (tokens + 1) offset
+      0x7b -> parseObject context bytes limit depth (tokens + 1) offset
+      0x5b -> parseArray context bytes limit depth (tokens + 1) offset
       0x22 -> do
-        next <- scanString bytes limit offset
+        next <- scanStringWith rejectUnicode bytes limit offset
         pure (tokens + 1, next)
       0x74 -> literal bytes limit offset "true" (tokens + 1)
       0x66 -> literal bytes limit offset "false" (tokens + 1)
@@ -78,8 +84,8 @@ literal bytes limit offset expected tokens =
         then Left "invalid JSON literal"
         else Right (tokens, offset + size)
 
-parseObject :: BS.ByteString -> Int -> Int -> Int -> Int -> Either Text (Int, Int)
-parseObject bytes limit depth tokens start = do
+parseObject :: JsonContext -> BS.ByteString -> Int -> Int -> Int -> Int -> Either Text (Int, Int)
+parseObject context bytes limit depth tokens start = do
   afterOpen <- skipWs bytes (start + 1) limit
   if afterOpen >= limit
     then Left "unterminated JSON object"
@@ -98,7 +104,9 @@ parseObject bytes limit depth tokens start = do
             then Left "expected ':' after JSON object key"
             else do
               valueStart <- skipWs bytes (afterKeyWs + 1) limit
-              (nextTokens, afterValue) <- parseValue bytes limit (depth + 1) (currentTokens + 1) valueStart
+              let childContext = if key == "attachments" then Attachments else if context == Attachments then Attachment else Normal
+                  rejectUnicode = context == Attachment && key == "data"
+              (nextTokens, afterValue) <- parseValueWith rejectUnicode childContext bytes limit (depth + 1) (currentTokens + 1) valueStart
               afterValueWs <- skipWs bytes afterValue limit
               if afterValueWs >= limit
                 then Left "unterminated JSON object"
@@ -107,8 +115,8 @@ parseObject bytes limit depth tokens start = do
                   0x7d -> Right (nextTokens, afterValueWs + 1)
                   _ -> Left "expected ',' or '}' in JSON object"
 
-parseArray :: BS.ByteString -> Int -> Int -> Int -> Int -> Either Text (Int, Int)
-parseArray bytes limit depth tokens start = do
+parseArray :: JsonContext -> BS.ByteString -> Int -> Int -> Int -> Int -> Either Text (Int, Int)
+parseArray context bytes limit depth tokens start = do
   afterOpen <- skipWs bytes (start + 1) limit
   if afterOpen >= limit
     then Left "unterminated JSON array"
@@ -118,7 +126,7 @@ parseArray bytes limit depth tokens start = do
   where
     loop offset currentTokens = do
       valueStart <- skipWs bytes offset limit
-      (nextTokens, afterValue) <- parseValue bytes limit (depth + 1) (currentTokens + 1) valueStart
+      (nextTokens, afterValue) <- parseValueWith False (if context == Attachments then Attachment else Normal) bytes limit (depth + 1) (currentTokens + 1) valueStart
       afterValueWs <- skipWs bytes afterValue limit
       if afterValueWs >= limit
         then Left "unterminated JSON array"
@@ -153,8 +161,8 @@ decodeKey bytes limit start = go (start + 1) []
                       (decoded, next) <- decodeUtf8Char bytes limit offset
                       go next (decoded : chars)
 
-scanString :: BS.ByteString -> Int -> Int -> Either Text Int
-scanString bytes limit start = go (start + 1)
+scanStringWith :: Bool -> BS.ByteString -> Int -> Int -> Either Text Int
+scanStringWith rejectUnicode bytes limit start = go (start + 1)
   where
     go offset
       | offset >= limit = Left "unterminated JSON string"
@@ -164,7 +172,7 @@ scanString bytes limit start = go (start + 1)
                 then Right (offset + 1)
                 else if byte == 0x5c
                   then do
-                    next <- scanEscape bytes limit offset
+                    next <- scanEscapeWith rejectUnicode bytes limit offset
                     go next
                   else if byte < 0x20
                     then Left "control character in JSON string"
@@ -198,10 +206,13 @@ decodeEscape bytes limit offset =
             else Right (chr codepoint, next)
       _ -> Left "invalid JSON escape"
 
-scanEscape :: BS.ByteString -> Int -> Int -> Either Text Int
-scanEscape bytes limit offset = do
-  (_, next) <- decodeEscape bytes limit offset
-  pure next
+scanEscapeWith :: Bool -> BS.ByteString -> Int -> Int -> Either Text Int
+scanEscapeWith rejectUnicode bytes limit offset = do
+  if rejectUnicode && offset + 1 < limit && BS.index bytes (offset + 1) == 0x75
+    then Left "attachment data must not use unicode escapes"
+    else do
+      (_, next) <- decodeEscape bytes limit offset
+      pure next
 
 decodeUtf8Char :: BS.ByteString -> Int -> Int -> Either Text (Char, Int)
 decodeUtf8Char bytes limit offset =

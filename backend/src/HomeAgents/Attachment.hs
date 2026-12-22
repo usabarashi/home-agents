@@ -18,6 +18,7 @@ module HomeAgents.Attachment
   , attachmentStoreRoot
   , storeUploads
   , loadAttachment
+  , readAttachmentAtRoot
   , deleteAttachments
   , attachmentAttemptIdText
   , validAttachmentComponent
@@ -30,6 +31,7 @@ module HomeAgents.Attachment
   , maxAttachmentDimension
   , maxAttachmentPixels
   , defaultAttachmentQuotaBytes
+  , defaultAttachmentTaskQuotaBytes
   , defaultAttachmentQuotaEntries
   , attachmentModelSupportsImages
   , markTaskImages
@@ -101,6 +103,9 @@ maxAttachmentPixels = 33 * 1000 * 1000
 defaultAttachmentQuotaBytes :: Int
 defaultAttachmentQuotaBytes = 512 * 1024 * 1024
 
+defaultAttachmentTaskQuotaBytes :: Int
+defaultAttachmentTaskQuotaBytes = 128 * 1024 * 1024
+
 defaultAttachmentQuotaEntries :: Int
 defaultAttachmentQuotaEntries = 4096
 
@@ -134,6 +139,7 @@ data AttachmentConfig = AttachmentConfig
   { attachmentEnabled :: Bool
   , attachmentRoot :: FilePath
   , attachmentQuotaBytes :: Int
+  , attachmentTaskQuotaBytes :: Int
   , attachmentQuotaEntries :: Int
   , attachmentImageModels :: [Text]
   , attachmentDefaultModel :: Text
@@ -203,6 +209,7 @@ defaultAttachmentConfig logRoot =
     { attachmentEnabled = False
     , attachmentRoot = logRoot </> "attachments"
     , attachmentQuotaBytes = defaultAttachmentQuotaBytes
+    , attachmentTaskQuotaBytes = defaultAttachmentTaskQuotaBytes
     , attachmentQuotaEntries = defaultAttachmentQuotaEntries
     , attachmentImageModels = []
     , attachmentDefaultModel = ""
@@ -456,40 +463,46 @@ storeValidatedUnlocked rootFd store tid aid validated = do
           case usageResult of
             Left err -> pure (Left err)
             Right checkedUsage -> do
-              created <- try $ do
-                taskFd <- openOrCreateDirAt fd taskName
-                bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
-                  attachments <-
-                    bracketOnError
-                      (mkdirAtExclusive taskDirectoryFd attemptName >> openDirAtPath taskDirectoryFd attemptName)
-                      (\attemptFd -> closeFd attemptFd >> ignoreTreeDelete taskDirectoryFd attemptName)
-                      (\attemptFd -> do
-                         result <- forM (zip [0 ..] validated) $ \(index, item) -> do
-                           let attachmentId = "att_" <> T.unpack (attemptIdText aid) <> "_" <> show index
-                               fileName = attachmentId <> "." <> validatedExtension item
-                               temporaryName = fileName <> ".tmp"
-                           writeFileAtExclusive attemptFd temporaryName (validatedBytes item)
-                           linkFileAt attemptFd temporaryName fileName
-                           deleteFileAtOrThrow attemptFd temporaryName
-                           pure
-                             Attachment
-                               { attachmentId = T.pack attachmentId
-                               , attachmentName = validatedName item
-                               , attachmentMediaType = validatedMediaType item
-                               , attachmentSize = BS.length (validatedBytes item)
-                               , attachmentSha256 = validatedSha256 item
-                               }
-                         fsyncFd attemptFd
-                         fsyncFd taskDirectoryFd
-                         fsyncFd fd
-                         closeFd attemptFd
-                         pure result)
-                  pure attachments
-              case created of
-                Left exception -> pure (Left (AttachmentStorageError (T.pack (show (exception :: IOException)))))
-                Right attachments -> do
-                  atomically $ modifyTVar' (storeUsage store) (\current -> current {usageBytes = usageBytes current + newBytes, usageEntries = usageEntries current + newEntries})
-                  pure (Right attachments)
+              taskUsageResult <- scanUsage (root </> taskName)
+              case taskUsageResult of
+                Nothing -> pure (Left InsufficientStorage)
+                Just taskUsage
+                  | usageBytes taskUsage + newBytes > attachmentTaskQuotaBytes config -> pure (Left InsufficientStorage)
+                  | otherwise -> do
+                    created <- try $ do
+                      taskFd <- openOrCreateDirAt fd taskName
+                      bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
+                        attachments <-
+                          bracketOnError
+                            (mkdirAtExclusive taskDirectoryFd attemptName >> openDirAtPath taskDirectoryFd attemptName)
+                            (\attemptFd -> closeFd attemptFd >> ignoreTreeDelete taskDirectoryFd attemptName)
+                            (\attemptFd -> do
+                               result <- forM (zip [0 ..] validated) $ \(index, item) -> do
+                                 let attachmentId = "att_" <> T.unpack (attemptIdText aid) <> "_" <> show index
+                                     fileName = attachmentId <> "." <> validatedExtension item
+                                     temporaryName = fileName <> ".tmp"
+                                 writeFileAtExclusive attemptFd temporaryName (validatedBytes item)
+                                 linkFileAt attemptFd temporaryName fileName
+                                 deleteFileAtOrThrow attemptFd temporaryName
+                                 pure
+                                   Attachment
+                                     { attachmentId = T.pack attachmentId
+                                     , attachmentName = validatedName item
+                                     , attachmentMediaType = validatedMediaType item
+                                     , attachmentSize = BS.length (validatedBytes item)
+                                     , attachmentSha256 = validatedSha256 item
+                                     }
+                               fsyncFd attemptFd
+                               fsyncFd taskDirectoryFd
+                               fsyncFd fd
+                               closeFd attemptFd
+                               pure result)
+                        pure attachments
+                    case created of
+                      Left exception -> pure (Left (AttachmentStorageError (T.pack (show (exception :: IOException)))))
+                      Right attachments -> do
+                        atomically $ modifyTVar' (storeUsage store) (\current -> current {usageBytes = usageBytes current + newBytes, usageEntries = usageEntries current + newEntries})
+                        pure (Right attachments)
 
 directoryOpenFlags :: OpenFileFlags
 directoryOpenFlags = defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}
@@ -629,6 +642,42 @@ ignore :: IO () -> IO ()
 ignore action = do
   _ <- try action :: IO (Either IOException ())
   pure ()
+
+readAttachmentAtRoot :: FilePath -> TaskId -> Attachment -> IO (Either AttachmentError BS.ByteString)
+readAttachmentAtRoot root tid attachment
+  | not (validAttachmentComponent (attachmentId attachment)) =
+      pure (Left (AttachmentStorageError "attachment metadata id is invalid"))
+  | not (validAttachmentComponent (attachmentAttemptIdText attachment)) =
+      pure (Left (AttachmentStorageError "attachment metadata attempt id is invalid"))
+  | attachmentMediaType attachment `notElem` supportedMediaTypes =
+      pure (Left (AttachmentStorageError "attachment metadata media type is invalid"))
+  | attachmentSize attachment <= 0 || attachmentSize attachment > maxAttachmentBytes =
+      pure (Left (AttachmentStorageError "attachment metadata size is invalid"))
+  | otherwise = do
+      let taskName = T.unpack (taskIdText tid)
+          attemptName = T.unpack (attachmentAttemptIdText attachment)
+          fileName = T.unpack (attachmentId attachment) <> "." <> extensionFor (attachmentMediaType attachment)
+      result <-
+        try (bracket (openExistingRootDirectory root) closeFd $ \rootFd ->
+          bracket (openDirAtPath rootFd taskName) closeFd $ \taskFd ->
+            bracket (openDirAtPath taskFd attemptName) closeFd $ \attemptFd ->
+              bracket (openFdAt (Just attemptFd) fileName ReadOnly fileReadFlags) closeFd $ \fileFd -> do
+                status <- getFdStatus fileFd
+                if not (isRegularFile status) || fileSize status /= fromIntegral (attachmentSize attachment)
+                  then pure (Left (AttachmentStorageError "attachment is not a regular file"))
+                  else do
+                    bytesResult <- readFdLimited fileFd (attachmentSize attachment)
+                    case bytesResult of
+                      Left message -> pure (Left (AttachmentStorageError (T.pack message)))
+                      Right bytes
+                        | BS.length bytes /= attachmentSize attachment -> pure (Left (AttachmentStorageError "attachment size mismatch"))
+                        | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left (AttachmentStorageError "attachment integrity check failed"))
+                        | otherwise -> pure (Right bytes)) :: IO (Either IOException (Either AttachmentError BS.ByteString))
+      pure $ case result of
+        Left err
+          | isDoesNotExistError err -> Left AttachmentNotFound
+          | otherwise -> Left (AttachmentStorageError (T.pack (show err)))
+        Right value -> value
 
 loadAttachment :: AttachmentStore -> TaskId -> AttemptId -> Attachment -> IO (Either AttachmentError (Text, BS.ByteString))
 loadAttachment store tid aid attachment

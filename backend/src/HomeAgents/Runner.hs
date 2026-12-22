@@ -45,7 +45,7 @@ import Control.Concurrent (ThreadId, forkFinally, forkIOWithUnmask, killThread, 
 import Control.Concurrent.MVar (MVar, modifyMVar, newEmptyMVar, newMVar, readMVar, tryPutMVar)
 import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Concurrent.STM
-import Control.Exception (IOException, SomeException, bracketOnError, bracket_, catch, finally, mask, onException, throwIO, try, uninterruptibleMask_)
+import Control.Exception (IOException, SomeException, bracket, bracketOnError, bracket_, catch, finally, mask, onException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -55,12 +55,17 @@ import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
+import Data.Aeson (Value (..), eitherDecodeStrict')
+import qualified Data.Aeson.KeyMap as KM
+import Data.Foldable (toList)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
-import HomeAgents.Attachment (attachmentAttemptIdText, attachmentExtension, validAttachmentComponent)
+import HomeAgents.Attachment (AttachmentError, attachmentAttemptIdText, attachmentErrorText, attachmentExtension, readAttachmentAtRoot)
 import HomeAgents.Config (filterGitConfigEnvironment)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Container.Resume (ClaimPhase)
@@ -76,9 +81,11 @@ import System.FilePath (isAbsolute, makeRelative, splitDirectories, (</>))
 import System.IO (Handle, IOMode (ReadMode), hClose, hSetBinaryMode, openBinaryTempFile, openFile)
 import System.IO.Error (isDoesNotExistError, isEOFError)
 import System.Info (os)
-import System.Posix.Files (FileStatus, fileSize, getSymbolicLinkStatus, isRegularFile, setFileMode)
+import System.Posix.Files (FileStatus, fileSize, getFdStatus, getSymbolicLinkStatus, isRegularFile, setFileMode)
+import System.Posix.IO (OpenFileFlags (cloexec, nofollow, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
+import qualified System.Posix.IO.ByteString as PIO
 import System.Posix.Signals (Signal, sigKILL, sigTERM, signalProcess)
-import System.Posix.Types (CPid)
+import System.Posix.Types (CPid, Fd)
 import System.Process
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -319,24 +326,15 @@ verifyLocalAttachments Nothing _ spec =
 verifyLocalAttachments (Just root) tid spec = go (taskAttachments spec)
   where
     go [] = pure (Right ())
-    go (attachment : rest)
-      | not (validAttachmentComponent (attachmentId attachment)) || not (validAttachmentComponent (attachmentAttemptIdText attachment)) =
-          pure (Left "invalid attachment id")
-      | otherwise = do
-          let path = attachmentPath root tid attachment
-          statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
-          case statusResult of
-            Left _ -> pure (Left ("attachment file is missing: " <> path))
-            Right status
-              | not (isRegularFile status) -> pure (Left ("attachment is not a regular file: " <> path))
-              | fileSize status /= fromIntegral (attachmentSize attachment) -> pure (Left ("attachment size mismatch: " <> path))
-              | otherwise -> do
-                  bytesResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-                  case bytesResult of
-                    Left exception -> pure (Left ("cannot read attachment: " <> show exception))
-                    Right bytes
-                      | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left ("attachment integrity check failed: " <> path))
-                      | otherwise -> go rest
+    go (attachment : rest) = do
+      let path = attachmentPath root tid attachment
+      result <- readAttachmentAtRoot root tid attachment
+      case result of
+        Left err -> pure (Left (attachmentErrorTextForLocal err <> ": " <> path))
+        Right _ -> go rest
+
+attachmentErrorTextForLocal :: AttachmentError -> String
+attachmentErrorTextForLocal err = T.unpack (attachmentErrorText err)
 
 attachmentArguments :: Maybe FilePath -> TaskId -> TaskSpec -> [String]
 attachmentArguments Nothing _ _ = []
@@ -939,18 +937,92 @@ redactLogLine bytes
   | otherwise = bytes
   where
     containsImagePayload line =
-      let hasData =
-            BS.isInfixOf "\"data\"" line
-              || BS.isInfixOf "\\\"data\\\"" line
-              || BS.isInfixOf "data:image/" line
-              || BS.isInfixOf ";base64," line
+      case eitherDecodeStrict' line of
+        Right value -> valueHasImagePayload value || byteHeuristic line
+        Left _ ->
+          case embeddedJson line of
+            Right value -> valueHasImagePayload value || byteHeuristic line
+            Left _ -> byteHeuristic line
+    embeddedJson line = tryCandidates 0 (candidateStarts line)
+      where
+        candidateStarts bytes =
+          take 16 [index | index <- [0 .. BS.length bytes - 1], let byte = BS.index bytes index, byte == 0x7b || byte == 0x5b]
+        tryCandidates _ [] = Left "no embedded json"
+        tryCandidates attempts (index : rest) =
+          case eitherDecodeStrict' (BS.drop index line) of
+            Right value -> Right value
+            Left _
+              | attempts + 1 < 16 -> tryCandidates (attempts + 1) rest
+              | otherwise -> Left "no embedded json"
+
+    valueHasImagePayload value =
+      case value of
+        Object objectValue ->
+          let values = KM.elems objectValue
+              hasData = KM.member "data" objectValue
+              imageField = any isImageField values
+           in (hasData && imageField) || any valueHasImagePayload values
+        Array values -> any valueHasImagePayload (toList values)
+        String text ->
+          let lower = T.toLower text
+           in "data:image/" `T.isInfixOf` lower
+                || (T.length text > 4096 && ("base64" `T.isInfixOf` lower || "\"mimeType\"" `T.isInfixOf` text))
+                || case eitherDecodeStrict' (TE.encodeUtf8 text) of
+                  Right nested -> valueHasImagePayload nested
+                  Left _ -> byteHeuristic (TE.encodeUtf8 text)
+        _ -> False
+    isImageField value =
+      case value of
+        String text ->
+          let lower = T.toLower text
+           in "image/" `T.isInfixOf` lower || "base64" `T.isInfixOf` lower
+        _ -> False
+    byteHeuristic line =
+      let normalized = decodeUnicodeEscapes line
+          hasData =
+            BS.isInfixOf "\"data\"" normalized
+              || BS.isInfixOf "\\\"data\\\"" normalized
+              || BS.isInfixOf "data:image/" normalized
+              || BS.isInfixOf ";base64," normalized
+          hasUnicodeEscape = BS.isInfixOf "\\u" line
           hasImage =
-            BS.isInfixOf "image/" line
-              || BS.isInfixOf "\"mimeType\"" line
-              || BS.isInfixOf "\\\"mimeType\\\"" line
-              || BS.isInfixOf "\"image\"" line
-              || BS.isInfixOf "\"base64\"" line
-       in (hasData && (hasImage || BS.length line > 4096)) || (BS.length line > 4096 && hasImage)
+            BS.isInfixOf "image/" normalized
+              || BS.isInfixOf "\"mimeType\"" normalized
+              || BS.isInfixOf "\\\"mimeType\\\"" normalized
+              || BS.isInfixOf "\"image\"" normalized
+              || BS.isInfixOf "\"base64\"" normalized
+       in (hasData && (hasImage || BS.length normalized > 4096)) || (BS.length normalized > 4096 && hasImage) || (hasUnicodeEscape && hasImage)
+
+decodeUnicodeEscapes :: BS.ByteString -> BS.ByteString
+decodeUnicodeEscapes = BS.concat . go
+  where
+    go bytes
+      | BS.null bytes = []
+      | otherwise =
+          let (before, after) = BS.breakSubstring "\\u" bytes
+           in if BS.null after
+                then [before]
+                else
+                  let rest = BS.drop 2 after
+                   in if BS.length rest >= 4
+                        then
+                          let hex = BS.take 4 rest
+                              value = hexValue hex
+                           in case value of
+                                Just codepoint
+                                  | codepoint >= 0x20 && codepoint <= 0x7e ->
+                                      before : BS.singleton (fromIntegral codepoint) : go (BS.drop 4 rest)
+                                _ -> before : BS.take 6 after : go (BS.drop 6 after)
+                        else [before, after]
+    hexValue hex =
+      case traverse hexDigit (BS.unpack hex) of
+        Just [a, b, c, d] -> Just (a * 4096 + b * 256 + c * 16 + d)
+        _ -> Nothing
+    hexDigit byte
+      | byte >= 48 && byte <= 57 = Just (fromIntegral (byte - 48) :: Int)
+      | byte >= 65 && byte <= 70 = Just (fromIntegral (byte - 55) :: Int)
+      | byte >= 97 && byte <= 102 = Just (fromIntegral (byte - 87) :: Int)
+      | otherwise = Nothing
 
 readLogs :: Runner -> TaskId -> LogStream -> Handle -> IO (Either String ())
 readLogs runner tid stream handle = do

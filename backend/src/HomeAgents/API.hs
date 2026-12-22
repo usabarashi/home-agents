@@ -36,7 +36,7 @@ module HomeAgents.API
   ) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, myThreadId, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (atomically, modifyTVar', readTVar, readTVarIO, registerDelay, retry, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -81,6 +81,7 @@ import Network.Wai (Application, Response, requestMethod, responseLBS)
 import Network.HTTP.Types (Status, hContentType, methodGet, status200, status400, status405, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
 import Servant
 import System.FilePath ((</>), takeExtension, takeFileName)
+import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
@@ -971,15 +972,39 @@ attachmentHandler env rawTaskId rawAttachmentId = Tagged $ \request respond ->
                 loaded <- loadAttachment (envAttachmentStore env) tid aid attachment
                 case loaded of
                   Left err -> respond (attachmentErrorResponse (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err))
-                  Right (mediaType, bytes) ->
-                    respond $
-                      responseLBS
-                        status200
-                        [ (hContentType, TE.encodeUtf8 mediaType)
-                        , ("X-Content-Type-Options", "nosniff")
-                        , ("Cache-Control", "private, no-store")
-                        ]
-                        (BL.fromStrict bytes)
+                  Right (mediaType, bytes) -> mask $ \restore -> do
+                    acquired <- acquireAttachmentDownloadSlot
+                    if not acquired
+                      then respond (attachmentErrorResponse status503 "overloaded" "attachment download capacity is exhausted")
+                      else
+                        restore
+                          ( respond
+                              ( responseLBS
+                                  status200
+                                  [ (hContentType, TE.encodeUtf8 mediaType)
+                                  , ("X-Content-Type-Options", "nosniff")
+                                  , ("Cache-Control", "private, no-store")
+                                  ]
+                                  (BL.fromStrict bytes)
+                              )
+                          )
+                          `finally` releaseAttachmentDownloadSlot
+
+maxConcurrentAttachmentDownloads :: Int
+maxConcurrentAttachmentDownloads = 8
+
+attachmentDownloadSlots :: MVar Int
+attachmentDownloadSlots = unsafePerformIO (newMVar 0)
+{-# NOINLINE attachmentDownloadSlots #-}
+
+acquireAttachmentDownloadSlot :: IO Bool
+acquireAttachmentDownloadSlot = modifyMVar attachmentDownloadSlots $ \count ->
+  if count >= maxConcurrentAttachmentDownloads
+    then pure (count, False)
+    else pure (count + 1, True)
+
+releaseAttachmentDownloadSlot :: IO ()
+releaseAttachmentDownloadSlot = modifyMVar_ attachmentDownloadSlots (\count -> pure (max 0 (count - 1)))
 
 attachmentErrorResponse :: Status -> Text -> Text -> Response
 attachmentErrorResponse status code message =

@@ -9,7 +9,7 @@ import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.API (ApiConfig (..), AppEnv (..), GitHubAccess (..), apiApp, newAppEnvWithPersistenceAndAttachmentStore, shutdownApp)
-import HomeAgents.Attachment (AttachmentConfig (..), defaultAttachmentQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, refreshAttachmentUsage, verifyTaskAttachments)
+import HomeAgents.Attachment (AttachmentConfig (..), defaultAttachmentQuotaBytes, defaultAttachmentTaskQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, refreshAttachmentUsage, verifyTaskAttachments)
 import HomeAgents.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import HomeAgents.Repository (RepositoryPolicy (..))
 import HomeAgents.Runner (RunnerConfig (..), defaultPiModel, defaultRunnerConfig, localSpawnWithSessionAndAttachments, localStop, newRunnerWithPersistence, piArgumentsWithSession)
@@ -94,7 +94,7 @@ main = do
           hPutStrLn stderr ("warning: queued task " <> T.unpack (taskIdText (taskId task)) <> " attempt " <> T.unpack (attemptIdText (attemptId attempt)) <> " is " <> T.unpack (stateToText (attemptState attempt)) <> "; it will not be dispatched after restart, cancel it")
       pure store
   forM_ persistence $ \_ -> loadStoredLogs logRoot store
-  let attachmentConfig = AttachmentConfig attachmentsEnabled attachmentRoot defaultAttachmentQuotaBytes defaultAttachmentQuotaEntries attachmentImageModels (T.pack model)
+  let attachmentConfig = AttachmentConfig attachmentsEnabled attachmentRoot defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries attachmentImageModels (T.pack model)
   tasksForAttachments <- getTasks <$> readTVarIO store
   attachmentStore <- newAttachmentStore attachmentConfig
   reconcileAttachmentRoot attachmentConfig tasksForAttachments 3600

@@ -6,6 +6,8 @@ module HomeAgents.API.Middleware
   , readRequestBody
   ) where
 
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar)
+import Control.Exception (finally, mask)
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Foldable (toList)
@@ -18,8 +20,9 @@ import Data.Text.Encoding.Error (lenientDecode)
 import HomeAgents.API.JSON (validateJsonDocument)
 import HomeAgents.API.Types (ApiConfig (..), ErrorResponse (..), maxAttachmentRequestBodyBytes, maxRequestBodyBytes, maxWorkspaceRequestBodyBytes)
 import HomeAgents.Config (isLoopbackHost)
-import Network.HTTP.Types (hContentLength, hContentType, hHost, status400, status413, status415)
+import Network.HTTP.Types (hContentLength, hContentType, hHost, status400, status413, status415, status503)
 import Network.Wai (Application, Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestHeaders, requestMethod, responseLBS, setRequestBodyChunks)
+import System.IO.Unsafe (unsafePerformIO)
 import Text.Read (readMaybe)
 
 hostGuard :: ApiConfig -> Application -> Application
@@ -53,8 +56,8 @@ allowedHost config host =
       loopbackHosts
         <> map (T.toLower . TE.decodeUtf8With lenientDecode) (apiAllowedHosts config)
 
-bodyLimitGuard :: Application -> Application
-bodyLimitGuard app requestValue sendResponse
+bodyLimitGuardInner :: Application -> Application
+bodyLimitGuardInner app requestValue sendResponse
   | badContentEncoding requestValue =
       sendResponse (errorResponse status415 "unsupported_content_encoding" "unsupported Content-Encoding")
   | badTransferEncoding requestValue =
@@ -96,6 +99,31 @@ bodyLimitGuard app requestValue sendResponse
     reject = sendResponse (errorResponse status413 "payload_too_large" "request body is too large")
     errorResponse status code message =
       responseLBS status [(hContentType, "application/json")] (encode (ErrorResponse code message (object [])))
+
+maxConcurrentLargeBodies :: Int
+maxConcurrentLargeBodies = 4
+
+largeBodySlots :: MVar Int
+largeBodySlots = unsafePerformIO (newMVar 0)
+{-# NOINLINE largeBodySlots #-}
+
+bodyLimitGuard :: Application -> Application
+bodyLimitGuard app requestValue sendResponse
+  | needsLargeBodyAdmission requestValue = mask $ \restore -> do
+      acquired <- modifyMVar largeBodySlots $ \count ->
+        if count >= maxConcurrentLargeBodies
+          then pure (count, False)
+          else pure (count + 1, True)
+      if not acquired
+        then sendResponse (responseLBS status503 [(hContentType, "application/json")] (encode (ErrorResponse "overloaded" "server is busy" (object []))))
+        else restore (bodyLimitGuardInner app requestValue sendResponse) `finally` modifyMVar_ largeBodySlots (\count -> pure (max 0 (count - 1)))
+  | otherwise = bodyLimitGuardInner app requestValue sendResponse
+
+needsLargeBodyAdmission :: Request -> Bool
+needsLargeBodyAdmission requestValue =
+  (requestMethod requestValue == "POST" && isAttachmentRoute (pathInfo requestValue))
+    || lookup "Transfer-Encoding" (requestHeaders requestValue) /= Nothing
+    || maybe False (> maxRequestBodyBytes) (lookup hContentLength (requestHeaders requestValue) >>= readMaybe . T.unpack . TE.decodeUtf8With lenientDecode)
 
 badContentEncoding :: Request -> Bool
 badContentEncoding requestValue =
