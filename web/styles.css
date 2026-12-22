@@ -2230,9 +2230,22 @@ details summary::marker {
   gap: 0.85rem;
 }
 
-.chat-message.user-message {
+.user-turn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   align-self: flex-end;
+  gap: 0.3rem;
   max-width: 82%;
+  box-sizing: border-box;
+}
+
+.user-turn .run-attachments {
+  justify-content: flex-end;
+  margin: 0;
+}
+
+.chat-message.user-message {
   box-sizing: border-box;
   padding: 0.6rem 0.85rem;
   border-radius: 12px 12px 3px 12px;
@@ -2283,7 +2296,7 @@ details summary::marker {
 }
 
 @media (max-width: 900px) {
-  .chat-message.user-message {
+  .user-turn {
     max-width: 92%;
   }
 }
