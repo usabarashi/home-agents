@@ -12,7 +12,7 @@ import Json.Decode as Decode
 import Json.Encode as Encode
 import Html exposing (Html, a, article, aside, button, details, div, h1, h2, h3, header, img, input, label, li, main_, nav, p, section, span, strong, summary, text, textarea, ul)
 import Html.Attributes exposing (alt, attribute, autocomplete, autofocus, class, disabled, for, href, id, placeholder, rows, spellcheck, src, type_, value)
-import Html.Events exposing (on, onClick, onInput, preventDefaultOn)
+import Html.Events exposing (on, onClick, onInput, preventDefaultOn, stopPropagationOn)
 import Html.Lazy as Lazy
 import Platform.Sub as Sub
 import Task
@@ -111,6 +111,12 @@ type InstructionStatus
     | InstructionUnknown String
 
 
+type alias AttachmentPreview =
+    { url : String
+    , name : String
+    }
+
+
 type alias Model =
     { input : String
     , status : Status
@@ -189,6 +195,8 @@ type alias Model =
     , timeZone : Maybe Time.Zone
     , navKey : Maybe Nav.Key
     , currentPath : String
+    , attachmentPreview : Maybe AttachmentPreview
+    , attachmentPreviewReturnFocus : Maybe String
     }
 
 
@@ -202,6 +210,8 @@ type Msg
     | AttachmentsPending Decode.Value
     | RemoveCreateAttachment Int
     | RemoveInstructionAttachment Int
+    | OpenAttachmentPreview String String String
+    | CloseAttachmentPreview
     | OpenCreate
     | CloseCreate
     | ShowRecentTasks
@@ -347,6 +357,8 @@ init _ =
       , timeZone = Nothing
       , navKey = Nothing
       , currentPath = "/"
+      , attachmentPreview = Nothing
+      , attachmentPreviewReturnFocus = Nothing
       }
     , Cmd.batch
         [ Api.fetchSessions Nothing (GotSessions 1 False)
@@ -487,6 +499,8 @@ clearTaskView model =
         , modelDraft = ""
         , instructionStatus = InstructionIdle
         , instructionTaskId = Nothing
+        , attachmentPreview = Nothing
+        , attachmentPreviewReturnFocus = Nothing
         , workspaceEntries = []
         , workspaceStatus = WorkspaceIdle
         , workspaceTaskId = Nothing
@@ -744,6 +758,14 @@ updateMessage msg model =
             else
                 ( { model | instructionAttachments = removeAt index model.instructionAttachments }, Cmd.none )
 
+        OpenAttachmentPreview url name focusId ->
+            ( { model | attachmentPreview = Just { url = url, name = name }, attachmentPreviewReturnFocus = Just focusId }
+            , Browser.Dom.focus "attachment-modal-close" |> Task.attempt (\_ -> NoOp)
+            )
+
+        CloseAttachmentPreview ->
+            closeAttachmentPreview model
+
         OpenCreate ->
             if model.createStatus == CreatePending || model.createOpen || fileDirty model || instructionInFlight model then
                 ( model, Cmd.none )
@@ -764,7 +786,10 @@ updateMessage msg model =
             ( { model | mobileSidebarOpen = False }, focusSidebarToggle )
 
         KeyDown key ->
-            if key == "Escape" && model.modelMenuOpen then
+            if key == "Escape" && model.attachmentPreview /= Nothing then
+                closeAttachmentPreview model
+
+            else if key == "Escape" && model.modelMenuOpen then
                 ( { model | modelMenuOpen = False, modelDraft = model.instructionModel }, focusModelTrigger )
 
             else if key == "Escape" && model.isMobile && model.mobileSidebarOpen then
@@ -2187,6 +2212,8 @@ loadSession model taskId =
         , instructionStatus = InstructionIdle
         , instructionRequest = model.instructionRequest + 1
         , instructionTaskId = Nothing
+        , attachmentPreview = Nothing
+        , attachmentPreviewReturnFocus = Nothing
         , workspaceEntries = []
         , workspaceStatus = WorkspaceIdle
         , workspaceRequest = model.workspaceRequest + 1
@@ -3047,7 +3074,7 @@ view model =
                    )
     in
     div [ class "app-shell" ]
-        [ div [ class pageClass ]
+        [ div ([ class pageClass ] ++ (if model.attachmentPreview /= Nothing then [ attribute "inert" "" ] else []))
             [ aside [ id "task-sidebar", class "sidebar" ]
                 [ div [ class "sidebar-controls" ]
                     [ button
@@ -3135,7 +3162,53 @@ view model =
                     )
                 ]
             ]
+        , viewAttachmentPreviewModal model.attachmentPreview
         ]
+
+
+closeAttachmentPreview : Model -> ( Model, Cmd Msg )
+closeAttachmentPreview model =
+    let
+        focusCommand =
+            case model.attachmentPreviewReturnFocus of
+                Just focusId ->
+                    Browser.Dom.focus focusId |> Task.attempt (\_ -> NoOp)
+
+                Nothing ->
+                    Cmd.none
+    in
+    ( { model | attachmentPreview = Nothing, attachmentPreviewReturnFocus = Nothing }, focusCommand )
+
+
+viewAttachmentPreviewModal : Maybe AttachmentPreview -> Html Msg
+viewAttachmentPreviewModal maybePreview =
+    case maybePreview of
+        Nothing ->
+            text ""
+
+        Just preview ->
+            div
+                [ class "attachment-modal-backdrop"
+                , onClick CloseAttachmentPreview
+                , attribute "role" "dialog"
+                , attribute "aria-modal" "true"
+                , attribute "aria-label" preview.name
+                ]
+                [ div
+                    [ class "attachment-modal-content"
+                    , stopPropagationOn "click" (Decode.succeed ( NoOp, True ))
+                    ]
+                    [ button
+                        [ id "attachment-modal-close"
+                        , type_ "button"
+                        , class "attachment-modal-close"
+                        , onClick CloseAttachmentPreview
+                        , attribute "aria-label" "Close image preview"
+                        ]
+                        [ text "×" ]
+                    , img [ src preview.url, alt preview.name, class "attachment-modal-image" ] []
+                    ]
+                ]
 
 
 viewTopbar : Model -> Html Msg
@@ -3543,9 +3616,25 @@ viewAttachmentChips removeMsg attachments =
 
 viewAttachmentThumbnail : String -> Api.Attachment -> Html Msg
 viewAttachmentThumbnail taskId attachment =
-    a [ href (Api.attachmentUrl taskId attachment.id), attribute "target" "_blank", attribute "rel" "noopener noreferrer", class "attachment-thumbnail" ]
+    button
+        [ id ("attachment-thumbnail-" ++ taskId ++ "-" ++ attachment.id)
+        , type_ "button"
+        , class "attachment-thumbnail"
+        , onClick (OpenAttachmentPreview (Api.attachmentUrl taskId attachment.id) (Maybe.withDefault "attachment" attachment.name) ("attachment-thumbnail-" ++ taskId ++ "-" ++ attachment.id))
+        , attribute "aria-label" ("Preview " ++ Maybe.withDefault "attachment" attachment.name)
+        ]
         [ img [ src (Api.attachmentUrl taskId attachment.id), alt (Maybe.withDefault "attachment" attachment.name), attribute "loading" "lazy", attribute "decoding" "async" ] [] ]
 
+
+viewUserAttachments : Api.SessionDetail -> Api.Attempt -> List (Html Msg)
+viewUserAttachments detail attempt =
+    if List.isEmpty attempt.attachments then
+        []
+
+    else
+        [ div [ class "run-attachments message-attachments" ]
+            (List.map (viewAttachmentThumbnail detail.session.taskId) attempt.attachments)
+        ]
 
 createResources : Model -> Maybe Api.Resources
 createResources model =
@@ -4019,17 +4108,19 @@ viewTimelineItem model detail lastIndex index attempt =
 
          else
             [ div [ class "message user-message" ]
-                [ span [ class "message-label" ] [ text "You" ]
-                , p [] [ text prompt ]
-                ]
+                ([ span [ class "message-label" ] [ text "You" ]
+                 , p [] [ text prompt ]
+                 ]
+                    ++ viewUserAttachments detail attempt
+                )
             ]
          )
-            ++ [ viewRunCard model.timeZone detail (index == lastIndex) (index + 1) attempt ]
+            ++ [ viewRunCard model.timeZone detail (index == 0) (index == lastIndex) (index + 1) attempt ]
         )
 
 
-viewRunCard : Maybe Time.Zone -> Api.SessionDetail -> Bool -> Int -> Api.Attempt -> Html Msg
-viewRunCard maybeZone detail current number attempt =
+viewRunCard : Maybe Time.Zone -> Api.SessionDetail -> Bool -> Bool -> Int -> Api.Attempt -> Html Msg
+viewRunCard maybeZone detail showAttachments current number attempt =
     article [ class ("attempt run-card" ++ (if current then " current" else "")) ]
         [ div [ class "run-heading" ]
             [ strong [] [ text ("Run #" ++ String.fromInt number) ]
@@ -4045,7 +4136,7 @@ viewRunCard maybeZone detail current number attempt =
 
           else
             text ""
-        , if List.isEmpty attempt.attachments then
+        , if not showAttachments || List.isEmpty attempt.attachments then
             text ""
 
           else
@@ -4768,11 +4859,22 @@ viewConversation maybeZone detail logs =
 viewConversationItem : Maybe Time.Zone -> Api.SessionDetail -> ConversationItem -> Html Msg
 viewConversationItem maybeZone detail item =
     case item of
-        ConversationUser _ timestamp body ->
+        ConversationUser number timestamp body ->
+            let
+                attemptAttachments =
+                    case List.head (List.drop (number - 1) detail.attempts) of
+                        Just attempt ->
+                            viewUserAttachments detail attempt
+
+                        Nothing ->
+                            []
+            in
             div [ class "chat-message user-message" ]
-                [ span [ class "chat-message-label", Html.Attributes.title timestamp ] [ text ("You · " ++ displayCompactTimestamp maybeZone timestamp) ]
-                , div [ class "chat-message-body" ] [ text body ]
-                ]
+                ([ span [ class "chat-message-label", Html.Attributes.title timestamp ] [ text ("You · " ++ displayCompactTimestamp maybeZone timestamp) ]
+                 , div [ class "chat-message-body" ] [ text body ]
+                 ]
+                    ++ attemptAttachments
+                )
 
         ConversationResume _ timestamp ->
             div [ class "timeline-event" ]
@@ -4784,7 +4886,7 @@ viewConversationItem maybeZone detail item =
             viewChatEntry maybeZone chatItem
 
         ConversationRun number attempt current ->
-            viewRunCard maybeZone detail current number attempt
+            viewRunCard maybeZone detail False current number attempt
 
 
 viewChat : Model -> String -> Html Msg

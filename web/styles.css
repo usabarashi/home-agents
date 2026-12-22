@@ -2701,3 +2701,50 @@ details summary::marker {
   object-fit: cover;
   border: 1px solid var(--border, #ccc);
 }
+
+.attachment-thumbnail {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.attachment-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(0, 0, 0, 0.78);
+}
+
+.attachment-modal-content {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 92vw;
+  max-height: 92vh;
+}
+
+.attachment-modal-image {
+  max-width: 90vw;
+  max-height: 86vh;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #fff;
+}
+
+.attachment-modal-close {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border-radius: 999px;
+  font-size: 1.1rem;
+  line-height: 1;
+}

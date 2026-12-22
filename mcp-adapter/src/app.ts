@@ -149,7 +149,6 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
         try {
           await server.close();
         } catch {
-          // Preserve the original transport failure.
         }
       }
     } finally {
