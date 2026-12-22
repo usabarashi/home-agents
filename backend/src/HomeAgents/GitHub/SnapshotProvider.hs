@@ -4,6 +4,8 @@ module HomeAgents.GitHub.SnapshotProvider
   ( prepareSnapshotProvider
   ) where
 
+import Control.Monad (when)
+import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -31,81 +33,124 @@ prepareSnapshotProvider ::
   RepositoryBinding ->
   Set Text ->
   IO (Either Text SnapshotPreparation)
-prepareSnapshotProvider store stateRoot checkoutRoot snapshotStoreRoot approvalTtlSeconds now record binding inclusionManifest = do
-  manifestResult <- loadBaseManifest stateRoot (publicationTaskId record)
-  case manifestResult of
-    Left err -> pure (Left err)
-    Right manifest
-      | manifestRepositoryId manifest /= publicationRepositoryId record
-          || manifestRepositoryId manifest /= bindingRepositoryId binding ->
-          pure (Left "base_manifest_repository_mismatch")
-      | manifestPullRequest manifest /= Nothing -> pure (Left "base_manifest_pull_request_mismatch")
-      | otherwise -> do
-          prior <- listPublicationsForTask store (publicationTaskId record)
-          case prior of
-            Left err -> pure (Left (brokerStoreErrorText err))
-            Right earlier -> do
-              let completed =
-                    sortOn publicationRevision
-                      [ item
-                      | item <- earlier
-                      , publicationRevision item < publicationRevision record
-                      , publicationState item == PublicationCompleted
-                      , publicationRepositoryId item == publicationRepositoryId record
-                      , publicationInstallationId item == publicationInstallationId record
-                      ]
-                  workspace = checkoutRoot </> T.unpack (taskIdText (publicationTaskId record))
-              updateBase <-
-                case reverse completed of
-                  [] -> pure (Right (manifestFiles manifest, manifestBaseSha manifest, Nothing))
-                  previous : _ ->
-                    case (publicationSnapshotDigest previous, publicationCommitSha previous) of
-                      (Just previousDigest, Just previousCommit)
-                        | publicationBaseSha previous == Just (manifestBaseSha manifest) -> do
-                            loaded <- loadMaterializedSnapshot snapshotStoreRoot previousDigest
-                            pure $ case loaded of
-                              Left _ -> Left "previous_snapshot_unavailable"
-                              Right previousSnapshot ->
-                                Right
-                                  ( Map.fromList
-                                      [ (snapshotPath file, BaseFile (snapshotExecutable file) (snapshotDigest file))
-                                      | file <- snapshotFiles previousSnapshot
-                                      ]
-                                  , manifestBaseSha manifest
-                                  , Just previousCommit
-                                  )
-                      _ -> pure (Left "publication_base_changed")
-              case updateBase of
-                Left err -> pure (Left err)
-                Right (baseFiles, baseSha, previousCommit) -> do
-                  snapshotResult <- collectSnapshot workspace baseFiles inclusionManifest
-                  case snapshotResult of
-                    Left err -> pure (Left ("snapshot_failed:" <> snapshotErrorText err))
-                    Right snapshot ->
-                      case publicationTemplate (publicationTaskId record) (publicationRevision record) of
-                        Left err -> pure (Left (T.pack (show err)))
-                        Right template -> do
-                          materialized <- materializeSnapshot snapshotStoreRoot snapshot
-                          case materialized of
-                            Left err -> pure (Left ("snapshot_storage_failed:" <> snapshotErrorText err))
-                            Right _ -> do
-                              let payloadText =
-                                    publicationCommitMessage template
-                                      <> "\n"
-                                      <> publicationPullRequestTitle template
-                                      <> "\n"
-                                      <> publicationPullRequestBody template
-                                  payloadDigest = T.pack (sha256Hex (TE.encodeUtf8 payloadText))
-                                  parentSha = maybe baseSha id previousCommit
-                              pure
-                                ( Right
-                                    SnapshotPreparation
-                                      { prepareBaseSha = baseSha
-                                      , prepareParentSha = Just parentSha
-                                      , prepareMergeBaseSha = Just baseSha
-                                      , prepareExpectedOldSha = previousCommit
-                                      , prepareSnapshotDigest = snapshotDigestValue snapshot
-                                      , preparePayloadDigest = payloadDigest
-                                      , prepareExpiresAt = addUTCTime (fromIntegral approvalTtlSeconds) now
-                                      }
-                                )
+prepareSnapshotProvider store stateRoot checkoutRoot snapshotStoreRoot approvalTtlSeconds now record binding inclusionManifest =
+  runExceptT $ do
+    manifest <- ExceptT (loadBaseManifest stateRoot (publicationTaskId record))
+    when
+      ( manifestRepositoryId manifest /= publicationRepositoryId record
+          || manifestRepositoryId manifest /= bindingRepositoryId binding
+      )
+      (throwError "base_manifest_repository_mismatch")
+    when (manifestPullRequestMismatch manifest) (throwError "base_manifest_pull_request_mismatch")
+    earlier <-
+      ExceptT $
+        fmap (either (Left . brokerStoreErrorText) Right) $
+          listPublicationsForTask store (publicationTaskId record)
+    let completed = completedPublications record earlier
+        workspace = checkoutRoot </> T.unpack (taskIdText (publicationTaskId record))
+    (baseFiles, baseSha, previousCommit) <- ExceptT (resolveUpdateBase snapshotStoreRoot manifest completed)
+    ExceptT $
+      prepareWithBase
+        store
+        snapshotStoreRoot
+        approvalTtlSeconds
+        now
+        record
+        inclusionManifest
+        workspace
+        baseFiles
+        baseSha
+        previousCommit
+
+manifestPullRequestMismatch :: BaseManifest -> Bool
+manifestPullRequestMismatch manifest = manifestPullRequest manifest /= Nothing
+
+completedPublications :: PublicationRecord -> [PublicationRecord] -> [PublicationRecord]
+completedPublications record earlier =
+  reverse
+    ( sortOn publicationRevision
+        [ item
+        | item <- earlier
+        , publicationRevision item < publicationRevision record
+        , publicationState item == PublicationCompleted
+        , publicationRepositoryId item == publicationRepositoryId record
+        , publicationInstallationId item == publicationInstallationId record
+        ]
+    )
+
+resolveUpdateBase :: FilePath -> BaseManifest -> [PublicationRecord] -> IO (Either Text (Map.Map Text BaseFile, Text, Maybe Text))
+resolveUpdateBase snapshotStoreRoot manifest completed =
+  case completed of
+    [] -> pure (Right (manifestFiles manifest, manifestBaseSha manifest, Nothing))
+    previous : _ ->
+      case (publicationSnapshotDigest previous, publicationCommitSha previous) of
+        (Just previousDigest, Just previousCommit)
+          | publicationBaseSha previous == Just (manifestBaseSha manifest) -> do
+              loaded <- loadMaterializedSnapshot snapshotStoreRoot previousDigest
+              pure $ case loaded of
+                Left _ -> Left "previous_snapshot_unavailable"
+                Right previousSnapshot ->
+                  Right
+                    ( Map.fromList
+                        [ (snapshotPath file, BaseFile (snapshotExecutable file) (snapshotDigest file))
+                        | file <- snapshotFiles previousSnapshot
+                        ]
+                    , manifestBaseSha manifest
+                    , Just previousCommit
+                    )
+        _ -> pure (Left "publication_base_changed")
+
+prepareWithBase ::
+  BrokerStore ->
+  FilePath ->
+  Integer ->
+  UTCTime ->
+  PublicationRecord ->
+  Set Text ->
+  FilePath ->
+  Map.Map Text BaseFile ->
+  Text ->
+  Maybe Text ->
+  IO (Either Text SnapshotPreparation)
+prepareWithBase store snapshotStoreRoot approvalTtlSeconds now record inclusionManifest workspace baseFiles baseSha previousCommit =
+  runExceptT $ do
+    snapshot <-
+      ExceptT $
+        fmap (either (Left . ("snapshot_failed:" <>) . snapshotErrorText) Right) $
+          collectSnapshot workspace baseFiles inclusionManifest
+    template <- ExceptT (loadTemplate record)
+    ExceptT $
+      fmap (either (Left . ("snapshot_storage_failed:" <>) . snapshotErrorText) Right) $
+        materializeSnapshot snapshotStoreRoot snapshot
+    pure (buildPreparation approvalTtlSeconds now template baseSha previousCommit snapshot)
+
+loadTemplate :: PublicationRecord -> IO (Either Text PublicationTemplate)
+loadTemplate record =
+  pure $ either (Left . T.pack . show) Right (publicationTemplate (publicationTaskId record) (publicationRevision record))
+
+buildPreparation ::
+  Integer ->
+  UTCTime ->
+  PublicationTemplate ->
+  Text ->
+  Maybe Text ->
+  Snapshot ->
+  SnapshotPreparation
+buildPreparation approvalTtlSeconds now template baseSha previousCommit snapshot =
+  let payloadText =
+        publicationCommitMessage template
+          <> "\n"
+          <> publicationPullRequestTitle template
+          <> "\n"
+          <> publicationPullRequestBody template
+      payloadDigest = T.pack (sha256Hex (TE.encodeUtf8 payloadText))
+      parentSha = maybe baseSha id previousCommit
+   in SnapshotPreparation
+        { prepareBaseSha = baseSha
+        , prepareParentSha = Just parentSha
+        , prepareMergeBaseSha = Just baseSha
+        , prepareExpectedOldSha = previousCommit
+        , prepareSnapshotDigest = snapshotDigestValue snapshot
+        , preparePayloadDigest = payloadDigest
+        , prepareExpiresAt = addUTCTime (fromIntegral approvalTtlSeconds) now
+        }

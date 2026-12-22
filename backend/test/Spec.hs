@@ -24,6 +24,8 @@ import qualified Data.Text as T
 import Data.Time.Calendar (fromGregorian)
 import Data.Time.Clock (UTCTime (..))
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
+import HomeAgents.API.Middleware (withAdmissionSlot)
+import HomeAgents.Base64 (base64Encode)
 import HomeAgents.Config
 import HomeAgents.Container
 import HomeAgents.Container.Helper
@@ -356,6 +358,30 @@ runTests = hspec $ do
       mkTaskId ".task" `shouldSatisfy` isLeft
       mkAttemptId "-attempt" `shouldSatisfy` isLeft
       mkAttemptId ".attempt" `shouldSatisfy` isLeft
+
+  describe "admission slots" $ do
+    it "releases a slot after normal completion and exceptions" $ do
+      slots <- newMVar (0 :: Int)
+      withAdmissionSlot slots 1 (pure ()) (pure ()) `shouldReturn` ()
+      (withAdmissionSlot slots 1 (pure ()) (ioError (userError "boom")) :: IO ()) `shouldThrow` (\(_ :: SomeException) -> True)
+      withAdmissionSlot slots 1 (pure ()) (pure ()) `shouldReturn` ()
+      taken <- modifyMVar slots (\count -> pure (count, count))
+      taken `shouldBe` 0
+
+    it "runs the rejection action without consuming a slot" $ do
+      slots <- newMVar (1 :: Int)
+      withAdmissionSlot slots 1 (pure "rejected") (pure "accepted") `shouldReturn` "rejected"
+      taken <- modifyMVar slots (\count -> pure (count, count))
+      taken `shouldBe` 1
+
+  describe "base64 encoding" $ do
+    it "encodes known vectors and padding" $ do
+      base64Encode "" `shouldBe` ""
+      base64Encode "f" `shouldBe` "Zg=="
+      base64Encode "fo" `shouldBe` "Zm8="
+      base64Encode "foo" `shouldBe` "Zm9v"
+      base64Encode "foobar" `shouldBe` "Zm9vYmFy"
+      base64Encode (BS.pack [0, 255]) `shouldBe` "AP8="
 
   describe "store" $ do
     it "inserts and reads a task" $

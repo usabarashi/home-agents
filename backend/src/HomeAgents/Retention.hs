@@ -21,7 +21,7 @@ import Control.Monad (void)
 import Data.Aeson (FromJSON, ToJSON, eitherDecodeStrict', encode)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text, unpack)
 import Data.Time.Clock (UTCTime)
 import Foreign.C (CInt (..), CString, withCString)
@@ -31,7 +31,6 @@ import HomeAgents.Types (TaskId, taskIdText)
 import System.FilePath (isAbsolute, splitDirectories, (</>))
 import System.IO (Handle, hClose, hFlush)
 import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
-import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Files (FileStatus, fileSize, getFdStatus, isDirectory, isRegularFile)
 import System.Posix.IO (OpenFileFlags (cloexec, creat, directory, exclusive, nofollow, nonBlock, trunc), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
 import System.Posix.Process (getProcessID)
@@ -289,28 +288,20 @@ writeRecordIn stateFd retentionFd taskId record = mask $ \restore -> do
                   pure $ either (const (Left "state_unwritable")) (const (Right ())) synced
 
 createTemporary :: Fd -> IO (Either String (FilePath, Fd))
-createTemporary retentionFd = go (0 :: Int)
+createTemporary retentionFd = do
+  pid <- getProcessID
+  go pid (0 :: Int)
   where
-    go attempts
+    go pid attempts
       | attempts >= 16 = pure (Left "state_unwritable")
       | otherwise = do
-          name <- nextTemporaryName
+          let name = ".tmp-" <> show pid <> "-" <> show attempts
           opened <- try (openFdAt (Just retentionFd) name WriteOnly temporaryFlags) :: IO (Either IOException Fd)
           case opened of
             Right fd -> pure (Right (name, fd))
             Left err
-              | isAlreadyExistsError err -> go (attempts + 1)
+              | isAlreadyExistsError err -> go pid (attempts + 1)
               | otherwise -> pure (Left "state_unwritable")
-
-nextTemporaryName :: IO FilePath
-nextTemporaryName = do
-  pid <- getProcessID
-  counter <- atomicModifyIORef' temporaryCounter (\value -> (value + 1, value + 1))
-  pure (".tmp-" <> show pid <> "-" <> show counter)
-
-{-# NOINLINE temporaryCounter #-}
-temporaryCounter :: IORef Int
-temporaryCounter = unsafePerformIO (newIORef 0)
 
 -- writeBytes takes ownership of fd and closes it on every path.
 writeBytes :: Fd -> BS.ByteString -> IO ()
@@ -374,7 +365,7 @@ recoverableRetentionRecord :: RetentionRecord -> Bool
 recoverableRetentionRecord record =
   case retentionPhase record of
     RetentionFailed -> True
-    RetentionDeleting -> maybe False (const True) (retentionOriginalFailure record)
+    RetentionDeleting -> isJust (retentionOriginalFailure record)
     RetentionDeleted -> False
 
 validPhase :: RetentionRecord -> Bool

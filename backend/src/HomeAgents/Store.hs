@@ -141,9 +141,9 @@ listSessionsPage limit cursor store =
       pagePlus = take (limit + 1) remaining
       page = take limit pagePlus
       nextCursor =
-        if limit > 0 && length pagePlus > limit
-          then Just (sessionCursorFor (last page))
-          else Nothing
+        case (limit > 0, drop limit pagePlus, reverse page) of
+          (True, _ : _, newest : _) -> Just (sessionCursorFor newest)
+          _ -> Nothing
    in Right (page, nextCursor)
 
 

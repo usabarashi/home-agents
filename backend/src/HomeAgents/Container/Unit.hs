@@ -22,12 +22,12 @@ module HomeAgents.Container.Unit
 
 import DBus
 import DBus.Client
-import Data.List (find, stripPrefix)
+import Data.List (find, isPrefixOf, stripPrefix)
 import Data.Map.Strict qualified as Map
 import Data.Int (Int32)
+import Data.Maybe (mapMaybe)
 import Data.Word (Word8, Word64)
 import Text.Printf (printf)
-import Data.Maybe (mapMaybe)
 import Text.Read (readMaybe)
 import System.Exit (ExitCode (..))
 import Control.Concurrent (threadDelay)
@@ -332,15 +332,14 @@ parseUnitShow output = do
       case break (== '=') line of
         (key, '=' : value) -> Just (key, value)
         _ -> Nothing
-    parseGenerationValue values = do
-      environment <- lookup "Environment" values
-      generation <- findGeneration (words environment)
-      either (const Nothing) (Just . (read :: String -> Integer)) (parseInteger generation)
-    findGeneration entries = do
-      entry <- find ("HOME_AGENTS_GENERATION=" `prefixOf`) entries
-      stripPrefix "HOME_AGENTS_GENERATION=" entry
-    prefixOf prefix value = prefix == take (length prefix) value
-    parseInteger :: String -> Either String String
-    parseInteger value
-      | not (null value) && all (`elem` ['0' .. '9']) value = Right value
-      | otherwise = Left "invalid generation"
+    parseGenerationValue values =
+      lookup "Environment" values
+        >>= findGeneration . words
+        >>= parseGeneration
+    findGeneration entries =
+      find ("HOME_AGENTS_GENERATION=" `isPrefixOf`) entries
+        >>= stripPrefix "HOME_AGENTS_GENERATION="
+    parseGeneration :: String -> Maybe Integer
+    parseGeneration value
+      | not (null value) && all (`elem` ['0' .. '9']) value = readMaybe value
+      | otherwise = Nothing

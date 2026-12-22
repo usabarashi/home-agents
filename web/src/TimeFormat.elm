@@ -127,40 +127,42 @@ monthNumber month =
 
 parseUtcTimestamp : String -> Maybe Time.Posix
 parseUtcTimestamp value =
-    if not (String.endsWith "Z" value) then
-        Nothing
+    case ( String.endsWith "Z" value, String.split "T" (String.dropRight 1 value) ) of
+        ( True, [ datePart, timePart ] ) ->
+            Maybe.map2
+                (\dateTime clockTime -> ( dateTime, clockTime ))
+                (parseDatePart datePart)
+                (parseTimePart timePart)
+                |> Maybe.andThen toPosixTimestamp
+
+        _ ->
+            Nothing
+
+
+parseDatePart : String -> Maybe ( Int, Int, Int )
+parseDatePart datePart =
+    case String.split "-" datePart of
+        [ yearPart, monthPart, dayPart ] ->
+            Maybe.map3
+                (\year month day -> ( year, month, day ))
+                (parseFixedDigits 4 yearPart)
+                (parseFixedDigits 2 monthPart)
+                (parseFixedDigits 2 dayPart)
+
+        _ ->
+            Nothing
+
+
+toPosixTimestamp : ( ( Int, Int, Int ), ( Int, Int, Int ) ) -> Maybe Time.Posix
+toPosixTimestamp ( ( year, month, day ), ( hour, minute, second ) ) =
+    if validDate year month day && validTime hour minute second then
+        Just
+            (Time.millisToPosix
+                ((((daysFromCivil year month day * 24 + hour) * 60 + minute) * 60 + second) * 1000)
+            )
 
     else
-        case String.split "T" (String.dropRight 1 value) of
-            [ datePart, timePart ] ->
-                case String.split "-" datePart of
-                    [ yearPart, monthPart, dayPart ] ->
-                        Maybe.map3
-                            (\year month day -> ( year, month, day ))
-                            (parseFixedDigits 4 yearPart)
-                            (parseFixedDigits 2 monthPart)
-                            (parseFixedDigits 2 dayPart)
-                            |> Maybe.andThen
-                                (\( year, month, day ) ->
-                                    parseTimePart timePart
-                                        |> Maybe.andThen
-                                            (\( hour, minute, second ) ->
-                                                if validDate year month day && validTime hour minute second then
-                                                    Just
-                                                        (Time.millisToPosix
-                                                            ((((daysFromCivil year month day * 24 + hour) * 60 + minute) * 60 + second) * 1000)
-                                                        )
-
-                                                else
-                                                    Nothing
-                                            )
-                                )
-
-                    _ ->
-                        Nothing
-
-            _ ->
-                Nothing
+        Nothing
 
 
 parseTimePart : String -> Maybe ( Int, Int, Int )
@@ -169,28 +171,29 @@ parseTimePart timePart =
         [ hourPart, minutePart, secondPart ] ->
             case String.split "." secondPart of
                 [ secondOnly ] ->
-                    Maybe.map3
-                        (\hour minute second -> ( hour, minute, second ))
-                        (parseFixedDigits 2 hourPart)
-                        (parseFixedDigits 2 minutePart)
-                        (parseFixedDigits 2 secondOnly)
+                    parseParts hourPart minutePart secondOnly
 
                 [ secondOnly, fraction ] ->
                     if String.isEmpty fraction || not (String.all Char.isDigit fraction) then
                         Nothing
 
                     else
-                        Maybe.map3
-                            (\hour minute second -> ( hour, minute, second ))
-                            (parseFixedDigits 2 hourPart)
-                            (parseFixedDigits 2 minutePart)
-                            (parseFixedDigits 2 secondOnly)
+                        parseParts hourPart minutePart secondOnly
 
                 _ ->
                     Nothing
 
         _ ->
             Nothing
+
+
+parseParts : String -> String -> String -> Maybe ( Int, Int, Int )
+parseParts hourPart minutePart secondPart =
+    Maybe.map3
+        (\hour minute second -> ( hour, minute, second ))
+        (parseFixedDigits 2 hourPart)
+        (parseFixedDigits 2 minutePart)
+        (parseFixedDigits 2 secondPart)
 
 
 parseFixedDigits : Int -> String -> Maybe Int

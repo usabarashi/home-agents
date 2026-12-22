@@ -71,23 +71,25 @@ readLogEntries path = do
     else do
       content <- BL.readFile path
       let endsWithNewline = not (BL.null content) && BL.last content == 10
-          linesToParse = filter (not . BL.null) (BL8.lines content)
-      pure (parseAll endsWithNewline linesToParse)
-  where
-    parseAll endsWithNewline linesToParse =
-      case traverse parseLine (zip [1 :: Int ..] linesToParse) of
-        Right entries -> Right entries
-        Left err
-          | not endsWithNewline && not (null linesToParse) ->
-              case traverse parseLine (zip [1 :: Int ..] (init linesToParse)) of
-                Right entries -> Right entries
-                Left err' -> Left err'
-          | otherwise -> Left err
+          numberedLines = zip [1 :: Int ..] (filter (not . BL.null) (BL8.lines content))
+      pure $
+        case traverse (parseLine path) numberedLines of
+          Right entries -> Right entries
+          Left err
+            | not endsWithNewline && not (null numberedLines) ->
+                traverse (parseLine path) (dropLast numberedLines)
+            | otherwise -> Left err
 
-    parseLine (lineNo, line) =
-      case eitherDecodeStrict' (BL.toStrict line) of
-        Left message -> Left (StoreLogParseError path lineNo message)
-        Right entry -> Right entry
+parseLine :: FilePath -> (Int, BL.ByteString) -> Either StoreError LogEntry
+parseLine path (lineNo, line) =
+  case eitherDecodeStrict' (BL.toStrict line) of
+    Left message -> Left (StoreLogParseError path lineNo message)
+    Right entry -> Right entry
+
+dropLast :: [a] -> [a]
+dropLast [] = []
+dropLast [_] = []
+dropLast (value : rest) = value : dropLast rest
 
 repairLogTail :: FilePath -> IO (Either StoreError ())
 repairLogTail path = do
@@ -111,6 +113,27 @@ repairLogTail path = do
 
 loadTaskLogs :: FilePath -> TaskId -> Store -> IO (Either StoreError Store)
 loadTaskLogs root tid store = do
+  entries <- loadValidatedLogs root tid
+  pure $ do
+    _ <- getTask tid store
+    parsed <- entries
+    setTaskLogs tid parsed store
+
+loadTaskLogsInto :: LogWriter -> FilePath -> TaskId -> TVar Store -> IO (Either StoreError ())
+loadTaskLogsInto (LogWriter lock) root tid storeVar =
+  withMVar lock $ \_ -> do
+    entries <- loadValidatedLogs root tid
+    case entries of
+      Left err -> pure (Left err)
+      Right parsed ->
+        atomically $ do
+          store <- readTVar storeVar
+          case setTaskLogs tid parsed store of
+            Left err -> pure (Left err)
+            Right updated -> writeTVar storeVar updated >> pure (Right ())
+
+loadValidatedLogs :: FilePath -> TaskId -> IO (Either StoreError [LogEntry])
+loadValidatedLogs root tid = do
   let path = taskLogPath root tid
   repaired <- repairLogTail path
   entries <-
@@ -118,31 +141,9 @@ loadTaskLogs root tid store = do
       Left err -> pure (Left err)
       Right () -> readLogEntries path
   pure $ do
-    _ <- getTask tid store
     parsed <- entries
     validateLogOrder tid parsed
-    setTaskLogs tid parsed store
-
-loadTaskLogsInto :: LogWriter -> FilePath -> TaskId -> TVar Store -> IO (Either StoreError ())
-loadTaskLogsInto (LogWriter lock) root tid storeVar =
-  withMVar lock $ \_ -> do
-    let path = taskLogPath root tid
-    repaired <- repairLogTail path
-    entries <-
-      case repaired of
-        Left err -> pure (Left err)
-        Right () -> readLogEntries path
-    case entries of
-      Left err -> pure (Left err)
-      Right parsed ->
-        case validateLogOrder tid parsed of
-          Left err -> pure (Left err)
-          Right () ->
-            atomically $ do
-              store <- readTVar storeVar
-              case setTaskLogs tid parsed store of
-                Left err -> pure (Left err)
-                Right updated -> writeTVar storeVar updated >> pure (Right ())
+    pure parsed
 
 validateLogOrder :: TaskId -> [LogEntry] -> Either StoreError ()
 validateLogOrder tid entries =

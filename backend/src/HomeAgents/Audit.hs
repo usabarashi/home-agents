@@ -211,49 +211,66 @@ pruneAuditEventsWithConfirm root cutoff dryRun expected = mask $ \restore -> do
         case valid of
           Left reason -> pure (Left reason)
           Right () -> do
-            let lockRequest = if dryRun then ReadLock else WriteLock
-            locked <- try (setLock fileFd (lockRequest, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+            locked <- lockAuditFile dryRun fileFd
             case locked of
-              Left _ -> pure (Left "audit_busy")
-              Right () -> do
-                status <- try (getFdStatus fileFd) :: IO (Either IOException FileStatus)
-                case status of
-                  Left _ -> pure (Left "state_unreadable")
-                  Right info
-                    | fileSize info > fromIntegral maxAuditReadBytes -> pure (Left "state_too_large")
-                    | otherwise -> do
-                        handleResult <- try (fdToHandle fileFd) :: IO (Either IOException Handle)
-                        case handleResult of
-                          Left _ -> pure (Left "state_unreadable")
-                          Right handle -> bracket (pure handle) hClose $ \h -> do
-                            bytesResult <- try (restore (BS.hGet h (fromIntegral (fileSize info) + 1))) :: IO (Either IOException BS.ByteString)
-                            case bytesResult of
-                              Left _ -> pure (Left "state_unreadable")
-                              Right bytes
-                                | BS.length bytes > maxAuditReadBytes -> pure (Left "state_too_large")
-                                | not (BS.null bytes) && BS.last bytes /= 10 -> pure (Left "audit_corrupt")
-                                | otherwise -> case traverse eitherDecodeStrict' (BS8.lines bytes) of
-                                    Left _ -> pure (Left "audit_corrupt")
-                                    Right events -> do
-                                      let linesWithEvents = zip (BS8.lines bytes) events
-                                          keptLines = [line | (line, event) <- linesWithEvents, auditTimestamp event >= cutoff]
-                                          prunedLines = [line | (line, event) <- linesWithEvents, auditTimestamp event < cutoff]
-                                          pruned = length prunedLines
-                                          digest = T.pack (sha256Hex (BS.concat (map (<> "\n") prunedLines)))
-                                          resultValue = AuditPrune pruned (length keptLines) digest
-                                      case expected of
-                                        Just (expectedCount, expectedDigest)
-                                          | pruned /= expectedCount || digest /= expectedDigest -> pure (Left "plan_changed")
-                                        _ ->
-                                          if dryRun || pruned == 0
-                                            then pure (Right resultValue)
-                                            else do
-                                              rewritten <- rewriteAuditFile auditHandle h fileFd bytes (BS8.unlines keptLines)
-                                              pure (resultValue <$ rewritten)
+              Left reason -> pure (Left reason)
+              Right () -> pruneLockedAuditFile restore dryRun expected cutoff auditHandle fileFd
   pure $ case result of
     Left reason -> Left reason
     Right Nothing -> emptyPruneResult expected
     Right (Just value) -> Right value
+
+lockAuditFile :: Bool -> Fd -> IO (Either String ())
+lockAuditFile dryRun fileFd = do
+  let lockRequest = if dryRun then ReadLock else WriteLock
+  locked <- try (setLock fileFd (lockRequest, AbsoluteSeek, 0, 0)) :: IO (Either IOException ())
+  pure $ case locked of
+    Left _ -> Left "audit_busy"
+    Right () -> Right ()
+
+pruneLockedAuditFile :: (forall a. IO a -> IO a) -> Bool -> Maybe (Int, Text) -> UTCTime -> Fd -> Fd -> IO (Either String AuditPrune)
+pruneLockedAuditFile restore dryRun expected cutoff auditHandle fileFd = do
+  status <- try (getFdStatus fileFd) :: IO (Either IOException FileStatus)
+  case status of
+    Left _ -> pure (Left "state_unreadable")
+    Right info
+      | fileSize info > fromIntegral maxAuditReadBytes -> pure (Left "state_too_large")
+      | otherwise -> do
+          handleResult <- try (fdToHandle fileFd) :: IO (Either IOException Handle)
+          case handleResult of
+            Left _ -> pure (Left "state_unreadable")
+            Right handle -> bracket (pure handle) hClose $ \h -> do
+              bytesResult <- try (restore (BS.hGet h (fromIntegral (fileSize info) + 1))) :: IO (Either IOException BS.ByteString)
+              case bytesResult of
+                Left _ -> pure (Left "state_unreadable")
+                Right bytes -> pruneAuditBytes dryRun expected cutoff auditHandle h fileFd bytes
+
+pruneAuditBytes :: Bool -> Maybe (Int, Text) -> UTCTime -> Fd -> Handle -> Fd -> BS.ByteString -> IO (Either String AuditPrune)
+pruneAuditBytes dryRun expected cutoff auditHandle handle fileFd bytes
+  | BS.length bytes > maxAuditReadBytes = pure (Left "state_too_large")
+  | not (BS.null bytes) && BS.last bytes /= 10 = pure (Left "audit_corrupt")
+  | otherwise =
+      case traverse eitherDecodeStrict' (BS8.lines bytes) of
+        Left _ -> pure (Left "audit_corrupt")
+        Right events -> applyPruneDecision dryRun expected cutoff auditHandle handle fileFd bytes events
+
+applyPruneDecision :: Bool -> Maybe (Int, Text) -> UTCTime -> Fd -> Handle -> Fd -> BS.ByteString -> [AuditEvent] -> IO (Either String AuditPrune)
+applyPruneDecision dryRun expected cutoff auditHandle handle fileFd bytes events = do
+  let linesWithEvents = zip (BS8.lines bytes) events
+      keptLines = [line | (line, event) <- linesWithEvents, auditTimestamp event >= cutoff]
+      prunedLines = [line | (line, event) <- linesWithEvents, auditTimestamp event < cutoff]
+      pruned = length prunedLines
+      digest = T.pack (sha256Hex (BS.concat (map (<> "\n") prunedLines)))
+      resultValue = AuditPrune pruned (length keptLines) digest
+  case expected of
+    Just (expectedCount, expectedDigest)
+      | pruned /= expectedCount || digest /= expectedDigest -> pure (Left "plan_changed")
+    _ ->
+      if dryRun || pruned == 0
+        then pure (Right resultValue)
+        else do
+          rewritten <- rewriteAuditFile auditHandle handle fileFd bytes (BS8.unlines keptLines)
+          pure (resultValue <$ rewritten)
 
 rewriteAuditFile :: Fd -> Handle -> Fd -> BS.ByteString -> BS.ByteString -> IO (Either String ())
 rewriteAuditFile directory handle fileFd original kept = do

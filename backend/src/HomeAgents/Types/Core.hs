@@ -40,7 +40,7 @@ import Data.Char (isControl)
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime)
@@ -67,38 +67,35 @@ clientLabelText (ClientLabel t) = t
 
 mkTaskId :: Text -> Either TaskError TaskId
 mkTaskId t
-  | T.null t || T.length t > 128 || isReserved t || not (validFirst (T.head t)) = Left (InvalidTaskId t)
-  | T.all valid t = Right (TaskId t)
+  | validIdentifier t = Right (TaskId t)
   | otherwise = Left (InvalidTaskId t)
-  where
-    valid c =
-      (c >= 'a' && c <= 'z')
-        || (c >= 'A' && c <= 'Z')
-        || (c >= '0' && c <= '9')
-        || c == '-'
-        || c == '_'
-        || c == '.'
 
 mkAttemptId :: Text -> Either TaskError AttemptId
 mkAttemptId t
-  | T.null t || T.length t > 128 || isReserved t || not (validFirst (T.head t)) = Left (InvalidAttemptId t)
-  | T.all valid t = Right (AttemptId t)
+  | validIdentifier t = Right (AttemptId t)
   | otherwise = Left (InvalidAttemptId t)
-  where
-    valid c =
-      (c >= 'a' && c <= 'z')
-        || (c >= 'A' && c <= 'Z')
-        || (c >= '0' && c <= '9')
-        || c == '-'
-        || c == '_'
-        || c == '.'
+
+validIdentifier :: Text -> Bool
+validIdentifier t =
+  case T.uncons t of
+    Nothing -> False
+    Just (first, rest) ->
+      T.length t <= 128
+        && not (isReserved t)
+        && validFirst first
+        && T.all validRest rest
 
 validFirst :: Char -> Bool
-validFirst c =
+validFirst c = isAsciiAlphaNum c || c == '_'
+
+validRest :: Char -> Bool
+validRest c = isAsciiAlphaNum c || c == '-' || c == '_' || c == '.'
+
+isAsciiAlphaNum :: Char -> Bool
+isAsciiAlphaNum c =
   (c >= 'a' && c <= 'z')
     || (c >= 'A' && c <= 'Z')
     || (c >= '0' && c <= '9')
-    || c == '_'
 
 isReserved :: Text -> Bool
 isReserved t = t == "." || t == ".."
@@ -239,7 +236,7 @@ instance FromJSON TaskSpec where
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
       <*> pure Nothing
-      <*> (maybe [] id <$> objectValue .:? "attachments")
+      <*> (fromMaybe [] <$> objectValue .:? "attachments")
 
 data LogStream
   = AgentStream
@@ -384,7 +381,7 @@ instance FromJSON Attempt where
       <*> objectValue .:? "reason"
       <*> objectValue .:? "exit_code"
       <*> objectValue .: "changed_files"
-      <*> (maybe [] id <$> objectValue .:? "attachments")
+      <*> (fromMaybe [] <$> objectValue .:? "attachments")
 
 instance ToJSON Task where
   toJSON task =
@@ -409,7 +406,7 @@ instance FromJSON Task where
           <*> objectValue .: "client"
           <*> objectValue .: "created_at"
           <*> pure (first :| rest)
-          <*> (maybe Nothing id <$> objectValue .:? "repository_binding")
+          <*> (objectValue .:? "repository_binding")
 
 data TaskError
   = InvalidTaskId Text

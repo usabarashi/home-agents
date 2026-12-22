@@ -198,28 +198,37 @@ preflightDeletionAt root ttlDays now tid
             Left _ -> pure (Left "inspection_error")
             Right status
               | not (isDirectory status) -> pure (Left "workspace root is not a directory")
-              | otherwise -> do
-                  attempted <- try (inspectTaskWithRevalidation (pure ()) (pure ()) root fd now ttlDays tid) :: IO (Either IOException (CleanupItem, Bool))
-                  pure $ Right $ case attempted of
-                    Left _ -> blocked (excluded tid Nothing Nothing "inspection_error" True)
-                    Right (item, hadError) ->
-                      case (cleanupStatus item, hadError) of
-                        (CleanupCandidate, False) ->
-                          case (cleanupGeneration item, cleanupStateModified item) of
-                            (Just generation, Just stoppedAt) ->
-                              DeletionReady
-                                DeletionPlan
-                                  { deletionTaskId = taskIdText tid
-                                  , deletionGeneration = generation
-                                  , deletionStoppedAt = stoppedAt
-                                  , deletionWorkspace = root </> raw
-                                  , deletionSession = root </> "sessions" </> raw
-                                  }
-                            _ -> DeletionBlocked item True
-                        _ -> DeletionBlocked item hadError
+              | otherwise -> preflightFromRoot root fd now ttlDays tid
+
+preflightFromRoot :: FilePath -> Fd -> UTCTime -> Int -> TaskId -> IO (Either String DeletionPreflight)
+preflightFromRoot root fd now ttlDays tid = do
+  attempted <-
+    try (inspectTaskWithRevalidation (pure ()) (pure ()) root fd now ttlDays tid) ::
+      IO (Either IOException (CleanupItem, Bool))
+  pure $
+    Right $
+      case attempted of
+        Left _ -> let (item, hadError) = excluded tid Nothing Nothing "inspection_error" True in DeletionBlocked item hadError
+        Right (item, hadError) -> classifyDeletionPreflight root tid item hadError
+
+classifyDeletionPreflight :: FilePath -> TaskId -> CleanupItem -> Bool -> DeletionPreflight
+classifyDeletionPreflight root tid item hadError =
+  case (cleanupStatus item, hadError) of
+    (CleanupCandidate, False) ->
+      case (cleanupGeneration item, cleanupStateModified item) of
+        (Just generation, Just stoppedAt) ->
+          DeletionReady
+            DeletionPlan
+              { deletionTaskId = taskIdText tid
+              , deletionGeneration = generation
+              , deletionStoppedAt = stoppedAt
+              , deletionWorkspace = root </> raw
+              , deletionSession = root </> "sessions" </> raw
+              }
+        _ -> DeletionBlocked item True
+    _ -> DeletionBlocked item hadError
   where
     raw = T.unpack (taskIdText tid)
-    blocked (item, hadError) = DeletionBlocked item hadError
 
 deleteRetainedTaskAt :: FilePath -> Int -> Maybe Integer -> UTCTime -> TaskId -> Text -> IO (Either String DeletionOutcome)
 deleteRetainedTaskAt = deleteRetainedTaskAtWithHook (pure ())

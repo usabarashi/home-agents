@@ -334,38 +334,46 @@ saveFileAt parent name rawPath expected bytes = do
     Left err -> pure (Left err)
     Right (file, status)
       | TE.encodeUtf8 (workspaceFileContent file) /= expected -> pure (Left WorkspaceConflict)
-      | otherwise ->
-          mask $ \restore -> do
-            created <- createTempFile parent
-            case created of
-              Left err -> pure (Left err)
-              Right (tempPath, tempFd) -> do
-                let cleanup = do
-                      _ <- try (closeFd tempFd) :: IO (Either IOException ())
-                      removeTemp parent tempPath
-                written <- (try (restore (writeAllFd tempFd status bytes)) :: IO (Either IOException ())) `onException` cleanup
-                case written of
-                  Left _ -> cleanup >> pure (Left (WorkspaceIO "cannot write temporary file"))
-                  Right () -> do
-                    closed <- try (closeFd tempFd) :: IO (Either IOException ())
-                    case closed of
-                      Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot close temporary file"))
-                      Right () -> do
-                        recheck <- readFileAtWithStatus parent name rawPath
-                        case recheck of
-                          Left _ -> removeTemp parent tempPath >> pure (Left WorkspaceConflict)
-                          Right (currentAgain, _) ->
-                            if TE.encodeUtf8 (workspaceFileContent currentAgain) /= expected
-                              then removeTemp parent tempPath >> pure (Left WorkspaceConflict)
-                              else do
-                                renamed <- (try (restore (renameAt parent tempPath name)) :: IO (Either IOException ())) `onException` removeTemp parent tempPath
-                                case renamed of
-                                  Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot replace workspace file"))
-                                  Right () -> do
-                                    synced <- try (restore (syncFd parent)) :: IO (Either IOException ())
-                                    case synced of
-                                      Left _ -> pure (Left (WorkspaceIO "cannot sync workspace directory"))
-                                      Right () -> pure (Right (WorkspaceFile rawPath (either (const "") id (TE.decodeUtf8' bytes)) (BS.length bytes)))
+      | otherwise -> mask $ \restore -> do
+          created <- createTempFile parent
+          case created of
+            Left err -> pure (Left err)
+            Right (tempPath, tempFd) -> writeAndReplace restore parent name rawPath expected bytes status tempPath tempFd
+
+writeAndReplace :: (forall a. IO a -> IO a) -> Fd -> FilePath -> Text -> BS.ByteString -> BS.ByteString -> FileStatus -> FilePath -> Fd -> IO (Either WorkspaceError WorkspaceFile)
+writeAndReplace restore parent name rawPath expected bytes status tempPath tempFd = do
+  let cleanup = do
+        _ <- try (closeFd tempFd) :: IO (Either IOException ())
+        removeTemp parent tempPath
+  written <- (try (restore (writeAllFd tempFd status bytes)) :: IO (Either IOException ())) `onException` cleanup
+  case written of
+    Left _ -> cleanup >> pure (Left (WorkspaceIO "cannot write temporary file"))
+    Right () -> do
+      closed <- try (closeFd tempFd) :: IO (Either IOException ())
+      case closed of
+        Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot close temporary file"))
+        Right () -> verifyBeforeReplace restore parent name rawPath expected bytes tempPath
+
+verifyBeforeReplace :: (forall a. IO a -> IO a) -> Fd -> FilePath -> Text -> BS.ByteString -> BS.ByteString -> FilePath -> IO (Either WorkspaceError WorkspaceFile)
+verifyBeforeReplace restore parent name rawPath expected bytes tempPath = do
+  recheck <- readFileAtWithStatus parent name rawPath
+  case recheck of
+    Left _ -> removeTemp parent tempPath >> pure (Left WorkspaceConflict)
+    Right (currentAgain, _)
+      | TE.encodeUtf8 (workspaceFileContent currentAgain) /= expected ->
+          removeTemp parent tempPath >> pure (Left WorkspaceConflict)
+      | otherwise -> replaceAndSync restore parent name rawPath bytes tempPath
+
+replaceAndSync :: (forall a. IO a -> IO a) -> Fd -> FilePath -> Text -> BS.ByteString -> FilePath -> IO (Either WorkspaceError WorkspaceFile)
+replaceAndSync restore parent name rawPath bytes tempPath = do
+  renamed <- (try (restore (renameAt parent tempPath name)) :: IO (Either IOException ())) `onException` removeTemp parent tempPath
+  case renamed of
+    Left _ -> removeTemp parent tempPath >> pure (Left (WorkspaceIO "cannot replace workspace file"))
+    Right () -> do
+      synced <- try (restore (syncFd parent)) :: IO (Either IOException ())
+      case synced of
+        Left _ -> pure (Left (WorkspaceIO "cannot sync workspace directory"))
+        Right () -> pure (Right (WorkspaceFile rawPath (either (const "") id (TE.decodeUtf8' bytes)) (BS.length bytes)))
 
 writeAllFd :: Fd -> FileStatus -> BS.ByteString -> IO ()
 writeAllFd fd status bytes = do

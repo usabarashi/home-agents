@@ -8,18 +8,20 @@ module HomeAgents.GitHub.GatewayPublication
   ) where
 
 import Control.Exception (IOException, bracket, try)
+import Control.Monad (when)
+import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Data.Aeson (Value (..), eitherDecodeStrict', encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
-import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import Data.List (sortOn)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (defaultTimeLocale, formatTime)
 import Data.Time.Clock (getCurrentTime)
+import HomeAgents.Base64 (base64Encode)
 import HomeAgents.GitHub (PublicationTemplate (..), RepositoryUrl, parseRepositoryUrl, publicationTemplate)
 import HomeAgents.GitHub.Audit (appendBrokerAudit)
 import HomeAgents.GitHub.BrokerStore
@@ -41,79 +43,117 @@ import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaul
 import System.Posix.Types (Fd)
 
 gatewayPrepareCommit :: BrokerStore -> GitHubGatewayConfig -> FilePath -> PublicationRecord -> RepositoryBinding -> IO (Either Text ())
-gatewayPrepareCommit store gatewayConfig stateRoot record _binding
-  | publicationState record /= PublicationCommitPending = pure (Left "publication_not_commit_pending")
-  | otherwise = do
-      bindingResult <- getBinding store (publicationTaskId record)
-      case bindingResult of
-        Left err -> pure (Left (brokerStoreErrorText err))
-        Right Nothing -> pure (Left "binding_missing")
-        Right (Just binding)
-          | not (bindingMatchesPublication binding record) -> pure (Left "repository_identity_mismatch")
-          | otherwise ->
-              requireValidGatewayConfig gatewayConfig "git_fetch_failed" $
-                gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding
+gatewayPrepareCommit store gatewayConfig stateRoot record _binding =
+  runExceptT $ do
+    when (publicationState record /= PublicationCommitPending) $
+      throwError "publication_not_commit_pending"
+    bindingMaybe <-
+      ExceptT $
+        fmap (either (Left . brokerStoreErrorText) Right) $
+          getBinding store (publicationTaskId record)
+    binding <- maybe (throwError "binding_missing") pure bindingMaybe
+    when (not (bindingMatchesPublication binding record)) $
+      throwError "repository_identity_mismatch"
+    ExceptT $
+      requireValidGatewayConfig gatewayConfig "git_fetch_failed" $
+        runExceptT $
+          gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding
 
-gatewayPrepareCommitValidated :: BrokerStore -> GitHubGatewayConfig -> FilePath -> PublicationRecord -> RepositoryBinding -> IO (Either Text ())
+gatewayPrepareCommitValidated :: BrokerStore -> GitHubGatewayConfig -> FilePath -> PublicationRecord -> RepositoryBinding -> ExceptT Text IO ()
 gatewayPrepareCommitValidated store gatewayConfig stateRoot record binding = do
-      let workDir = stateRoot </> "work" </> T.unpack (publicationOperationId record)
-          dateValue = T.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" (publicationRequestedAt record))
-      snapshotLoaded <- loadSnapshotFor store stateRoot record
-      case snapshotLoaded of
-        Left err -> pure (Left err)
-        Right snapshot -> do
-          templateResult <- case publicationTemplate (publicationTaskId record) (publicationRevision record) of
-            Left err -> pure (Left (T.pack (show err)))
-            Right template -> pure (Right template)
-          case templateResult of
+  let workDir = stateRoot </> "work" </> T.unpack (publicationOperationId record)
+      dateValue = T.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" (publicationRequestedAt record))
+  snapshot <- ExceptT (loadSnapshotFor store stateRoot record)
+  template <- ExceptT (loadPublicationTemplate record)
+  ExceptT (verifyPayloadDigest record template)
+  prepareGatewayCommit store gatewayConfig workDir dateValue record binding snapshot template
+
+loadPublicationTemplate :: PublicationRecord -> IO (Either Text PublicationTemplate)
+loadPublicationTemplate record =
+  pure $ either (Left . T.pack . show) Right (publicationTemplate (publicationTaskId record) (publicationRevision record))
+
+prepareGatewayCommit ::
+  BrokerStore ->
+  GitHubGatewayConfig ->
+  FilePath ->
+  Text ->
+  PublicationRecord ->
+  RepositoryBinding ->
+  Snapshot ->
+  PublicationTemplate ->
+  ExceptT Text IO ()
+prepareGatewayCommit store gatewayConfig workDir dateValue record binding snapshot template = do
+  (repositoryUrl, parentSha) <-
+    case (parseRepositoryUrlBinding (bindingRepositoryUrl binding), publicationParentSha record, publicationBaseSha record) of
+      (Left err, _, _) -> throwError err
+      (_, Nothing, _) -> throwError "parent_missing"
+      (_, _, Nothing) -> throwError "base_missing"
+      (Right url, Just sha, Just _) -> pure (url, sha)
+  refName <- ExceptT (gatewayFetchRef store record)
+  ExceptT $
+    commitSnapshotWithRef
+      store
+      gatewayConfig
+      workDir
+      dateValue
+      record
+      binding
+      snapshot
+      template
+      repositoryUrl
+      parentSha
+      refName
+
+commitSnapshotWithRef ::
+  BrokerStore ->
+  GitHubGatewayConfig ->
+  FilePath ->
+  Text ->
+  PublicationRecord ->
+  RepositoryBinding ->
+  Snapshot ->
+  PublicationTemplate ->
+  RepositoryUrl ->
+  Text ->
+  Text ->
+  IO (Either Text ())
+commitSnapshotWithRef store gatewayConfig workDir dateValue record _binding snapshot template repositoryUrl parentSha refName = do
+  cleanupDir workDir
+  createDirectoryIfMissing True workDir
+  _ <- try (setFileMode workDir 0o700) :: IO (Either IOException ())
+  initResult <- initCleanRepo (gatewayGitPath gatewayConfig) workDir
+  case initResult of
+    Left err -> cleanupDir workDir >> pure (Left err)
+    Right () -> do
+      fetched <- gatewayFetchParentCommit gatewayConfig workDir repositoryUrl refName parentSha
+      case fetched of
+        Left err -> cleanupDir workDir >> pure (Left err)
+        Right () -> do
+          committed <-
+            buildSnapshotCommitAt
+              (gatewayGitPath gatewayConfig)
+              workDir
+              parentSha
+              snapshot
+              (publicationCommitMessage template)
+              (Just dateValue)
+          cleanupDir workDir
+          case committed of
             Left err -> pure (Left err)
-            Right template -> do
-              payloadCheck <- verifyPayloadDigest record template
-              case payloadCheck of
-                Left err -> pure (Left err)
-                Right () ->
-                  case (parseRepositoryUrlBinding (bindingRepositoryUrl binding), publicationParentSha record, publicationBaseSha record) of
-                    (Left err, _, _) -> pure (Left err)
-                    (_, Nothing, _) -> pure (Left "parent_missing")
-                    (_, _, Nothing) -> pure (Left "base_missing")
-                    (Right repositoryUrl, Just parentSha, Just _) -> do
-                      fetchRef <- gatewayFetchRef store record
-                      case fetchRef of
-                        Left err -> pure (Left err)
-                        Right refName -> do
-                          cleanupDir workDir
-                          createDirectoryIfMissing True workDir
-                          _ <- try (setFileMode workDir 0o700) :: IO (Either IOException ())
-                          initResult <- initCleanRepo (gatewayGitPath gatewayConfig) workDir
-                          case initResult of
-                            Left err -> cleanupDir workDir >> pure (Left err)
-                            Right () -> do
-                              fetched <- gatewayFetchParentCommit gatewayConfig workDir repositoryUrl refName parentSha
-                              case fetched of
-                                Left err -> cleanupDir workDir >> pure (Left err)
-                                Right () -> do
-                                  committed <-
-                                    buildSnapshotCommitAt
-                                      (gatewayGitPath gatewayConfig)
-                                      workDir
-                                      parentSha
-                                      snapshot
-                                      (publicationCommitMessage template)
-                                      (Just dateValue)
-                                  cleanupDir workDir
-                                  case committed of
-                                    Left err -> pure (Left err)
-                                    Right commit -> do
-                                      now <- getCurrentTime
-                                      recorded <-
-                                        completePublicationCommit
-                                          store
-                                          now
-                                          (publicationOperationId record)
-                                          (publicationPreparationGeneration record)
-                                          (commitSha commit)
-                                          (commitTreeSha commit)
-                                      pure (either (Left . brokerStoreErrorText) (const (Right ())) recorded)
+            Right commit -> recordGatewayCommit store record commit
+
+recordGatewayCommit :: BrokerStore -> PublicationRecord -> CommitResult -> IO (Either Text ())
+recordGatewayCommit store record commit = do
+  now <- getCurrentTime
+  recorded <-
+    completePublicationCommit
+      store
+      now
+      (publicationOperationId record)
+      (publicationPreparationGeneration record)
+      (commitSha commit)
+      (commitTreeSha commit)
+  pure (either (Left . brokerStoreErrorText) (const (Right ())) recorded)
 
 parseRepositoryUrlBinding :: Text -> Either Text RepositoryUrl
 parseRepositoryUrlBinding raw = case parseRepositoryUrl raw of
@@ -369,7 +409,7 @@ snapshotFileJson file =
   object
     [ "path" .= snapshotPath file
     , "mode" .= (if snapshotExecutable file then ("100755" :: Text) else "100644")
-    , "content" .= base64EncodeBytes (snapshotContent file)
+    , "content" .= base64Encode (snapshotContent file)
     ]
 
 gatewayPostValue :: GitHubGatewayConfig -> Int -> Text -> Value -> IO (Either Text Value)
@@ -412,85 +452,77 @@ gatewayRecoveryOps gatewayConfig stateRoot =
   pure
     RecoveryOps
       { recoveryNow = getCurrentTime
-      , recoveryCheck = \binding record ->
-          if not (bindingMatchesPublication binding record)
-            then pure (Right (RecoveryConflict "repository_identity_mismatch"))
-            else case (publicationBaseSha record, publicationCommitSha record) of
-                (Just baseShaValue, Just commitShaValue) -> do
-                  branchResult <-
-                    gatewayPostValue
-                      gatewayConfig
-                      30
-                      "/v1/publications/branch-status"
-                      ( object
-                          [ "publication_id" .= publicationOperationId record
-                          , "repository_id" .= publicationRepositoryId record
-                          , "branch" .= publicationBranch record
-                          , "base_ref" .= publicationBaseRef record
-                          , "base_sha" .= baseShaValue
-                          , "commit_sha" .= commitShaValue
-                          ]
-                      )
-                  case branchResult of
-                    Left "branch_missing" -> pure (Right (RecoveryPending "remote_branch_missing"))
-                    Left "base_missing" -> pure (Right (RecoveryConflict "base_missing"))
-                    Left "base_changed" -> pure (Right (RecoveryConflict "base_changed"))
-                    Left "remote_sha_mismatch" -> pure (Right (RecoveryConflict "remote_sha_mismatch"))
-                    Left "publication_conflict" -> pure (Right (RecoveryConflict "publication_conflict"))
-                    Left _ -> pure (Right (RecoveryPending "github_unavailable"))
-                    Right _ ->
-                      if publicationState record == PublicationPushedPendingApproval
-                        then pure (Right (RecoveryPending "pr_approval_required"))
-                        else case (publicationPullRequestId record, publicationPullRequestNumber record) of
-                          (Just prId, Just prNumber) -> do
-                            prResult <-
-                              gatewayPostValue
-                                gatewayConfig
-                                30
-                                "/v1/publications/pull-request-status"
-                                ( object
-                                    [ "publication_id" .= publicationOperationId record
-                                    , "repository_id" .= publicationRepositoryId record
-                                    , "branch" .= publicationBranch record
-                                    , "base_ref" .= publicationBaseRef record
-                                    , "base_sha" .= baseShaValue
-                                    , "commit_sha" .= commitShaValue
-                                    , "pr_id" .= prId
-                                    , "pr_number" .= prNumber
-                                    ]
-                                )
-                            pure $ case prResult of
-                              Right _ -> Right RecoveryCompleted
-                              Left "pull_request_missing" -> Right (RecoveryPending "pull_request_missing")
-                              Left "pull_request_mismatch" -> Right (RecoveryConflict "pull_request_mismatch")
-                              Left "pull_request_head_mismatch" -> Right (RecoveryConflict "pull_request_head_mismatch")
-                              Left "publication_conflict" -> Right (RecoveryConflict "publication_conflict")
-                              Left _ -> Right (RecoveryPending "github_unavailable")
-                          _ -> pure (Right (RecoveryPending "pull_request_missing"))
-                _ -> pure (Right (RecoveryPending "commit_missing"))
-          , recoveryAudit = appendBrokerAudit (stateRoot </> "audit" </> "audit.jsonl")
-          }
+      , recoveryCheck = checkPublicationRecovery gatewayConfig
+      , recoveryAudit = appendBrokerAudit (stateRoot </> "audit" </> "audit.jsonl")
+      }
 
-base64EncodeBytes :: BS.ByteString -> Text
-base64EncodeBytes bytes = T.pack (encodeBytes (map fromIntegral (BS.unpack bytes)))
-  where
-    alphabet index = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" !! index
-    encodeBytes [] = []
-    encodeBytes [a] =
-      [ alphabet (a `shiftR` 2)
-      , alphabet ((a .&. 3) `shiftL` 4)
-      , '='
-      , '='
+checkPublicationRecovery :: GitHubGatewayConfig -> RepositoryBinding -> PublicationRecord -> IO (Either Text RecoveryResult)
+checkPublicationRecovery gatewayConfig binding record
+  | not (bindingMatchesPublication binding record) =
+      pure (Right (RecoveryConflict "repository_identity_mismatch"))
+  | otherwise =
+      case (publicationBaseSha record, publicationCommitSha record) of
+        (Just baseShaValue, Just commitShaValue) -> do
+          branchResult <- gatewayPostValue gatewayConfig 30 "/v1/publications/branch-status" (recoveryStatusPayload record baseShaValue commitShaValue Nothing)
+          handleRecoveryBranch gatewayConfig record baseShaValue commitShaValue branchResult
+        _ -> pure (Right (RecoveryPending "commit_missing"))
+
+recoveryStatusPayload :: PublicationRecord -> Text -> Text -> Maybe (Integer, Integer) -> Value
+recoveryStatusPayload record baseShaValue commitShaValue pullRequest =
+  object
+    ( [ "publication_id" .= publicationOperationId record
+      , "repository_id" .= publicationRepositoryId record
+      , "branch" .= publicationBranch record
+      , "base_ref" .= publicationBaseRef record
+      , "base_sha" .= baseShaValue
+      , "commit_sha" .= commitShaValue
       ]
-    encodeBytes [a, b] =
-      [ alphabet (a `shiftR` 2)
-      , alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-      , alphabet ((b .&. 15) `shiftL` 2)
-      , '='
-      ]
-    encodeBytes (a : b : c : rest) =
-      alphabet (a `shiftR` 2)
-        : alphabet (((a .&. 3) `shiftL` 4) .|. (b `shiftR` 4))
-        : alphabet (((b .&. 15) `shiftL` 2) .|. (c `shiftR` 6))
-        : alphabet (c .&. 63)
-        : encodeBytes rest
+        <> case pullRequest of
+          Nothing -> []
+          Just (prId, prNumber) ->
+            [ "pr_id" .= prId
+            , "pr_number" .= prNumber
+            ]
+    )
+
+handleRecoveryBranch :: GitHubGatewayConfig -> PublicationRecord -> Text -> Text -> Either Text Value -> IO (Either Text RecoveryResult)
+handleRecoveryBranch gatewayConfig record baseShaValue commitShaValue branchResult =
+  case branchResult of
+    Left code -> pure (Right (recoveryBranchFailure code))
+    Right _ ->
+      if publicationState record == PublicationPushedPendingApproval
+        then pure (Right (RecoveryPending "pr_approval_required"))
+        else checkRecoveryPullRequest gatewayConfig record baseShaValue commitShaValue
+
+recoveryBranchFailure :: Text -> RecoveryResult
+recoveryBranchFailure code =
+  case code of
+    "branch_missing" -> RecoveryPending "remote_branch_missing"
+    "base_missing" -> RecoveryConflict "base_missing"
+    "base_changed" -> RecoveryConflict "base_changed"
+    "remote_sha_mismatch" -> RecoveryConflict "remote_sha_mismatch"
+    "publication_conflict" -> RecoveryConflict "publication_conflict"
+    _ -> RecoveryPending "github_unavailable"
+
+checkRecoveryPullRequest :: GitHubGatewayConfig -> PublicationRecord -> Text -> Text -> IO (Either Text RecoveryResult)
+checkRecoveryPullRequest gatewayConfig record baseShaValue commitShaValue =
+  case (publicationPullRequestId record, publicationPullRequestNumber record) of
+    (Just prId, Just prNumber) -> do
+      prResult <-
+        gatewayPostValue
+          gatewayConfig
+          30
+          "/v1/publications/pull-request-status"
+          (recoveryStatusPayload record baseShaValue commitShaValue (Just (prId, prNumber)))
+      pure (Right (recoveryPullRequestOutcome prResult))
+    _ -> pure (Right (RecoveryPending "pull_request_missing"))
+
+recoveryPullRequestOutcome :: Either Text Value -> RecoveryResult
+recoveryPullRequestOutcome result =
+  case result of
+    Right _ -> RecoveryCompleted
+    Left "pull_request_missing" -> RecoveryPending "pull_request_missing"
+    Left "pull_request_mismatch" -> RecoveryConflict "pull_request_mismatch"
+    Left "pull_request_head_mismatch" -> RecoveryConflict "pull_request_head_mismatch"
+    Left "publication_conflict" -> RecoveryConflict "publication_conflict"
+    Left _ -> RecoveryPending "github_unavailable"

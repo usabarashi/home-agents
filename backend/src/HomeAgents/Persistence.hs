@@ -836,60 +836,76 @@ withMetadataJournalMaybe mode persistence storeVar transition =
           Left err -> pure (Left err)
           Right Nothing -> pure (Right Nothing)
           Right (Just (next, tid, value)) ->
-            case getTask tid next of
+            case prepareJournal mode tid current next of
               Left err -> pure (Left err)
-              Right task ->
-                case (mode, getTask tid current) of
-                  (MetadataRecovery, Left err) -> pure (Left err)
-                  _ -> do
-                    let kind = case mode of
-                          MetadataRecovery -> RecoveryJournal
-                          MetadataPendingInsert -> PendingInsertJournal
-                    let expectation = case (mode, getTask tid current) of
-                          (MetadataRecovery, Right before) ->
-                            JournalExpectation
-                              (Just (attemptState (currentAttempt before)))
-                              (Just (attemptId (currentAttempt before)))
-                              (Just (taskCreatedAt before))
-                          _ -> emptyJournalExpectation
-                    journal <- writeJournalIntent persistence expectation (JournalUpsert kind task)
-                    case journal of
-                      Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
-                      Right (intentId, path) -> do
-                        let reconcile = do
-                              atomically $ writeTVar (persistenceBroken persistence) True
-                              loaded <- loadStoreUnlocked persistence
-                              case loaded of
-                                Left _ -> pure Nothing
-                                Right store -> do
-                                  atomically $ modifyTVar' storeVar (replaceTaskMap store)
-                                  atomically $ writeTVar (persistenceBroken persistence) False
-                                  pure (Just (getTask (taskId task) store == Right task))
-                            removeOnSuccess =
-                              when (mode == MetadataRecovery) (removeJournalIntent persistence intentId path)
-                        persisted <- restore
-                          (do
-                            result <- persistTaskUnlocked persistence task
-                            case result of
-                              Left err -> pure (Left err)
-                              Right () -> do
-                                injected <- readIORef (persistenceBeforePublish persistence)
-                                when injected (throwIO (userError "injected failure before metadata publication"))
-                                pure (Right ())
-                          )
-                          `onException` void reconcile
-                        case persisted of
-                          Left err -> do
-                            reconciled <- reconcile
-                            case reconciled of
-                              Just True -> do
-                                removeOnSuccess
-                                pure (Right (Just value))
-                              _ -> pure (Left (StorePersistenceError (persistenceErrorText err)))
-                          Right () -> do
-                            atomically $ modifyTVar' storeVar (publishTask task)
-                            removeOnSuccess
-                            pure (Right (Just value))
+              Right (task, expectation, kind) ->
+                publishJournal restore mode persistence storeVar task expectation kind value
+
+prepareJournal :: MetadataJournalMode -> TaskId -> Store -> Store -> Either StoreError (Task, JournalExpectation, JournalKind)
+prepareJournal mode tid current next =
+  case getTask tid next of
+    Left err -> Left err
+    Right task ->
+      case (mode, getTask tid current) of
+        (MetadataRecovery, Left err) -> Left err
+        (MetadataRecovery, Right before) ->
+          Right
+            ( task
+            , JournalExpectation
+                (Just (attemptState (currentAttempt before)))
+                (Just (attemptId (currentAttempt before)))
+                (Just (taskCreatedAt before))
+            , RecoveryJournal
+            )
+        (MetadataPendingInsert, _) ->
+          Right (task, emptyJournalExpectation, PendingInsertJournal)
+
+publishJournal :: (forall a. IO a -> IO a) -> MetadataJournalMode -> Persistence -> TVar Store -> Task -> JournalExpectation -> JournalKind -> a -> IO (Either StoreError (Maybe a))
+publishJournal restore mode persistence storeVar task expectation kind value = do
+  journal <- writeJournalIntent persistence expectation (JournalUpsert kind task)
+  case journal of
+    Left err -> pure (Left (StorePersistenceError (persistenceErrorText err)))
+    Right (intentId, path) -> do
+      let removeOnSuccess =
+            when (mode == MetadataRecovery) (removeJournalIntent persistence intentId path)
+          reconcile = reconcileJournalFailure persistence storeVar task
+      persisted <- restore (persistTaskWithInjection persistence task) `onException` void reconcile
+      case persisted of
+        Left err -> handleJournalFailure persistence storeVar value removeOnSuccess reconcile err
+        Right () -> do
+          atomically $ modifyTVar' storeVar (publishTask task)
+          removeOnSuccess
+          pure (Right (Just value))
+
+persistTaskWithInjection :: Persistence -> Task -> IO (Either PersistenceError ())
+persistTaskWithInjection persistence task = do
+  result <- persistTaskUnlocked persistence task
+  case result of
+    Left err -> pure (Left err)
+    Right () -> do
+      injected <- readIORef (persistenceBeforePublish persistence)
+      when injected (throwIO (userError "injected failure before metadata publication"))
+      pure (Right ())
+
+reconcileJournalFailure :: Persistence -> TVar Store -> Task -> IO (Maybe Bool)
+reconcileJournalFailure persistence storeVar task = do
+  atomically $ writeTVar (persistenceBroken persistence) True
+  loaded <- loadStoreUnlocked persistence
+  case loaded of
+    Left _ -> pure Nothing
+    Right store -> do
+      atomically $ modifyTVar' storeVar (replaceTaskMap store)
+      atomically $ writeTVar (persistenceBroken persistence) False
+      pure (Just (getTask (taskId task) store == Right task))
+
+handleJournalFailure :: Persistence -> TVar Store -> a -> IO () -> IO (Maybe Bool) -> PersistenceError -> IO (Either StoreError (Maybe a))
+handleJournalFailure persistence _storeVar value removeOnSuccess reconcile err = do
+  reconciled <- reconcile
+  case reconciled of
+    Just True -> do
+      removeOnSuccess
+      pure (Right (Just value))
+    _ -> pure (Left (StorePersistenceError (persistenceErrorText err)))
 
 confirmPendingInsert :: Persistence -> TaskId -> IO ()
 confirmPendingInsert persistence tid =
