@@ -2615,6 +2615,23 @@ details summary::marker {
   color: var(--muted);
 }
 
+.composer-wrap {
+  max-width: 50rem;
+  margin: 0 auto;
+}
+
+.composer-wrap .composer {
+  max-width: none;
+  margin: 0;
+}
+
+.composer-attachment-picker {
+  max-width: 50rem;
+  margin: 0.5rem auto 0;
+  padding: 0 0.55rem;
+  box-sizing: border-box;
+}
+
 .attachment-picker {
   display: flex;
   flex-direction: column;
@@ -2643,6 +2660,18 @@ details summary::marker {
   border: 1px solid var(--border, #ccc);
   border-radius: 4px;
   font-size: 0.85em;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.attachment-chip > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.attachment-chip > button {
+  flex: none;
 }
 
 .run-attachments {
@@ -2662,4 +2691,13 @@ details summary::marker {
 .attachment-picker label:has(+ input:focus-visible) {
   outline: 2px solid currentColor;
   outline-offset: 2px;
+}
+
+.attachment-chip-preview {
+  width: 2.5rem;
+  height: 2.5rem;
+  flex: none;
+  border-radius: 3px;
+  object-fit: cover;
+  border: 1px solid var(--border, #ccc);
 }

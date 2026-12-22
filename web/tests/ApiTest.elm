@@ -443,6 +443,21 @@ createSuite =
                 Api.handleStartTaskResponse (Http.BadStatus_ (metadata 400) "{}")
                     |> isInvalidTaskRequest
                     |> Expect.equal True
+        , test "shows attachment error detail when provided" <|
+            \_ ->
+                Api.handleStartTaskResponse (Http.BadStatus_ (metadata 409) "{\"error\":{\"code\":\"attachments_model_unsupported\",\"message\":\"model unsupported\"}}")
+                    |> Result.mapError Api.errorMessage
+                    |> Expect.equal (Err "The attachment was rejected: model unsupported")
+        , test "shows attachment HTTP status when detail is missing" <|
+            \_ ->
+                Api.handleStartTaskResponse (Http.BadStatus_ (metadata 413) "")
+                    |> Result.mapError Api.errorMessage
+                    |> Expect.equal (Err "The attachment was rejected (HTTP 413).")
+        , test "shows attachment HTTP status when body is not JSON" <|
+            \_ ->
+                Api.handleStartTaskResponse (Http.BadStatus_ (metadata 413) "<html>too large</html>")
+                    |> Result.mapError Api.errorMessage
+                    |> Expect.equal (Err "The attachment was rejected (HTTP 413).")
         ]
 
 
