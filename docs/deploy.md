@@ -27,6 +27,8 @@ The application does not provide public ingress, DNS, identity-provider, or cert
 - expose only the authenticated MCP endpoint through ingress, keep the backing HTTP API private, and block direct public access to both service ports;
 - forward the MCP endpoint without rewriting session semantics.
 
+Any reverse proxy in front of the HTTP API must allow at least 16 MiB request bodies for task creation and follow-up message endpoints so Base64 image attachments are not rejected with an empty `413` before reaching the application (for example nginx `client_max_body_size 16m;`).
+
 ## 2. NixOS module integration
 
 The flake exposes `nixosModules.default`. Replace the placeholder hostnames and paths for the environment:

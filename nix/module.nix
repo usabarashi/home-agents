@@ -160,16 +160,16 @@ in
     };
 
     attachments = {
-      enable = lib.mkEnableOption "attachment uploads and image input support";
+      enable = lib.mkEnableOption "image attachment uploads and image input support (default: false)";
       imageModels = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Models allowed to receive image attachments; use \"*\" to allow every model. Empty rejects image-bearing requests.";
+        description = "Effective Pi model IDs allowed to receive image attachments (for example \"opencode-go/deepseek-v4.1-flash\"); use \"*\" to allow every model. Defaults to an empty list, which rejects image-bearing requests with attachments_model_unsupported. The effective model is the task model override when present, otherwise services.home-agents.model. When attachments are disabled, image uploads are rejected with attachments_unavailable.";
       };
       root = lib.mkOption {
         type = lib.types.nullOr lib.types.externalPath;
         default = null;
-        description = "Attachment storage root. Defaults to <logRoot>/attachments.";
+        description = "Storage root for API canonical attachment copies. When null, defaults to <logRoot>/attachments. Must be an absolute host path outside the Nix store; the helper attachment source root uses the same path. A custom path is created with mode 0700 and added to the service ReadWritePaths. Cleanup commands must set HOME_AGENTS_ATTACHMENT_ROOT to the same path so retention deletion removes canonical copies.";
       };
     };
 
