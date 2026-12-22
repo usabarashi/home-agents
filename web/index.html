@@ -116,7 +116,7 @@
           }
         };
         new MutationObserver(updateComposerHeight).observe(
-          document.getElementById("app"),
+          document.body,
           { childList: true, subtree: true }
         );
         updateComposerHeight();
