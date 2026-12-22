@@ -659,7 +659,12 @@ prepareAttachmentMount config tid mode attachments = do
                                     pure (Left "attachment_storage_full")
                                 | otherwise -> do
                                     dirResult <- try $ do
-                                      createDirectoryIfMissing True (takeDirectory taskDir)
+                                      helperUid <- getEffectiveUserID
+                                      let attachmentsRoot = takeDirectory taskDir
+                                      createDirectoryIfMissing True attachmentsRoot
+                                      rootStatus <- getSymbolicLinkStatus attachmentsRoot
+                                      when (not (isDirectory rootStatus) || isSymbolicLink rootStatus || fileOwner rootStatus /= helperUid || (fileMode rootStatus .&. 0o022) /= 0) $
+                                        ioError (userError "unsafe attachment storage root")
                                       case mode of
                                         FreshLaunch -> createDirectory taskDir >> createDirectory destDir
                                         ResumeLaunch _ _ -> createDirectoryIfMissing True taskDir >> createDirectory destDir

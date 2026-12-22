@@ -667,7 +667,7 @@ updateMessage msg model =
                             (selection.target == "instruction" && selection.taskId /= Nothing && selection.taskId /= selectedTaskId model)
                                 || selection.requestId /= activeRequest
                     in
-                    if stale then
+                    if stale || (selection.target == "create" && (model.createStatus == CreatePending || model.createStatus == CreateUnknown)) then
                         ( model, Cmd.none )
 
                     else
@@ -738,7 +738,11 @@ updateMessage msg model =
             ( { model | createAttachments = removeAt index model.createAttachments }, Cmd.none )
 
         RemoveInstructionAttachment index ->
-            ( { model | instructionAttachments = removeAt index model.instructionAttachments }, Cmd.none )
+            if instructionInFlight model then
+                ( model, Cmd.none )
+
+            else
+                ( { model | instructionAttachments = removeAt index model.instructionAttachments }, Cmd.none )
 
         OpenCreate ->
             if model.createStatus == CreatePending || model.createOpen || fileDirty model || instructionInFlight model then
@@ -1700,6 +1704,8 @@ updateMessage msg model =
                                                 , sessions = syncSummary updated model.sessions
                                                 , instructionDraft = ""
                                                 , instructionAttachments = []
+                                                , instructionAttachmentsPending = False
+                                                , instructionAttachmentRequest = model.instructionAttachmentRequest + 1
                                             }
                                     in
                                     startRefresh

@@ -1207,7 +1207,7 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start attac
                             started <- restore (start tid aid observed prompt attachments) `onException` releaseSlot
                             case started of
                               Left code
-                                | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
+                                | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid", "attachment_storage_full", "attachment_copy_failed", "attachments_unavailable", "invalid_attachment"] -> do
                                     let (responseStatus, message) = helperError code
                                     cleanup >> pure (Left (responseStatus, message, "resume start rejected"))
                                 | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))

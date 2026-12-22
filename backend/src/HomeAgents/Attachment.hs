@@ -499,7 +499,10 @@ storeValidatedUnlocked rootFd store tid aid validated = do
                                pure result)
                         pure attachments
                     case created of
-                      Left exception -> pure (Left (AttachmentStorageError (T.pack (show (exception :: IOException)))))
+                      Left exception -> do
+                        fresh <- scanUsage root
+                        atomically $ writeTVar (storeUsage store) (maybe (Usage (attachmentQuotaBytes config + 1) (attachmentQuotaEntries config + 1)) id fresh)
+                        pure (Left (AttachmentStorageError (T.pack (show (exception :: IOException)))))
                       Right attachments -> do
                         atomically $ modifyTVar' (storeUsage store) (\current -> current {usageBytes = usageBytes current + newBytes, usageEntries = usageEntries current + newEntries})
                         pure (Right attachments)

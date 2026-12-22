@@ -34,6 +34,7 @@ summary: candidates=1 skipped=1 errors=no
 ## Deletion command
 
 ```sh
+export HOME_AGENTS_ATTACHMENT_ROOT=/var/lib/home-agents/logs/attachments
 home-agents-cleanup delete \
   --workspace-root /var/lib/home-agents-helper \
   --task task-... \
@@ -95,6 +96,7 @@ original_failure_at=... original_failure_operator="bob" original_failure_uid=100
 ## Recovery command
 
 ```sh
+export HOME_AGENTS_ATTACHMENT_ROOT=/var/lib/home-agents/logs/attachments
 home-agents-cleanup recover \
   --workspace-root /var/lib/home-agents-helper \
   --task task-... \

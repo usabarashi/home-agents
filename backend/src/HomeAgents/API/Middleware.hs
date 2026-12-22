@@ -20,9 +20,10 @@ import Data.Text.Encoding.Error (lenientDecode)
 import HomeAgents.API.JSON (validateJsonDocument)
 import HomeAgents.API.Types (ApiConfig (..), ErrorResponse (..), maxAttachmentRequestBodyBytes, maxRequestBodyBytes, maxWorkspaceRequestBodyBytes)
 import HomeAgents.Config (isLoopbackHost)
-import Network.HTTP.Types (hContentLength, hContentType, hHost, status400, status413, status415, status503)
+import Network.HTTP.Types (hContentLength, hContentType, hHost, status400, status408, status413, status415, status503)
 import Network.Wai (Application, Request (..), RequestBodyLength (KnownLength), getRequestBodyChunk, requestHeaders, requestMethod, responseLBS, setRequestBodyChunks)
 import System.IO.Unsafe (unsafePerformIO)
+import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 hostGuard :: ApiConfig -> Application -> Application
@@ -66,16 +67,17 @@ bodyLimitGuardInner app requestValue sendResponse
     Just lengthValue
       | lengthValue > limit -> reject
     _ -> do
-      body <- readRequestBody limit requestValue
-      case body of
-        Left () -> reject
-        Right bytes ->
+      bodyResult <- timeout maxBodyReadMicros (readRequestBody limit requestValue)
+      case bodyResult of
+        Nothing -> sendResponse (errorResponse status408 "request_timeout" "request body read timed out")
+        Just (Left ()) -> reject
+        Just (Right bytes) ->
           if BS.null bytes
             then app requestValue sendResponse
             else case validateJsonDocument bytes of
               Left message -> sendResponse (errorResponse status400 "invalid_json" message)
               Right () ->
-                if isAttachmentRoute (pathInfo requestValue) && BS.length bytes > maxRequestBodyBytes && not (hasAttachments bytes)
+                if isAttachmentRoute (pathInfo requestValue) && BS.length bytes > maxRequestBodyBytes && not (attachmentBodyWithinLimit bytes)
                   then reject
                   else do
                     bodyRef <- newIORef (Just bytes)
@@ -99,6 +101,9 @@ bodyLimitGuardInner app requestValue sendResponse
     reject = sendResponse (errorResponse status413 "payload_too_large" "request body is too large")
     errorResponse status code message =
       responseLBS status [(hContentType, "application/json")] (encode (ErrorResponse code message (object [])))
+
+maxBodyReadMicros :: Int
+maxBodyReadMicros = 30000000
 
 maxConcurrentLargeBodies :: Int
 maxConcurrentLargeBodies = 4
@@ -157,14 +162,24 @@ isAttachmentRoute segments =
     ["v1", "tasks", _, "messages"] -> True
     _ -> False
 
-hasAttachments :: BS.ByteString -> Bool
-hasAttachments bytes =
+attachmentBodyWithinLimit :: BS.ByteString -> Bool
+attachmentBodyWithinLimit bytes =
   case eitherDecodeStrict' bytes of
     Right (Object objectValue) ->
       case KM.lookup "attachments" objectValue of
-        Just (Array values) -> not (null (toList values))
+        Just (Array values) | not (null (toList values)) ->
+          case traverse attachmentDataLength (toList values) of
+            Just lengths -> BS.length bytes - sum lengths <= maxRequestBodyBytes
+            Nothing -> False
         _ -> False
     _ -> False
+  where
+    attachmentDataLength value =
+      case value of
+        Object attachment -> case KM.lookup "data" attachment of
+          Just (String text) -> Just (T.length text)
+          _ -> Nothing
+        _ -> Nothing
 
 readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)
 readRequestBody limit requestValue = go 0 []

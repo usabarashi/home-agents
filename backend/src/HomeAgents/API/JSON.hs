@@ -171,9 +171,12 @@ scanStringWith rejectUnicode bytes limit start = go (start + 1)
            in if byte == 0x22
                 then Right (offset + 1)
                 else if byte == 0x5c
-                  then do
-                    next <- scanEscapeWith rejectUnicode bytes limit offset
-                    go next
+                  then
+                    if rejectUnicode
+                      then Left "attachment data must not use JSON escapes"
+                      else do
+                        next <- scanEscapeWith False bytes limit offset
+                        go next
                   else if byte < 0x20
                     then Left "control character in JSON string"
                     else go (offset + 1)
