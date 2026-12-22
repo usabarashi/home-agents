@@ -884,8 +884,6 @@ attachmentPath store tid aid attachment =
     <> "."
     <> extensionFor (attachmentMediaType attachment)
 
--- Base64 ---------------------------------------------------------------------
-
 decodeBase64Strict :: BS.ByteString -> Either Text BS.ByteString
 decodeBase64Strict raw
   | BS.null raw = Right BS.empty
@@ -955,8 +953,6 @@ decodeBase64Value byte
   | byte == 47 = Just 63
   | otherwise = Nothing
 
-
--- Image validation -----------------------------------------------------------
 
 validateImage :: Text -> BS.ByteString -> Either AttachmentError ()
 validateImage mediaType bytes = case mediaType of

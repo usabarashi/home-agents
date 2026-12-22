@@ -429,7 +429,6 @@ deleteHelperAttachmentTask rootFd task = do
     Right (Left _) -> Left "delete_failed"
     Right (Right ()) -> Right ()
 
--- Delete the API canonical attachment directory for a task when configured.
 deleteAttachmentTask :: TaskId -> IO (Either String ())
 deleteAttachmentTask task = do
   configured <- lookupEnv "HOME_AGENTS_ATTACHMENT_ROOT"
