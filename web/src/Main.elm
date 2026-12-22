@@ -3690,7 +3690,7 @@ viewCreateForm model =
             ]
         , div [ class "attachment-picker" ]
             [ label [ for "create-attachments", class "secondary" ] [ text "Add images" ]
-            , input [ id "create-attachments", type_ "file", class "sr-only", attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
+            , input [ id "create-attachments", type_ "file", class "sr-only", disabled model.createAttachmentsPending, attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
             , viewAttachmentChips RemoveCreateAttachment model.createAttachments
             ]
         , div [ class "actions create-actions" ]
@@ -4552,7 +4552,7 @@ viewInstructions model detail =
             ]
          , div [ class "attachment-picker" ]
             [ label [ for "instruction-attachments", class "secondary" ] [ text "Add images" ]
-            , input [ id "instruction-attachments", type_ "file", class "sr-only", attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
+            , input [ id "instruction-attachments", type_ "file", class "sr-only", disabled model.instructionAttachmentsPending, attribute "accept" "image/png,image/jpeg,image/webp", attribute "multiple" "true" ] []
             , viewAttachmentChips RemoveInstructionAttachment model.instructionAttachments
             ]
          , p [ id "additional-instruction-reason", class "hint" ]

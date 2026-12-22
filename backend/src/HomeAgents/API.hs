@@ -897,9 +897,7 @@ messageHandler env rawTaskId request clientHeader = do
     Just (Left (status, code, message)) -> do
       liftIO (cleanupUnusedAttachments env tid aid attachments)
       throwApiError status code message
-    Just (Right response) -> do
-      when (not (null attachments)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
-      pure response
+    Just (Right response) -> pure response
 
 stopActiveAttemptForMessage :: AppEnv -> TaskId -> Maybe AttemptId -> IO (Either (Status, Text, Text) ())
 stopActiveAttemptForMessage env tid expectedAttempt = do
@@ -1134,6 +1132,7 @@ resumePreparedWithPrompt env tid aid client now prompt model attachments = do
                           Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
                           Left _ -> pure (Left (status500, "internal_error", "internal server error"))
                           Right () -> do
+                            when (not (null attachments)) (markTaskImages (envAttachmentStore env) tid)
                             logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
                             case logged of
                               Left _ -> do
@@ -1177,6 +1176,7 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start attac
         Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
         Left _ -> pure (Left (status500, "internal_error", "internal server error"))
         Right () -> do
+          when (not (null attachments)) (markTaskImages (envAttachmentStore env) tid)
           logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
           case logged of
             Left _ -> cleanup >> pure (Left (status500, "internal_error", "internal server error"))

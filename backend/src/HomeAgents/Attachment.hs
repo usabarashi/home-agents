@@ -991,7 +991,7 @@ validatePng bytes
                   then Left (InvalidAttachment "animated PNG is not supported")
                   else if chunkType == "IDAT"
                     then if chunkLength <= 0
-                      then Left (InvalidAttachment "PNG image data is empty")
+                      then scanChunks sawIdat (BS.drop total remaining)
                       else scanChunks True (BS.drop total remaining)
                   else if chunkType == "IEND"
                     then if sawIdat then Right () else Left (InvalidAttachment "PNG has no image data")
