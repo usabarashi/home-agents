@@ -34,6 +34,7 @@ summary: candidates=1 skipped=1 errors=no
 ## Deletion command
 
 ```sh
+export HOME_AGENTS_ATTACHMENT_ROOT=/var/lib/home-agents/logs/attachments
 home-agents-cleanup delete \
   --workspace-root /var/lib/home-agents-helper \
   --task task-... \
@@ -95,6 +96,7 @@ original_failure_at=... original_failure_operator="bob" original_failure_uid=100
 ## Recovery command
 
 ```sh
+export HOME_AGENTS_ATTACHMENT_ROOT=/var/lib/home-agents/logs/attachments
 home-agents-cleanup recover \
   --workspace-root /var/lib/home-agents-helper \
   --task task-... \
@@ -270,3 +272,20 @@ Exit status is `0` for a completed report, successful deletion, recovery, or
 audit prune, a found retention record, or an audit listing; `1` for inspection,
 deletion, recovery, audit-read, or audit-prune errors, a missing record, and a
 blocked preflight; and `2` for usage errors.
+
+## API attachment copies
+
+When `HOME_AGENTS_ATTACHMENT_ROOT` is set in the cleanup process environment,
+retention deletion and recovery also remove the API canonical attachment
+directory `<attachment-root>/<task-id>` and its `.history/<task-id>` marker.
+The helper-owned attachment copies under the workspace root are removed by the
+same task deletion flow. If the configured attachment root does not exist,
+deletion treats it as already removed; unsafe or failed removal marks the
+retention record `Failed` and remains recoverable with the existing recovery
+command.
+
+If `HOME_AGENTS_ATTACHMENT_ROOT` is unset, cleanup uses
+`<HOME_AGENTS_LOG_ROOT>/attachments` when `HOME_AGENTS_LOG_ROOT` is configured.
+When attachments are enabled (`HOME_AGENTS_ATTACHMENTS_ENABLED` truthy) and no
+attachment root can be resolved, deletion fails with `delete_failed` instead of
+recording the task as deleted.

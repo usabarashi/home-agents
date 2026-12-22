@@ -17,6 +17,7 @@ const config: AdapterConfig = {
   allowedHosts: [],
   sessionTtlMs: 300000,
   maxSessions: 100,
+  maxBodyBytes: 16 * 1024 * 1024,
 };
 
 test("serves MCP over Streamable HTTP", async () => {

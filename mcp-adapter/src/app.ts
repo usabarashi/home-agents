@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type { Express, Request, Response } from "express";
+import type { Express, NextFunction, Request, Response } from "express";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import express from "express";
+import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
+import { validateStrictJson } from "./strictJson.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { AccessJwtVerifier, createAccessJwtMiddleware } from "./accessJwt.js";
 import type { ApiClient } from "./apiClient.js";
@@ -22,10 +24,37 @@ function sessionIdOf(request: { headers: Record<string, string | string[] | unde
 }
 
 export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express {
-  const app = createMcpExpressApp({
-    host: config.host,
-    ...(config.allowedHosts.length > 0 ? { allowedHosts: config.allowedHosts } : {}),
+  const app = express();
+  if (config.allowedHosts.length > 0) {
+    app.use(hostHeaderValidation(config.allowedHosts));
+  } else if (["127.0.0.1", "localhost", "::1"].includes(config.host)) {
+    app.use(localhostHostValidation());
+  }
+  app.use((request, response, next) => {
+    const contentType = request.headers["content-type"];
+    if (typeof contentType === "string") {
+      const charset = /charset\s*=\s*([^;\s]+)/i.exec(contentType)?.[1];
+      if (charset !== undefined && !/^utf-?8$/i.test(charset.replaceAll('"', ""))) {
+        response.status(415).json({ error: "unsupported_content_encoding" });
+        return;
+      }
+    }
+    next();
   });
+  app.use(
+    express.json({
+      limit: config.maxBodyBytes,
+      verify: (_request, _response, buffer) => {
+        try {
+          validateStrictJson(buffer);
+        } catch (error) {
+          const invalid = error instanceof Error ? error : new Error("invalid JSON body");
+          (invalid as Error & { status?: number }).status = 400;
+          throw invalid;
+        }
+      },
+    }),
+  );
   const sessions = new Map<string, Session>();
   let pendingSessions = 0;
 
@@ -141,6 +170,17 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
 
   app.get("/mcp", handleExistingSession);
   app.delete("/mcp", handleExistingSession);
+  app.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
+    const status =
+      typeof error === "object" && error !== null && "status" in error ? Number((error as { status?: unknown }).status) : undefined;
+    if (status === 413) {
+      response.status(413).json({ error: "body_too_large" });
+    } else if (status !== undefined && status >= 400 && status < 500) {
+      response.status(400).json({ error: "invalid_json" });
+    } else {
+      next(error);
+    }
+  });
 
   return app;
 }

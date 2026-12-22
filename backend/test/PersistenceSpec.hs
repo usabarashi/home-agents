@@ -77,7 +77,7 @@ spec = describe "metadata persistence" $ do
     taskColumns <- SQLite.query_ reader "SELECT name FROM pragma_table_info('tasks')" :: IO [SQLite.Only T.Text]
     length (filter (== "repository_binding_json") (map SQLite.fromOnly taskColumns)) `shouldBe` 1
     versions <- SQLite.query_ reader "SELECT value FROM schema_meta WHERE key = 'schema_version'" :: IO [SQLite.Only T.Text]
-    map SQLite.fromOnly versions `shouldBe` ["3"]
+    map SQLite.fromOnly versions `shouldBe` ["4"]
     migrated <- SQLite.query_ reader "SELECT attempt_id, prompt FROM attempts" :: IO [(T.Text, Maybe T.Text)]
     migrated `shouldBe` [("attempt-old", Nothing)]
     SQLite.close reader
@@ -840,6 +840,7 @@ queuedTask =
       , taskModel = Just "example/model"
       , taskResources = Just (Resources (Just 2) (Just 512) (Just 60))
       , taskSessionFile = Nothing
+      , taskAttachments = []
       }
 
 terminalTask :: Task

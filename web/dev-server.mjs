@@ -14,10 +14,13 @@ const taskResumeRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\
 const taskMessageRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/messages$/;
 const taskFilesRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/files$/;
 const taskFileRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/file$/;
+const taskAttachmentRoute = /^\/api\/v1\/tasks\/([A-Za-z0-9_][A-Za-z0-9._-]{0,127})\/attachments\/([A-Za-z0-9_][A-Za-z0-9._-]{0,255})$/;
 const taskUiRoute = /^\/tasks\/[^/]+$/;
 const taskCreatePath = "/api/v1/tasks";
 const maxCreateBodyBytes = 256 * 1024;
+const maxAttachmentBodyBytes = 16 * 1024 * 1024;
 const maxWorkspaceBodyBytes = 2 * 1024 * 1024;
+const allowedAttachmentContentTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -136,14 +139,14 @@ function proxyApi(request, response, apiBase, createTimeoutMillis, upstreamTimeo
   }
   if (request.method === "POST") {
     if (request.url === taskCreatePath) {
-      proxyJsonRequest(request, response, apiBase, "POST", "/v1/tasks", createTimeoutMillis);
+      proxyJsonRequest(request, response, apiBase, "POST", "/v1/tasks", createTimeoutMillis, maxAttachmentBodyBytes);
       return;
     }
     const cancelMatch = taskCancelRoute.exec(request.url);
     const resumeMatch = taskResumeRoute.exec(request.url);
     const messageMatch = taskMessageRoute.exec(request.url);
     if (messageMatch !== null) {
-      proxyJsonRequest(request, response, apiBase, "POST", `/v1/tasks/${messageMatch[1]}/messages`, createTimeoutMillis);
+      proxyJsonRequest(request, response, apiBase, "POST", `/v1/tasks/${messageMatch[1]}/messages`, createTimeoutMillis, maxAttachmentBodyBytes);
       return;
     }
     if (cancelMatch === null && resumeMatch === null) {
@@ -181,14 +184,15 @@ function proxyApi(request, response, apiBase, createTimeoutMillis, upstreamTimeo
   const logsPath = detailMatch === null && listPath === null ? taskLogsPath(request.url) : null;
   const filesPath = detailMatch === null && listPath === null && logsPath === null ? taskFilesPath(request.url) : null;
   const filePath = detailMatch === null && listPath === null && logsPath === null && filesPath === null ? taskFilePath(request.url) : null;
-  if (detailMatch === null && listPath === null && logsPath === null && filesPath === null && filePath === null) {
+  const attachmentMatch = detailMatch === null && listPath === null && logsPath === null && filesPath === null && filePath === null ? taskAttachmentRoute.exec(request.url) : null;
+  if (detailMatch === null && listPath === null && logsPath === null && filesPath === null && filePath === null && attachmentMatch === null) {
     sendJson(response, 404, { error: { code: "not_found", message: "only task reads are proxied" } });
     return;
   }
   const upstreamPath =
     detailMatch !== null
       ? `/v1/sessions/${detailMatch[1]}`
-      : (listPath !== null ? listPath : logsPath !== null ? logsPath : filesPath !== null ? filesPath : filePath);
+      : (listPath !== null ? listPath : logsPath !== null ? logsPath : filesPath !== null ? filesPath : filePath !== null ? filePath : `/v1/tasks/${attachmentMatch[1]}/attachments/${attachmentMatch[2]}`);
 
   const upstream = http.request(
     {
@@ -203,7 +207,7 @@ function proxyApi(request, response, apiBase, createTimeoutMillis, upstreamTimeo
       },
     },
     (upstreamResponse) => {
-      writeProxyResponseHead(response, upstreamResponse);
+      writeProxyResponseHead(response, upstreamResponse, attachmentMatch !== null);
       upstreamResponse.pipe(response);
       upstreamResponse.on("end", () => clearTimeout(deadline));
       upstreamResponse.on("close", () => {
@@ -229,9 +233,16 @@ function proxyApi(request, response, apiBase, createTimeoutMillis, upstreamTimeo
   request.pipe(upstream);
 }
 
-function writeProxyResponseHead(response, upstreamResponse) {
-  response.writeHead(upstreamResponse.statusCode ?? 502, {
-    "content-type": "application/json; charset=utf-8",
+function writeProxyResponseHead(response, upstreamResponse, preserveContentType = false) {
+  const upstreamType = upstreamResponse.headers["content-type"] ?? "application/octet-stream";
+  const status = upstreamResponse.statusCode ?? 502;
+  const contentType = !preserveContentType
+    ? "application/json; charset=utf-8"
+    : status >= 200 && status < 300
+      ? (allowedAttachmentContentTypes.has(upstreamType.split(";")[0].trim().toLowerCase()) ? upstreamType : "application/octet-stream")
+      : "application/json; charset=utf-8";
+  response.writeHead(status, {
+    "content-type": contentType,
     "cache-control": "no-store",
   });
 }
@@ -255,6 +266,7 @@ function allowedMethods(rawUrl) {
     return ["POST"];
   }
   if (taskFileRoute.test(rawUrl)) return ["GET", "PUT"];
+  if (taskAttachmentRoute.test(rawUrl)) return ["GET"];
   if (
     sessionRoute.test(rawUrl) ||
     sessionListPath(rawUrl) !== null ||
@@ -329,11 +341,20 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
       reject(400, "invalid_request", "the request was incomplete");
       return;
     }
+    let parsed;
     try {
       const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
-      JSON.parse(text);
+      parsed = JSON.parse(text);
     } catch {
       reject(400, "invalid_request", "request requires valid UTF-8 JSON");
+      return;
+    }
+    if (
+      method === "POST" &&
+      body.length > maxCreateBodyBytes &&
+      !(parsed !== null && typeof parsed === "object" && Array.isArray(parsed.attachments) && parsed.attachments.length > 0)
+    ) {
+      reject(413, "body_too_large", "request body is too large");
       return;
     }
     settled = true;

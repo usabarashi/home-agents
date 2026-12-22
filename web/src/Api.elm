@@ -1,5 +1,7 @@
 module Api exposing
     ( AcceptedTask
+    , Attachment
+    , AttachmentUpload
     , Attempt
     , CancelTask
     , Client
@@ -47,6 +49,7 @@ module Api exposing
     , handleWorkspaceResponse
     , handleWorkspaceFileResponse
     , handleSaveFileResponse
+    , attachmentUrl
     , instructionUrl
     , logsUrl
     , sessionsUrl
@@ -83,6 +86,22 @@ type alias SessionInfo =
     }
 
 
+type alias Attachment =
+    { id : String
+    , name : Maybe String
+    , mediaType : String
+    , size : Int
+    , sha256 : String
+    }
+
+
+type alias AttachmentUpload =
+    { name : Maybe String
+    , mediaType : String
+    , data : String
+    }
+
+
 type alias Attempt =
     { attemptId : String
     , state : String
@@ -90,6 +109,7 @@ type alias Attempt =
     , prompt : Maybe String
     , startedAt : Maybe String
     , finishedAt : Maybe String
+    , attachments : List Attachment
     }
 
 
@@ -198,6 +218,7 @@ type alias TaskRequest =
     , repository : Maybe String
     , model : Maybe String
     , resources : Maybe Resources
+    , attachments : List AttachmentUpload
     }
 
 
@@ -215,6 +236,7 @@ type Error
     | ResumeUnavailable
     | InvalidTaskRequest
     | InstructionRejected String
+    | AttachmentRejected String
     | ModelOverrideUnavailable
     | BackendError Int
     | BackendUnavailable
@@ -345,8 +367,8 @@ resumeUrl taskId =
     Url.Builder.absolute [ "api", "v1", "tasks", taskId, "resume" ] []
 
 
-sendInstruction : String -> String -> Maybe String -> (Result Error ResumeTask -> msg) -> Cmd msg
-sendInstruction taskId prompt model toMsg =
+sendInstruction : String -> String -> Maybe String -> List AttachmentUpload -> (Result Error ResumeTask -> msg) -> Cmd msg
+sendInstruction taskId prompt model attachments toMsg =
     Http.request
         { method = "POST"
         , headers = []
@@ -356,6 +378,7 @@ sendInstruction taskId prompt model toMsg =
                 (Encode.object
                     (( "prompt", Encode.string prompt )
                         :: optionalField "model" model
+                        ++ encodeAttachments attachments
                     )
                 )
         , expect = Http.expectStringResponse toMsg handleInstructionResponse
@@ -455,7 +478,32 @@ encodeTaskRequest request =
             ++ optionalField "repository" request.repository
             ++ optionalField "model" request.model
             ++ optionalResources request.resources
+            ++ encodeAttachments request.attachments
         )
+
+
+encodeAttachments : List AttachmentUpload -> List ( String, Encode.Value )
+encodeAttachments attachments =
+    if List.isEmpty attachments then
+        []
+
+    else
+        [ ( "attachments", Encode.list encodeAttachmentUpload attachments ) ]
+
+
+encodeAttachmentUpload : AttachmentUpload -> Encode.Value
+encodeAttachmentUpload attachment =
+    Encode.object
+        (optionalField "name" attachment.name
+            ++ [ ( "media_type", Encode.string attachment.mediaType )
+               , ( "data", Encode.string attachment.data )
+               ]
+        )
+
+
+attachmentUrl : String -> String -> String
+attachmentUrl taskId attachmentId =
+    Url.Builder.absolute [ "api", "v1", "tasks", taskId, "attachments", attachmentId ] []
 
 
 optionalResources : Maybe Resources -> List ( String, Encode.Value )
@@ -497,7 +545,41 @@ optionalField name value =
 
 handleStartTaskResponse : Http.Response String -> Result Error AcceptedTask
 handleStartTaskResponse =
-    responseResult errorForStartTaskStatus decodeAcceptedTask
+    responseResultWithBody startErrorForStatus decodeAcceptedTask
+
+
+startErrorForStatus : Int -> String -> Error
+startErrorForStatus status body =
+    let
+        code =
+            errorFieldFromBody "code" body
+
+        detail =
+            errorFieldFromBody "message" body
+    in
+    if isAttachmentError status code then
+        AttachmentRejected (attachmentErrorText detail)
+
+    else
+        errorForStartTaskStatus status
+
+
+isAttachmentError : Int -> String -> Bool
+isAttachmentError status code =
+    (status == 409 && (code == "attachments_model_unsupported" || code == "attachments_unavailable" || String.startsWith "attachment" code))
+        || (status == 400 && (code == "invalid_attachment" || code == "too_many_attachments"))
+        || status == 413
+        || status == 415
+        || status == 507
+
+
+attachmentErrorText : String -> String
+attachmentErrorText detail =
+    if String.isEmpty detail then
+        "The attachment was rejected."
+
+    else
+        "The attachment was rejected: " ++ detail
 
 
 handleResponse : Http.Response String -> Result Error SessionDetail
@@ -561,6 +643,9 @@ instructionErrorForStatus status body =
              else
                 "The instruction was rejected: " ++ detail
             )
+
+    else if isAttachmentError status code then
+        AttachmentRejected (attachmentErrorText detail)
 
     else if status == 400 && code == "prompt_too_large" then
         InstructionRejected
@@ -849,13 +934,24 @@ decodeSaveFile =
 
 decodeAttempt : Decoder Attempt
 decodeAttempt =
-    Decode.map6 Attempt
+    Decode.map7 Attempt
         (Decode.field "attempt_id" Decode.string)
         (Decode.field "state" Decode.string)
         (Decode.maybe (Decode.field "step" Decode.string))
         (Decode.maybe (Decode.field "prompt" Decode.string))
         (Decode.maybe (Decode.field "started_at" Decode.string))
         (Decode.maybe (Decode.field "finished_at" Decode.string))
+        (Decode.oneOf [ Decode.field "attachments" (Decode.list decodeAttachment), Decode.succeed [] ])
+
+
+decodeAttachment : Decoder Attachment
+decodeAttachment =
+    Decode.map5 Attachment
+        (Decode.field "id" Decode.string)
+        (Decode.maybe (Decode.field "name" Decode.string))
+        (Decode.field "media_type" Decode.string)
+        (Decode.field "size" Decode.int)
+        (Decode.field "sha256" Decode.string)
 
 
 currentAttempt : SessionDetail -> Maybe Attempt
@@ -934,6 +1030,9 @@ errorMessage error =
             "The task request was rejected. Check the prompt, repository, model, and resources."
 
         InstructionRejected detail ->
+            detail
+
+        AttachmentRejected detail ->
             detail
 
         ModelOverrideUnavailable ->

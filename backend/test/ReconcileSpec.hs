@@ -29,7 +29,7 @@ main = hspec $ do
             wrongEnv = [("HOME_AGENTS_DATABASE", root </> "wrong.db"), ("HOME_AGENTS_LOG_ROOT", root </> "wrong-logs")]
         opened <- openPersistence database
         persistence <- either (error . show) pure opened
-        let task = newTask taskId attemptId (either (error . show) id (mkClientLabel "test")) testNow (TaskSpec "prompt" Nothing Nothing Nothing Nothing)
+        let task = newTask taskId attemptId (either (error . show) id (mkClientLabel "test")) testNow (TaskSpec "prompt" Nothing Nothing Nothing Nothing [])
         let pendingStore = either (error . show) id (setAttemptStep testNow taskId (Just resumeLaunchStep) (either (error . show) id (insertTask task emptyStore)))
         seeded <- persistTask persistence (either (error . show) id (getTask taskId pendingStore))
         seeded `shouldBe` Right ()
@@ -219,7 +219,7 @@ seedPending database taskId attemptId = do
   case opened of
     Left err -> pure (Left (show err))
     Right persistence -> do
-      let task = newTask taskId attemptId (either (error . show) id (mkClientLabel "test")) testNow (TaskSpec "prompt" Nothing Nothing Nothing Nothing)
+      let task = newTask taskId attemptId (either (error . show) id (mkClientLabel "test")) testNow (TaskSpec "prompt" Nothing Nothing Nothing Nothing [])
           pending = either (error . show) id (setAttemptStep testNow taskId (Just resumeLaunchStep) (either (error . show) id (insertTask task emptyStore)))
           pendingTask = either (error . show) id (getTask taskId pending)
       result <- persistTask persistence pendingTask

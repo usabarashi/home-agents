@@ -28,6 +28,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+import HomeAgents.Attachment (withAttachmentWriteLockAt)
 import HomeAgents.Container.Resume (ResumeState (..), validateResumeState)
 import qualified HomeAgents.Container.Resume as Resume
 import HomeAgents.Container.State (LaunchPhase (..), LaunchRecord (..))
@@ -35,11 +36,12 @@ import HomeAgents.Retention (RetentionFailure (..), RetentionPhase (..), Retenti
 import qualified HomeAgents.SafeDelete as SafeDelete
 import HomeAgents.Types (TaskId, mkTaskId, taskIdText)
 import System.Info (os)
+import System.Environment (lookupEnv)
 import qualified System.Posix.Directory as PosixDirectory
 import System.FilePath (isAbsolute, splitDirectories, (</>))
 import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
-import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFdStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
+import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFdStatus, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes)
 import System.Posix.IO (OpenFileFlags (cloexec, directory, nofollow, nonBlock), OpenMode (ReadOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
 import System.Posix.Types (DeviceID, Fd, FileID)
 import System.Posix.User (getEffectiveUserID)
@@ -388,11 +390,20 @@ completeDeletion rootFd stateFd task deleting = do
             synced <- try (fileSynchronise sessionsFd) :: IO (Either IOException ())
             pure $ either (const (Left "delete_failed")) (const (Right ())) synced
       case session of
-        Left "missing" -> finish
+        Left "missing" -> deleteAttachmentsAndFinish
         Left _ -> failDeletion stateFd task deleting
         Right (Left _) -> failDeletion stateFd task deleting
-        Right (Right ()) -> finish
+        Right (Right ()) -> deleteAttachmentsAndFinish
   where
+    deleteAttachmentsAndFinish = do
+      helperResult <- deleteHelperAttachmentTask rootFd task
+      case helperResult of
+        Left _ -> failDeletion stateFd task deleting
+        Right () -> do
+          attachments <- deleteAttachmentTask task
+          case attachments of
+            Left _ -> failDeletion stateFd task deleting
+            Right () -> finish
     finish = do
       synced <- try (fileSynchronise rootFd) :: IO (Either IOException ())
       case synced of
@@ -402,6 +413,72 @@ completeDeletion rootFd stateFd task deleting = do
           let deleted = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just finishedAt}
           result <- writeRetentionRecordAt stateFd task deleted
           pure $ either Left (const (Right (DeletionCompleted deleted))) result
+
+deleteHelperAttachmentTask :: Fd -> TaskId -> IO (Either String ())
+deleteHelperAttachmentTask rootFd task = do
+  result <- withDirAt rootFd "attachments" $ \attachmentsFd -> do
+    deleted <- SafeDelete.deleteTreeAt attachmentsFd (BS8.pack (T.unpack (taskIdText task)))
+    case deleted of
+      Left reason -> pure (Left reason)
+      Right () -> do
+        synced <- try (fileSynchronise attachmentsFd) :: IO (Either IOException ())
+        pure $ either (const (Left "delete_failed")) (const (Right ())) synced
+  pure $ case result of
+    Left "missing" -> Right ()
+    Left _ -> Left "delete_failed"
+    Right (Left _) -> Left "delete_failed"
+    Right (Right ()) -> Right ()
+
+deleteAttachmentTask :: TaskId -> IO (Either String ())
+deleteAttachmentTask task = do
+  configured <- lookupEnv "HOME_AGENTS_ATTACHMENT_ROOT"
+  logRoot <- lookupEnv "HOME_AGENTS_LOG_ROOT"
+  enabled <- lookupEnv "HOME_AGENTS_ATTACHMENTS_ENABLED"
+  resolved <- case configured of
+    Just root -> pure (Right (Just root))
+    Nothing -> case logRoot of
+      Just root | not (null root) -> pure (Right (Just (root </> "attachments")))
+      _ -> case fmap (T.toLower . T.strip . T.pack) enabled of
+        Just value | value `elem` ["1", "true", "yes"] -> pure (Left "delete_failed")
+        _ -> pure (Right Nothing)
+  case resolved of
+    Left reason -> pure (Left reason)
+    Right Nothing -> pure (Right ())
+    Right (Just root) -> deleteAttachmentRoot task root
+
+deleteAttachmentRoot :: TaskId -> FilePath -> IO (Either String ())
+deleteAttachmentRoot task root = do
+      statusResult <- try (getSymbolicLinkStatus root) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left err | isDoesNotExistError err -> pure (Right ())
+        Left _ -> pure (Left "delete_failed")
+        Right status
+          | not (isDirectory status) || isSymbolicLink status -> pure (Left "delete_failed")
+          | otherwise -> do
+              locked <- try (withAttachmentWriteLockAt root deleteUnderLock) :: IO (Either IOException (Either String ()))
+              pure (either (const (Left "delete_failed")) id locked)
+  where
+    deleteUnderLock rootFd = do
+      deleted <- SafeDelete.deleteTreeAt rootFd (BS8.pack (T.unpack (taskIdText task)))
+      case deleted of
+        Left _ -> pure (Left "delete_failed")
+        Right () -> do
+          historyResult <- withDirAt rootFd ".history" $ \historyFd -> do
+            markerResult <- SafeDelete.deleteFileAt historyFd (BS8.pack (T.unpack (taskIdText task)))
+            case markerResult of
+              Right () -> fileSynchronise historyFd
+              Left _ -> pure ()
+            pure markerResult
+          case historyResult of
+            Left "missing" -> finishAttachmentSync rootFd
+            Left _ -> pure (Left "delete_failed")
+            Right (Left _) -> pure (Left "delete_failed")
+            Right (Right ()) -> finishAttachmentSync rootFd
+
+finishAttachmentSync :: Fd -> IO (Either String ())
+finishAttachmentSync fd = do
+  synced <- try (fileSynchronise fd) :: IO (Either IOException ())
+  pure (either (const (Left "delete_failed")) (const (Right ())) synced)
 
 failDeletion :: Fd -> TaskId -> RetentionRecord -> IO (Either String DeletionOutcome)
 failDeletion stateFd task deleting = do

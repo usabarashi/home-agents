@@ -86,7 +86,7 @@ applyLine timestamp store traceLine = do
                 attemptId'
                 traceClient
                 timestamp
-                (TaskSpec "tla trace" Nothing Nothing Nothing Nothing)
+                (TaskSpec "tla trace" Nothing Nothing Nothing Nothing [])
         storeOrFail (insertTask task store)
       "resume" -> do
         beforeTask <- storeOrFail (getTask taskId store)

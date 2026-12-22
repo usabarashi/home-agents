@@ -2,6 +2,7 @@
 
 module HomeAgents.SafeDelete
   ( deleteTreeAt
+  , deleteFileAt
   ) where
 
 import Control.Exception (IOException, bracket, mask, onException, try)
@@ -25,6 +26,11 @@ deleteTreeAt :: Fd -> RawFilePath -> IO (Either String ())
 deleteTreeAt parent name
   | not (validEntryName name) = pure (Left "unsafe_path")
   | otherwise = deleteTreeEntry parent name
+
+deleteFileAt :: Fd -> RawFilePath -> IO (Either String ())
+deleteFileAt parent name
+  | not (validEntryName name) = pure (Left "unsafe_path")
+  | otherwise = unlinkAt parent name 0
 
 deleteTreeEntry :: Fd -> RawFilePath -> IO (Either String ())
 deleteTreeEntry parent name = mask $ \restore -> do

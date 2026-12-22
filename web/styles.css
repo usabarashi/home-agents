@@ -2614,3 +2614,52 @@ details summary::marker {
 .cancel-status {
   color: var(--muted);
 }
+
+.attachment-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.attachment-picker label {
+  cursor: pointer;
+}
+
+.attachment-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border, #ccc);
+  border-radius: 4px;
+  font-size: 0.85em;
+}
+
+.run-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+
+.attachment-thumbnail img {
+  max-width: 160px;
+  max-height: 120px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.attachment-picker label:has(+ input:focus-visible) {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}

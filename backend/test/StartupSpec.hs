@@ -88,12 +88,12 @@ withStartupServer fenceResult action =
     release <- newEmptyMVar
     let actions =
           HelperActions
-            { helperStart = \_ _ -> pure (Left "unexpected_start")
+            { helperStart = \_ _ _ -> pure (Left "unexpected_start")
             , helperWait = \_ -> pure (Left "unexpected_wait")
             , helperStop = \_ -> pure (Left "unexpected_stop")
             , helperDestroy = \_ -> pure (Left "unexpected_destroy")
             , helperClaimResume = \_ _ _ -> pure (Left "unexpected_claim")
-            , helperStartResume = \_ _ _ _ -> modifyIORef' started (+ 1) >> pure (Left "unexpected_resume_start")
+            , helperStartResume = \_ _ _ _ _ -> modifyIORef' started (+ 1) >> pure (Left "unexpected_resume_start")
             , helperResumeStatus = \_ -> pure (Right Nothing)
             , helperFenceResume = \_ _ -> putMVar entered () >> takeMVar release >> pure fenceResult
             , helperClaimGate = gate
@@ -123,7 +123,7 @@ seedPendingResume persistence store = do
       aid = rightOrFail (mkAttemptId "startup-attempt")
       next = rightOrFail (mkAttemptId "startup-next")
       client = rightOrFail (mkClientLabel "test")
-      spec = TaskSpec "fix the tests" Nothing Nothing Nothing Nothing
+      spec = TaskSpec "fix the tests" Nothing Nothing Nothing Nothing []
       task = newTask tid aid client t0 spec
   inserted <- withMetadataPendingInsert persistence store $ \current -> (, tid) <$> insertTask task current
   inserted `shouldBe` Right ()

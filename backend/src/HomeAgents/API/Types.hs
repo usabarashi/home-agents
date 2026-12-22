@@ -10,9 +10,11 @@ module HomeAgents.API.Types
   , maxSessionLimit
   , maxResponseBytes
   , maxPromptBytes
+  , maxAttachmentRequestBodyBytes
   , repositoryWaitMicros
   , CancelResponses
   , API
+  , AttachmentUpload (..)
   , StartTaskRequest (..)
   , MessageTaskRequest (..)
   , WorkspaceListing (..)
@@ -31,20 +33,25 @@ module HomeAgents.API.Types
   , AppEnv (..)
   , newAppEnv
   , newAppEnvWithPersistence
+  , newAppEnvWithPersistenceAndAttachmentStore
   ) where
 
 import Control.Concurrent (ThreadId)
+import Control.Monad (unless)
 import Control.Concurrent.MVar (MVar, newMVar)
 import Control.Concurrent.STM (TVar, newTVarIO)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), object, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Types (Parser)
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, newIORef)
+import Data.Foldable (toList)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import HomeAgents.Attachment (AttachmentStore, AttachmentUpload (..), defaultAttachmentConfig, newAttachmentStore)
 import HomeAgents.GitHub.Gateway (GitHubGatewayConfig)
 import HomeAgents.Persistence (Persistence, acquirePersistenceLock, persistenceErrorText)
 import HomeAgents.Repository (RepositoryPolicy)
@@ -72,6 +79,9 @@ maxResponseBytes = 1024 * 1024
 maxPromptBytes :: Int
 maxPromptBytes = 128 * 1024
 
+maxAttachmentRequestBodyBytes :: Int
+maxAttachmentRequestBodyBytes = 16 * 1024 * 1024
+
 repositoryWaitMicros :: Int
 repositoryWaitMicros = 30 * 1000000
 
@@ -84,6 +94,7 @@ type API =
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "cancel" :> UVerb 'POST '[JSON] CancelResponses
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "resume" :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "messages" :> ReqBody '[JSON] MessageTaskRequest :> Header "X-Home-Agents-Client" Text :> Verb 'POST 202 '[JSON] ResumeTaskResponse
+    :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "attachments" :> Capture "attachment_id" Text :> Raw
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "files" :> QueryParam "path" Text :> Get '[JSON] WorkspaceListing
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> QueryParam "path" Text :> Get '[JSON] WorkspaceFileResponse
     :<|> "v1" :> "tasks" :> Capture "task_id" Text :> "file" :> ReqBody '[JSON] SaveFileRequest :> Put '[JSON] SaveFileResponse
@@ -99,6 +110,7 @@ data StartTaskRequest = StartTaskRequest
   , startPublicationMode :: Maybe Text
   , startModel :: Maybe Text
   , startResources :: Maybe Resources
+  , startAttachments :: [AttachmentUpload]
   }
   deriving stock (Eq, Show)
 
@@ -112,6 +124,7 @@ instance FromJSON StartTaskRequest where
       <*> (objectValue .:? "publication" >>= parsePublicationIntent)
       <*> objectValue .:? "model"
       <*> objectValue .:? "resources"
+      <*> parseAttachmentList objectValue
 
 parsePublicationIntent :: Maybe Value -> Parser (Maybe Text)
 parsePublicationIntent Nothing = pure Nothing
@@ -124,9 +137,25 @@ parsePublicationIntent (Just (Object objectValue))
   | otherwise = fail "invalid publication intent"
 parsePublicationIntent _ = fail "invalid publication intent"
 
+parseAttachmentList :: KM.KeyMap Value -> Parser [AttachmentUpload]
+parseAttachmentList objectValue = do
+  let badKeys =
+        [ Key.toText key
+        | (key, _) <- KM.toList objectValue
+        , let lower = T.toLower (Key.toText key)
+        , lower == "attachments" && Key.toText key /= "attachments"
+        ]
+  unless (null badKeys) (fail "invalid attachment field")
+  case KM.lookup "attachments" objectValue of
+    Nothing -> pure []
+    Just Null -> fail "attachments must be an array"
+    Just (Array values) -> traverse parseJSON (toList values)
+    Just _ -> fail "attachments must be an array"
+
 data MessageTaskRequest = MessageTaskRequest
   { messagePrompt :: Text
   , messageModel :: Maybe Text
+  , messageAttachments :: [AttachmentUpload]
   }
   deriving stock (Eq, Show)
 
@@ -135,6 +164,7 @@ instance FromJSON MessageTaskRequest where
     MessageTaskRequest
       <$> objectValue .: "prompt"
       <*> objectValue .:? "model"
+      <*> parseAttachmentList objectValue
 
 newtype WorkspaceListing = WorkspaceListing
   { listingEntries :: [WorkspaceEntry]
@@ -351,6 +381,7 @@ data AppEnv = AppEnv
   , envWorkspaceLocks :: MVar (Map TaskId (MVar ()))
   , envBeforeLaunch :: TaskId -> IO ()
   , envBeforeMessageLock :: TaskId -> IO ()
+  , envAttachmentStore :: AttachmentStore
   }
 
 newAppEnv :: TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
@@ -358,6 +389,11 @@ newAppEnv = newAppEnvWithPersistence Nothing
 
 newAppEnvWithPersistence :: Maybe Persistence -> TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
 newAppEnvWithPersistence persistence store runner workspaceRoot config = do
+  attachmentStore <- newAttachmentStore (defaultAttachmentConfig workspaceRoot)
+  newAppEnvWithPersistenceAndAttachmentStore persistence store runner workspaceRoot config attachmentStore
+
+newAppEnvWithPersistenceAndAttachmentStore :: Maybe Persistence -> TVar Store -> Runner -> FilePath -> ApiConfig -> AttachmentStore -> IO AppEnv
+newAppEnvWithPersistenceAndAttachmentStore persistence store runner workspaceRoot config attachmentStore = do
   case persistence of
     Nothing -> pure ()
     Just handle -> do
@@ -370,4 +406,4 @@ newAppEnvWithPersistence persistence store runner workspaceRoot config = do
   repositorySlots <- newTVarIO True
   checkouts <- newTVarIO Map.empty
   workspaceLocks <- newMVar Map.empty
-  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()) (\_ -> pure ()))
+  pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()) (\_ -> pure ()) attachmentStore)

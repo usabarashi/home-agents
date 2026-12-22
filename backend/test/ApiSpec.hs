@@ -26,6 +26,7 @@ import System.Posix.Types (CPid)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HomeAgents.API
+import HomeAgents.Attachment (AttachmentConfig (..), AttachmentStore, defaultAttachmentQuotaBytes, defaultAttachmentTaskQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, verifyTaskAttachments)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..))
 import HomeAgents.GitHub.Gateway (GitHubGatewayConfig (..))
 import HomeAgents.Container.Resume (ClaimPhase (..))
@@ -35,7 +36,7 @@ import HomeAgents.Runner
 import HomeAgents.StateMachine (TaskEvent (..))
 import HomeAgents.Store (appendLogMessage, applyTaskEvent, emptyStore, getTask, getTasks, insertTask, logsFor, publishTask)
 import HomeAgents.Types
-import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status403, status413, status500, status501, status502, status503, statusMessage)
+import Network.HTTP.Types (accepted202, badRequest400, conflict409, hContentType, methodGet, methodPost, methodPut, notFound404, ok200, hHost, status403, status413, status415, status500, status501, status502, status503, statusMessage)
 import Network.Wai (Request (..))
 import Network.Wai.Test
 import System.Directory (canonicalizePath, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, listDirectory, removeDirectory, removeDirectoryRecursive, removeFile)
@@ -65,6 +66,87 @@ spec = describe "HTTP API" $ do
     response <- getPath env "/healthz"
     simpleStatus response `shouldBe` ok200
     eitherDecode (simpleBody response) `shouldBe` Right (Health "ok")
+
+  it "stores, passes, and serves task attachments" $ withAttachmentApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("with image" :: Text), "attachments" .= [object ["name" .= ("shot.png" :: Text), "media_type" .= ("image/png" :: Text), "data" .= tinyPngBase64]]])
+    simpleStatus response `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    let task = head (filter ((== tid) . taskId) tasks)
+        attachments = taskAttachments (taskSpec task)
+    length attachments `shouldBe` 1
+    let attachment = head attachments
+    attachmentMediaType attachment `shouldBe` "image/png"
+    attachmentSize attachment `shouldBe` BS.length tinyPngBytes
+    served <- getPath env (TE.encodeUtf8 ("/v1/tasks/" <> taskIdText tid <> "/attachments/" <> attachmentId attachment))
+    simpleStatus served `shouldBe` ok200
+    BL.toStrict (simpleBody served) `shouldBe` tinyPngBytes
+    lookup hContentType (simpleHeaders served) `shouldBe` Just "image/png"
+    lookup "X-Content-Type-Options" (simpleHeaders served) `shouldBe` Just "nosniff"
+    args <- readFile (envWorkspaceRoot env </> "pi-args.log")
+    args `shouldContain` "@"
+    args `shouldContain` T.unpack (attachmentId attachment)
+
+  it "rejects attachments when the feature is disabled" $ withApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("with image" :: Text), "attachments" .= [object ["name" .= ("shot.png" :: Text), "media_type" .= ("image/png" :: Text), "data" .= tinyPngBase64]]])
+    simpleStatus response `shouldBe` conflict409
+    body <- decodeBody response
+    errorCode body `shouldBe` "attachments_unavailable"
+    tasks <- getTasks <$> readTVarIO (envStore env)
+    tasks `shouldBe` []
+
+  it "removes old unreferenced attachment files during startup reconciliation" $
+    withSystemTempDirectory "home-agents-attachment-gc" $ \directory -> do
+      let root = directory </> "attachments"
+          orphan = root </> "task-orphan" </> "attempt-orphan" </> "att_attempt-orphan_0.png"
+      createDirectoryIfMissing True (takeDirectory orphan)
+      BS.writeFile orphan "orphan"
+      reconcileAttachmentRoot (AttachmentConfig True root defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model") [] 0
+      doesFileExist orphan `shouldReturn` False
+      doesDirectoryExist (root </> "task-orphan") `shouldReturn` False
+
+  it "detects missing attachment files for a queued task" $
+    withSystemTempDirectory "home-agents-attachment-verify" $ \directory -> do
+      now <- getCurrentTime
+      let root = directory </> "attachments"
+          attachment = Attachment "att_attempt-missing-att_0" (Just "shot.png") "image/png" 4 "deadbeef"
+          spec = TaskSpec "prompt" Nothing Nothing Nothing Nothing [attachment]
+          task = newTask (rightOrFail (mkTaskId "task-missing-att")) (rightOrFail (mkAttemptId "attempt-missing-att")) (rightOrFail (mkClientLabel "test")) now spec
+      store <- newAttachmentStore (AttachmentConfig True root defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model")
+      result <- verifyTaskAttachments store task
+      case result of
+        Left message -> T.unpack message `shouldContain` "not found"
+        Right () -> expectationFailure "missing attachment was not detected"
+
+  it "keeps attachment root single-writer" $
+    withSystemTempDirectory "home-agents-attachment-lock" $ \directory -> do
+      let config = AttachmentConfig True (directory </> "attachments") defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model"
+      _ <- newAttachmentStore config
+      second <- try (newAttachmentStore config) :: IO (Either IOException AttachmentStore)
+      case second of
+        Left _ -> pure ()
+        Right _ -> expectationFailure "second attachment store acquired the root lock"
+
+  it "rejects unsupported attachment types" $ withAttachmentApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("with image" :: Text), "attachments" .= [object ["name" .= ("shot.gif" :: Text), "media_type" .= ("image/gif" :: Text), "data" .= tinyPngBase64]]])
+    simpleStatus response `shouldBe` status415
+    body <- decodeBody response
+    errorCode body `shouldBe` "unsupported_attachment_type"
+
+  it "accepts a JPEG whose entropy-coded scan follows SOS" $ withAttachmentApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("with jpeg" :: Text), "attachments" .= [object ["name" .= ("shot.jpg" :: Text), "media_type" .= ("image/jpeg" :: Text), "data" .= tinyJpegBase64]]])
+    simpleStatus response `shouldBe` accepted202
+    StartTaskResponse tid <- decodeBody response
+    state <- waitForTerminal env tid
+    state `shouldBe` "succeeded"
+
+  it "rejects non-canonical Base64 padding" $ withAttachmentApi $ \env -> do
+    response <- startTask env (object ["prompt" .= ("bad base64" :: Text), "attachments" .= [object ["name" .= ("bad.png" :: Text), "media_type" .= ("image/png" :: Text), "data" .= ("AA=A" :: Text)]]])
+    simpleStatus response `shouldBe` badRequest400
+    body <- decodeBody response
+    errorCode body `shouldBe` "invalid_attachment"
 
   it "starts a read-only task through the GitHub gateway and disables edits" $ withGatewayApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text), "repository" .= ("https://github.com/ExampleOrg/Project" :: Text)])
@@ -107,7 +189,7 @@ spec = describe "HTTP API" $ do
             , taskBindingPullRequest = Nothing
             , taskBindingPublicationMode = Nothing
             }
-        spec = TaskSpec "legacy" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing
+        spec = TaskSpec "legacy" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing []
         task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec) {taskRepositoryBinding = Just binding}
     atomically $ modifyTVar' (envStore env) $ \store -> either (error . show) id (insertTask task store)
     statusResponse <- getPath env ("/v1/tasks/" <> TE.encodeUtf8 (taskIdText tid))
@@ -200,7 +282,7 @@ spec = describe "HTTP API" $ do
             , taskBindingPullRequest = Just pullRequest
             , taskBindingPublicationMode = Nothing
             }
-        taskSpecValue = TaskSpec "pr" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing
+        taskSpecValue = TaskSpec "pr" (Just "https://github.com/ExampleOrg/Project") Nothing Nothing Nothing []
         task = (newTask tid aid (either (error . show) id (mkClientLabel "test")) now taskSpecValue) {taskRepositoryBinding = Just binding}
         pullBody currentHead currentBaseSha stateValue mergedValue currentHeadRef currentBaseRef =
           "{\"repository_id\":9001,\"pull_request_number\":7,\"pull_request_id\":700,\"state\":\"" <> stateValue <> "\",\"merged\":" <> mergedValue <> ",\"draft\":false,"
@@ -473,7 +555,7 @@ spec = describe "HTTP API" $ do
     let tid = either (error . show) id (mkTaskId "task-unsupported")
         aid = either (error . show) id (mkAttemptId "attempt-unsupported")
         client = either (error . show) id (mkClientLabel "test")
-        spec = TaskSpec "old task" Nothing Nothing (Just (Resources (Just 1) Nothing Nothing)) Nothing
+        spec = TaskSpec "old task" Nothing Nothing (Just (Resources (Just 1) Nothing Nothing)) Nothing []
         task = newTask tid aid client now spec
     atomically $ modifyTVar' (envStore env) $ \store -> either (error . show) id (insertTask task store)
     before <- readTVarIO (envStore env)
@@ -748,7 +830,7 @@ spec = describe "HTTP API" $ do
     let tid = either (error . show) id (mkTaskId "task-nspawn-large")
         aid = either (error . show) id (mkAttemptId "attempt-nspawn-large")
         client = either (error . show) id (mkClientLabel "test")
-        spec = TaskSpec "fix" Nothing Nothing Nothing Nothing
+        spec = TaskSpec "fix" Nothing Nothing Nothing Nothing []
         task = newTask tid aid client now spec
     atomically $ modifyTVar' (envStore env) $ \store ->
       let inserted = either (error . show) id (insertTask task store)
@@ -1121,10 +1203,44 @@ spec = describe "HTTP API" $ do
     errorCode errorBody `shouldBe` "unavailable"
 
   it "rejects an oversized request body" $ withApi $ \env -> do
-    response <- startTask env (object ["prompt" .= T.replicate 300000 "x"])
+    response <- postPath env "/v1/tasks/unknown/resume" (object ["prompt" .= T.replicate 300000 "x"])
     simpleStatus response `shouldBe` status413
     errorBody <- decodeBody response
     errorCode errorBody `shouldBe` "payload_too_large"
+
+  it "rejects duplicate JSON keys and trailing JSON values" $ withApi $ \env -> do
+    let rawPost body =
+          runSession
+            ( srequest
+                ( SRequest
+                    defaultRequest
+                      { requestMethod = methodPost
+                      , rawPathInfo = "/v1/tasks"
+                      , pathInfo = ["v1", "tasks"]
+                      , requestHeaders = [(hHost, testHost), (hContentType, "application/json")]
+                      }
+                    body
+                )
+            )
+            (apiApp env)
+    duplicate <- rawPost "{\"prompt\":\"a\",\"prompt\":\"b\"}"
+    simpleStatus duplicate `shouldBe` badRequest400
+    duplicateBody <- decodeBody duplicate
+    errorCode duplicateBody `shouldBe` "invalid_json"
+    trailing <- rawPost "{\"prompt\":\"a\"}{\"prompt\":\"b\"}"
+    simpleStatus trailing `shouldBe` badRequest400
+    trailingBody <- decodeBody trailing
+    errorCode trailingBody `shouldBe` "invalid_json"
+    spaced <- rawPost "{ \"prompt\" : \"a\" , \"model\" : null }"
+    simpleStatus spaced `shouldBe` accepted202
+    escapedData <- rawPost "{\"prompt\":\"a\",\"attachments\":[{\"media_type\":\"image/png\",\"data\":\"\\u0069VBORw0KGgo=\"}]}"
+    simpleStatus escapedData `shouldBe` badRequest400
+    escapedBody <- decodeBody escapedData
+    errorCode escapedBody `shouldBe` "invalid_json"
+    overheadBody <- rawPost (BL.fromStrict ("{\"prompt\":\"a\",\"attachments\":[{\"media_type\":\"image/png\",\"data\":\"" <> TE.encodeUtf8 tinyPngBase64 <> "\"}],\"pad\":\"" <> BS.replicate 270000 32 <> "\"}"))
+    simpleStatus overheadBody `shouldBe` status413
+    overheadResponse <- decodeBody overheadBody
+    errorCode overheadResponse `shouldBe` "payload_too_large"
 
   it "returns recent logs" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])
@@ -1453,6 +1569,39 @@ spec = describe "HTTP API" $ do
     state <- waitForTerminal env tid
     state `shouldBe` "cancelled"
 
+withAttachmentApi :: (AppEnv -> IO a) -> IO a
+withAttachmentApi action =
+  withSystemTempDirectory "home-agents-attachment-api" $ \directory -> do
+    let piPath = directory </> "pi"
+        workspace = directory </> "workspace"
+        attachmentRoot = directory </> "attachments"
+    createDirectoryIfMissing True workspace
+    writeFile piPath "#!/bin/sh\nprintf '%s\\n' \"$@\" > pi-args.log\nexit 0\n"
+    setFileMode piPath 0o755
+    store <- newTVarIO emptyStore
+    let sessionRoot = directory </> "pi-sessions"
+        runnerConfig =
+          (defaultRunnerConfig piPath workspace)
+            { runnerSpawn = localSpawnWithSessionAndAttachments piPath sessionRoot (Just attachmentRoot) (piArgumentsWithSession "test/model" sessionRoot)
+            , runnerStop = localStop
+            , runnerLogRoot = directory </> "logs"
+            , runnerSessionRoot = Just sessionRoot
+            , runnerMaxConcurrency = 1
+            }
+    runner <- newRunner runnerConfig store
+    attachmentStore <- newAttachmentStore (AttachmentConfig True attachmentRoot defaultAttachmentQuotaBytes defaultAttachmentTaskQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model")
+    env <- newAppEnv store runner workspace (ApiConfig testPort "127.0.0.1" [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
+    action env {envAttachmentStore = attachmentStore}
+
+tinyPngBase64 :: Text
+tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+tinyJpegBase64 :: Text
+tinyJpegBase64 = "/9j/wAALCAABAAEBAREA/9oACAEBAAA/ABI0/wBW/9k="
+
+tinyPngBytes :: BS.ByteString
+tinyPngBytes = BS.pack [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]
+
 withApi :: (AppEnv -> IO a) -> IO a
 withApi = withApiWithHook (\_ -> pure ())
 
@@ -1717,7 +1866,7 @@ withNspawnResumeSlotApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ _ -> modifyIORef' starts (+ 1) >> pure (Right target))
+            , runnerResumeStart = Just (\_ _ _ _ _ -> modifyIORef' starts (+ 1) >> pure (Right target))
             , runnerSlotWaitHook = Just (putMVar slotWait ())
             }
     runner <- newRunner config store
@@ -1744,7 +1893,7 @@ withNspawnResumeShutdownApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ _ -> putMVar started () >> takeMVar release >> pure (Right target))
+            , runnerResumeStart = Just (\_ _ _ _ _ -> putMVar started () >> takeMVar release >> pure (Right target))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort "127.0.0.1" [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
@@ -1766,7 +1915,7 @@ withNspawnResumeClaimFailureApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Left "transport closed"))
-            , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "unexpected start"))
+            , runnerResumeStart = Just (\_ _ _ _ _ -> pure (Left "unexpected start"))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort "127.0.0.1" [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
@@ -1788,7 +1937,7 @@ withNspawnResumeStartFailureApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ _ -> pure (Left "start_failed"))
+            , runnerResumeStart = Just (\_ _ _ _ _ -> pure (Left "start_failed"))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort "127.0.0.1" [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
@@ -1834,7 +1983,7 @@ withNspawnResumeStatusSequenceApi supported statuses action =
             , runnerResumeSupported = supported
             , runnerResumeStatus = Just (\_ -> nextStatus)
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ _ -> pure (Right target))
+            , runnerResumeStart = Just (\_ _ _ _ _ -> pure (Right target))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort "127.0.0.1" [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
@@ -1859,7 +2008,7 @@ withNspawnMessageApi action =
             , runnerResumeSupported = True
             , runnerResumeStatus = Just (\_ -> pure (Right (Just 1)))
             , runnerResumeClaim = Just (\_ _ _ -> pure (Right Claimed))
-            , runnerResumeStart = Just (\_ _ _ prompt -> writeIORef startedPrompt (Just prompt) >> pure (Right target))
+            , runnerResumeStart = Just (\_ _ _ prompt _ -> writeIORef startedPrompt (Just prompt) >> pure (Right target))
             }
     runner <- newRunner config store
     env <- newAppEnv store runner workspace (ApiConfig testPort "127.0.0.1" [] (RepositoryPolicy False False 120000000 "git" [] Map.empty) GitHubAccessDisabled)
@@ -2024,7 +2173,7 @@ seedTaskAt env tid terminal offsetSeconds = do
   now <- getCurrentTime
   let at = addUTCTime (fromInteger offsetSeconds) now
       aid = either (error . show) id (mkAttemptId ("attempt-" <> taskIdText tid))
-      spec = TaskSpec "workspace test" Nothing Nothing Nothing Nothing
+      spec = TaskSpec "workspace test" Nothing Nothing Nothing Nothing []
       task = newTask tid aid (either (error . show) id (mkClientLabel "test")) at spec
       store0 = rightOrFail (insertTask task emptyStore)
       store1 = rightOrFail (applyTaskEvent at tid Dispatch store0)
@@ -2037,7 +2186,7 @@ seedRunningTask :: AppEnv -> TaskId -> IO ()
 seedRunningTask env tid = do
   now <- getCurrentTime
   let aid = either (error . show) id (mkAttemptId ("attempt-" <> taskIdText tid))
-      spec = TaskSpec "workspace test" (Just "demo") Nothing Nothing Nothing
+      spec = TaskSpec "workspace test" (Just "demo") Nothing Nothing Nothing []
       task = newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec
       store0 = rightOrFail (insertTask task emptyStore)
       store1 = rightOrFail (applyTaskEvent now tid Dispatch store0)
@@ -2048,7 +2197,7 @@ seedTerminalTask :: AppEnv -> TaskId -> Maybe Text -> IO ()
 seedTerminalTask env tid repository = do
   now <- getCurrentTime
   let aid = either (error . show) id (mkAttemptId ("attempt-" <> taskIdText tid))
-      spec = TaskSpec "workspace test" repository Nothing Nothing Nothing
+      spec = TaskSpec "workspace test" repository Nothing Nothing Nothing []
       task = newTask tid aid (either (error . show) id (mkClientLabel "test")) now spec
       store0 = rightOrFail (insertTask task emptyStore)
       store1 = rightOrFail (applyTaskEvent now tid Dispatch store0)

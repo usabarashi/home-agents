@@ -97,6 +97,21 @@ before(async () => {
       response.end(JSON.stringify({ task_id: "task-ok", attempt_id: "attempt-one", state: "cancelling" }));
       return;
     }
+    if ((request.url === "/v1/tasks/task-ok/attachments/att_html_404" || request.url === "/v1/tasks/task-ok/attachments/att_html_500") && request.method === "GET") {
+      response.writeHead(request.url.endsWith("_404") ? 404 : 500, { "content-type": "text/html" });
+      response.end("<html>error</html>");
+      return;
+    }
+    if (request.url === "/v1/tasks/task-ok/attachments/att_html" && request.method === "GET") {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end("<script>bad</script>");
+      return;
+    }
+    if (request.url === "/v1/tasks/task-ok/attachments/att_attempt-one_0" && request.method === "GET") {
+      response.writeHead(200, { "content-type": "image/png" });
+      response.end(Buffer.from([137, 80, 78, 71]));
+      return;
+    }
     if (request.url === "/v1/tasks/task-ok/resume" && request.method === "POST") {
       response.writeHead(202, { "content-type": "application/json" });
       response.end(JSON.stringify({ task_id: "task-ok", attempt_id: "attempt-two", state: "queued" }));
@@ -329,6 +344,30 @@ test("adds anti-framing and nosniff headers to every response", async () => {
     assert.equal(response.headers.get("x-content-type-options"), "nosniff", path);
     assert.equal(response.headers.get("content-security-policy"), "frame-ancestors 'none'", path);
   }
+});
+
+test("forces safe JSON content types on attachment error responses", async () => {
+  for (const path of ["att_html_404", "att_html_500"]) {
+    const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/attachments/${path}`);
+    assert.equal(response.status, path.endsWith("404") ? 404 : 500);
+    assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+});
+
+test("does not serve non-image attachment content types inline", async () => {
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/attachments/att_html`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "application/octet-stream");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+});
+
+test("proxies attachment bytes with the upstream image media type", async () => {
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/attachments/att_attempt-one_0`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "image/png");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array([137, 80, 78, 71]));
 });
 
 test("forces proxied API responses to JSON instead of trusting upstream content types", async () => {
@@ -684,7 +723,7 @@ test("rejects an oversized task creation body", async () => {
   const response = await fetch(`${inspectorBase}/api/v1/tasks`, {
     method: "POST",
     headers: { origin: inspectorBase, "content-type": "application/json" },
-    body: JSON.stringify({ prompt: "x".repeat(256 * 1024) }),
+    body: JSON.stringify({ prompt: "x".repeat(16 * 1024 * 1024 + 1) }),
   });
 
   assert.equal(response.status, 413);

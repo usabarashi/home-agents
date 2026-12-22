@@ -20,6 +20,7 @@ module HomeAgents.Types
   , failureReasonToText
   , parseFailureReason
   , TaskSpec (..)
+  , Attachment (..)
   , Resources (..)
   , resourcePolicyError
   , LogStream (..)
@@ -57,6 +58,7 @@ module HomeAgents.Types
   , taskErrorText
   ) where
 
+import HomeAgents.Types.Attachment
 import HomeAgents.Types.Core
 import HomeAgents.Types.GitHub
 import HomeAgents.Types.Session

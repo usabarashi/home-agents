@@ -15,14 +15,14 @@ import HomeAgents.Container
 import HomeAgents.Container.Client (sendContainerRequest)
 import HomeAgents.Container.Resume (ClaimPhase (..))
 import HomeAgents.Runner (RunnerResumeClaim, RunnerResumeStart, RunnerResumeStatus, RunnerSpawn, RunnerStop, RunnerTarget (..), RunnerTargetBackend (..))
-import HomeAgents.Types (AttemptId, TaskId, TaskSpec (taskPrompt), mkTaskId, taskIdText)
+import HomeAgents.Types (Attachment, AttemptId, TaskId, TaskSpec (taskAttachments, taskPrompt), mkTaskId, taskIdText)
 import System.Exit (ExitCode (..))
 import System.IO (IOMode (ReadMode), openFile)
 import System.Timeout (timeout)
 
 nspawnSpawn :: FilePath -> RunnerSpawn
 nspawnSpawn socket tid _workspace spec = do
-  response <- sendContainerRequest socket (StartContainer tid (taskPrompt spec))
+  response <- sendContainerRequest socket (StartContainer tid (taskPrompt spec) (taskAttachments spec))
   case response of
     Left err -> pure (Left err)
     Right (ContainerStarted containerId) -> do
@@ -67,8 +67,8 @@ fenceTimeoutMicros :: Int
 fenceTimeoutMicros = 5000000
 
 nspawnStartResume :: FilePath -> RunnerResumeStart
-nspawnStartResume socket tid aid expected prompt = do
-  response <- sendContainerRequest socket (StartResume tid aid expected prompt)
+nspawnStartResume socket tid aid expected prompt attachments = do
+  response <- sendContainerRequest socket (StartResume tid aid expected prompt attachments)
   pure $ case response of
     Right ContainerResumeStarted ->
       Right (RunnerTarget (T.unpack (taskIdText tid)) (waitFor socket tid) (ContainerProcess (T.unpack (taskIdText tid))))

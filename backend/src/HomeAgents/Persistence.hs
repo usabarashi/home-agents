@@ -207,24 +207,24 @@ loadPersistedTaskUnlocked persistence tid = do
 
 selectTasks :: SQLite.Query
 selectTasks =
-  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json \
+  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json, attachments_json \
   \FROM tasks ORDER BY created_at, task_id"
 
 selectAttempts :: SQLite.Query
 selectAttempts =
   "SELECT task_id, attempt_id, ordinal, state, step, prompt, created_at, updated_at, \
-  \started_at, finished_at, reason, exit_code, changed_files_json \
+  \started_at, finished_at, reason, exit_code, changed_files_json, attachments_json \
   \FROM attempts ORDER BY task_id, ordinal"
 
 selectTaskById :: SQLite.Query
 selectTaskById =
-  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json \
+  "SELECT task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json, attachments_json \
   \FROM tasks WHERE task_id = ?"
 
 selectAttemptsByTask :: SQLite.Query
 selectAttemptsByTask =
   "SELECT task_id, attempt_id, ordinal, state, step, prompt, created_at, updated_at, \
-  \started_at, finished_at, reason, exit_code, changed_files_json \
+  \started_at, finished_at, reason, exit_code, changed_files_json, attachments_json \
   \FROM attempts WHERE task_id = ? ORDER BY ordinal"
 
 data TaskRow = TaskRow
@@ -236,12 +236,14 @@ data TaskRow = TaskRow
   , rowClient :: Text
   , rowCreatedAt :: Text
   , rowRepositoryBinding :: Maybe Text
+  , rowTaskAttachments :: Text
   }
 
 instance FromRow TaskRow where
   fromRow =
     TaskRow
       <$> field
+      <*> field
       <*> field
       <*> field
       <*> field
@@ -264,12 +266,14 @@ data AttemptRow = AttemptRow
   , rowReason :: Maybe Text
   , rowExitCode :: Maybe Int
   , rowChangedFiles :: Text
+  , rowAttemptAttachments :: Text
   }
 
 instance FromRow AttemptRow where
   fromRow =
     AttemptRow
       <$> field
+      <*> field
       <*> field
       <*> field
       <*> field
@@ -290,6 +294,7 @@ decodeTask attemptsByTask row = do
   createdAt <- decodeTime "tasks.created_at" (rowCreatedAt row)
   resources <- traverse (decodeJson "tasks.resources_json") (rowResources row)
   repositoryBinding <- traverse (decodeJson "tasks.repository_binding_json") (rowRepositoryBinding row)
+  taskAttachmentsValue <- decodeJson "tasks.attachments_json" (rowTaskAttachments row)
   attemptRows <- sortAttempts (Map.findWithDefault [] (rowTaskId row) attemptsByTask)
   attempts <- traverse decodeAttempt attemptRows
   case attempts of
@@ -305,6 +310,7 @@ decodeTask attemptsByTask row = do
                 , taskModel = rowModel row
                 , taskResources = resources
                 , taskSessionFile = Nothing
+                , taskAttachments = taskAttachmentsValue
                 }
           , taskClient = clientValue
           , taskCreatedAt = createdAt
@@ -327,6 +333,7 @@ decodeAttempt row = do
   started <- traverse (decodeTime "attempts.started_at") (rowAttemptStartedAt row)
   finished <- traverse (decodeTime "attempts.finished_at") (rowAttemptFinishedAt row)
   changedFiles <- decodeJson "attempts.changed_files_json" (rowChangedFiles row)
+  attemptAttachmentsValue <- decodeJson "attempts.attachments_json" (rowAttemptAttachments row)
   pure
     Attempt
       { attemptId = attemptIdValue
@@ -340,6 +347,7 @@ decodeAttempt row = do
       , attemptReason = reason
       , attemptExitCode = rowExitCode row
       , attemptChangedFiles = changedFiles
+      , attemptAttachments = attemptAttachmentsValue
       }
 
 sortAttempts :: [AttemptRow] -> Either PersistenceError [AttemptRow]
@@ -711,12 +719,13 @@ persistTaskUnlocked persistence task = do
     withTransactionSafe (persistenceConnection persistence) $ do
       SQLite.execute
         (persistenceConnection persistence)
-        "INSERT INTO tasks(task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json) \
-        \VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+        "INSERT INTO tasks(task_id, prompt, repository_id, model, resources_json, client_label, created_at, repository_binding_json, attachments_json) \
+        \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
         \ON CONFLICT(task_id) DO UPDATE SET \
         \prompt = excluded.prompt, repository_id = excluded.repository_id, model = excluded.model, \
         \resources_json = excluded.resources_json, client_label = excluded.client_label, \
-        \created_at = excluded.created_at, repository_binding_json = excluded.repository_binding_json"
+        \created_at = excluded.created_at, repository_binding_json = excluded.repository_binding_json, \
+        \attachments_json = excluded.attachments_json"
         ( taskIdText (taskId task)
         , taskPrompt (taskSpec task)
         , taskRepository (taskSpec task)
@@ -725,6 +734,7 @@ persistTaskUnlocked persistence task = do
         , clientLabelText (taskClient task)
         , encodeTime (taskCreatedAt task)
         , encodeMaybeJson (taskRepositoryBinding task)
+        , encodeJson (taskAttachments (taskSpec task))
         )
       SQLite.execute
         (persistenceConnection persistence)
@@ -753,6 +763,7 @@ data AttemptWrite = AttemptWrite
   , writeReason :: Maybe Text
   , writeExitCode :: Maybe Int
   , writeChangedFiles :: Text
+  , writeAttachments :: Text
   }
 
 instance SQLite.ToRow AttemptWrite where
@@ -770,6 +781,7 @@ instance SQLite.ToRow AttemptWrite where
     , toField (writeReason row)
     , toField (writeExitCode row)
     , toField (writeChangedFiles row)
+    , toField (writeAttachments row)
     ]
 
 insertAttempt :: Persistence -> TaskId -> (Int, Attempt) -> IO ()
@@ -778,8 +790,8 @@ insertAttempt persistence tid (ordinal, attempt) =
     (persistenceConnection persistence)
     "INSERT INTO attempts(\
     \task_id, attempt_id, ordinal, state, step, prompt, created_at, updated_at, started_at, finished_at, \
-    \reason, exit_code, changed_files_json) \
-    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    \reason, exit_code, changed_files_json, attachments_json) \
+    \VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ( AttemptWrite
         { writeTaskId = taskIdText tid
         , writeAttemptId = attemptIdText (attemptId attempt)
@@ -794,6 +806,7 @@ insertAttempt persistence tid (ordinal, attempt) =
         , writeReason = fmap failureReasonToText (attemptReason attempt)
         , writeExitCode = attemptExitCode attempt
         , writeChangedFiles = encodeJson (attemptChangedFiles attempt)
+        , writeAttachments = encodeJson (attemptAttachments attempt)
         }
     )
 

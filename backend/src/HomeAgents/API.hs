@@ -11,6 +11,7 @@ module HomeAgents.API
   , AppEnv (..)
   , newAppEnv
   , newAppEnvWithPersistence
+  , newAppEnvWithPersistenceAndAttachmentStore
   , apiApp
   , StartTaskRequest (..)
   , StartTaskResponse (..)
@@ -35,7 +36,7 @@ module HomeAgents.API
   ) where
 
 import Control.Concurrent (ThreadId, forkIO, killThread, myThreadId, threadDelay)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (atomically, modifyTVar', readTVar, readTVarIO, registerDelay, retry, writeTVar)
 import Control.Monad (forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
@@ -48,6 +49,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Char (isControl, isSpace)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, finally, fromException, mask, onException, throwIO, try)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Data.SOP.BasicFunctors (I (..))
@@ -59,6 +61,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import HomeAgents.API.Middleware (bodyLimitGuard, hostGuard)
 import HomeAgents.API.Types
 import HomeAgents.API.Workspace (fileResponse, saveResponse, withTaskRoot, withTaskWorkspaceLock, workspaceFailure)
+import HomeAgents.Attachment (attachmentErrorCode, attachmentErrorStatus, attachmentErrorText, attachmentModelSupportsImages, attachmentStoreEnabled, deleteAttachments, loadAttachment, markTaskImages, storeUploads, taskHasImages, unmarkTaskImages)
 import HomeAgents.Container (ContainerRequest (..), encodeContainerRequest)
 import HomeAgents.GitHub (RepositoryCapability (..), RepositoryResolution (..), RepositoryUrl (..), parseRepositoryUrl, repositoryUrlText)
 import HomeAgents.GitHub.Broker (BrokerRequest (..), BrokerResponse (..), sendBrokerRequest)
@@ -74,9 +77,11 @@ import HomeAgents.Store
 import HomeAgents.Types
 import HomeAgents.Workspace
 import System.Directory (canonicalizePath, doesDirectoryExist, listDirectory)
-import Network.HTTP.Types (Status, hContentType, status400, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
+import Network.Wai (Application, Response, requestMethod, responseLBS)
+import Network.HTTP.Types (Status, hContentType, methodGet, status200, status400, status405, status403, status404, status409, status413, status500, status501, status502, status503, statusCode, statusMessage)
 import Servant
 import System.FilePath ((</>), takeExtension, takeFileName)
+import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Types (Fd)
 import System.Posix.User (getEffectiveUserID)
@@ -94,6 +99,7 @@ apiServer env =
     :<|> cancelHandler env
     :<|> resumeHandler env
     :<|> messageHandler env
+    :<|> attachmentHandler env
     :<|> filesHandler env
     :<|> fileHandler env
     :<|> saveFileHandler env
@@ -516,8 +522,8 @@ gatewayBinding parsed resolution pullRequest =
     , taskBindingPublicationMode = Nothing
     }
 
-startPrepared :: AppEnv -> StartTaskRequest -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
-startPrepared env request client now tid aid = mask $ \restore -> do
+startPrepared :: AppEnv -> StartTaskRequest -> [Attachment] -> ClientLabel -> UTCTime -> TaskId -> AttemptId -> IO (Either (Status, Text, Text) StartTaskResponse)
+startPrepared env request attachments client now tid aid = mask $ \restore -> do
   prepared <- restore $
     case apiGitHubAccess (envApiConfig env) of
       GitHubAccessDisabled ->
@@ -645,6 +651,7 @@ startPrepared env request client now tid aid = mask $ \restore -> do
               , taskModel = startModel request
               , taskResources = startResources request
               , taskSessionFile = Nothing
+              , taskAttachments = attachments
               }
           newTaskValue =
             (newTask tid aid client now spec)
@@ -732,11 +739,42 @@ startHandler env request clientHeader = do
 
   now <- liftIO getCurrentTime
   (tid, aid) <- liftIO (newIds env)
-  result <- liftIO $ withCheckout env tid (startPrepared env request client now tid aid)
-  case result of
-    Nothing -> throwApiError status503 "unavailable" "server is shutting down"
-    Just (Left (status, code, message)) -> throwApiError status code message
-    Just (Right response) -> pure response
+  when (not (null (startAttachments request)) && attachmentStoreEnabled (envAttachmentStore env) && not (attachmentModelSupportsImages (envAttachmentStore env) (startModel request))) $
+    throwApiError status409 "attachments_model_unsupported" "the selected model does not support image input"
+  preparedAttachments <- liftIO (storeUploads (envAttachmentStore env) tid aid (startAttachments request))
+  case preparedAttachments of
+    Left err -> throwApiError (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err)
+    Right attachments -> do
+      when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnStartPromptFits tid (startPrompt request) attachments)) $ do
+        liftIO (deleteAttachments (envAttachmentStore env) tid aid attachments)
+        throwApiError status400 "prompt_too_large" "prompt is too large for the nspawn helper"
+      when (not (null attachments)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
+      result <-
+        liftIO $
+          (withCheckout env tid (startPrepared env request attachments client now tid aid))
+            `onException` cleanupUnusedAttachments env tid aid attachments
+      case result of
+        Nothing -> do
+          liftIO (cleanupUnusedAttachments env tid aid attachments)
+          throwApiError status503 "unavailable" "server is shutting down"
+        Just (Left (status, code, message)) -> do
+          liftIO (cleanupUnusedAttachments env tid aid attachments)
+          throwApiError status code message
+        Just (Right response) -> pure response
+
+cleanupUnusedAttachments :: AppEnv -> TaskId -> AttemptId -> [Attachment] -> IO ()
+cleanupUnusedAttachments env tid aid attachments = do
+  store <- readTVarIO (envStore env)
+  let taskResult = getTask tid store
+      taskExists = case taskResult of
+        Left _ -> False
+        Right _ -> True
+      attemptExists = case taskResult of
+        Left _ -> False
+        Right task -> any ((== aid) . attemptId) (NE.toList (taskAttempts task))
+  unless attemptExists $
+    unless (null attachments) (deleteAttachments (envAttachmentStore env) tid aid attachments)
+  unless taskExists (unmarkTaskImages (envAttachmentStore env) tid)
 
 parseClientHeader :: Maybe Text -> Handler ClientLabel
 parseClientHeader clientHeader =
@@ -794,7 +832,7 @@ resumeHandler env rawTaskId clientHeader = do
     throwApiError status501 "resume_unavailable" "resume is not supported by this runner"
   now <- liftIO getCurrentTime
   aid <- liftIO (newAttemptId env)
-  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now resumePromptText Nothing)
+  result <- liftIO $ withCheckout env tid (resumePrepared env tid aid client now resumePromptText Nothing [])
   case result of
     Nothing -> throwApiError status503 "unavailable" "server is shutting down"
     Just (Left (status, code, message)) -> throwApiError status code message
@@ -819,7 +857,26 @@ messageHandler env rawTaskId request clientHeader = do
     throwApiError status501 "resume_unavailable" "additional instructions are not supported by this runner"
   now <- liftIO getCurrentTime
   aid <- liftIO (newAttemptId env)
-  when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt)) $
+  existingModel <- liftIO $ do
+    store <- readTVarIO (envStore env)
+    pure $ case getTask tid store of
+      Right task -> taskModel (taskSpec task)
+      Left _ -> Nothing
+  hasImages <- liftIO $ if null (messageAttachments request) then taskHasImages (envAttachmentStore env) tid else pure True
+  let effectiveModel = case messageModel request of
+        Just modelValue -> Just modelValue
+        Nothing -> existingModel
+  let modelCheckApplies =
+        (not (null (messageAttachments request)) && attachmentStoreEnabled (envAttachmentStore env))
+          || (null (messageAttachments request) && hasImages)
+  when (modelCheckApplies && not (attachmentModelSupportsImages (envAttachmentStore env) effectiveModel)) $
+    throwApiError status409 "attachments_model_unsupported" "the selected model does not support image input"
+  preparedAttachments <- liftIO (storeUploads (envAttachmentStore env) tid aid (messageAttachments request))
+  attachments <- case preparedAttachments of
+    Left err -> throwApiError (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err)
+    Right values -> pure values
+  when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt attachments)) $ do
+    liftIO (deleteAttachments (envAttachmentStore env) tid aid attachments)
     throwApiError status400 "prompt_too_large" "prompt is too large for the nspawn helper"
   expectedAttempt <- liftIO $ do
     store <- readTVarIO (envStore env)
@@ -827,14 +884,19 @@ messageHandler env rawTaskId request clientHeader = do
       Right task -> Just (attemptId (currentAttempt task))
       Left _ -> Nothing
   liftIO (envBeforeMessageLock env tid)
-  result <- liftIO $ withCheckout env tid $ withTaskWorkspaceLock env tid $ do
+  result <- liftIO $ (withCheckout env tid $ withTaskWorkspaceLock env tid $ do
     stopResult <- stopActiveAttemptForMessage env tid expectedAttempt
     case stopResult of
       Left err -> pure (Left err)
-      Right () -> resumePreparedUnlocked env tid aid client now prompt (messageModel request)
+      Right () -> resumePreparedUnlocked env tid aid client now prompt (messageModel request) attachments)
+    `onException` cleanupUnusedAttachments env tid aid attachments
   case result of
-    Nothing -> throwApiError status503 "unavailable" "server is shutting down"
-    Just (Left (status, code, message)) -> throwApiError status code message
+    Nothing -> do
+      liftIO (cleanupUnusedAttachments env tid aid attachments)
+      throwApiError status503 "unavailable" "server is shutting down"
+    Just (Left (status, code, message)) -> do
+      liftIO (cleanupUnusedAttachments env tid aid attachments)
+      throwApiError status code message
     Just (Right response) -> pure response
 
 stopActiveAttemptForMessage :: AppEnv -> TaskId -> Maybe AttemptId -> IO (Either (Status, Text, Text) ())
@@ -891,6 +953,71 @@ stopActiveAttemptForMessage env tid expectedAttempt = do
                   then pure (Left (status409, "task_not_resumable", "task did not stop in time"))
                   else threadDelay 50000 >> waitForStopped (remaining - 1)
 
+attachmentHandler :: AppEnv -> Text -> Text -> Tagged Handler Application
+attachmentHandler env rawTaskId rawAttachmentId = Tagged $ \request respond ->
+  if requestMethod request /= methodGet
+    then respond (attachmentErrorResponse status405 "method_not_allowed" "method not allowed")
+    else case mkTaskId rawTaskId of
+      Left _ -> respond (attachmentErrorResponse status400 "invalid_request" "invalid task_id")
+      Right tid -> do
+        store <- readTVarIO (envStore env)
+        case getTask tid store of
+          Left _ -> respond (attachmentErrorResponse status404 "task_not_found" "task not found")
+          Right task ->
+            case findAttachment (NE.toList (taskAttempts task)) rawAttachmentId of
+              Nothing -> respond (attachmentErrorResponse status404 "attachment_not_found" "attachment not found")
+              Just (aid, attachment) -> do
+                loaded <- loadAttachment (envAttachmentStore env) tid aid attachment
+                case loaded of
+                  Left err -> respond (attachmentErrorResponse (attachmentErrorStatus err) (attachmentErrorCode err) (attachmentErrorText err))
+                  Right (mediaType, bytes) -> mask $ \restore -> do
+                    acquired <- acquireAttachmentDownloadSlot
+                    if not acquired
+                      then respond (attachmentErrorResponse status503 "overloaded" "attachment download capacity is exhausted")
+                      else
+                        restore
+                          ( respond
+                              ( responseLBS
+                                  status200
+                                  [ (hContentType, TE.encodeUtf8 mediaType)
+                                  , ("X-Content-Type-Options", "nosniff")
+                                  , ("Cache-Control", "private, no-store")
+                                  ]
+                                  (BL.fromStrict bytes)
+                              )
+                          )
+                          `finally` releaseAttachmentDownloadSlot
+
+maxConcurrentAttachmentDownloads :: Int
+maxConcurrentAttachmentDownloads = 8
+
+attachmentDownloadSlots :: MVar Int
+attachmentDownloadSlots = unsafePerformIO (newMVar 0)
+{-# NOINLINE attachmentDownloadSlots #-}
+
+acquireAttachmentDownloadSlot :: IO Bool
+acquireAttachmentDownloadSlot = modifyMVar attachmentDownloadSlots $ \count ->
+  if count >= maxConcurrentAttachmentDownloads
+    then pure (count, False)
+    else pure (count + 1, True)
+
+releaseAttachmentDownloadSlot :: IO ()
+releaseAttachmentDownloadSlot = modifyMVar_ attachmentDownloadSlots (\count -> pure (max 0 (count - 1)))
+
+attachmentErrorResponse :: Status -> Text -> Text -> Response
+attachmentErrorResponse status code message =
+  responseLBS status [(hContentType, "application/json")] (encode (ErrorResponse code message (object [])))
+
+findAttachment :: [Attempt] -> Text -> Maybe (AttemptId, Attachment)
+findAttachment attempts wanted =
+  case [ (attemptId attempt, attachment)
+       | attempt <- attempts
+       , attachment <- attemptAttachments attempt
+       , attachmentId attachment == wanted
+       ] of
+    found : _ -> Just found
+    [] -> Nothing
+
 filesHandler :: AppEnv -> Text -> Maybe Text -> Handler WorkspaceListing
 filesHandler env rawTaskId rawPath = do
   tid <- parseTaskId rawTaskId
@@ -927,19 +1054,19 @@ saveFileHandler env rawTaskId request = do
     Left (status, code, message) -> throwApiError status code message
     Right response -> pure response
 
-resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePrepared env tid aid client now prompt model =
-  withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model)
+resumePrepared :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> [Attachment] -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePrepared env tid aid client now prompt model attachments =
+  withTaskWorkspaceLock env tid (resumePreparedUnlocked env tid aid client now prompt model attachments)
 
-resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePreparedUnlocked env tid aid client now prompt model = do
+resumePreparedUnlocked :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> [Attachment] -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedUnlocked env tid aid client now prompt model attachments = do
   operationCheck <- rejectActiveOperationsForTask env tid
   case operationCheck of
     Left err -> pure (Left err)
-    Right () -> resumePreparedAfterOperationCheck env tid aid client now prompt model
+    Right () -> resumePreparedAfterOperationCheck env tid aid client now prompt model attachments
 
-resumePreparedAfterOperationCheck :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePreparedAfterOperationCheck env tid aid client now prompt model = do
+resumePreparedAfterOperationCheck :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> [Attachment] -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedAfterOperationCheck env tid aid client now prompt model attachments = do
   store <- readTVarIO (envStore env)
   captureCheck <- case getTask tid store of
     Right task -> ensurePublicationCaptureComplete env task
@@ -947,13 +1074,13 @@ resumePreparedAfterOperationCheck env tid aid client now prompt model = do
   case captureCheck of
     Left err -> pure (Left err)
     Right () ->
-      if helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt)
+      if helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt attachments)
         then pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
-        else resumePreparedWithPrompt env tid aid client now prompt model
+        else resumePreparedWithPrompt env tid aid client now prompt model attachments
 
 
-resumePreparedWithPrompt :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumePreparedWithPrompt env tid aid client now prompt model = do
+resumePreparedWithPrompt :: AppEnv -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> Maybe Text -> [Attachment] -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumePreparedWithPrompt env tid aid client now prompt model attachments = do
   store <- readTVarIO (envStore env)
   case getTask tid store of
     Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
@@ -964,7 +1091,13 @@ resumePreparedWithPrompt env tid aid client now prompt model = do
     Right task -> do
       unprivileged <- (/= 0) <$> getEffectiveUserID
       let current = currentAttempt task
-      if not unprivileged
+      historicalImages <- taskHasImages (envAttachmentStore env) tid
+      let effectiveModel = case model of
+            Just modelValue -> Just modelValue
+            Nothing -> taskModel (taskSpec task)
+      if historicalImages && not (attachmentModelSupportsImages (envAttachmentStore env) effectiveModel)
+        then pure (Left (status409, "attachments_model_unsupported", "the selected model does not support image input"))
+        else if not unprivileged
         then pure (Left (status409, "resume_requires_unprivileged_runner", "resume requires a runner that cannot bypass session permissions"))
         else if attemptState current == Interrupted
         then pure (Left (status409, "resume_interrupted_unverified", "interrupted task requires verified cleanup before resume"))
@@ -976,7 +1109,7 @@ resumePreparedWithPrompt env tid aid client now prompt model = do
             then pure (Left (status409, "task_not_resumable", "task is not resumable"))
             else if helperResumeConfigured (runnerConfig (envRunner env)) then
               case (runnerResumeStatus (runnerConfig (envRunner env)), runnerResumeClaim (runnerConfig (envRunner env)), runnerResumeStart (runnerConfig (envRunner env))) of
-                (Just status, Just claim, Just start) -> resumeNspawnPrepared env task tid aid client now prompt status claim start
+                (Just status, Just claim, Just start) -> resumeNspawnPrepared env task tid aid client now prompt status claim start attachments
                 _ -> pure (Left (status500, "internal_error", "internal server error"))
             else do
                 let cwd = resumeWorkspace env task
@@ -992,13 +1125,14 @@ resumePreparedWithPrompt env tid aid client now prompt model = do
                         let cleanup = do
                               isOwned <- readIORef owned
                               unless isOwned (failResumedAttemptBestEffort env tid aid)
-                        appended <- restore (applyResumeTransition env now tid (attemptId current) aid prompt) `onException` cleanup
+                        appended <- restore (applyResumeTransition env now tid (attemptId current) aid prompt attachments) `onException` cleanup
                         case appended of
                           Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
                           Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
                           Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
                           Left _ -> pure (Left (status500, "internal_error", "internal server error"))
                           Right () -> do
+                            when (not (null attachments)) (restore (markTaskImages (envAttachmentStore env) tid) `onException` cleanup)
                             logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
                             case logged of
                               Left _ -> do
@@ -1006,7 +1140,7 @@ resumePreparedWithPrompt env tid aid client now prompt model = do
                                 pure (Left (status500, "internal_error", "internal server error"))
                               Right () -> do
                                 restore (envBeforeLaunch env tid) `onException` cleanup
-                                launched <- launchTask (envRunner env) tid aid cwd (followUpSpec task selectedSession prompt model) `onException` cleanup
+                                launched <- launchTask (envRunner env) tid aid cwd (followUpSpec task selectedSession prompt model attachments) `onException` cleanup
                                 case launched of
                                   Right () -> do
                                     writeIORef owned True
@@ -1015,8 +1149,8 @@ resumePreparedWithPrompt env tid aid client now prompt model = do
                                     cleanup
                                     pure (Left (status500, "internal_error", "internal server error"))
 
-resumeNspawnPrepared :: AppEnv -> Task -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> (TaskId -> IO (Either String (Maybe Integer))) -> (TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)) -> (TaskId -> AttemptId -> Integer -> Text -> IO (Either String RunnerTarget)) -> IO (Either (Status, Text, Text) ResumeTaskResponse)
-resumeNspawnPrepared env task tid aid client now prompt status claim start = mask $ \restore -> do
+resumeNspawnPrepared :: AppEnv -> Task -> TaskId -> AttemptId -> ClientLabel -> UTCTime -> Text -> (TaskId -> IO (Either String (Maybe Integer))) -> (TaskId -> AttemptId -> Integer -> IO (Either String ClaimPhase)) -> (TaskId -> AttemptId -> Integer -> Text -> [Attachment] -> IO (Either String RunnerTarget)) -> [Attachment] -> IO (Either (Status, Text, Text) ResumeTaskResponse)
+resumeNspawnPrepared env task tid aid client now prompt status claim start attachments = mask $ \restore -> do
   slotOwned <- newIORef False
   let releaseSlot = do
         owned <- readIORef slotOwned
@@ -1032,16 +1166,17 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start = mas
       pure (Left (responseStatus, message, "resume status unavailable"))
     Right Nothing -> pure (Left (status409, "resume_not_stopped", "task has no verified stopped generation"))
     Right (Just expected)
-      | not (nspawnPromptFits tid aid expected prompt) ->
+      | not (nspawnPromptFits tid aid expected prompt attachments) ->
           pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
       | otherwise -> do
-      appended <- restore (applyResumeTransition env now tid (attemptId current) aid prompt) `onException` cleanup
+      appended <- restore (applyResumeTransition env now tid (attemptId current) aid prompt attachments) `onException` cleanup
       case appended of
         Left (StoreResumeNotTerminal _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
         Left (StoreResumeNotCurrent _ _) -> pure (Left (status409, "task_not_resumable", "task is not resumable"))
         Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
         Left _ -> pure (Left (status500, "internal_error", "internal server error"))
         Right () -> do
+          when (not (null attachments)) (restore (markTaskImages (envAttachmentStore env) tid) `onException` cleanup)
           logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
           case logged of
             Left _ -> cleanup >> pure (Left (status500, "internal_error", "internal server error"))
@@ -1058,7 +1193,7 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start = mas
                 Right (Just observed) ->
                   if observed /= expected
                     then cleanup >> pure (Left (status409, "generation_mismatch", "resume generation changed"))
-                    else if not (nspawnPromptFits tid aid observed prompt)
+                    else if not (nspawnPromptFits tid aid observed prompt attachments)
                       then cleanup >> pure (Left (status400, "prompt_too_large", "prompt is too large for the nspawn helper"))
                       else do
                         claimed <- restore (claim tid aid observed) `onException` releaseSlot
@@ -1069,15 +1204,15 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start = mas
                                 cleanup >> pure (Left (responseStatus, message, "resume claim rejected"))
                             | otherwise -> releaseSlot >> pure (Left (status409, "resume_claim_unknown", "resume claim outcome is unknown"))
                           Right _ -> do
-                            started <- restore (start tid aid observed prompt) `onException` releaseSlot
+                            started <- restore (start tid aid observed prompt attachments) `onException` releaseSlot
                             case started of
                               Left code
-                                | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid"] -> do
+                                | code `elem` ["not_ready", "not_claimed", "generation_mismatch", "already_started", "resume_state_unreadable", "resume_deleted", "invalid_task_id", "session_missing", "session_ambiguous", "session_invalid", "attachment_storage_full", "attachment_copy_failed", "attachments_unavailable", "invalid_attachment"] -> do
                                     let (responseStatus, message) = helperError code
                                     cleanup >> pure (Left (responseStatus, message, "resume start rejected"))
                                 | otherwise -> releaseSlot >> pure (Left (status409, "resume_launch_unknown", "resume launch outcome is unknown"))
                               Right target -> do
-                                adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = prompt }) target) :: IO (Either SomeException (Either RunnerError ()))
+                                adopted <- try (adoptTaskReserved (envRunner env) tid aid (resumeWorkspace env task) ((taskSpec task) { taskPrompt = prompt, taskAttachments = attachments }) target) :: IO (Either SomeException (Either RunnerError ()))
                                 case adopted of
                                   Left exception ->
                                     case (fromException exception :: Maybe SomeAsyncException) of
@@ -1113,9 +1248,15 @@ isDefiniteClaimCode code = code `elem`
   , "not_ready"
   ]
 
-nspawnPromptFits :: TaskId -> AttemptId -> Integer -> Text -> Bool
-nspawnPromptFits tid aid generation prompt =
-    case encodeContainerRequest (StartResume tid aid generation prompt) of
+nspawnStartPromptFits :: TaskId -> Text -> [Attachment] -> Bool
+nspawnStartPromptFits tid prompt attachments =
+  case encodeContainerRequest (StartContainer tid prompt attachments) of
+    Left _ -> False
+    Right value -> BL.length (encode value) <= 65536
+
+nspawnPromptFits :: TaskId -> AttemptId -> Integer -> Text -> [Attachment] -> Bool
+nspawnPromptFits tid aid generation prompt attachments =
+    case encodeContainerRequest (StartResume tid aid generation prompt attachments) of
       Left _ -> False
       Right value -> BL.length (encode value) <= 65536
 
@@ -1127,12 +1268,13 @@ helperError code
   where
     valid c = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 
-followUpSpec :: Task -> FilePath -> Text -> Maybe Text -> TaskSpec
-followUpSpec task sessionFile prompt model =
+followUpSpec :: Task -> FilePath -> Text -> Maybe Text -> [Attachment] -> TaskSpec
+followUpSpec task sessionFile prompt model attachments =
   (taskSpec task)
     { taskPrompt = prompt
     , taskSessionFile = Just sessionFile
     , taskModel = maybe (taskModel (taskSpec task)) Just model
+    , taskAttachments = attachments
     }
 
 resumeWorkspace :: AppEnv -> Task -> FilePath
@@ -1172,9 +1314,9 @@ resumeSessionFile env tid cwd =
         && piSessionHeaderId header == taskIdText tid
         && piSessionHeaderCwd header == expectedCwd
 
-applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> AttemptId -> Text -> IO (Either StoreError ())
-applyResumeTransition env now tid predecessor aid prompt =
-  let transition store = (, tid) <$> resumeTaskExpectedPendingWithPrompt now tid predecessor prompt aid store
+applyResumeTransition :: AppEnv -> UTCTime -> TaskId -> AttemptId -> AttemptId -> Text -> [Attachment] -> IO (Either StoreError ())
+applyResumeTransition env now tid predecessor aid prompt attachments =
+  let transition store = (, tid) <$> resumeTaskExpectedPendingWithAttachments now tid predecessor prompt attachments aid store
    in case envPersistence env of
         Nothing -> atomically $ do
           store <- readTVar (envStore env)

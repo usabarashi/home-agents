@@ -312,6 +312,7 @@ test("adapter enforces Cloudflare Access JWT on /mcp while keeping /healthz publ
     allowedHosts: [],
     sessionTtlMs: 300000,
     maxSessions: 100,
+  maxBodyBytes: 16 * 1024 * 1024,
     accessJwt: {
       teamDomain: accessConfig.teamDomain,
       audience: accessConfig.audience,
