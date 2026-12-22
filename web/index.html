@@ -28,7 +28,27 @@
       var maxAttachmentBytes = 4 * 1024 * 1024;
       var maxAttachmentTotalBytes = 8 * 1024 * 1024;
       var attachmentRequestSeq = 0;
-      var attachmentPending = { create: false, instruction: false };
+      var attachmentPending = { create: null, instruction: null };
+      var currentDraftTaskId = null;
+      var syncDraftTaskId = function () {
+        var next = window.location.pathname.indexOf("/tasks/") === 0 ? decodeURIComponent(window.location.pathname.slice(7)) : null;
+        if (next !== currentDraftTaskId) {
+          attachmentPending.instruction = null;
+          currentDraftTaskId = next;
+        }
+      };
+      window.addEventListener("popstate", syncDraftTaskId);
+      var originalPushState = window.history.pushState;
+      window.history.pushState = function () {
+        originalPushState.apply(window.history, arguments);
+        syncDraftTaskId();
+      };
+      var originalReplaceState = window.history.replaceState;
+      window.history.replaceState = function () {
+        originalReplaceState.apply(window.history, arguments);
+        syncDraftTaskId();
+      };
+      syncDraftTaskId();
       var readAttachment = function (file) {
         return new Promise(function (resolve, reject) {
           var reader = new FileReader();
@@ -55,7 +75,8 @@
         var files = Array.prototype.slice.call(input.files || []);
         input.value = "";
         if (files.length === 0) return;
-        if (attachmentPending[target]) return;
+        syncDraftTaskId();
+        if (attachmentPending[target] !== null && (target === "create" || attachmentPending[target].taskId === taskId)) return;
         var taskId = target === "instruction" && window.location.pathname.indexOf("/tasks/") === 0
           ? decodeURIComponent(window.location.pathname.slice(7))
           : null;
@@ -70,22 +91,22 @@
               : totalBytes > maxAttachmentTotalBytes
                 ? "Attachments are too large in total (maximum 8 MiB)."
                 : null;
-        attachmentPending[target] = true;
+        attachmentPending[target] = { taskId: taskId, requestId: requestId };
         app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: true });
         if (invalid !== null) {
-          attachmentPending[target] = false;
+          if (attachmentPending[target] && attachmentPending[target].requestId === requestId) attachmentPending[target] = null;
           app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: false });
           app.ports.attachmentsSelected.send({ target: target, taskId: taskId, requestId: requestId, attachments: [], error: invalid });
           return;
         }
         Promise.all(files.map(readAttachment)).then(
           function (attachments) {
-            attachmentPending[target] = false;
+            if (attachmentPending[target] && attachmentPending[target].requestId === requestId) attachmentPending[target] = null;
             app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: false });
             app.ports.attachmentsSelected.send({ target: target, taskId: taskId, requestId: requestId, attachments: attachments, error: null });
           },
           function () {
-            attachmentPending[target] = false;
+            if (attachmentPending[target] && attachmentPending[target].requestId === requestId) attachmentPending[target] = null;
             app.ports.attachmentsPending.send({ target: target, taskId: taskId, requestId: requestId, pending: false });
             app.ports.attachmentsSelected.send({ target: target, taskId: taskId, requestId: requestId, attachments: [], error: "Cannot read the selected attachment." });
           }

@@ -1132,7 +1132,7 @@ resumePreparedWithPrompt env tid aid client now prompt model attachments = do
                           Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
                           Left _ -> pure (Left (status500, "internal_error", "internal server error"))
                           Right () -> do
-                            when (not (null attachments)) (markTaskImages (envAttachmentStore env) tid)
+                            when (not (null attachments)) (restore (markTaskImages (envAttachmentStore env) tid) `onException` cleanup)
                             logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
                             case logged of
                               Left _ -> do
@@ -1176,7 +1176,7 @@ resumeNspawnPrepared env task tid aid client now prompt status claim start attac
         Left (StoreTaskNotFound _) -> pure (Left (status404, "task_not_found", "task not found"))
         Left _ -> pure (Left (status500, "internal_error", "internal server error"))
         Right () -> do
-          when (not (null attachments)) (markTaskImages (envAttachmentStore env) tid)
+          when (not (null attachments)) (restore (markTaskImages (envAttachmentStore env) tid) `onException` cleanup)
           logged <- restore (appendRunnerLog (envRunner env) tid now RunnerStream ("client=" <> clientLabelText client <> " resume")) `onException` cleanup
           case logged of
             Left _ -> cleanup >> pure (Left (status500, "internal_error", "internal server error"))
