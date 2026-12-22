@@ -281,3 +281,9 @@ same task deletion flow. If the configured attachment root does not exist,
 deletion treats it as already removed; unsafe or failed removal marks the
 retention record `Failed` and remains recoverable with the existing recovery
 command.
+
+If `HOME_AGENTS_ATTACHMENT_ROOT` is unset, cleanup uses
+`<HOME_AGENTS_LOG_ROOT>/attachments` when `HOME_AGENTS_LOG_ROOT` is configured.
+When attachments are enabled (`HOME_AGENTS_ATTACHMENTS_ENABLED` truthy) and no
+attachment root can be resolved, deletion fails with `delete_failed` instead of
+recording the task as deleted.

@@ -97,6 +97,16 @@ before(async () => {
       response.end(JSON.stringify({ task_id: "task-ok", attempt_id: "attempt-one", state: "cancelling" }));
       return;
     }
+    if ((request.url === "/v1/tasks/task-ok/attachments/att_html_404" || request.url === "/v1/tasks/task-ok/attachments/att_html_500") && request.method === "GET") {
+      response.writeHead(request.url.endsWith("_404") ? 404 : 500, { "content-type": "text/html" });
+      response.end("<html>error</html>");
+      return;
+    }
+    if (request.url === "/v1/tasks/task-ok/attachments/att_html" && request.method === "GET") {
+      response.writeHead(200, { "content-type": "text/html" });
+      response.end("<script>bad</script>");
+      return;
+    }
     if (request.url === "/v1/tasks/task-ok/attachments/att_attempt-one_0" && request.method === "GET") {
       response.writeHead(200, { "content-type": "image/png" });
       response.end(Buffer.from([137, 80, 78, 71]));
@@ -334,6 +344,22 @@ test("adds anti-framing and nosniff headers to every response", async () => {
     assert.equal(response.headers.get("x-content-type-options"), "nosniff", path);
     assert.equal(response.headers.get("content-security-policy"), "frame-ancestors 'none'", path);
   }
+});
+
+test("forces safe JSON content types on attachment error responses", async () => {
+  for (const path of ["att_html_404", "att_html_500"]) {
+    const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/attachments/${path}`);
+    assert.equal(response.status, path.endsWith("404") ? 404 : 500);
+    assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+});
+
+test("does not serve non-image attachment content types inline", async () => {
+  const response = await fetch(`${inspectorBase}/api/v1/tasks/task-ok/attachments/att_html`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "application/octet-stream");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 });
 
 test("proxies attachment bytes with the upstream image media type", async () => {

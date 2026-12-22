@@ -12,6 +12,8 @@ module HomeAgents.Attachment
   , defaultAttachmentConfig
   , newAttachmentStore
   , refreshAttachmentUsage
+  , withAttachmentReadLockAt
+  , withAttachmentWriteLockAt
   , attachmentStoreEnabled
   , attachmentStoreRoot
   , storeUploads
@@ -37,7 +39,7 @@ module HomeAgents.Attachment
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
-import Control.Exception (IOException, catch, finally, try)
+import Control.Exception (IOException, bracket, bracketOnError, catch, finally, try)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Aeson (FromJSON (..), Value, withObject, (.:), (.:?), (.=))
 import Data.Aeson.Key (toText)
@@ -49,6 +51,7 @@ import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isControl)
 import Data.List (foldl')
+import qualified Data.Map.Strict as Map
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -56,21 +59,29 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word8)
+import Foreign.C (CInt (..), CString)
+import Foreign.C.Error (throwErrnoIfMinus1_)
+import Foreign.C.String (withCString)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (pokeByteOff)
 import HomeAgents.GitHub.Sha256 (sha256Hex)
+import HomeAgents.SafeDelete (deleteFileAt, deleteTreeAt)
 import HomeAgents.Types
 import HomeAgents.Types.Attachment (Attachment (..))
 import Network.HTTP.Types (Status, mkStatus, status400, status404, status409, status413, status415, status500)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory, removeDirectory, removeFile)
-import System.FilePath ((</>), takeBaseName)
-import System.Posix.Files (FileStatus, createLink, fileSize, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes, setFileMode)
+import System.FilePath ((</>), isAbsolute, splitDirectories, takeBaseName)
+import System.Posix.Files (FileStatus, deviceID, fileID, fileSize, getFdStatus, getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink, modificationTimeHiRes, setFdMode, setFileMode)
 import System.IO (SeekMode (AbsoluteSeek))
-import System.IO.Error (isDoesNotExistError)
+import System.IO.Error (isAlreadyExistsError, isDoesNotExistError, isEOFError)
 import System.IO.Unsafe (unsafePerformIO)
-import System.Posix.IO (LockRequest (WriteLock), OpenFileFlags (creat, directory, nofollow), OpenMode (ReadOnly, ReadWrite), closeFd, defaultFileFlags, openFd, setLock)
-import System.Posix.Types (Fd)
+import System.Posix.IO (LockRequest (ReadLock, WriteLock), OpenFileFlags (cloexec, creat, directory, exclusive, nofollow, nonBlock, trunc), OpenMode (ReadOnly, WriteOnly, ReadWrite), closeFd, defaultFileFlags, openFd, openFdAt, setLock, waitToSetLock)
+import qualified System.Posix.IO.ByteString as PIO
+import System.Posix.Types (CMode (..), DeviceID, Fd (..), FileID)
 import System.Posix.Unistd (fileSynchronise)
+
+foreign import ccall unsafe "mkdirat" c_mkdirat :: CInt -> CString -> CMode -> IO CInt
+foreign import ccall unsafe "linkat" c_linkat :: CInt -> CString -> CInt -> CString -> CInt -> IO CInt
 
 maxAttachmentsPerRequest :: Int
 maxAttachmentsPerRequest = 4
@@ -237,16 +248,61 @@ newAttachmentStore config = do
             Left _ -> closeFd lockFd >> releaseProcessRoot root >> ioError (userError "attachment root is already in use by another process")
             Right () -> do
               setFileMode (root </> ".lock") 0o600
+              ioLockFd <- openFd (root </> ".io.lock") ReadWrite defaultFileFlags {creat = Just 0o600, nofollow = True}
+              closeFd ioLockFd
+              setFileMode (root </> ".io.lock") 0o600
               initial <- scanUsage root
               usage <- newTVarIO (maybe (Usage (attachmentQuotaBytes config + 1) (attachmentQuotaEntries config + 1)) id initial)
               lock <- newMVar ()
               pure (AttachmentStore config lock usage (Just lockFd))
 
 refreshAttachmentUsage :: AttachmentStore -> IO ()
-refreshAttachmentUsage store = do
+refreshAttachmentUsage store = withMVar (storeLock store) $ \_ -> do
   scanned <- scanUsage (attachmentRoot (storeConfig store))
-  withMVar (storeLock store) $ \_ ->
-    atomically $ writeTVar (storeUsage store) (maybe (Usage (attachmentQuotaBytes (storeConfig store) + 1) (attachmentQuotaEntries (storeConfig store) + 1)) id scanned)
+  atomically $ writeTVar (storeUsage store) (maybe (Usage (attachmentQuotaBytes (storeConfig store) + 1) (attachmentQuotaEntries (storeConfig store) + 1)) id scanned)
+
+rootIoMutexes :: MVar (Map.Map (DeviceID, FileID) (MVar ()))
+rootIoMutexes = unsafePerformIO (newMVar Map.empty)
+{-# NOINLINE rootIoMutexes #-}
+
+withRootIoMutex :: (DeviceID, FileID) -> IO a -> IO a
+withRootIoMutex key action = do
+  mutex <- modifyMVar rootIoMutexes $ \current ->
+    case Map.lookup key current of
+      Just value -> pure (current, value)
+      Nothing -> do
+        value <- newMVar ()
+        pure (Map.insert key value current, value)
+  withMVar mutex (\_ -> action)
+
+withAttachmentReadLockAt :: FilePath -> (Fd -> IO a) -> IO a
+withAttachmentReadLockAt root = withIoLock root ReadOnly ReadLock
+
+withAttachmentReadLockOrMissing :: FilePath -> (Fd -> IO (Either AttachmentError a)) -> IO (Either AttachmentError a)
+withAttachmentReadLockOrMissing root action =
+  catch
+    (withAttachmentReadLockAt root action)
+    (\(err :: IOException) ->
+      if isDoesNotExistError err
+        then pure (Left (AttachmentStorageError "attachment file is missing"))
+        else pure (Left (AttachmentStorageError (T.pack (show err)))))
+
+withAttachmentWriteLockAt :: FilePath -> (Fd -> IO a) -> IO a
+withAttachmentWriteLockAt root = withIoLock root ReadWrite WriteLock
+
+withIoLock :: FilePath -> OpenMode -> LockRequest -> (Fd -> IO a) -> IO a
+withIoLock root mode lockRequest action =
+  bracket (openExistingRootDirectory root) closeFd $ \rootFd -> do
+    status <- getFdStatus rootFd
+    withRootIoMutex (deviceID status, fileID status) $
+      bracket (openIoLockAt rootFd mode) closeFd $ \lockFd -> do
+        waitToSetLock lockFd (lockRequest, AbsoluteSeek, 0, 0)
+        action rootFd
+
+openIoLockAt :: Fd -> OpenMode -> IO Fd
+openIoLockAt rootFd mode = do
+  let flags = defaultFileFlags {nofollow = True, cloexec = True, nonBlock = False, creat = if mode == ReadOnly then Nothing else Just 0o600}
+  openFdAt (Just rootFd) ".io.lock" mode flags
 
 scanUsage :: FilePath -> IO (Maybe Usage)
 scanUsage root = go root
@@ -260,7 +316,7 @@ scanUsage root = go root
           case entriesResult of
             Left _ -> pure Nothing
             Right entries -> do
-              let visibleEntries = if path == root then filter (`notElem` [".lock", ".history"]) entries else entries
+              let visibleEntries = if path == root then filter (`notElem` [".lock", ".io.lock", ".history"]) entries else entries
               parts <- traverse (readEntry path) visibleEntries
               pure (fmap (foldl' addUsage (Usage 0 0)) (sequence parts))
     readEntry path entry = do
@@ -366,94 +422,208 @@ maxBase64Length :: Int -> Int
 maxBase64Length decodedBytes = ((decodedBytes + 2) `div` 3) * 4
 
 storeValidated :: AttachmentStore -> TaskId -> AttemptId -> [ValidatedAttachment] -> IO (Either AttachmentError [Attachment])
-storeValidated store tid aid validated = withMVar (storeLock store) $ \_ -> do
-  usage <- readTVarIO (storeUsage store)
+storeValidated store tid aid validated = withMVar (storeLock store) $ \_ ->
+  withAttachmentWriteLockAt (attachmentRoot (storeConfig store)) $ \rootFd -> storeValidatedUnlocked rootFd store tid aid validated
+
+storeValidatedUnlocked rootFd store tid aid validated = do
   let config = storeConfig store
       root = attachmentRoot config
-      taskDirectory = root </> T.unpack (taskIdText tid)
-      attemptDirectory = taskDirectory </> T.unpack (attemptIdText aid)
+      taskName = T.unpack (taskIdText tid)
+      attemptName = T.unpack (attemptIdText aid)
       newBytes = sum (map (BS.length . validatedBytes) validated)
-  taskDirectoryExists <- doesDirectoryExist taskDirectory
-  let newEntries = length validated + 1 + (if taskDirectoryExists then 0 else 1)
-  if usageBytes usage + newBytes > attachmentQuotaBytes config || usageEntries usage + newEntries > attachmentQuotaEntries config
-    then pure (Left InsufficientStorage)
-    else do
-      created <- try $ do
-        attemptExists <- pathExists attemptDirectory
-        when attemptExists (ioError (userError "attachment attempt directory already exists"))
-        ensureSafeDirectory root
-        ensureSafeDirectory taskDirectory
-        ensureSafeDirectory attemptDirectory
-        attachments <- forM (zip [0 ..] validated) $ \(index, item) -> do
-          let attachmentId = "att_" <> T.unpack (attemptIdText aid) <> "_" <> show index
-              finalPath = attemptDirectory </> attachmentId <> "." <> validatedExtension item
-              temporaryPath = finalPath <> ".tmp"
-          BS.writeFile temporaryPath (validatedBytes item)
-          setFileMode temporaryPath 0o600
-          publishTempFile temporaryPath finalPath
-          pure
-            Attachment
-              { attachmentId = T.pack attachmentId
-              , attachmentName = validatedName item
-              , attachmentMediaType = validatedMediaType item
-              , attachmentSize = BS.length (validatedBytes item)
-              , attachmentSha256 = validatedSha256 item
-              }
-        mapM_ fsyncDirectory [attemptDirectory, taskDirectory, root]
-        pure attachments
-      case created of
-        Left exception -> do
-          cleanupAttemptDirectory attemptDirectory
-          pure (Left (AttachmentStorageError (T.pack (show (exception :: IOException)))))
-        Right attachments -> do
-          atomically $ modifyTVar' (storeUsage store) (\current -> current {usageBytes = usageBytes current + newBytes, usageEntries = usageEntries current + newEntries})
-          pure (Right attachments)
+  withBorrowedFd rootFd $ \fd -> do
+      taskProbe <- tryOpenDirAt fd taskName
+      case taskProbe of
+        Left exception -> pure (Left (AttachmentStorageError (T.pack (show exception))))
+        Right maybeTaskFd -> do
+          let taskExists = maybe False (const True) maybeTaskFd
+          maybe (pure ()) closeFd maybeTaskFd
+          let newEntries = length validated + 1 + (if taskExists then 0 else 1)
+              overQuota usage =
+                usageBytes usage + newBytes > attachmentQuotaBytes config
+                  || usageEntries usage + newEntries > attachmentQuotaEntries config
+          usage <- readTVarIO (storeUsage store)
+          usageResult <-
+            if overQuota usage
+              then do
+                fresh <- scanUsage root
+                case fresh of
+                  Nothing -> pure (Left InsufficientStorage)
+                  Just scanned -> do
+                    atomically (writeTVar (storeUsage store) scanned)
+                    if overQuota scanned then pure (Left InsufficientStorage) else pure (Right scanned)
+              else pure (Right usage)
+          case usageResult of
+            Left err -> pure (Left err)
+            Right checkedUsage -> do
+              created <- try $ do
+                taskFd <- openOrCreateDirAt fd taskName
+                bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
+                  attachments <-
+                    bracketOnError
+                      (mkdirAtExclusive taskDirectoryFd attemptName >> openDirAtPath taskDirectoryFd attemptName)
+                      (\attemptFd -> closeFd attemptFd >> ignoreTreeDelete taskDirectoryFd attemptName)
+                      (\attemptFd -> do
+                         result <- forM (zip [0 ..] validated) $ \(index, item) -> do
+                           let attachmentId = "att_" <> T.unpack (attemptIdText aid) <> "_" <> show index
+                               fileName = attachmentId <> "." <> validatedExtension item
+                               temporaryName = fileName <> ".tmp"
+                           writeFileAtExclusive attemptFd temporaryName (validatedBytes item)
+                           linkFileAt attemptFd temporaryName fileName
+                           deleteFileAtOrThrow attemptFd temporaryName
+                           pure
+                             Attachment
+                               { attachmentId = T.pack attachmentId
+                               , attachmentName = validatedName item
+                               , attachmentMediaType = validatedMediaType item
+                               , attachmentSize = BS.length (validatedBytes item)
+                               , attachmentSha256 = validatedSha256 item
+                               }
+                         fsyncFd attemptFd
+                         closeFd attemptFd
+                         pure result)
+                  fsyncFd taskDirectoryFd
+                  fsyncFd fd
+                  pure attachments
+              case created of
+                Left exception -> pure (Left (AttachmentStorageError (T.pack (show (exception :: IOException)))))
+                Right attachments -> do
+                  atomically $ modifyTVar' (storeUsage store) (\current -> current {usageBytes = usageBytes current + newBytes, usageEntries = usageEntries current + newEntries})
+                  pure (Right attachments)
 
-pathExists :: FilePath -> IO Bool
-pathExists path = do
-  result <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
-  pure $ case result of
-    Left err -> not (isDoesNotExistError err)
-    Right _ -> True
+directoryOpenFlags :: OpenFileFlags
+directoryOpenFlags = defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}
+
+fileReadFlags :: OpenFileFlags
+fileReadFlags = defaultFileFlags {nofollow = True, cloexec = True, nonBlock = True}
+
+fileCreateFlags :: OpenFileFlags
+fileCreateFlags = defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, cloexec = True, nonBlock = True}
+
+fdNumber :: Fd -> CInt
+fdNumber (Fd fd) = fd
+
+openDirAtPath :: Fd -> FilePath -> IO Fd
+openDirAtPath parent name = do
+  fd <- openFdAt (Just parent) name ReadOnly directoryOpenFlags
+  statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+  case statusResult of
+    Right status | isDirectory status -> pure fd
+    _ -> closeFd fd >> ioError (userError "attachment directory is not a directory")
+
+tryOpenDirAt :: Fd -> FilePath -> IO (Either IOException (Maybe Fd))
+tryOpenDirAt parent name = do
+  opened <- try (openFdAt (Just parent) name ReadOnly directoryOpenFlags) :: IO (Either IOException Fd)
+  case opened of
+    Left err
+      | isDoesNotExistError err -> pure (Right Nothing)
+      | otherwise -> pure (Left err)
+    Right fd -> do
+      statusResult <- try (getFdStatus fd) :: IO (Either IOException FileStatus)
+      case statusResult of
+        Left err -> closeFd fd >> pure (Left err)
+        Right status
+          | isDirectory status -> pure (Right (Just fd))
+          | otherwise -> closeFd fd >> pure (Left (userError "attachment directory is not a directory"))
+
+mkdirAtExclusive :: Fd -> FilePath -> IO ()
+mkdirAtExclusive parent name =
+  withCString name $ \cname ->
+    throwErrnoIfMinus1_ "mkdirat" (c_mkdirat (fdNumber parent) cname 0o700)
+
+openOrCreateDirAt :: Fd -> FilePath -> IO Fd
+openOrCreateDirAt parent name = do
+  existing <- tryOpenDirAt parent name
+  case existing of
+    Right (Just fd) -> pure fd
+    Right Nothing -> do
+      created <- try (mkdirAtExclusive parent name) :: IO (Either IOException ())
+      case created of
+        Right () -> openDirAtPath parent name
+        Left err
+          | isAlreadyExistsError err -> openDirAtPath parent name
+          | otherwise -> ioError err
+    Left err -> ioError err
+
+openRootDirectory :: FilePath -> IO Fd
+openRootDirectory = openRootDirectoryWith True
+
+openExistingRootDirectory :: FilePath -> IO Fd
+openExistingRootDirectory = openRootDirectoryWith False
+
+openRootDirectoryWith :: Bool -> FilePath -> IO Fd
+openRootDirectoryWith createMissing path = do
+  let parts = filter (/= "/") (splitDirectories path)
+  if not (isAbsolute path) || any (\part -> part == "." || part == "..") parts
+    then ioError (userError "attachment root must be an absolute normalized path")
+    else do
+      rootFd <- openFd "/" ReadOnly directoryOpenFlags
+      go createMissing rootFd parts
+  where
+    go _ fd [] = pure fd
+    go createMissing fd (part : rest) = do
+      nextResult <-
+        (if createMissing then try (openOrCreateDirAt fd part) else try (openDirAtPath fd part))
+          :: IO (Either IOException Fd)
+      case nextResult of
+        Left err -> closeFd fd >> ioError err
+        Right next -> closeFd fd >> go createMissing next rest
+
+writeAllFd :: Fd -> BS.ByteString -> IO ()
+writeAllFd fd bytes
+  | BS.null bytes = pure ()
+  | otherwise = do
+      written <- PIO.fdWrite fd bytes
+      when (written <= 0) (ioError (userError "cannot write attachment"))
+      writeAllFd fd (BS.drop (fromIntegral written) bytes)
+
+writeFileAtExclusive :: Fd -> FilePath -> BS.ByteString -> IO ()
+writeFileAtExclusive parent name bytes = do
+  fd <- openFdAt (Just parent) name WriteOnly fileCreateFlags
+  (writeAllFd fd bytes >> setFdMode fd 0o600 >> fileSynchronise fd) `finally` closeFd fd
+
+linkFileAt :: Fd -> FilePath -> FilePath -> IO ()
+linkFileAt parent oldName newName =
+  withCString oldName $ \oldC ->
+    withCString newName $ \newC ->
+      throwErrnoIfMinus1_ "linkat" (c_linkat (fdNumber parent) oldC (fdNumber parent) newC 0)
+
+deleteFileAtOrThrow :: Fd -> FilePath -> IO ()
+deleteFileAtOrThrow parent name = do
+  result <- deleteFileAt parent (BS8.pack name)
+  case result of
+    Left reason -> ioError (userError reason)
+    Right () -> pure ()
+
+withBorrowedFd :: Fd -> (Fd -> IO a) -> IO a
+withBorrowedFd fd action = action fd
+
+fsyncFd :: Fd -> IO ()
+fsyncFd = fileSynchronise
 
 ensureSafeDirectory :: FilePath -> IO ()
-ensureSafeDirectory path = do
-  exists <- doesDirectoryExist path
-  if exists
-    then do
-      status <- getSymbolicLinkStatus path
-      unless (isDirectory status) (ioError (userError "attachment directory is not a directory"))
-    else do
-      createDirectoryIfMissing True path
-      status <- getSymbolicLinkStatus path
-      unless (isDirectory status) (ioError (userError "attachment directory is not a directory"))
-      setFileMode path 0o700
+ensureSafeDirectory path = bracket (openRootDirectory path) closeFd (\_ -> pure ())
 
-fsyncDirectory :: FilePath -> IO ()
-fsyncDirectory path = do
-  fd <- openFd path ReadOnly defaultFileFlags {directory = True, nofollow = True}
-  fileSynchronise fd `finally` closeFd fd
+readFdLimited :: Fd -> Int -> IO (Either String BS.ByteString)
+readFdLimited fd limit = go 0 []
+  where
+    go total chunks
+      | total > limit = pure (Left "attachment size mismatch")
+      | otherwise = do
+          let want = fromIntegral (min 65536 (limit + 1 - total))
+          chunkResult <- try (PIO.fdRead fd want) :: IO (Either IOException BS.ByteString)
+          case chunkResult of
+            Left err
+              | isEOFError err -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> ioError err
+            Right chunk
+              | BS.null chunk -> pure (Right (BS.concat (reverse chunks)))
+              | otherwise -> go (total + BS.length chunk) (chunk : chunks)
 
-publishTempFile :: FilePath -> FilePath -> IO ()
-publishTempFile temporaryPath finalPath = do
-  fd <- openFd temporaryPath ReadOnly defaultFileFlags {nofollow = True}
-  fileSynchronise fd `finally` closeFd fd
-  createLink temporaryPath finalPath
-  removeFile temporaryPath
-
-cleanupAttemptDirectory :: FilePath -> IO ()
-cleanupAttemptDirectory directory = do
-  entriesResult <- try (listDirectory directory) :: IO (Either IOException [FilePath])
-  case entriesResult of
-    Left _ -> pure ()
-    Right entries -> do
-      forM_ entries $ \entry -> do
-        let path = directory </> entry
-        statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
-        case statusResult of
-          Right status | isRegularFile status -> ignore (removeFile path)
-          _ -> pure ()
-      ignore (removeDirectory directory)
+ignoreTreeDelete :: Fd -> FilePath -> IO ()
+ignoreTreeDelete parent name = do
+  _ <- try (deleteTreeAt parent (BS8.pack name)) :: IO (Either IOException (Either String ()))
+  pure ()
 
 ignore :: IO () -> IO ()
 ignore action = do
@@ -470,40 +640,78 @@ loadAttachment store tid aid attachment
       pure (Left (AttachmentStorageError "attachment metadata media type is invalid"))
   | attachmentSize attachment <= 0 || attachmentSize attachment > maxAttachmentBytes =
       pure (Left (AttachmentStorageError "attachment metadata size is invalid"))
-  | otherwise = do
-      let path = attachmentPath store tid aid attachment
-      statusResult <- try (getSymbolicLinkStatus path) :: IO (Either IOException FileStatus)
-      case statusResult of
-        Left _ -> pure (Left (AttachmentStorageError "attachment file is missing"))
-        Right status
-          | not (isRegularFile status) -> pure (Left (AttachmentStorageError "attachment is not a regular file"))
-          | fileSize status /= fromIntegral (attachmentSize attachment) -> pure (Left (AttachmentStorageError "attachment size mismatch"))
-          | otherwise -> do
-              bytesResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-              case bytesResult of
+  | otherwise = withAttachmentReadLockOrMissing (attachmentRoot (storeConfig store)) $ \rootFd -> do
+      let taskName = T.unpack (taskIdText tid)
+          attemptName = T.unpack (attemptIdText aid)
+          fileName = T.unpack (attachmentId attachment) <> "." <> extensionFor (attachmentMediaType attachment)
+      withBorrowedFd rootFd $ \fd -> do
+          taskResult <- tryOpenDirAt fd taskName
+          case taskResult of
+            Left exception -> pure (Left (AttachmentStorageError (T.pack (show exception))))
+            Right Nothing -> pure (Left (AttachmentStorageError "attachment file is missing"))
+            Right (Just taskFd) -> bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
+              attemptResult <- tryOpenDirAt taskDirectoryFd attemptName
+              case attemptResult of
                 Left exception -> pure (Left (AttachmentStorageError (T.pack (show exception))))
-                Right bytes
-                  | BS.length bytes /= attachmentSize attachment -> pure (Left (AttachmentStorageError "attachment size mismatch"))
-                  | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left (AttachmentStorageError "attachment integrity check failed"))
-                  | otherwise -> pure (Right (attachmentMediaType attachment, bytes))
+                Right Nothing -> pure (Left (AttachmentStorageError "attachment file is missing"))
+                Right (Just attemptFd) -> bracket (pure attemptFd) closeFd $ \attemptDirectoryFd -> do
+                  opened <- try (openFdAt (Just attemptDirectoryFd) fileName ReadOnly fileReadFlags) :: IO (Either IOException Fd)
+                  case opened of
+                    Left err
+                      | isDoesNotExistError err -> pure (Left (AttachmentStorageError "attachment file is missing"))
+                      | otherwise -> pure (Left (AttachmentStorageError (T.pack (show err))))
+                    Right fileFd -> bracket (pure fileFd) closeFd $ \fileHandle -> do
+                      statusResult <- try (getFdStatus fileHandle) :: IO (Either IOException FileStatus)
+                      case statusResult of
+                        Left _ -> pure (Left (AttachmentStorageError "attachment is not a regular file"))
+                        Right status
+                          | not (isRegularFile status) -> pure (Left (AttachmentStorageError "attachment is not a regular file"))
+                          | fileSize status /= fromIntegral (attachmentSize attachment) -> pure (Left (AttachmentStorageError "attachment size mismatch"))
+                          | otherwise -> do
+                              bytesResult <- try (readFdLimited fileHandle (attachmentSize attachment)) :: IO (Either IOException (Either String BS.ByteString))
+                              case bytesResult of
+                                Left exception -> pure (Left (AttachmentStorageError (T.pack (show exception))))
+                                Right (Left message) -> pure (Left (AttachmentStorageError (T.pack message)))
+                                Right (Right bytes)
+                                  | BS.length bytes /= attachmentSize attachment -> pure (Left (AttachmentStorageError "attachment size mismatch"))
+                                  | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left (AttachmentStorageError "attachment integrity check failed"))
+                                  | otherwise -> pure (Right (attachmentMediaType attachment, bytes))
 
 deleteAttachments :: AttachmentStore -> TaskId -> AttemptId -> [Attachment] -> IO ()
 deleteAttachments store tid aid attachments
   | null attachments = pure ()
-  | otherwise = do
+  | otherwise = withMVar (storeLock store) $ \_ -> withAttachmentWriteLockAt (attachmentRoot (storeConfig store)) $ \rootFd -> do
       let removable = filter (validAttachmentComponent . attachmentId) attachments
-          directory = attachmentRoot (storeConfig store) </> T.unpack (taskIdText tid) </> T.unpack (attemptIdText aid)
+          taskName = T.unpack (taskIdText tid)
+          attemptName = T.unpack (attemptIdText aid)
           removedBytes = sum (map attachmentSize removable)
           removedEntries = length removable + 1
       unless (null removable) $ do
-        forM_ removable $ \attachment -> ignore (removeFile (attachmentPath store tid aid attachment))
-        ignore (removeDirectory directory)
-        withMVar (storeLock store) $ \_ ->
-          atomically $ modifyTVar' (storeUsage store) $ \current ->
-            current
-              { usageBytes = max 0 (usageBytes current - removedBytes)
-              , usageEntries = max 0 (usageEntries current - removedEntries)
-              }
+        withBorrowedFd rootFd $ \fd -> do
+            taskResult <- tryOpenDirAt fd taskName
+            case taskResult of
+              Right (Just taskFd) -> bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
+                attemptResult <- tryOpenDirAt taskDirectoryFd attemptName
+                case attemptResult of
+                  Right (Just attemptFd) -> bracket (pure attemptFd) closeFd $ \attemptDirectoryFd -> do
+                    let deleteOne attachment =
+                          deleteFileAt attemptDirectoryFd
+                            (BS8.pack (T.unpack (attachmentId attachment) <> "." <> extensionFor (attachmentMediaType attachment)))
+                    deleted <- forM removable deleteOne
+                    removedDir <- deleteTreeAt taskDirectoryFd (BS8.pack attemptName)
+                    let succeeded =
+                          all (either (const False) (const True)) deleted
+                            && either (const False) (const True) removedDir
+                    when succeeded $ do
+                      fsyncFd taskDirectoryFd
+                      fsyncFd fd
+                      atomically $ modifyTVar' (storeUsage store) $ \current ->
+                        current
+                          { usageBytes = max 0 (usageBytes current - removedBytes)
+                          , usageEntries = max 0 (usageEntries current - removedEntries)
+                          }
+                  _ -> pure ()
+              _ -> pure ()
 
 attachmentModelSupportsImages :: AttachmentStore -> Maybe Text -> Bool
 attachmentModelSupportsImages store modelOverride =
@@ -515,20 +723,52 @@ historyDirectory :: AttachmentStore -> FilePath
 historyDirectory store = attachmentRoot (storeConfig store) </> ".history"
 
 markTaskImages :: AttachmentStore -> TaskId -> IO ()
-markTaskImages store tid = do
-  let directory = historyDirectory store
-      path = directory </> T.unpack (taskIdText tid)
-  createDirectoryIfMissing True directory
-  setFileMode directory 0o700
-  BS.writeFile path ("1\n")
-  setFileMode path 0o600
+markTaskImages store tid = withAttachmentWriteLockAt (attachmentRoot (storeConfig store)) $ \rootFd -> do
+  historyFd <- openOrCreateDirAt rootFd ".history"
+  bracket (pure historyFd) closeFd $ \historyDirectoryFd -> do
+    let name = T.unpack (taskIdText tid)
+    fd <-
+      openFdAt
+        (Just historyDirectoryFd)
+        name
+        WriteOnly
+        defaultFileFlags {creat = Just 0o600, trunc = True, nofollow = True, cloexec = True, nonBlock = True}
+    (writeAllFd fd "1\n" >> setFdMode fd 0o600 >> fileSynchronise fd) `finally` closeFd fd
+    fsyncFd historyDirectoryFd
+    fsyncFd rootFd
 
 unmarkTaskImages :: AttachmentStore -> TaskId -> IO ()
 unmarkTaskImages store tid =
-  ignore (removeFile (historyDirectory store </> T.unpack (taskIdText tid)))
+  ignore $ withAttachmentWriteLockAt (attachmentRoot (storeConfig store)) $ \rootFd -> do
+    historyResult <- tryOpenDirAt rootFd ".history"
+    case historyResult of
+      Right (Just historyDirectoryFd) -> bracket (pure historyDirectoryFd) closeFd $ \fd -> do
+        _ <- deleteFileAt fd (BS8.pack (T.unpack (taskIdText tid)))
+        fsyncFd fd
+        fsyncFd rootFd
+      _ -> pure ()
 
 taskHasImages :: AttachmentStore -> TaskId -> IO Bool
-taskHasImages store tid = doesFileExist (historyDirectory store </> T.unpack (taskIdText tid))
+taskHasImages store tid = do
+  result <-
+    try (withAttachmentReadLockAt (attachmentRoot (storeConfig store)) $ \rootFd ->
+      bracket
+        (openFdAt (Just rootFd) ".history" ReadOnly directoryOpenFlags)
+        closeFd
+        $ \historyFd -> do
+          historyStatus <- getFdStatus historyFd
+          if not (isDirectory historyStatus)
+            then pure False
+            else
+              bracket
+                (openFdAt (Just historyFd) (T.unpack (taskIdText tid)) ReadOnly fileReadFlags)
+                closeFd
+                $ \markerFd -> isRegularFile <$> getFdStatus markerFd)
+  case result of
+    Right value -> pure value
+    Left err
+      | isDoesNotExistError err -> pure False
+      | otherwise -> ioError err
 
 verifyTaskAttachments :: AttachmentStore -> Task -> IO (Either Text ())
 verifyTaskAttachments store task = do

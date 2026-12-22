@@ -28,6 +28,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+import HomeAgents.Attachment (withAttachmentWriteLockAt)
 import HomeAgents.Container.Resume (ResumeState (..), validateResumeState)
 import qualified HomeAgents.Container.Resume as Resume
 import HomeAgents.Container.State (LaunchPhase (..), LaunchRecord (..))
@@ -413,9 +414,22 @@ completeDeletion rootFd stateFd task deleting = do
 deleteAttachmentTask :: TaskId -> IO (Either String ())
 deleteAttachmentTask task = do
   configured <- lookupEnv "HOME_AGENTS_ATTACHMENT_ROOT"
-  case configured of
-    Nothing -> pure (Right ())
-    Just root -> do
+  logRoot <- lookupEnv "HOME_AGENTS_LOG_ROOT"
+  enabled <- lookupEnv "HOME_AGENTS_ATTACHMENTS_ENABLED"
+  resolved <- case configured of
+    Just root -> pure (Right (Just root))
+    Nothing -> case logRoot of
+      Just root | not (null root) -> pure (Right (Just (root </> "attachments")))
+      _ -> case fmap (T.toLower . T.strip . T.pack) enabled of
+        Just value | value `elem` ["1", "true", "yes"] -> pure (Left "delete_failed")
+        _ -> pure (Right Nothing)
+  case resolved of
+    Left reason -> pure (Left reason)
+    Right Nothing -> pure (Right ())
+    Right (Just root) -> deleteAttachmentRoot task root
+
+deleteAttachmentRoot :: TaskId -> FilePath -> IO (Either String ())
+deleteAttachmentRoot task root = do
       statusResult <- try (getSymbolicLinkStatus root) :: IO (Either IOException FileStatus)
       case statusResult of
         Left err | isDoesNotExistError err -> pure (Right ())
@@ -423,21 +437,25 @@ deleteAttachmentTask task = do
         Right status
           | not (isDirectory status) || isSymbolicLink status -> pure (Left "delete_failed")
           | otherwise -> do
-              opened <- openRootFd root
-              case opened of
-                Left _ -> pure (Left "delete_failed")
-                Right rootFd -> bracket (pure rootFd) closeFd $ \fd -> do
-                  deleted <- SafeDelete.deleteTreeAt fd (BS8.pack (T.unpack (taskIdText task)))
-                  case deleted of
-                    Left _ -> pure (Left "delete_failed")
-                    Right () -> do
-                      historyResult <- withDirAt fd ".history" $ \historyFd ->
-                        SafeDelete.deleteFileAt historyFd (BS8.pack (T.unpack (taskIdText task)))
-                      case historyResult of
-                        Left "missing" -> finishAttachmentSync fd
-                        Left _ -> pure (Left "delete_failed")
-                        Right (Left _) -> pure (Left "delete_failed")
-                        Right (Right ()) -> finishAttachmentSync fd
+              locked <- try (withAttachmentWriteLockAt root deleteUnderLock) :: IO (Either IOException (Either String ()))
+              pure (either (const (Left "delete_failed")) id locked)
+  where
+    deleteUnderLock rootFd = do
+      deleted <- SafeDelete.deleteTreeAt rootFd (BS8.pack (T.unpack (taskIdText task)))
+      case deleted of
+        Left _ -> pure (Left "delete_failed")
+        Right () -> do
+          historyResult <- withDirAt rootFd ".history" $ \historyFd -> do
+            markerResult <- SafeDelete.deleteFileAt historyFd (BS8.pack (T.unpack (taskIdText task)))
+            case markerResult of
+              Right () -> fileSynchronise historyFd
+              Left _ -> pure ()
+            pure markerResult
+          case historyResult of
+            Left "missing" -> finishAttachmentSync rootFd
+            Left _ -> pure (Left "delete_failed")
+            Right (Left _) -> pure (Left "delete_failed")
+            Right (Right ()) -> finishAttachmentSync rootFd
 
 finishAttachmentSync :: Fd -> IO (Either String ())
 finishAttachmentSync fd = do

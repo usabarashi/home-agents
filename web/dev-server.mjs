@@ -20,6 +20,7 @@ const taskCreatePath = "/api/v1/tasks";
 const maxCreateBodyBytes = 256 * 1024;
 const maxAttachmentBodyBytes = 16 * 1024 * 1024;
 const maxWorkspaceBodyBytes = 2 * 1024 * 1024;
+const allowedAttachmentContentTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -233,10 +234,15 @@ function proxyApi(request, response, apiBase, createTimeoutMillis, upstreamTimeo
 }
 
 function writeProxyResponseHead(response, upstreamResponse, preserveContentType = false) {
-  response.writeHead(upstreamResponse.statusCode ?? 502, {
-    "content-type": preserveContentType
-      ? (upstreamResponse.headers["content-type"] ?? "application/octet-stream")
-      : "application/json; charset=utf-8",
+  const upstreamType = upstreamResponse.headers["content-type"] ?? "application/octet-stream";
+  const status = upstreamResponse.statusCode ?? 502;
+  const contentType = !preserveContentType
+    ? "application/json; charset=utf-8"
+    : status >= 200 && status < 300
+      ? (allowedAttachmentContentTypes.has(upstreamType.split(";")[0].trim().toLowerCase()) ? upstreamType : "application/octet-stream")
+      : "application/json; charset=utf-8";
+  response.writeHead(status, {
+    "content-type": contentType,
     "cache-control": "no-store",
   });
 }

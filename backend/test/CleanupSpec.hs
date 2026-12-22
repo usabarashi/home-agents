@@ -33,7 +33,7 @@ import HomeAgents.Types (TaskId, mkTaskId, taskIdText)
 import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, createDirectoryLink, doesDirectoryExist, doesFileExist, getCurrentDirectory, getModificationTime, listDirectory, pathIsSymbolicLink, removeDirectoryRecursive, removeFile, renameDirectory, setModificationTime)
 import System.FilePath (takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import System.Environment (getArgs, getEnvironment, getExecutablePath, setEnv, unsetEnv)
+import System.Environment (getArgs, getEnvironment, getExecutablePath)
 import System.Info (os)
 import System.IO.Error (isDoesNotExistError)
 import System.IO (SeekMode (AbsoluteSeek))
@@ -235,18 +235,55 @@ runSpec = hspec $ do
           let marker = attachmentRoot </> ".history" </> rawTask
           createDirectoryIfMissing True (attachmentRoot </> ".history")
           writeFile marker "1\n"
-          setEnv "HOME_AGENTS_ATTACHMENT_ROOT" attachmentRoot
+          baseEnv <- getEnvironment
+          let childEnv = ("HOME_AGENTS_ATTACHMENT_ROOT", attachmentRoot) : filter ((/= "HOME_AGENTS_ATTACHMENT_ROOT") . fst) baseEnv
           (code, out, err) <-
-            readProcessWithExitCode
-              "home-agents-cleanup"
-              ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]
+            readCreateProcessWithExitCode
+              (proc "home-agents-cleanup" ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]) { env = Just childEnv }
               ""
-          unsetEnv "HOME_AGENTS_ATTACHMENT_ROOT"
           code `shouldBe` ExitSuccess
           out `shouldContain` "deletion completed"
           err `shouldBe` ""
           doesDirectoryExist taskDir `shouldReturn` False
           doesFileExist marker `shouldReturn` False
+
+    it "keeps retention failed when attachment deletion fails" $
+      withStoppedTask $ \root task ->
+        withSystemTempDirectory "home-agents-attachments-fail" $ \attachmentRoot -> do
+          let rawTask = T.unpack (taskIdText task)
+              taskDir = attachmentRoot </> rawTask
+          writeFile taskDir "not a directory"
+          baseEnv <- getEnvironment
+          let childEnv = ("HOME_AGENTS_ATTACHMENT_ROOT", attachmentRoot) : filter ((/= "HOME_AGENTS_ATTACHMENT_ROOT") . fst) baseEnv
+          (code, _, _) <-
+            readCreateProcessWithExitCode
+              (proc "home-agents-cleanup" ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]) { env = Just childEnv }
+              ""
+          code `shouldBe` ExitFailure 1
+          (retentionCode, retentionOut, _) <-
+            readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+          retentionCode `shouldBe` ExitSuccess
+          retentionOut `shouldContain` "phase=Failed"
+          retentionOut `shouldContain` "error=delete_failed"
+          doesFileExist taskDir `shouldReturn` True
+
+    it "fails deletion when attachments are enabled but the root is unset" $
+      withStoppedTask $ \root task -> do
+        let rawTask = T.unpack (taskIdText task)
+        baseEnv <- getEnvironment
+        let childEnv =
+              ("HOME_AGENTS_ATTACHMENTS_ENABLED", "1")
+                : filter ((`notElem` ["HOME_AGENTS_ATTACHMENT_ROOT", "HOME_AGENTS_LOG_ROOT"]) . fst) baseEnv
+        (code, _, _) <-
+          readCreateProcessWithExitCode
+            (proc "home-agents-cleanup" ["delete", "--workspace-root", root, "--task", rawTask, "--generation", "1", "--apply", "--confirm", rawTask, "--operator", "test-operator"]) { env = Just childEnv }
+            ""
+        code `shouldBe` ExitFailure 1
+        (retentionCode, retentionOut, _) <-
+          readProcessWithExitCode "home-agents-cleanup" ["retention", "--workspace-root", root, "--task", rawTask] ""
+        retentionCode `shouldBe` ExitSuccess
+        retentionOut `shouldContain` "phase=Failed"
+        retentionOut `shouldContain` "error=delete_failed"
 
     it "rejects --apply without a confirmation" $
       withStoppedTask $ \root task -> do

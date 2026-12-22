@@ -53,6 +53,7 @@ import System.Posix.Files (FileStatus, deviceID, fileMode, fileOwner, fileSize, 
 import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (CGid, CMode (..), CPid, CUid, DeviceID, Fd (..))
 import System.Posix.User (getEffectiveUserID)
+import System.Posix.Unistd (fileSynchronise)
 import System.Posix.IO (OpenFileFlags (cloexec, creat, directory, exclusive, nofollow, nonBlock, trunc), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, fdToHandle, openFd, openFdAt)
 import qualified System.Posix.IO.ByteString as PIO
 import Control.Exception (bracket)
@@ -654,32 +655,48 @@ prepareAttachmentMount config tid mode attachments = do
                                 | usedBytes + newBytes > maxHelperAttachmentBytes || usedEntries + newEntries > maxHelperAttachmentEntries ->
                                     pure (Left "attachment_storage_full")
                                 | otherwise -> do
-                                    result <- try $ do
-                                      createDirectoryIfMissing True destDir
-                                      copied <- withAttachmentDir rootOwner rootDevice rootFd (T.unpack taskText) $ \taskFd ->
-                                        withAttachmentDir rootOwner rootDevice taskFd (T.unpack attemptText) $ \attemptFd ->
-                                          copyAll rootOwner rootDevice attemptFd destDir attachments
-                                      case copied of
-                                        Left reason -> ioError (userError reason)
-                                        Right () -> do
-                                          setFileMode destDir 0o555
-                                          pure (Just destDir, ["@/attachments/" <> T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment | attachment <- attachments])
-                                    case result of
-                                      Left (_ :: IOException) -> do
-                                        void (try (removeDirectoryRecursive destDir) :: IO (Either IOException ()))
-                                        when (isFreshLaunch mode) $ void (try (removeDirectory taskDir) :: IO (Either IOException ()))
-                                        pure (Left "attachment_copy_failed")
-                                      Right value -> pure (Right value)
+                                    dirResult <- try $ do
+                                      createDirectoryIfMissing True (takeDirectory taskDir)
+                                      case mode of
+                                        FreshLaunch -> createDirectory taskDir >> createDirectory destDir
+                                        ResumeLaunch _ _ -> createDirectory destDir
+                                    case dirResult of
+                                      Left err
+                                        | isAlreadyExistsError err -> pure (Left "already_started")
+                                        | otherwise -> pure (Left "attachment_copy_failed")
+                                      Right () -> do
+                                        result <- try $ do
+                                          helperUid <- getEffectiveUserID
+                                          destFd <- openFd destDir ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}
+                                          bracket (pure destFd) closeFd $ \destDirectoryFd -> do
+                                            destStatus <- getFdStatus destDirectoryFd
+                                            if not (isDirectory destStatus) || fileOwner destStatus /= helperUid
+                                              then pure (Left "attachment_copy_failed")
+                                              else do
+                                                copied <- withAttachmentDir rootOwner rootDevice rootFd (T.unpack taskText) $ \taskFd ->
+                                                  withAttachmentDir rootOwner rootDevice taskFd (T.unpack attemptText) $ \attemptFd ->
+                                                    copyAll rootOwner rootDevice attemptFd destDirectoryFd attachments
+                                                case copied of
+                                                  Left reason -> pure (Left reason)
+                                                  Right () -> do
+                                                    setFdMode destDirectoryFd 0o555
+                                                    fileSynchronise destDirectoryFd
+                                                    pure (Right (Just destDir, ["@/attachments/" <> T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment | attachment <- attachments]))
+                                        case result of
+                                          Left (_ :: IOException) -> do
+                                            void (try (removeDirectoryRecursive destDir) :: IO (Either IOException ()))
+                                            when (isFreshLaunch mode) $ void (try (removeDirectory taskDir) :: IO (Either IOException ()))
+                                            pure (Left "attachment_copy_failed")
+                                          Right value -> pure value
 
-copyAll :: CUid -> DeviceID -> Fd -> FilePath -> [Attachment] -> IO (Either String ())
+copyAll :: CUid -> DeviceID -> Fd -> Fd -> [Attachment] -> IO (Either String ())
 copyAll _ _ _ _ [] = pure (Right ())
-copyAll rootOwner rootDevice attemptFd destDir (attachment : rest) = do
+copyAll rootOwner rootDevice attemptFd destFd (attachment : rest) = do
   let fileName = T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment
-      dest = destDir </> fileName
-  copied <- copyAttachmentFile rootOwner rootDevice attemptFd fileName dest attachment
+  copied <- copyAttachmentFile rootOwner rootDevice attemptFd destFd fileName attachment
   case copied of
     Left reason -> pure (Left reason)
-    Right () -> copyAll rootOwner rootDevice attemptFd destDir rest
+    Right () -> copyAll rootOwner rootDevice attemptFd destFd rest
 
 withAttachmentDir :: CUid -> DeviceID -> Fd -> String -> (Fd -> IO (Either String a)) -> IO (Either String a)
 withAttachmentDir expectedOwner expectedDevice parent name action = do
@@ -696,8 +713,16 @@ withAttachmentDir expectedOwner expectedDevice parent name action = do
               action fd `finally` closeFd fd
         _ -> closeFd fd >> pure (Left "attachment_copy_failed")
 
-copyAttachmentFile :: CUid -> DeviceID -> Fd -> String -> FilePath -> Attachment -> IO (Either String ())
-copyAttachmentFile expectedOwner expectedDevice attemptFd fileName dest attachment = do
+writeAllFd :: Fd -> BS.ByteString -> IO ()
+writeAllFd fd bytes
+  | BS.null bytes = pure ()
+  | otherwise = do
+      written <- PIO.fdWrite fd bytes
+      when (written <= 0) (ioError (userError "cannot write attachment"))
+      writeAllFd fd (BS.drop (fromIntegral written) bytes)
+
+copyAttachmentFile :: CUid -> DeviceID -> Fd -> Fd -> String -> Attachment -> IO (Either String ())
+copyAttachmentFile expectedOwner expectedDevice attemptFd destFd fileName attachment = do
   if attachmentSize attachment <= 0 || attachmentSize attachment > maxAttachmentBytes
     then pure (Left "attachment_copy_failed")
     else do
@@ -718,8 +743,13 @@ copyAttachmentFile expectedOwner expectedDevice attemptFd fileName dest attachme
                     Right bytes
                       | T.pack (sha256Hex bytes) /= attachmentSha256 attachment -> pure (Left "attachment_copy_failed")
                       | otherwise -> do
-                          writeResult <- try (BS.writeFile dest bytes >> setFileMode dest 0o444) :: IO (Either IOException ())
-                          pure $ either (const (Left "attachment_copy_failed")) (const (Right ())) writeResult
+                          writeResult <- try $ do
+                            destFile <- openFdAt (Just destFd) fileName WriteOnly defaultFileFlags {creat = Just 0o600, exclusive = True, nofollow = True, cloexec = True, nonBlock = True}
+                            bracket (pure destFile) closeFd $ \destinationHandle -> do
+                              writeAllFd destinationHandle bytes
+                              setFdMode destinationHandle 0o444
+                              fileSynchronise destinationHandle
+                          pure $ either (const (Left "attachment_copy_failed")) (const (Right ())) (writeResult :: Either IOException ())
             _ -> pure (Left "attachment_copy_failed")
 
 readAttachmentBytes :: Fd -> Int -> IO (Either String BS.ByteString)
