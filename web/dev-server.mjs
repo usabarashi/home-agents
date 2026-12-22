@@ -341,11 +341,20 @@ function proxyJsonRequest(request, response, apiBase, method, upstreamPath, crea
       reject(400, "invalid_request", "the request was incomplete");
       return;
     }
+    let parsed;
     try {
       const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
-      JSON.parse(text);
+      parsed = JSON.parse(text);
     } catch {
       reject(400, "invalid_request", "request requires valid UTF-8 JSON");
+      return;
+    }
+    if (
+      method === "POST" &&
+      body.length > maxCreateBodyBytes &&
+      !(parsed !== null && typeof parsed === "object" && Array.isArray(parsed.attachments) && parsed.attachments.length > 0)
+    ) {
+      reject(413, "body_too_large", "request body is too large");
       return;
     }
     settled = true;

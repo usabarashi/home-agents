@@ -6,7 +6,9 @@ module HomeAgents.API.Middleware
   , readRequestBody
   ) where
 
-import Data.Aeson (encode, object)
+import Data.Aeson (Value (..), eitherDecodeStrict', encode, object)
+import qualified Data.Aeson.KeyMap as KM
+import Data.Foldable (toList)
 import qualified Data.ByteString as BS
 import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Text (Text)
@@ -69,18 +71,21 @@ bodyLimitGuard app requestValue sendResponse
             then app requestValue sendResponse
             else case validateJsonDocument bytes of
               Left message -> sendResponse (errorResponse status400 "invalid_json" message)
-              Right () -> do
-                bodyRef <- newIORef (Just bytes)
-                let nextChunk =
-                      atomicModifyIORef' bodyRef $ \value ->
-                        case value of
-                          Nothing -> (Nothing, BS.empty)
-                          Just chunk -> (Nothing, chunk)
-                    requestWithBody =
-                      (setRequestBodyChunks nextChunk requestValue)
-                        { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
-                        }
-                app requestWithBody sendResponse
+              Right () ->
+                if isAttachmentRoute (pathInfo requestValue) && BS.length bytes > maxRequestBodyBytes && not (hasAttachments bytes)
+                  then reject
+                  else do
+                    bodyRef <- newIORef (Just bytes)
+                    let nextChunk =
+                          atomicModifyIORef' bodyRef $ \value ->
+                            case value of
+                              Nothing -> (Nothing, BS.empty)
+                              Just chunk -> (Nothing, chunk)
+                        requestWithBody =
+                          (setRequestBodyChunks nextChunk requestValue)
+                            { requestBodyLength = KnownLength (fromIntegral (BS.length bytes))
+                            }
+                    app requestWithBody sendResponse
   where
     limit =
       if requestMethod requestValue == "PUT" && isWorkspaceSavePath (pathInfo requestValue)
@@ -122,6 +127,15 @@ isAttachmentRoute segments =
   case segments of
     ["v1", "tasks"] -> True
     ["v1", "tasks", _, "messages"] -> True
+    _ -> False
+
+hasAttachments :: BS.ByteString -> Bool
+hasAttachments bytes =
+  case eitherDecodeStrict' bytes of
+    Right (Object objectValue) ->
+      case KM.lookup "attachments" objectValue of
+        Just (Array values) -> not (null (toList values))
+        _ -> False
     _ -> False
 
 readRequestBody :: Int -> Request -> IO (Either () BS.ByteString)

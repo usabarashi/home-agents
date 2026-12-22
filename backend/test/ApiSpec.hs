@@ -117,7 +117,7 @@ spec = describe "HTTP API" $ do
       store <- newAttachmentStore (AttachmentConfig True root defaultAttachmentQuotaBytes defaultAttachmentQuotaEntries ["*"] "test/model")
       result <- verifyTaskAttachments store task
       case result of
-        Left message -> T.unpack message `shouldContain` "missing"
+        Left message -> T.unpack message `shouldContain` "not found"
         Right () -> expectationFailure "missing attachment was not detected"
 
   it "keeps attachment root single-writer" $

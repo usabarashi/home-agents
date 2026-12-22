@@ -8,7 +8,7 @@ import Data.Maybe (isNothing)
 import Data.String (fromString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import HomeAgents.API (ApiConfig (..), AppEnv (..), GitHubAccess (..), apiApp, newAppEnvWithPersistence, shutdownApp)
+import HomeAgents.API (ApiConfig (..), AppEnv (..), GitHubAccess (..), apiApp, newAppEnvWithPersistenceAndAttachmentStore, shutdownApp)
 import HomeAgents.Attachment (AttachmentConfig (..), defaultAttachmentQuotaBytes, defaultAttachmentQuotaEntries, newAttachmentStore, reconcileAttachmentRoot, refreshAttachmentUsage, verifyTaskAttachments)
 import HomeAgents.Config (isLoopbackHost, parseModel, parsePort, parsePositiveIntBounded, parseWriteRepositories)
 import HomeAgents.Repository (RepositoryPolicy (..))
@@ -137,8 +137,7 @@ main = do
           , runnerResumeStart = nspawnStartResume <$> helperSocket
           }
   runner <- newRunnerWithPersistence persistence runnerConfig store
-  env0 <- newAppEnvWithPersistence persistence store runner workspace (ApiConfig port host extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) GitHubAccessDisabled)
-  let env = env0 { envAttachmentStore = attachmentStore }
+  env <- newAppEnvWithPersistenceAndAttachmentStore persistence store runner workspace (ApiConfig port host extraHosts (RepositoryPolicy (repositoryClone && isNothing helperSocket) False 120000000 "git" [] repositories) GitHubAccessDisabled) attachmentStore
   installShutdown env
   runSettings (setHost (fromString host) (setPort port defaultSettings)) (apiApp env)
 

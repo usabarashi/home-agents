@@ -941,11 +941,13 @@ redactLogLine bytes
     containsImagePayload line =
       let hasData =
             BS.isInfixOf "\"data\"" line
+              || BS.isInfixOf "\\\"data\\\"" line
               || BS.isInfixOf "data:image/" line
               || BS.isInfixOf ";base64," line
           hasImage =
             BS.isInfixOf "image/" line
               || BS.isInfixOf "\"mimeType\"" line
+              || BS.isInfixOf "\\\"mimeType\\\"" line
               || BS.isInfixOf "\"image\"" line
               || BS.isInfixOf "\"base64\"" line
        in (hasData && (hasImage || BS.length line > 4096)) || (BS.length line > 4096 && hasImage)

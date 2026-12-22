@@ -42,7 +42,7 @@ const attachmentSchema = z.object({
     .max(maxAttachmentBase64Chars)
     .regex(/^[A-Za-z0-9+/]+={0,2}$/, "invalid base64 attachment data")
     .refine((value) => value.length % 4 === 0, "invalid base64 attachment data"),
-});
+}).strict();
 
 function base64DecodedBytes(value: string): number {
   const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;

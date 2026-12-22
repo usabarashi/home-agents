@@ -11,6 +11,7 @@ module HomeAgents.API
   , AppEnv (..)
   , newAppEnv
   , newAppEnvWithPersistence
+  , newAppEnvWithPersistenceAndAttachmentStore
   , apiApp
   , StartTaskRequest (..)
   , StartTaskResponse (..)
@@ -747,7 +748,10 @@ startHandler env request clientHeader = do
         liftIO (deleteAttachments (envAttachmentStore env) tid aid attachments)
         throwApiError status400 "prompt_too_large" "prompt is too large for the nspawn helper"
       when (not (null attachments)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
-      result <- liftIO $ withCheckout env tid (startPrepared env request attachments client now tid aid)
+      result <-
+        liftIO $
+          (withCheckout env tid (startPrepared env request attachments client now tid aid))
+            `onException` cleanupUnusedAttachments env tid aid attachments
       case result of
         Nothing -> do
           liftIO (cleanupUnusedAttachments env tid aid attachments)
@@ -873,18 +877,18 @@ messageHandler env rawTaskId request clientHeader = do
   when (helperResumeConfigured (runnerConfig (envRunner env)) && not (nspawnPromptFits tid aid 1 prompt attachments)) $ do
     liftIO (deleteAttachments (envAttachmentStore env) tid aid attachments)
     throwApiError status400 "prompt_too_large" "prompt is too large for the nspawn helper"
-  when (not (null attachments)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
   expectedAttempt <- liftIO $ do
     store <- readTVarIO (envStore env)
     pure $ case getTask tid store of
       Right task -> Just (attemptId (currentAttempt task))
       Left _ -> Nothing
   liftIO (envBeforeMessageLock env tid)
-  result <- liftIO $ withCheckout env tid $ withTaskWorkspaceLock env tid $ do
+  result <- liftIO $ (withCheckout env tid $ withTaskWorkspaceLock env tid $ do
     stopResult <- stopActiveAttemptForMessage env tid expectedAttempt
     case stopResult of
       Left err -> pure (Left err)
-      Right () -> resumePreparedUnlocked env tid aid client now prompt (messageModel request) attachments
+      Right () -> resumePreparedUnlocked env tid aid client now prompt (messageModel request) attachments)
+    `onException` cleanupUnusedAttachments env tid aid attachments
   case result of
     Nothing -> do
       liftIO (cleanupUnusedAttachments env tid aid attachments)
@@ -892,7 +896,9 @@ messageHandler env rawTaskId request clientHeader = do
     Just (Left (status, code, message)) -> do
       liftIO (cleanupUnusedAttachments env tid aid attachments)
       throwApiError status code message
-    Just (Right response) -> pure response
+    Just (Right response) -> do
+      when (not (null attachments)) $ liftIO (markTaskImages (envAttachmentStore env) tid)
+      pure response
 
 stopActiveAttemptForMessage :: AppEnv -> TaskId -> Maybe AttemptId -> IO (Either (Status, Text, Text) ())
 stopActiveAttemptForMessage env tid expectedAttempt = do

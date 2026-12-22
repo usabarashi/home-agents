@@ -284,7 +284,7 @@ withAttachmentReadLockOrMissing root action =
     (withAttachmentReadLockAt root action)
     (\(err :: IOException) ->
       if isDoesNotExistError err
-        then pure (Left (AttachmentStorageError "attachment file is missing"))
+        then pure (Left AttachmentNotFound)
         else pure (Left (AttachmentStorageError (T.pack (show err)))))
 
 withAttachmentWriteLockAt :: FilePath -> (Fd -> IO a) -> IO a
@@ -480,10 +480,10 @@ storeValidatedUnlocked rootFd store tid aid validated = do
                                , attachmentSha256 = validatedSha256 item
                                }
                          fsyncFd attemptFd
+                         fsyncFd taskDirectoryFd
+                         fsyncFd fd
                          closeFd attemptFd
                          pure result)
-                  fsyncFd taskDirectoryFd
-                  fsyncFd fd
                   pure attachments
               case created of
                 Left exception -> pure (Left (AttachmentStorageError (T.pack (show (exception :: IOException)))))
@@ -648,17 +648,17 @@ loadAttachment store tid aid attachment
           taskResult <- tryOpenDirAt fd taskName
           case taskResult of
             Left exception -> pure (Left (AttachmentStorageError (T.pack (show exception))))
-            Right Nothing -> pure (Left (AttachmentStorageError "attachment file is missing"))
+            Right Nothing -> pure (Left AttachmentNotFound)
             Right (Just taskFd) -> bracket (pure taskFd) closeFd $ \taskDirectoryFd -> do
               attemptResult <- tryOpenDirAt taskDirectoryFd attemptName
               case attemptResult of
                 Left exception -> pure (Left (AttachmentStorageError (T.pack (show exception))))
-                Right Nothing -> pure (Left (AttachmentStorageError "attachment file is missing"))
+                Right Nothing -> pure (Left AttachmentNotFound)
                 Right (Just attemptFd) -> bracket (pure attemptFd) closeFd $ \attemptDirectoryFd -> do
                   opened <- try (openFdAt (Just attemptDirectoryFd) fileName ReadOnly fileReadFlags) :: IO (Either IOException Fd)
                   case opened of
                     Left err
-                      | isDoesNotExistError err -> pure (Left (AttachmentStorageError "attachment file is missing"))
+                      | isDoesNotExistError err -> pure (Left AttachmentNotFound)
                       | otherwise -> pure (Left (AttachmentStorageError (T.pack (show err))))
                     Right fileFd -> bracket (pure fileFd) closeFd $ \fileHandle -> do
                       statusResult <- try (getFdStatus fileHandle) :: IO (Either IOException FileStatus)
@@ -932,9 +932,9 @@ validatePng bytes
   | otherwise = do
       let (width, height) = (fromIntegral (beWord32At bytes 16), fromIntegral (beWord32At bytes 20)) :: (Int, Int)
       checkDimensions width height
-      scanChunks (BS.drop 8 bytes)
+      scanChunks False (BS.drop 8 bytes)
   where
-    scanChunks remaining
+    scanChunks sawIdat remaining
       | BS.length remaining < 12 = Left (InvalidAttachment "truncated PNG chunk")
       | otherwise =
           let chunkLength = fromIntegral (beWord32At remaining 0) :: Int
@@ -944,9 +944,13 @@ validatePng bytes
                 then Left (InvalidAttachment "truncated PNG chunk")
                 else if chunkType == "acTL"
                   then Left (InvalidAttachment "animated PNG is not supported")
+                  else if chunkType == "IDAT"
+                    then if chunkLength <= 0
+                      then Left (InvalidAttachment "PNG image data is empty")
+                      else scanChunks True (BS.drop total remaining)
                   else if chunkType == "IEND"
-                    then Right ()
-                    else scanChunks (BS.drop total remaining)
+                    then if sawIdat then Right () else Left (InvalidAttachment "PNG has no image data")
+                    else scanChunks sawIdat (BS.drop total remaining)
 
 validateJpeg :: BS.ByteString -> Either AttachmentError ()
 validateJpeg bytes

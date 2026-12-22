@@ -2658,3 +2658,8 @@ details summary::marker {
   border-radius: 4px;
   object-fit: contain;
 }
+
+.attachment-picker label:has(+ input:focus-visible) {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}

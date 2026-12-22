@@ -30,6 +30,17 @@ export function createAdapterApp(config: AdapterConfig, api: ApiClient): Express
   } else if (["127.0.0.1", "localhost", "::1"].includes(config.host)) {
     app.use(localhostHostValidation());
   }
+  app.use((request, response, next) => {
+    const contentType = request.headers["content-type"];
+    if (typeof contentType === "string") {
+      const charset = /charset\s*=\s*([^;\s]+)/i.exec(contentType)?.[1];
+      if (charset !== undefined && !/^utf-?8$/i.test(charset.replaceAll('"', ""))) {
+        response.status(415).json({ error: "unsupported_content_encoding" });
+        return;
+      }
+    }
+    next();
+  });
   app.use(
     express.json({
       limit: config.maxBodyBytes,

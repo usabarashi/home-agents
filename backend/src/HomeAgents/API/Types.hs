@@ -33,6 +33,7 @@ module HomeAgents.API.Types
   , AppEnv (..)
   , newAppEnv
   , newAppEnvWithPersistence
+  , newAppEnvWithPersistenceAndAttachmentStore
   ) where
 
 import Control.Concurrent (ThreadId)
@@ -388,6 +389,11 @@ newAppEnv = newAppEnvWithPersistence Nothing
 
 newAppEnvWithPersistence :: Maybe Persistence -> TVar Store -> Runner -> FilePath -> ApiConfig -> IO AppEnv
 newAppEnvWithPersistence persistence store runner workspaceRoot config = do
+  attachmentStore <- newAttachmentStore (defaultAttachmentConfig workspaceRoot)
+  newAppEnvWithPersistenceAndAttachmentStore persistence store runner workspaceRoot config attachmentStore
+
+newAppEnvWithPersistenceAndAttachmentStore :: Maybe Persistence -> TVar Store -> Runner -> FilePath -> ApiConfig -> AttachmentStore -> IO AppEnv
+newAppEnvWithPersistenceAndAttachmentStore persistence store runner workspaceRoot config attachmentStore = do
   case persistence of
     Nothing -> pure ()
     Just handle -> do
@@ -400,5 +406,4 @@ newAppEnvWithPersistence persistence store runner workspaceRoot config = do
   repositorySlots <- newTVarIO True
   checkouts <- newTVarIO Map.empty
   workspaceLocks <- newMVar Map.empty
-  attachmentStore <- newAttachmentStore (defaultAttachmentConfig workspaceRoot)
   pure (AppEnv store persistence runner workspaceRoot config accepting counter repositorySlots checkouts workspaceLocks (\_ -> pure ()) (\_ -> pure ()) attachmentStore)

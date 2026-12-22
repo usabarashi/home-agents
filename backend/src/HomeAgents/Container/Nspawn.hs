@@ -262,7 +262,7 @@ validateWorkspaceRoot root = do
               pure $ either (const (Left "workspace_ownership_failed")) (const (Right ())) checked
 
 reservedContainerId :: String -> Bool
-reservedContainerId value = value == "state" || value == "sessions"
+reservedContainerId value = value `elem` ["state", "sessions", "attachments"]
 
 retentionBlocked :: NspawnConfig -> TaskId -> IO (Either String ())
 retentionBlocked config tid = do
@@ -547,7 +547,10 @@ startResumeContainerNotDeleted config containers generations tid aid expected pr
     Right () -> do
       prepared <- prepareAttachmentMount config tid (ResumeLaunch aid expected) attachments
       case prepared of
-        Left code -> pure (Left code)
+        Left code -> do
+          when (code `elem` ["invalid_attachment", "attachment_copy_failed", "attachment_storage_full", "attachments_unavailable"]) $
+            void (try (Resume.removeLaunchMarker root task) :: IO (Either IOException ()))
+          pure (Left code)
         Right (attachmentMount, attachmentArgs) -> do
           result <-
             (startContainerWith (ResumeLaunch aid expected) config containers generations tid prompt attachments attachmentMount attachmentArgs
@@ -659,7 +662,7 @@ prepareAttachmentMount config tid mode attachments = do
                                       createDirectoryIfMissing True (takeDirectory taskDir)
                                       case mode of
                                         FreshLaunch -> createDirectory taskDir >> createDirectory destDir
-                                        ResumeLaunch _ _ -> createDirectory destDir
+                                        ResumeLaunch _ _ -> createDirectoryIfMissing True taskDir >> createDirectory destDir
                                     case dirResult of
                                       Left err
                                         | isAlreadyExistsError err -> pure (Left "already_started")
@@ -684,10 +687,16 @@ prepareAttachmentMount config tid mode attachments = do
                                                     pure (Right (Just destDir, ["@/attachments/" <> T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment | attachment <- attachments]))
                                         case result of
                                           Left (_ :: IOException) -> do
-                                            void (try (removeDirectoryRecursive destDir) :: IO (Either IOException ()))
-                                            when (isFreshLaunch mode) $ void (try (removeDirectory taskDir) :: IO (Either IOException ()))
+                                            cleanupPartial
                                             pure (Left "attachment_copy_failed")
+                                          Right (Left reason) -> do
+                                            cleanupPartial
+                                            pure (Left reason)
                                           Right value -> pure value
+                                        where
+                                          cleanupPartial = do
+                                            void (try (removeDirectoryRecursive destDir) :: IO (Either IOException ()))
+                                            void (try (removeDirectory taskDir) :: IO (Either IOException ()))
 
 copyAll :: CUid -> DeviceID -> Fd -> Fd -> [Attachment] -> IO (Either String ())
 copyAll _ _ _ _ [] = pure (Right ())

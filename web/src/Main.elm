@@ -643,7 +643,11 @@ updateMessage msg model =
                                 ( { model | createStatus = CreateFailed (Api.AttachmentRejected message) }, Cmd.none )
 
                             else if selection.target == "instruction" then
-                                ( { model | instructionStatus = InstructionFailed (Api.AttachmentRejected message) }, Cmd.none )
+                                if instructionInFlight model then
+                                    ( model, Cmd.none )
+
+                                else
+                                    ( { model | instructionStatus = InstructionFailed (Api.AttachmentRejected message), instructionTaskId = selectedTaskId model }, Cmd.none )
 
                             else
                                 ( model, Cmd.none )
@@ -653,7 +657,11 @@ updateMessage msg model =
                                 ( { model | createAttachments = combined, createStatus = CreateIdle }, Cmd.none )
 
                             else if selection.target == "instruction" then
-                                ( { model | instructionAttachments = combined }, Cmd.none )
+                                if instructionInFlight model then
+                                    ( model, Cmd.none )
+
+                                else
+                                    ( { model | instructionAttachments = combined }, Cmd.none )
 
                             else
                                 ( model, Cmd.none )
@@ -2098,6 +2106,7 @@ loadSession model taskId =
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
         , instructionDraft = ""
+        , instructionAttachments = []
         , instructionModel = ""
         , modelMenuOpen = False
         , modelDraft = ""
@@ -2326,7 +2335,6 @@ resetAttemptScopedState model =
                     model.resumeTokens
         , cancelStatus = CancelIdle
         , cancelRequest = model.cancelRequest + 1
-        , instructionAttachments = []
         , forceLogScroll = False
         , workspaceStatus = WorkspaceIdle
         , workspaceEntries = []

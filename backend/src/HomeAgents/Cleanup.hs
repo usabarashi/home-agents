@@ -396,10 +396,14 @@ completeDeletion rootFd stateFd task deleting = do
         Right (Right ()) -> deleteAttachmentsAndFinish
   where
     deleteAttachmentsAndFinish = do
-      attachments <- deleteAttachmentTask task
-      case attachments of
+      helperResult <- deleteHelperAttachmentTask rootFd task
+      case helperResult of
         Left _ -> failDeletion stateFd task deleting
-        Right () -> finish
+        Right () -> do
+          attachments <- deleteAttachmentTask task
+          case attachments of
+            Left _ -> failDeletion stateFd task deleting
+            Right () -> finish
     finish = do
       synced <- try (fileSynchronise rootFd) :: IO (Either IOException ())
       case synced of
@@ -409,6 +413,21 @@ completeDeletion rootFd stateFd task deleting = do
           let deleted = deleting {retentionPhase = RetentionDeleted, retentionFinishedAt = Just finishedAt}
           result <- writeRetentionRecordAt stateFd task deleted
           pure $ either Left (const (Right (DeletionCompleted deleted))) result
+
+deleteHelperAttachmentTask :: Fd -> TaskId -> IO (Either String ())
+deleteHelperAttachmentTask rootFd task = do
+  result <- withDirAt rootFd "attachments" $ \attachmentsFd -> do
+    deleted <- SafeDelete.deleteTreeAt attachmentsFd (BS8.pack (T.unpack (taskIdText task)))
+    case deleted of
+      Left reason -> pure (Left reason)
+      Right () -> do
+        synced <- try (fileSynchronise attachmentsFd) :: IO (Either IOException ())
+        pure $ either (const (Left "delete_failed")) (const (Right ())) synced
+  pure $ case result of
+    Left "missing" -> Right ()
+    Left _ -> Left "delete_failed"
+    Right (Left _) -> Left "delete_failed"
+    Right (Right ()) -> Right ()
 
 -- Delete the API canonical attachment directory for a task when configured.
 deleteAttachmentTask :: TaskId -> IO (Either String ())
