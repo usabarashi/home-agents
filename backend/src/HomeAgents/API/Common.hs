@@ -11,6 +11,7 @@ import Data.Aeson.Types (parseEither)
 import Control.Monad (unless, when)
 import Data.Aeson (Value (..), eitherDecode, encode, object, withObject, (.:), (.=))
 import Data.IORef (atomicModifyIORef')
+import Data.List (foldl')
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.List.NonEmpty as NE
 import Data.Char (isControl, isSpace)
