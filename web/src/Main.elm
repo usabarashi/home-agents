@@ -4869,11 +4869,12 @@ viewConversationItem maybeZone detail item =
                         Nothing ->
                             []
             in
-            div [ class "chat-message user-message" ]
-                ([ span [ class "chat-message-label", Html.Attributes.title timestamp ] [ text ("You · " ++ displayCompactTimestamp maybeZone timestamp) ]
-                 , div [ class "chat-message-body" ] [ text body ]
-                 ]
-                    ++ attemptAttachments
+            div [ class "user-turn" ]
+                (div [ class "chat-message user-message" ]
+                    [ span [ class "chat-message-label", Html.Attributes.title timestamp ] [ text ("You · " ++ displayCompactTimestamp maybeZone timestamp) ]
+                    , div [ class "chat-message-body" ] [ text body ]
+                    ]
+                    :: attemptAttachments
                 )
 
         ConversationResume _ timestamp ->
