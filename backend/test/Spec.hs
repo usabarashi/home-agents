@@ -28,6 +28,7 @@ import HomeAgents.Config
 import HomeAgents.Container
 import HomeAgents.Container.Helper
 import HomeAgents.Container.Nspawn
+import HomeAgents.GitHub.Sha256 (sha256Hex)
 import HomeAgents.Container.Runner (nspawnFenceResume)
 import HomeAgents.Container.Resume
 import qualified HomeAgents.Container.State as State
@@ -5505,6 +5506,61 @@ runTests = hspec $ do
             waiterExit `shouldBe` Just ExitSuccess
             result <- readFile (directory </> "transition-result")
             result `shouldBe` "ok"
+
+  describe "nspawn attachment storage safety" $ do
+    it "rejects unsafe attachment roots and resume task directories" $
+      withSystemTempDirectory "home-agents-helper-attach-safety" $ \directory -> do
+        let sourceRoot = directory </> "source"
+            workspaceRoot = directory </> "helper"
+            taskId = rightOrFail (mkTaskId "task-attach")
+            attemptId = rightOrFail (mkAttemptId "attempt-attach")
+            sourceAttempt = sourceRoot </> "task-attach" </> "attempt-attach"
+            attachment = Attachment "att_attempt-attach_0" (Just "a.png") "image/png" 3 (T.pack (sha256Hex "png"))
+            config = NspawnConfig
+              { nspawnExecutable = directory </> "nspawn"
+              , nspawnRootfs = directory </> "rootfs"
+              , nspawnWorkspaceRoot = workspaceRoot
+              , nspawnPiPath = "/bin/pi"
+              , nspawnModel = "test/model"
+              , nspawnStore = "/nix/store"
+              , nspawnPiSettings = Nothing
+              , nspawnAgentsMd = Nothing
+              , nspawnCpuCores = 1
+              , nspawnMemoryMiB = 512
+              , nspawnHooks = defaultNspawnHooks
+              }
+        createDirectoryIfMissing True sourceAttempt
+        BS.writeFile (sourceAttempt </> "att_attempt-attach_0.png") "png"
+        createDirectoryIfMissing True workspaceRoot
+        previousSourceRoot <- lookupEnv "HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT"
+        setEnv "HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT" sourceRoot
+        let cleanup = maybe (unsetEnv "HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT") (\value -> setEnv "HOME_AGENTS_HELPER_ATTACHMENT_SOURCE_ROOT" value) previousSourceRoot
+        (do
+            writeFile (workspaceRoot </> "attachments") "not a directory"
+            rootRegular <- prepareAttachmentMount config taskId FreshLaunch [attachment]
+            rootRegular `shouldBe` Left "attachment_copy_failed"
+            removeFile (workspaceRoot </> "attachments")
+            createDirectoryLink (directory </> "missing-target") (workspaceRoot </> "attachments")
+            rootDangling <- prepareAttachmentMount config taskId FreshLaunch [attachment]
+            rootDangling `shouldBe` Left "attachment_copy_failed"
+            removeFile (workspaceRoot </> "attachments")
+            createDirectoryIfMissing True (workspaceRoot </> "attachments")
+            createDirectoryLink (directory </> "elsewhere") (workspaceRoot </> "attachments" </> "task-attach")
+            taskSymlink <- prepareAttachmentMount config taskId (ResumeLaunch attemptId 1) [attachment]
+            taskSymlink `shouldBe` Left "attachment_copy_failed"
+            removeFile (workspaceRoot </> "attachments" </> "task-attach")
+            createDirectoryIfMissing True (directory </> "existing-target")
+            createDirectoryLink (directory </> "existing-target") (workspaceRoot </> "attachments" </> "task-attach")
+            taskSymlinkExisting <- prepareAttachmentMount config taskId (ResumeLaunch attemptId 1) [attachment]
+            taskSymlinkExisting `shouldBe` Left "attachment_copy_failed"
+            removeFile (workspaceRoot </> "attachments" </> "task-attach")
+            firstResume <- prepareAttachmentMount config taskId (ResumeLaunch attemptId 1) [attachment]
+            case firstResume of
+              Left reason -> expectationFailure ("first image resume failed: " <> reason)
+              Right (Just _ , _) -> pure ()
+              Right _ -> expectationFailure "first image resume did not create an attachment mount"
+          )
+          `finally` cleanup
 
 recvLine :: Socket -> IO (Maybe Value)
 recvLine connection = go BS.empty

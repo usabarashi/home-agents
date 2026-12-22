@@ -1233,6 +1233,14 @@ spec = describe "HTTP API" $ do
     errorCode trailingBody `shouldBe` "invalid_json"
     spaced <- rawPost "{ \"prompt\" : \"a\" , \"model\" : null }"
     simpleStatus spaced `shouldBe` accepted202
+    escapedData <- rawPost "{\"prompt\":\"a\",\"attachments\":[{\"media_type\":\"image/png\",\"data\":\"\\u0069VBORw0KGgo=\"}]}"
+    simpleStatus escapedData `shouldBe` badRequest400
+    escapedBody <- decodeBody escapedData
+    errorCode escapedBody `shouldBe` "invalid_json"
+    overheadBody <- rawPost (BL.fromStrict ("{\"prompt\":\"a\",\"attachments\":[{\"media_type\":\"image/png\",\"data\":\"" <> TE.encodeUtf8 tinyPngBase64 <> "\"}],\"pad\":\"" <> BS.replicate 270000 32 <> "\"}"))
+    simpleStatus overheadBody `shouldBe` status413
+    overheadResponse <- decodeBody overheadBody
+    errorCode overheadResponse `shouldBe` "payload_too_large"
 
   it "returns recent logs" $ withApi $ \env -> do
     response <- startTask env (object ["prompt" .= ("hello" :: Text)])

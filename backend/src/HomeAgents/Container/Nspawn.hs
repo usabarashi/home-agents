@@ -5,6 +5,7 @@
 module HomeAgents.Container.Nspawn
   ( NspawnConfig (..)
   , NspawnHooks (..)
+  , LaunchMode (..)
   , defaultNspawnHooks
   , minimalEnvironment
   , nspawnActions
@@ -16,6 +17,7 @@ module HomeAgents.Container.Nspawn
   , cleanupWaiterOnSuccess
   , migrateOwnership
   , migrateOwnershipWith
+  , prepareAttachmentMount
   ) where
 
 import Control.Monad (forM_, void, when)
@@ -576,7 +578,17 @@ maxHelperAttachmentEntries :: Integer
 maxHelperAttachmentEntries = 4096
 
 helperAttachmentUsage :: NspawnConfig -> IO (Maybe (Integer, Integer))
-helperAttachmentUsage config = scanDirectory (nspawnWorkspaceRoot config </> "attachments")
+helperAttachmentUsage config = do
+  helperUid <- getEffectiveUserID
+  let root = nspawnWorkspaceRoot config </> "attachments"
+  statusResult <- try (getSymbolicLinkStatus root) :: IO (Either IOException FileStatus)
+  case statusResult of
+    Left err
+      | isDoesNotExistError err -> pure (Just (0, 0))
+      | otherwise -> pure Nothing
+    Right status
+      | not (isDirectory status) || isSymbolicLink status || fileOwner status /= helperUid || (fileMode status .&. 0o022) /= 0 -> pure Nothing
+      | otherwise -> scanDirectory root
   where
     scanDirectory path = do
       exists <- doesDirectoryExist path
@@ -643,65 +655,102 @@ prepareAttachmentMount config tid mode attachments = do
                           rootOwner = fileOwner rootStatus
                           rootDevice = deviceID rootStatus
                       withMVar attachmentCopyGate $ \_ -> do
-                        destinationExists <- case mode of
-                          FreshLaunch -> pathExists taskDir
-                          ResumeLaunch _ _ -> pathExists destDir
-                        if destinationExists
-                          then pure (Left "already_started")
-                          else do
-                            usage <- helperAttachmentUsage config
-                            let newBytes = sum (map (toInteger . attachmentSize) attachments)
-                                newEntries = toInteger (length attachments) + 2
-                            case usage of
-                              Nothing -> pure (Left "attachment_storage_full")
-                              Just (usedBytes, usedEntries)
-                                | usedBytes + newBytes > maxHelperAttachmentBytes || usedEntries + newEntries > maxHelperAttachmentEntries ->
-                                    pure (Left "attachment_storage_full")
-                                | otherwise -> do
-                                    dirResult <- try $ do
-                                      helperUid <- getEffectiveUserID
-                                      let attachmentsRoot = takeDirectory taskDir
-                                      createDirectoryIfMissing True attachmentsRoot
-                                      rootStatus <- getSymbolicLinkStatus attachmentsRoot
-                                      when (not (isDirectory rootStatus) || isSymbolicLink rootStatus || fileOwner rootStatus /= helperUid || (fileMode rootStatus .&. 0o022) /= 0) $
-                                        ioError (userError "unsafe attachment storage root")
-                                      case mode of
-                                        FreshLaunch -> createDirectory taskDir >> createDirectory destDir
-                                        ResumeLaunch _ _ -> createDirectoryIfMissing True taskDir >> createDirectory destDir
-                                    case dirResult of
-                                      Left err
-                                        | isAlreadyExistsError err -> pure (Left "already_started")
-                                        | otherwise -> pure (Left "attachment_copy_failed")
-                                      Right () -> do
-                                        result <- try $ do
+                        rootCheck <- validateResumeTaskDir config mode taskDir
+                        case rootCheck of
+                          Left reason -> pure (Left reason)
+                          Right () -> do
+                            destinationExists <- case mode of
+                              FreshLaunch -> pathExists taskDir
+                              ResumeLaunch _ _ -> pathExists destDir
+                            if destinationExists
+                              then pure (Left "already_started")
+                              else do
+                                usage <- helperAttachmentUsage config
+                                let newBytes = sum (map (toInteger . attachmentSize) attachments)
+                                    newEntries = toInteger (length attachments) + 2
+                                case usage of
+                                  Nothing -> pure (Left "attachment_storage_full")
+                                  Just (usedBytes, usedEntries)
+                                    | usedBytes + newBytes > maxHelperAttachmentBytes || usedEntries + newEntries > maxHelperAttachmentEntries ->
+                                        pure (Left "attachment_storage_full")
+                                    | otherwise -> do
+                                        dirResult <- try $ do
                                           helperUid <- getEffectiveUserID
-                                          destFd <- openFd destDir ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}
-                                          bracket (pure destFd) closeFd $ \destDirectoryFd -> do
-                                            destStatus <- getFdStatus destDirectoryFd
-                                            if not (isDirectory destStatus) || fileOwner destStatus /= helperUid
-                                              then pure (Left "attachment_copy_failed")
-                                              else do
-                                                copied <- withAttachmentDir rootOwner rootDevice rootFd (T.unpack taskText) $ \taskFd ->
-                                                  withAttachmentDir rootOwner rootDevice taskFd (T.unpack attemptText) $ \attemptFd ->
-                                                    copyAll rootOwner rootDevice attemptFd destDirectoryFd attachments
-                                                case copied of
-                                                  Left reason -> pure (Left reason)
-                                                  Right () -> do
-                                                    setFdMode destDirectoryFd 0o555
-                                                    fileSynchronise destDirectoryFd
-                                                    pure (Right (Just destDir, ["@/attachments/" <> T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment | attachment <- attachments]))
-                                        case result of
-                                          Left (_ :: IOException) -> do
-                                            cleanupPartial
-                                            pure (Left "attachment_copy_failed")
-                                          Right (Left reason) -> do
-                                            cleanupPartial
-                                            pure (Left reason)
-                                          Right value -> pure value
-                                        where
-                                          cleanupPartial = do
-                                            void (try (removeDirectoryRecursive destDir) :: IO (Either IOException ()))
-                                            void (try (removeDirectory taskDir) :: IO (Either IOException ()))
+                                          let attachmentsRoot = takeDirectory taskDir
+                                          createDirectoryIfMissing True attachmentsRoot
+                                          rootStatus <- getSymbolicLinkStatus attachmentsRoot
+                                          when (not (isDirectory rootStatus) || isSymbolicLink rootStatus || fileOwner rootStatus /= helperUid || (fileMode rootStatus .&. 0o022) /= 0) $
+                                            ioError (userError "unsafe attachment storage root")
+                                          case mode of
+                                            FreshLaunch -> createDirectory taskDir >> createDirectory destDir
+                                            ResumeLaunch _ _ -> do
+                                              taskExists <- pathExists taskDir
+                                              when taskExists $ do
+                                                taskStatus <- getSymbolicLinkStatus taskDir
+                                                when (not (isDirectory taskStatus) || isSymbolicLink taskStatus || fileOwner taskStatus /= helperUid || (fileMode taskStatus .&. 0o022) /= 0) $
+                                                  ioError (userError "unsafe task attachment directory")
+                                              createDirectoryIfMissing True taskDir
+                                              createDirectory destDir
+                                        case dirResult of
+                                          Left err
+                                            | isAlreadyExistsError err -> pure (Left "already_started")
+                                            | otherwise -> pure (Left "attachment_copy_failed")
+                                          Right () -> do
+                                            result <- try $ do
+                                              helperUid <- getEffectiveUserID
+                                              destFd <- openFd destDir ReadOnly defaultFileFlags {directory = True, nofollow = True, cloexec = True, nonBlock = True}
+                                              bracket (pure destFd) closeFd $ \destDirectoryFd -> do
+                                                destStatus <- getFdStatus destDirectoryFd
+                                                if not (isDirectory destStatus) || fileOwner destStatus /= helperUid
+                                                  then pure (Left "attachment_copy_failed")
+                                                  else do
+                                                    copied <- withAttachmentDir rootOwner rootDevice rootFd (T.unpack taskText) $ \taskFd ->
+                                                      withAttachmentDir rootOwner rootDevice taskFd (T.unpack attemptText) $ \attemptFd ->
+                                                        copyAll rootOwner rootDevice attemptFd destDirectoryFd attachments
+                                                    case copied of
+                                                      Left reason -> pure (Left reason)
+                                                      Right () -> do
+                                                        setFdMode destDirectoryFd 0o555
+                                                        fileSynchronise destDirectoryFd
+                                                        pure (Right (Just destDir, ["@/attachments/" <> T.unpack (attachmentId attachment) <> "." <> attachmentExtension attachment | attachment <- attachments]))
+                                            case result of
+                                              Left (_ :: IOException) -> do
+                                                cleanupPartial
+                                                pure (Left "attachment_copy_failed")
+                                              Right (Left reason) -> do
+                                                cleanupPartial
+                                                pure (Left reason)
+                                              Right value -> pure value
+                                            where
+                                              cleanupPartial = do
+                                                void (try (removeDirectoryRecursive destDir) :: IO (Either IOException ()))
+                                                void (try (removeDirectory taskDir) :: IO (Either IOException ()))
+
+validateResumeTaskDir :: NspawnConfig -> LaunchMode -> FilePath -> IO (Either String ())
+validateResumeTaskDir config mode taskDir = do
+  helperUid <- getEffectiveUserID
+  let root = nspawnWorkspaceRoot config </> "attachments"
+  rootResult <- try $ do
+    createDirectoryIfMissing True root
+    status <- getSymbolicLinkStatus root
+    when (not (isDirectory status) || isSymbolicLink status || fileOwner status /= helperUid || (fileMode status .&. 0o022) /= 0) $
+      ioError (userError "unsafe attachment storage root")
+  case rootResult of
+    Left (_ :: IOException) -> pure (Left "attachment_copy_failed")
+    Right () -> case mode of
+      FreshLaunch -> pure (Right ())
+      ResumeLaunch _ _ -> do
+        statusResult <- try (getSymbolicLinkStatus taskDir) :: IO (Either IOException FileStatus)
+        pure $ case statusResult of
+          Left err
+            | isDoesNotExistError err -> Right ()
+            | otherwise -> Left "attachment_copy_failed"
+          Right status
+            | isDirectory status
+            , not (isSymbolicLink status)
+            , fileOwner status == helperUid
+            , (fileMode status .&. 0o022) == 0 -> Right ()
+            | otherwise -> Left "attachment_copy_failed"
 
 copyAll :: CUid -> DeviceID -> Fd -> Fd -> [Attachment] -> IO (Either String ())
 copyAll _ _ _ _ [] = pure (Right ())
