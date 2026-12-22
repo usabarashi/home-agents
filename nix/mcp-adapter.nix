@@ -3,7 +3,7 @@ pkgs.buildNpmPackage {
   pname = "home-agents-mcp-adapter";
   version = "0.1.0";
   src = ../mcp-adapter;
-  npmDepsHash = "sha256-JTIiZK/fJ1TBSIuL+Q1LQNisp83rHl3cfJKDmvYiJsU=";
+  npmDepsHash = "sha256-RAJ4EQaK7lxbucJHpnW8DyB/379vD6z/wqmO97dqXpg=";
   nativeBuildInputs = [ pkgs.makeWrapper ];
   npmBuildScript = "build";
   installPhase = ''

@@ -15,7 +15,10 @@ let
   agentsMdFile =
     if cfg.agentsMd == null then null else pkgs.writeText "home-agents-AGENTS.md" cfg.agentsMd;
   attachmentRoot =
-    if cfg.attachments.root == null then "${cfg.logRoot}/attachments" else toString cfg.attachments.root;
+    if cfg.attachments.root == null then
+      "${cfg.logRoot}/attachments"
+    else
+      toString cfg.attachments.root;
   installAgentFiles = pkgs.writeShellScript "home-agents-install-agent-files" (
     ''
       set -eu
@@ -381,15 +384,17 @@ in
         message = "services.home-agents.runner = \"local\" cannot be combined with services.home-agents.containerHelper.enable: local-runner task processes share the API UID and could reach the root container helper socket. Use runner = \"nspawn\" or disable the container helper.";
       }
       {
-        assertion = cfg.attachments.root == null || (
-          let
-            value = toString cfg.attachments.root;
-          in
-          lib.hasPrefix "/" value
-          && !(builtins.any (part: part == "..") (lib.splitString "/" value))
-          && value != builtins.storeDir
-          && !(lib.hasPrefix "${builtins.storeDir}/" value)
-        );
+        assertion =
+          cfg.attachments.root == null
+          || (
+            let
+              value = toString cfg.attachments.root;
+            in
+            lib.hasPrefix "/" value
+            && !(builtins.any (part: part == "..") (lib.splitString "/" value))
+            && value != builtins.storeDir
+            && !(lib.hasPrefix "${builtins.storeDir}/" value)
+          );
         message = "services.home-agents.attachments.root must be an absolute path outside the Nix store without .. components.";
       }
       {
